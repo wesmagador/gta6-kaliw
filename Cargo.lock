@@ -3353,6 +3353,7 @@ dependencies = [
  "pengvin-win32",
  "rico",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

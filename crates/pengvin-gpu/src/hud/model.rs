@@ -3,8 +3,11 @@
 
 use std::collections::VecDeque;
 
+use pengvin_core::bench_stats::lows_from_sorted_intervals;
+
 /// The graph's span and the percentiles' window.
 pub(crate) const WINDOW_NS: u64 = 6_000_000_000;
+const MAX_DISPLAY_FRAME_NS: u64 = 4_000_000_000;
 /// The graph's full height is the first of these that holds the 95th percentile with room to spare.
 const CEILINGS: [f32; 10] = [8.33, 16.67, 33.33, 50.0, 66.67, 100.0, 200.0, 500.0, 1000.0, 4000.0];
 
@@ -44,7 +47,7 @@ impl Frames {
     pub(crate) fn frame(&mut self, now_ns: u64, shown: Option<u64>) {
         if let Some(last) = self.last_ns.filter(|&last| now_ns > last) {
             let shown_since = shown.zip(self.last_shown).map(|(now, last)| now.saturating_sub(last));
-            self.frames.push_back((now_ns, (now_ns - last).min(4_000_000_000), shown_since));
+            self.frames.push_back((now_ns, now_ns - last, shown_since));
         }
         (self.last_ns, self.last_shown) = (Some(now_ns), shown);
         while self.frames.front().is_some_and(|&(end, _, _)| now_ns - end >= WINDOW_NS) {
@@ -59,7 +62,7 @@ impl Frames {
             if recent_ns >= 500_000_000 && recent >= 2 {
                 break;
             }
-            recent_ns += ns;
+            recent_ns += ns.min(MAX_DISPLAY_FRAME_NS);
             recent += 1;
             shown = shown.zip(shown_since).map(|(a, b)| a + b);
         }
@@ -68,16 +71,24 @@ impl Frames {
             t.frame_ms = (recent_ns as f64 * 1e-6 / recent as f64) as f32;
             t.shown_fps = shown.map(|shown| (shown as f64 * 1e9 / recent_ns as f64) as f32);
         }
-        let mut sorted: Vec<f32> = self.frames.iter().map(|&(_, ns, _)| ns as f32 * 1e-6).collect();
-        sorted.sort_unstable_by(f32::total_cmp);
+        let mut sorted: Vec<u64> = self.frames.iter().map(|&(_, ns, _)| ns).collect();
+        sorted.sort_unstable();
         let Some(&max) = sorted.last() else {
             self.ceiling_ms = CEILINGS[2];
             t.ceiling_ms = self.ceiling_ms;
             return t;
         };
-        let at = |q: f64| sorted[((q * sorted.len() as f64) as usize).min(sorted.len() - 1)];
-        (t.p50_ms, t.p95_ms, t.p99_ms, t.max_ms) = (at(0.50), at(0.95), at(0.99), max);
-        (t.low_fps, t.low_01_fps) = (tail_fps(&sorted, 0.01), tail_fps(&sorted, 0.001));
+        let display_ms = |ns: u64| ns.min(MAX_DISPLAY_FRAME_NS) as f32 * 1e-6;
+        let at = |q: f64| {
+            let index = (q * sorted.len() as f64) as usize;
+            display_ms(sorted[index.min(sorted.len() - 1)])
+        };
+        (t.p50_ms, t.p95_ms, t.p99_ms, t.max_ms) = (at(0.50), at(0.95), at(0.99), display_ms(max));
+        let (low_fps, low_01_fps) = lows_from_sorted_intervals(&sorted);
+        (t.low_fps, t.low_01_fps) = (
+            low_fps.unwrap_or_default() as f32,
+            low_01_fps.unwrap_or_default() as f32,
+        );
         // The ceiling rises as soon as the frames need it and falls only once they are well clear of
         // the lower one, so a rate on the edge of two scales does not make the graph jump.
         let (rise, fall) = (ceiling_for(t.p95_ms * 1.15), ceiling_for(t.p95_ms * 1.4));
@@ -102,6 +113,7 @@ impl Frames {
         let newest = last.saturating_sub(1) / slice;
         let oldest = (newest + 1).saturating_sub(n as u64);
         for &(end, ns, _) in &self.frames {
+            let ns = ns.min(MAX_DISPLAY_FRAME_NS);
             let first = (end.saturating_sub(ns) / slice).max(oldest);
             for i in first..=(end.saturating_sub(1) / slice).min(newest) {
                 let at = n - 1 - (newest - i) as usize;
@@ -112,19 +124,14 @@ impl Frames {
     }
 }
 
-/// The rate over the slowest `share` of `sorted` (ascending ms), at least one frame of it.
-fn tail_fps(sorted: &[f32], share: f64) -> f32 {
-    let n = ((sorted.len() as f64 * share).ceil() as usize).clamp(1, sorted.len());
-    let ms: f64 = sorted[sorted.len() - n..].iter().map(|&ms| f64::from(ms)).sum();
-    if ms > 0.0 { (n as f64 * 1000.0 / ms) as f32 } else { 0.0 }
-}
-
 fn ceiling_for(ms: f32) -> f32 {
     CEILINGS.iter().copied().find(|&c| c >= ms).unwrap_or(CEILINGS[CEILINGS.len() - 1])
 }
 
 #[cfg(test)]
 mod tests {
+    use pengvin_core::bench_stats::summarize_intervals;
+
     use super::*;
 
     const MS: u64 = 1_000_000;
@@ -153,6 +160,23 @@ mod tests {
         durations.push(200);
         let t = at(&durations).times();
         assert_eq!((t.p50_ms.round(), t.max_ms.round()), (10.0, 200.0));
+    }
+
+    #[test]
+    fn f3_and_benchmark_lows_include_stalls_beyond_the_percentile_rank() {
+        for (slowest_ms, expected_low) in [(40, 25.0), (200, 8.333_333), (4_100, 0.483_091_8)] {
+            let mut durations = [5; 200];
+            durations[0] = 40;
+            durations[100] = slowest_ms;
+
+            let times = at(&durations).times();
+            let report = summarize_intervals(durations.map(|ms| ms * MS)).unwrap();
+
+            // MangoHud picks the second-slowest frame (40 ms) in every case.
+            assert_eq!(1000.0 / times.p99_ms, 25.0, "{slowest_ms} ms");
+            assert_eq!(times.low_fps, expected_low, "{slowest_ms} ms");
+            assert_eq!(times.low_fps, report.low_1_percent_fps.unwrap() as f32);
+        }
     }
 
     #[test]

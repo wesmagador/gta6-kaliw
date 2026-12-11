@@ -180,6 +180,29 @@ impl ObjectStoreStats {
     }
 }
 
+use pengvin_core::bench_stats::ShaderObjectCache;
+
+static CACHE_OPENED: std::sync::OnceLock<fn(ShaderObjectCache)> = std::sync::OnceLock::new();
+
+pub(super) fn on_cache_opened(report: fn(ShaderObjectCache)) {
+    let _ = CACHE_OPENED.set(report);
+}
+
+fn report_cache_opened(root: &Path, listed: impl FnOnce() -> usize) {
+    if let Some(report) = CACHE_OPENED.get()
+        && let Some(cache) = cache_observation(root, listed())
+    {
+        report(cache);
+    }
+}
+
+fn cache_observation(root: &Path, listed: usize) -> Option<ShaderObjectCache> {
+    Some(ShaderObjectCache {
+        key: root.file_name()?.to_str()?.to_owned(),
+        listed,
+    })
+}
+
 pub(crate) struct ObjectStore {
     root: PathBuf,
     spirv_root: PathBuf,
@@ -198,6 +221,8 @@ impl ObjectStore {
         let spirv_root = base_dir.join(identity.spirv_dir_name());
         if preload::on() {
             preload::start(&root);
+        } else {
+            report_cache_opened(&root, || preload::listed_count(&root));
         }
         Self {
             root,
@@ -214,6 +239,10 @@ impl ObjectStore {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(super) fn cache_observation(&self) -> Option<ShaderObjectCache> {
+        cache_observation(&self.root, preload::listed_count(&self.root))
     }
 
     fn entry_path_in(dir: &Path, key: &[u8; 32]) -> PathBuf {
@@ -542,9 +571,10 @@ mod preload {
         if STARTED.set(()).is_err() {
             return;
         }
-        let root = root.to_path_buf();
-        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(root)) {
+        let worker_root = root.to_path_buf();
+        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(worker_root)) {
             tracing::warn!(%why, "shader objects: no thread to preload with");
+            super::report_cache_opened(root, || listed_count(root));
         }
     }
 
@@ -577,6 +607,16 @@ mod preload {
         (unique, changed)
     }
 
+    fn listed_keys(root: &Path, max_keys: usize) -> (Vec<[u8; 32]>, bool) {
+        std::fs::read(root.join(FILE))
+            .map(|bytes| dedup_and_cap_keys(&bytes, max_keys))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn listed_count(root: &Path) -> usize {
+        listed_keys(root, MAX_KEYS).0.len()
+    }
+
     fn rewrite_keys(root: &Path, keys: &[[u8; 32]]) {
         let _ = std::fs::create_dir_all(root);
         let final_path = root.join(FILE);
@@ -601,9 +641,7 @@ mod preload {
 
     impl KeyLog {
         fn open(root: PathBuf, max_keys: usize) -> (Self, Vec<[u8; 32]>) {
-            let (listed, needs_rewrite) = std::fs::read(root.join(FILE))
-                .map(|b| dedup_and_cap_keys(&b, max_keys))
-                .unwrap_or_default();
+            let (listed, needs_rewrite) = listed_keys(&root, max_keys);
             if needs_rewrite {
                 rewrite_keys(&root, &listed);
             }
@@ -652,6 +690,7 @@ mod preload {
 
     fn run(root: PathBuf) {
         let (mut key_log, listed) = KeyLog::open(root.clone(), MAX_KEYS);
+        super::report_cache_opened(&root, || listed.len());
         *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
         let started = std::time::Instant::now();
         let (mut read, mut bytes) = (0u64, 0u64);
@@ -752,6 +791,26 @@ mod tests {
         let reader = scratch.store();
         let loaded = reader.load(&k);
         (loaded, reader.stats())
+    }
+
+    #[test]
+    fn benchmark_lists_distinct_preload_keys_for_the_active_store_only() {
+        let scratch = Scratch::new("benchmark-cache");
+        let store = scratch.store();
+        let other_identity = ObjectStoreIdentity { shader_binary_version: 99, ..test_identity() };
+        let other = ObjectStore::open(scratch.0.clone(), other_identity);
+        std::fs::create_dir_all(other.root()).unwrap();
+        std::fs::write(other.root().join("used.keys"), [1; 32]).unwrap();
+
+        let cold = store.cache_observation().unwrap();
+        assert_eq!(cold.key, test_identity().dir_name());
+        assert_eq!(cold.listed, 0);
+
+        std::fs::create_dir_all(store.root()).unwrap();
+        std::fs::write(store.root().join("used.keys"), [[1; 32], [2; 32], [1; 32]].concat()).unwrap();
+        let warm = store.cache_observation().unwrap();
+        assert_eq!(warm.key, cold.key);
+        assert_eq!(warm.listed, 2);
     }
 
     #[test]

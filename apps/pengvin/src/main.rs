@@ -1,4 +1,5 @@
 mod arena;
+mod benchmark;
 mod census;
 mod gui;
 mod input;
@@ -39,6 +40,8 @@ enum Command {
 Settings come from ~/.config/PengVIn/config.toml, then its [profile.NAME], then the flags.
 Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game files, 14 another run holds the lock, 15 the bench's route did not finish, 130 interrupted.")]
     Run(run::Args),
+    /// Run the scripted benchmark and export its evidence.
+    Benchmark(benchmark::cli::Cli),
     /// Fetch and build what the title runs on: the patched Mesa driver and AMD's FSR 4 files.
     #[command(after_help = "\
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build.")]
@@ -230,6 +233,7 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
         Command::Run(args) => return Ok(run::run(args)),
+        Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
         Command::Gui(args) => return Ok(gui::run(args)),
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
@@ -284,6 +288,22 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::route::on_end(route_ended);
             settings::install(&handoff.settings);
+            settings::install_written(handoff.written.clone());
+            if let Some(benchmark) = handoff.benchmark {
+                let installed = run::channel::install_benchmark(
+                    benchmark.origin_ns,
+                    benchmark.ack_fd,
+                    benchmark.presentation,
+                    benchmark.interactive,
+                    CHANNEL.get().expect("title channel"),
+                );
+                if let Err(error) = installed {
+                    if !benchmark.interactive {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "in-game benchmarking unavailable");
+                }
+            }
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
             }

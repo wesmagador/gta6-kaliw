@@ -106,6 +106,11 @@ pub fn output() -> (u32, u32) {
     asked_output().unwrap_or(FOUR_K)
 }
 
+/// The size the title runs at when nothing was asked for and nothing applied.
+pub fn default_output() -> (u32, u32) {
+    FOUR_K
+}
+
 pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160) or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
 
 pub fn supported(size: (u32, u32)) -> bool {
@@ -242,6 +247,14 @@ pub(crate) const FSR_SIZE: Site = Site {
 
 pub(crate) const EVEN: u8 = 0xfe;
 pub(crate) const WHOLE_TILES: u8 = 0xf0;
+
+/// The size the title's upscalers render at: `output` times `scale`, truncated, both directions even, and a wide output's width a multiple of 16.
+pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
+    let first = if wide((width, height)) { WHOLE_TILES } else { EVEN };
+    // The title's stub masks the low byte (`and al, mask`), so the higher bits of the size stay.
+    let rounded = |length: u32, mask: u8| ((length as f32 * scale) as u32) & (u32::from(mask) | 0xFFFF_FF00);
+    (rounded(width, first), rounded(height, EVEN))
+}
 
 /// The stub reads nothing relative to where it runs.
 pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
@@ -395,6 +408,47 @@ impl<'de> serde::Deserialize<'de> for Fsr4 {
             .map_err(|e| serde::de::Error::custom(format!(
                 "`{text}` is not off, native, ultra_quality, quality, balanced, performance or ultra_performance: {e}"
             )))
+    }
+}
+
+pengvin_core::choices!(Fsr4Preset {
+    Fsr4Preset::NativeAA => "Native AA (100%)",
+    Fsr4Preset::UltraQuality => "Ultra Quality (77%)",
+    Fsr4Preset::Quality => "Quality (67%)",
+    Fsr4Preset::Balanced => "Balanced (59%)",
+    Fsr4Preset::Performance => "Performance (50%)",
+    Fsr4Preset::UltraPerformance => "Ultra Performance (33%)",
+});
+
+/// Which upscaler makes the output picture from the render size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Upscaler {
+    /// The title's own temporal upscaler.
+    #[default]
+    Title,
+    /// AMD FSR 4 through FidelityFX on Vulkan.
+    Fsr4,
+    /// AMD FSR 3.1 through FidelityFX on Vulkan.
+    Fsr3,
+    /// No upscaler: the title renders at the output size.
+    Off,
+}
+
+pengvin_core::choices!(Upscaler {
+    Upscaler::Title => "The title's upscaler",
+    Upscaler::Fsr4 => "AMD FSR 4",
+    Upscaler::Fsr3 => "AMD FSR 3.1",
+    Upscaler::Off => "Off (native)",
+});
+
+impl Upscaler {
+    /// FidelityFX at `quality` for FSR 4 and FSR 3.1, nothing for the others.
+    pub fn fidelityfx(self, quality: Fsr4Preset) -> Fsr4 {
+        match self {
+            Self::Fsr4 | Self::Fsr3 => Fsr4::with(quality),
+            Self::Title | Self::Off => Fsr4::OFF,
+        }
     }
 }
 
@@ -619,7 +673,15 @@ unsafe fn list_wide(base: usize, size: usize, w: u32, h: u32) -> Option<usize> {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
-pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) {
+///
+/// Returns the output size the patches applied, `Some` only when the output site was written: a
+/// refused patch writes no output, so the title keeps its own default. `None` when the caller asked
+/// for no output (or only a render scale) or the title's bytes refused it.
+pub unsafe fn apply_asked(
+    base: usize,
+    size: usize,
+    output: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = output {
         let output = format!("{w}x{h}");
@@ -676,12 +738,16 @@ pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) 
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
+    let mut applied = None;
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => {
+                if site.at == OUTPUT.at {
+                    applied = output;
+                }
                 tracing::info!(site = %offset, what = site.what, value, "resolution: patched")
             }
             Patched::Differs => {
@@ -696,6 +762,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, output: Option<(u32, u32)>) 
             site.what
         );
     }
+    applied
 }
 
 #[cfg(test)]
@@ -739,6 +806,9 @@ mod tests {
                 write(place as usize, 0x1000, &far, &own_scale_code(0.5)),
                 Patched::Failed(_)
             ));
+            // A refused output patch (the wide sites here are out of the image) applies nothing, so
+            // the caller reports the title's own default instead of the requested size.
+            assert_eq!(apply_asked(place as usize, 0x1000, Some((3440, 1440))), None);
         }
     }
 }

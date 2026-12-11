@@ -731,6 +731,7 @@ struct Resource {
     backing: Backing,
     clear: Option<[u32; 5]>,
     residency: u64,
+    _hud_usage: Option<crate::d3d12x::usage::Charge>,
 }
 
 impl Resource {
@@ -810,6 +811,7 @@ fn hand_out_resource(
         backing,
         clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
         residency: 0,
+        _hud_usage: None,
     });
     let acceleration = state & ACCELERATION_STRUCTURE_STATE != 0 || desc.flags & ACCELERATION_STRUCTURE_FLAG != 0;
     if desc.dimension == BUFFER && desc.width != 0 {
@@ -819,6 +821,9 @@ fn hand_out_resource(
         resource.residency = crate::um::keep(resource.data() as usize, desc.width as usize, crate::um::Keep::Card);
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
+    resource._hud_usage = info.map(|info| {
+        crate::d3d12x::usage::Charge::resource(&desc, acceleration, info.size)
+    });
     crate::d3d12x::textures::created_with_size(
         resource.data() as u64,
         &resource.desc,

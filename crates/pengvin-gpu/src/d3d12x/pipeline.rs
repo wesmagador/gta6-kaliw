@@ -2702,12 +2702,18 @@ fn graphics_from_containers(
     containers: [Option<&[u8]>; 6],
     layout: &[InputElement],
     state: FixedState,
-    compact: bool,
+    for_title: bool,
 ) -> Result<PipelineState, String> {
-    Ok(build_graphics_pso(container_stages(containers, layout)?, state, compact))
+    Ok(build_graphics_pso(container_stages(containers, layout, for_title)?, state, for_title))
 }
 
-fn container_stages(containers: [Option<&[u8]>; 6], layout: &[InputElement]) -> Result<Stages, String> {
+fn container_stages(
+    containers: [Option<&[u8]>; 6],
+    layout: &[InputElement],
+    for_title: bool,
+) -> Result<Stages, String> {
+    use crate::frame::{UrgentWork, benchmark_urgent_work};
+
     let mut stages = Vec::new();
     let (mut mesh, mut pixel, mut vertex) = (None, None, None);
     let slot_prefs: [(usize, &[HwStage]); 6] = [
@@ -2728,6 +2734,9 @@ fn container_stages(containers: [Option<&[u8]>; 6], layout: &[InputElement]) -> 
                 if stage == HwStage::Vs && !layout.is_empty() {
                     let container = Container::parse(bytes).map_err(|e| e.to_string())?;
                     if let Some(linked) = pengvin_shader::linkage::vertex_fetch_link(&container, &p, layout).map_err(|e| e.to_string())? {
+                        if for_title {
+                            benchmark_urgent_work(UrgentWork::Link);
+                        }
                         static TOLD: AtomicBool = AtomicBool::new(false);
                         if !TOLD.swap(true, Ordering::Relaxed) {
                             tracing::info!(elements = layout.len(), "a vertex shader's out-of-line fetch is linked from the pipeline's input layout (#35)");
@@ -2752,6 +2761,9 @@ fn container_stages(containers: [Option<&[u8]>; 6], layout: &[InputElement]) -> 
         let vertex_container = pengvin_shader::Container::parse(vertex_bytes).map_err(|e| e.to_string())?;
         let pixel_container = pengvin_shader::Container::parse(pixel_bytes).map_err(|e| e.to_string())?;
         if let Some(cntl) = pengvin_shader::linkage::vertex_pixel_link(&vertex_container, vertex, &pixel_container, pixel).map_err(|e| e.to_string())? {
+            if for_title {
+                benchmark_urgent_work(UrgentWork::Link);
+            }
             stages[*ps].2.ps_input_cntl = cntl;
         }
     }
@@ -2759,6 +2771,9 @@ fn container_stages(containers: [Option<&[u8]>; 6], layout: &[InputElement]) -> 
         let mesh_container = pengvin_shader::Container::parse(mesh_bytes).map_err(|e| e.to_string())?;
         let pixel_container = pengvin_shader::Container::parse(pixel_bytes).map_err(|e| e.to_string())?;
         if let Some(link) = pengvin_shader::linkage::mesh_pixel_link(&mesh_container, &mesh, &pixel_container, &pixel).map_err(|e| e.to_string())? {
+            if for_title {
+                benchmark_urgent_work(UrgentWork::Link);
+            }
             stages[ms].2.ps_input_cntl = link.input_cntl.clone();
             stages[ms].2.ps_in_control = link.in_control;
             stages[ms].2.vs_out_config = link.vs_out_config;
@@ -2774,11 +2789,11 @@ fn plain_graphics<'a>(
     desc: *const u8,
     stage: impl Fn(usize) -> Option<&'a [u8]>,
     layout: Option<Vec<u8>>,
-    compact: bool,
+    for_title: bool,
 ) -> Result<PipelineState, String> {
     let [vs, ps, ds, hs, gs] = PLAIN_GRAPHICS_STAGES.map(stage);
     let layout = layout.as_deref().and_then(input_layout).unwrap_or_default();
-    graphics_from_containers([vs, ps, ds, hs, gs, None], &layout, FixedState::from_plain(desc), compact)
+    graphics_from_containers([vs, ps, ds, hs, gs, None], &layout, FixedState::from_plain(desc), for_title)
 }
 
 fn plain_compute(container: &[u8], compact: bool) -> Result<PipelineState, String> {
@@ -2996,7 +3011,7 @@ pub(crate) fn replay_recorded(kind: u8, payload: &[u8]) -> Result<PipelineState,
     match kind {
         super::first_use::STREAM => {
             let stream = parse_stream(desc, |at| pieces.get(&at).copied(), |at| pieces.get(&at).map(|l| l.to_vec()))?;
-            stream_pso(&stream).map(|made| stream_state(made, false))
+            stream_pso(&stream, false).map(|made| stream_state(made, false))
         }
         super::first_use::PLAIN_GRAPHICS if desc.len() == PLAIN_GRAPHICS_DESC => {
             let layout = pieces.get(&PLAIN_GRAPHICS_LAYOUT).map(|l| l.to_vec());
@@ -3122,14 +3137,14 @@ fn stream_state(made: StreamPso, compact: bool) -> PipelineState {
     }
 }
 
-fn stream_pso(stream: &Stream) -> Result<StreamPso, String> {
+fn stream_pso(stream: &Stream, for_title: bool) -> Result<StreamPso, String> {
     if let Some(cs) = stream.containers[6] {
         let programs = container_programs(cs)?;
         return pick(&programs, &[HwStage::Cs])
             .map(StreamPso::Compute)
             .ok_or_else(|| "missing CS in stream".to_string());
     }
-    let mut stages = container_stages(std::array::from_fn(|k| stream.containers[k]), &stream.layout)?;
+    let mut stages = container_stages(std::array::from_fn(|k| stream.containers[k]), &stream.layout, for_title)?;
     if let Some(task) = stream.containers[7] {
         let programs = container_programs(task)?;
         let task = pick(&programs, &[HwStage::As])
@@ -3163,7 +3178,7 @@ pub(crate) extern "win64" fn create_stream(
         |at| bytecode_slice(unsafe { bytes.as_ptr().add(at).cast::<Bytecode>().read_unaligned() }),
         |at| layout_bytes(unsafe { bytes.as_ptr().add(at) }),
     )
-    .and_then(|stream| stream_pso(&stream));
+    .and_then(|stream| stream_pso(&stream, true));
     match made {
         Ok(made) => {
             let mut pso = stream_state(made, true);
@@ -4322,7 +4337,7 @@ fn dump_stream(dir: &std::path::Path) -> Result<StreamPso, String> {
         Some(out)
     };
     let stream = parse_stream(&desc, |at| pieces.get(&(at / 8)).map(Vec::as_slice), layout)?;
-    stream_pso(&stream)
+    stream_pso(&stream, false)
 }
 
 #[doc(hidden)]

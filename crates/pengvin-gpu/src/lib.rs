@@ -7,7 +7,7 @@ pub mod external;
 pub mod frame;
 pub mod host_rt;
 pub(crate) mod host_thread;
-pub(crate) mod hud;
+pub mod hud;
 pub(crate) mod menu_overlay;
 pub mod object;
 pub mod topology;
@@ -110,6 +110,8 @@ pub fn start_memory_accounts() -> std::io::Result<impl Drop> {
     d3d12x::accounts::start()
 }
 
+pub use d3d12x::accounts::{device_memory_percent, device_pci_pdev, device_vendor_id};
+
 pub fn start_slot_map() {
     d3d12x::slot_map::start();
 }
@@ -163,7 +165,50 @@ pub fn presents() -> u64 {
     d3d12x::backend::presents_completed()
 }
 
+/// Only a served hook whose effect exists generates frames: `Wanted` is a request the swapchain may
+/// refuse (`give_up`), and a served hook whose `make_effect` was refused generates nothing either.
+fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool {
+    effect && matches!(state, vk::framegen::FrameGen::Served)
+}
+
+/// Whether the title's frame generation is served now, after the swapchain had its chance to give
+/// it up. The boot estimate in the display report can be stale; this is the runtime truth.
+pub fn frame_generation_running() -> bool {
+    frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
+}
+
+pub fn switch_frame_generation(on: bool) {
+    vk::framegen::switch(on);
+}
+
+pub fn frame_generation_can_run() -> bool {
+    vk::framegen::can_stand()
+}
+
 pub fn title_read_guarded(at: u64, out: &mut [u8]) -> Option<bool> {
     (!d3d12x::guarded()).then(|| d3d12x::crumbs::peek(at, out))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_served_hook_with_a_made_effect_counts_as_running() {
+        use vk::framegen::FrameGen;
+
+        let cases = [
+            ("off", FrameGen::Off, true, false),
+            ("asked but the swapchain gave up", FrameGen::Wanted, true, false),
+            ("serving", FrameGen::Served, true, true),
+            ("served but the DLL refused the effect", FrameGen::Served, false, false),
+        ];
+        for (case, state, effect, want) in cases {
+            assert_eq!(
+                frame_generation_serves(state, effect),
+                want,
+                "case {case}"
+            );
+        }
+    }
+}

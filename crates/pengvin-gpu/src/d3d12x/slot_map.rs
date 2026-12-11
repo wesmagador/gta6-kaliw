@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use crate::clock::Instant;
 use pengvin_probe::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type Tsharp = [u32; 8];
 
@@ -213,12 +214,14 @@ struct SlotWrite {
 
 pub(crate) fn may_go(
     count: u32,
-    zero_since: Instant,
+    zero_since: Option<Instant>,
     seq_then: u64,
     seq_now: u64,
     now: Instant,
 ) -> bool {
-    count == 0 && seq_now == seq_then && now.duration_since(zero_since) >= GRACE
+    count == 0
+        && seq_now == seq_then
+        && zero_since.is_none_or(|since| now.duration_since(since) >= GRACE)
 }
 
 const MIB: u64 = 1 << 20;
@@ -475,7 +478,6 @@ pub(crate) struct Res {
     pub lookup_us_max: u64,
     pub free_ns: u64,
     pub free_ns_max: u64,
-    pub view_ns_max: u64,
     pub drains: u64,
     pub drain_ns: u64,
     pub drain_ns_max: u64,
@@ -536,7 +538,6 @@ struct ShardStats {
     title_freed_named: u64,
     free_ns: u64,
     free_ns_max: u64,
-    view_ns_max: u64,
     copied_dead_whole: u64,
 }
 
@@ -1755,12 +1756,9 @@ impl SlotMap {
     }
 
     fn written_impl(&self, handle: u64, words: &Tsharp, store: impl FnOnce()) -> bool {
-        let started = Instant::now();
         let now = resolve(words);
         let s_idx = slot_shard_index(handle);
         let mut shard = self.lock_slot(s_idx);
-        let ns = started.elapsed().as_nanos() as u64;
-        shard.stats.view_ns_max = shard.stats.view_ns_max.max(ns);
         let in_heap = heap_in_slice(&shard.heaps, handle).is_some();
         let old = if in_heap {
             shard.get_slot(handle)
@@ -1912,12 +1910,9 @@ impl SlotMap {
         image: u64,
         store: impl FnOnce(),
     ) -> bool {
-        let started = Instant::now();
         let slot = Slot { va, first, image };
         let s_idx = slot_shard_index(handle);
         let mut shard = self.lock_slot(s_idx);
-        let ns = started.elapsed().as_nanos() as u64;
-        shard.stats.view_ns_max = shard.stats.view_ns_max.max(ns);
         let heap = heap_in_slice(&shard.heaps, handle);
         let in_heap = heap.is_some();
         let visible = heap.is_some_and(|(_, h)| h.visible);
@@ -2412,8 +2407,7 @@ impl SlotMap {
         let since = group
             .iter()
             .filter_map(|&h| get(h).and_then(|e| e.fell))
-            .max()
-            .unwrap_or_else(|| now.checked_sub(GRACE).unwrap_or(now));
+            .max();
         if !is_current || !self.sure() || self.lost_destinations.load(Ordering::Acquire) {
             Verdict::Unsure
         } else if count != 0 {
@@ -3432,7 +3426,6 @@ impl SlotMap {
             r.title_freed_named += st.title_freed_named;
             r.free_ns += st.free_ns;
             r.free_ns_max = r.free_ns_max.max(st.free_ns_max);
-            r.view_ns_max = r.view_ns_max.max(st.view_ns_max);
             r.copied_dead_whole += st.copied_dead_whole;
         }
         t.table_copies = self.table_copies.load(Ordering::Relaxed);
@@ -4056,7 +4049,7 @@ fn looks() {
         if still_unsure {
             wake = wake.min(rescan_due);
         }
-        std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+        std::thread::park_timeout(wake.duration_since(Instant::now()));
     }
 }
 
@@ -4149,7 +4142,6 @@ fn tell_residency(begun: Instant) {
         lookup_us_max = r.lookup_us_max,
         free_us = r.free_ns / 1000,
         free_ns_max = r.free_ns_max,
-        view_lock_ns_max = r.view_ns_max,
         drains = r.drains,
         drain_us = r.drain_ns / 1000,
         drain_us_max = r.drain_ns_max / 1000,
@@ -5294,6 +5286,7 @@ mod tests {
     #[test]
     fn table_drain_bumps_view_gen_for_concurrent_title_freed() {
         let m = SlotMap::new();
+        m.next_id.store(98_000, Ordering::Relaxed);
         let mut heap_mem = vec![0u8; 4096];
         let base = heap_mem.as_mut_ptr() as u64;
         let aligned = (base + super::SLOT - 1) & !(super::SLOT - 1);
@@ -5442,7 +5435,7 @@ mod tests {
     #[test]
     fn table_copied_peeks_contiguous_runs_across_shards() {
         let m = SlotMap::new();
-        m.next_id.store(20_000, Ordering::Relaxed);
+        m.next_id.store(21_000, Ordering::Relaxed);
         let id = m.image_born_impl(0x5001);
         let tsharp = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0x9000_0021, 7, 8, 9, 10];
         let vsharp = [0x1234_5678, 0, 64, 0x3000_0000, 0, 0, 0, 0];

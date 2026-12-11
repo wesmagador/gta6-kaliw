@@ -398,3 +398,10 @@ The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:
 
 Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+
+## Inter and JetBrains Mono
+
+`pengvin gui` embeds the Inter typeface (<https://github.com/rsms/inter>, release 4.1) and JetBrains Mono
+(<https://github.com/JetBrains/JetBrainsMono>, release 2.304), both under the SIL Open Font License 1.1. Their
+licence texts are next to the fonts, in `crates/pengvin-gui/assets/fonts/inter/OFL.txt` and
+`crates/pengvin-gui/assets/fonts/jetbrains-mono/OFL.txt`.

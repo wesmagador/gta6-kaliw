@@ -870,12 +870,18 @@ fn stopped(lanes: Lanes<'_>, then: &mut dyn FnMut(&[(VkSemaphore, u64)])) -> Res
     Ok(())
 }
 
-/// If the feed's staging ring is full, drops `lane`'s submit lock while waiting on `(sem, val)`, so neither it nor `Feed::inner` is held while waiting on the card.
+/// If `needs_feed`, flushes the feed for this lane, else only waits on the points of the last binds and copies, taking no changes; if the feed's staging ring is full, drops `lane`'s submit lock while waiting on `(sem, val)`, so neither it nor `Feed::inner` is held while waiting on the card.
 fn hold_lane_for_feed<'a>(
     lane: &'a LaneState,
+    needs_feed: bool,
     card_waits: &dyn Fn() -> Result<crate::vk::provider::CardWaits, VkResult>,
+    standing_waits: &dyn Fn() -> Vec<(VkSemaphore, u64)>,
     wait_card: &dyn Fn(VkSemaphore, u64) -> Result<(), VkResult>,
 ) -> Result<(LaneHold<'a>, Vec<(VkSemaphore, u64)>), VkResult> {
+    if !needs_feed {
+        let guard = lane.hold();
+        return Ok((guard, standing_waits()));
+    }
     loop {
         let guard = lane.hold();
         match card_waits()? {
@@ -888,26 +894,41 @@ fn hold_lane_for_feed<'a>(
     }
 }
 
+/// A submission reads title memory when it records commands (including an inserted A8 copy) or presents an image composed from it.
+fn submission_reads_title(cmds: &[VkCommandBuffer], present: bool) -> bool {
+    !cmds.is_empty() || present
+}
+
 fn hold_lane_and_feed<'a>(
     vk: &backend::VkBackend,
     lane: &'a LaneState,
 ) -> Result<(LaneHold<'a>, Vec<(VkSemaphore, u64)>), VkResult> {
     hold_lane_for_feed(
         lane,
+        true,
         &|| vk.ctx.card_waits(),
+        &Vec::new,
         &|sem, val| vk.ctx.wait_card(sem, val),
     )
 }
 
+/// Holds `lane` for a title submission and flushes the feed only when `reads_title`, the same decision `submit_inner` takes once for its prologue; any submission still waits on the standing binds and copies.
 fn hold_title_lane<'a>(
     vk: &backend::VkBackend,
     lane: &'a LaneState,
+    reads_title: bool,
 ) -> Result<(LaneHold<'a>, Vec<(VkSemaphore, u64)>), VkResult> {
     #[cfg(test)]
     if let Some(res) = FAIL_TITLE_HOLD.with(std::cell::Cell::take) {
         return Err(res);
     }
-    hold_lane_and_feed(vk, lane)
+    hold_lane_for_feed(
+        lane,
+        reads_title,
+        &|| vk.ctx.card_waits(),
+        &|| vk.ctx.standing_waits(),
+        &|sem, val| vk.ctx.wait_card(sem, val),
+    )
 }
 
 #[cfg(test)]
@@ -2158,7 +2179,7 @@ fn urgent_pending(clocks: &Clocks, vk: &backend::VkBackend) -> Option<(VkSemapho
     if point == 0 || URGENT_SEEN.load(Ordering::Acquire) >= point {
         return None;
     }
-    let sem = clocks.lanes.get(vk.urgent_lane()?)?.sem;
+    let sem = clocks.lanes.get(vk.kept_lane()?)?.sem;
     prologue_wait_needed(point, &URGENT_SEEN, || vk.semaphore_value(sem)).then_some((sem, point))
 }
 
@@ -2382,6 +2403,7 @@ fn urgent_worker_loop() {
     loop {
         let (batch, batch_id) =
             URGENT_QUEUE.pop_batch(MAX_URGENT_BATCH, URGENT_BATCH_IMMEDIATE, URGENT_COALESCE_WINDOW);
+        let _lent = crate::vk::framegen::lending();
         let Some((clocks, vk, lane)) = urgent_target() else {
             let mut inits = Vec::with_capacity(batch.len());
             let mut jobs = Vec::with_capacity(batch.len());
@@ -2413,7 +2435,7 @@ pub(crate) fn submit_tracked_signal(
     waits: &[(VkSemaphore, u64)],
     signal: (VkSemaphore, u64),
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, &[], waits, &[signal], true, Vec::new(), false, None)
+    submit_inner(lane, &[], waits, &[signal], true, Vec::new(), false, None, false, None)
 }
 
 pub(crate) fn submit(
@@ -2422,7 +2444,7 @@ pub(crate) fn submit(
     waits: &[(VkSemaphore, u64)],
     signals: &[(VkSemaphore, u64)],
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, cmds, waits, signals, false, Vec::new(), false, None)
+    submit_inner(lane, cmds, waits, signals, false, Vec::new(), false, None, false, None)
 }
 
 pub(crate) fn submit_retaining_fences(
@@ -2432,9 +2454,10 @@ pub(crate) fn submit_retaining_fences(
     fences: Vec<super::fence::FenceRef>,
     staged: Option<Arc<super::list::a8_copy::Copy>>,
     signal: Option<(VkSemaphore, u64)>,
+    mark: Option<crate::frame::PresentMark>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let ordered = !fences.is_empty() || signal.is_some();
-    submit_inner(lane, cmds, waits, signal.as_slice(), ordered, fences, false, staged)
+    submit_inner(lane, cmds, waits, signal.as_slice(), ordered, fences, false, staged, true, mark)
 }
 
 pub(crate) fn submit_present(
@@ -2442,7 +2465,7 @@ pub(crate) fn submit_present(
     waits: &[(VkSemaphore, u64)],
     fences: Vec<super::fence::FenceRef>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, &[], waits, &[], !fences.is_empty(), fences, true, None)
+    submit_inner(lane, &[], waits, &[], !fences.is_empty(), fences, true, None, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2455,6 +2478,8 @@ fn submit_inner(
     wait_fences: Vec<super::fence::FenceRef>,
     present: bool,
     staged: Option<Arc<super::list::a8_copy::Copy>>,
+    title: bool,
+    mark: Option<crate::frame::PresentMark>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let Some(vk) = backend::get() else {
         return Ok(None);
@@ -2472,6 +2497,11 @@ fn submit_inner(
             return Err(-3);
         }
         crate::host_rt::submitting(lane, cmds, 0);
+        if title && !cmds.is_empty()
+            && let Some(mark) = mark
+        {
+            crate::frame::record_title_submission(mark, lane == GRAPHICS, None);
+        }
         vk.queue_submit2(lane, cmds, waits, signals)?;
         super::readback::discard_cmds(cmds);
         super::fence::track_submitted_fences(wait_fences, None);
@@ -2487,7 +2517,7 @@ fn submit_inner(
         cmds
     };
     let lane_sem = clocks.lanes[lane].sem;
-    let needs_prologue = !submission_cmds.is_empty() || present;
+    let needs_prologue = submission_reads_title(submission_cmds, present);
 
     let mut inline_prologue: Option<Inline<RecordedPrologue, PrologueGuard>> = None;
     let mut standalone_streamed = None;
@@ -2557,7 +2587,7 @@ fn submit_inner(
         streamed_submitted(streamed);
     }
 
-    let (mut lane_last, card_waits) = match hold_title_lane(vk, &clocks.lanes[lane]) {
+    let (mut lane_last, card_waits) = match hold_title_lane(vk, &clocks.lanes[lane], needs_prologue) {
         Ok(ready) => ready,
         Err(res) => {
             if let Some(Inline { mut p, mut rec }) = inline_prologue {
@@ -2611,6 +2641,8 @@ fn submit_inner(
             &all_signals,
             ordered_completion,
             &card_waits,
+            title,
+            mark,
         );
         if sent_res.is_ok() {
             *lane_last = value;
@@ -2630,11 +2662,10 @@ fn submit_inner(
         inline_retire = Some((rec.inits, rec.used, rec.zeros, rec.compacts, rec.commits));
     } else {
         crate::host_rt::submitting(lane, cmds, value);
-        sent_res = if ordered_completion {
-            vk.queue_submit_with_ordered_completion(lane, submission_cmds, &all_waits, &all_signals, &card_waits)
-        } else {
-            vk.queue_submit2_with_card(lane, submission_cmds, &all_waits, &all_signals, &card_waits)
-        };
+        sent_res = vk.queue_submit_title_batch(
+            lane, submission_cmds, &all_waits, &all_signals, &card_waits, ordered_completion, title,
+            mark,
+        );
         if sent_res.is_ok() {
             *lane_last = value;
             LAST[lane].store(value, Ordering::Release);
@@ -3381,6 +3412,7 @@ mod lanes_stopped_tests {
 
         let (guard, card_waits) = hold_lane_for_feed(
             &lanes[0],
+            true,
             &|| {
                 let changes = || (std::mem::take(&mut *pending.borrow_mut()), None);
                 let held = |then: &mut dyn FnMut(&dyn Title)| then(&StaticTitle);
@@ -3389,6 +3421,7 @@ mod lanes_stopped_tests {
                     Flushed::Wait(sem, val) => Ok(CardWaits::Wait(sem, val)),
                 }
             },
+            &|| unreachable!("a fed submission takes its waits from the flush"),
             &|sem, val| {
                 assert!(
                     lanes[0].lock.try_lock().is_ok(),
@@ -3420,6 +3453,55 @@ mod lanes_stopped_tests {
             ]
         );
         assert_eq!(feed.counts().2.copies, 3);
+    }
+
+    #[test]
+    fn a_submission_flushes_the_feed_only_when_it_can_read_title_memory_and_always_waits_on_standing_binds() {
+        use crate::vk::provider::CardWaits;
+        use std::cell::Cell;
+
+        let lanes = lanes();
+        let cmd: VkCommandBuffer = 0xC0DE;
+        let standing = [(0xB1AD, 3), (0xFEED, 6)];
+        let fed = [(0xB1AD, 3), (0xFEED, 7)];
+        let cases = [
+            ("no commands, no present", &[][..], false, 0, &standing[..]),
+            ("present", &[][..], true, 1, &fed[..]),
+            ("one command", std::slice::from_ref(&cmd), false, 1, &fed[..]),
+        ];
+        for (name, cmds, present, want_flushes, want_waits) in cases {
+            let flushes = Cell::new(0);
+            let waited = Cell::new(0);
+            let (guard, card_waits) = hold_lane_for_feed(
+                &lanes[0],
+                submission_reads_title(cmds, present),
+                &|| {
+                    flushes.set(flushes.get() + 1);
+                    Ok(CardWaits::Ready(fed.to_vec()))
+                },
+                &|| {
+                    assert!(
+                        lanes[0].lock.try_lock().is_err(),
+                        "standing waits are read outside the lane lock, case {name}"
+                    );
+                    standing.to_vec()
+                },
+                &|_, _| {
+                    waited.set(waited.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                lanes[0].lock.try_lock().is_err(),
+                "the lane lock is not held, case {name}"
+            );
+            drop(guard);
+            assert!(lanes[0].lock.try_lock().is_ok(), "the lane lock stays held, case {name}");
+            assert_eq!(flushes.get(), want_flushes, "feed flushes, case {name}");
+            assert_eq!(waited.get(), 0, "unexpected ring-full wait, case {name}");
+            assert_eq!(card_waits, want_waits, "the submission's card waits, case {name}");
+        }
     }
 }
 

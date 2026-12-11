@@ -42,6 +42,8 @@ pub mod script_hook;
 pub mod settings;
 pub mod gate_store;
 pub mod crash;
+pub mod flight_check;
+mod geometry_probe;
 mod mod_menu;
 mod mod_menu_wallet;
 pub use route::tour::{TourPad, tour_pad, tour_stick};

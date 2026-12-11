@@ -70,7 +70,7 @@ enum Op {
     Execute(Vec<VkCommandBuffer>),
     Signal { fence: fence::FenceRef, sem: VkSemaphore, value: u64 },
     /// The planes, and the title's frame current at PresentX (Anti-Lag's PRESENT index).
-    Present(Vec<backend::PresentPlane>, u64),
+    Present(Vec<backend::PresentPlane>, u64, Option<crate::frame::QueuedPresent>),
     Mappings(Box<dyn FnOnce() + Send>),
 }
 
@@ -87,6 +87,9 @@ struct Pending {
     after: u64,
     barrier: Option<u64>,
     given: u64,
+    /// The sampled run and present boundary this batch was enqueued under, so a deferred send is
+    /// timed against them rather than against whatever run and boundary are current when it goes.
+    mark: Option<crate::frame::PresentMark>,
     structures: Option<Holds>,
     stood: Option<Instant>,
     stalled: bool,
@@ -97,7 +100,7 @@ struct Pending {
 
 impl Pending {
     fn new(waits: Vec<FenceWait>, hold: Option<Hold>, op: Op) -> Self {
-        Pending { waits, hold, op, after: 0, barrier: None, given: 0, structures: None, stood: None, stalled: false, counted_long: false, counted_hang: false, saw_unsent: false }
+        Pending { waits, hold, op, after: 0, barrier: None, given: 0, mark: None, structures: None, stood: None, stalled: false, counted_long: false, counted_hang: false, saw_unsent: false }
     }
 }
 
@@ -519,6 +522,9 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: Vec<Pending>) {
             }
         }
         p.after = p.barrier.map_or(mappings.asked, |n| n - 1);
+        if let Op::Present(_, _, Some(timing)) = &mut p.op {
+            timing.queued_at_ns = crate::frame::monotonic_ns();
+        }
         order.given += 1;
         p.given = order.given;
         line.ops.push_back(p);
@@ -607,7 +613,7 @@ fn drain(mut order: OrderGuard) {
                     break;
                 };
                 released_stand(&popped);
-                let Pending { waits, op, hold, barrier, given, .. } = popped;
+                let Pending { waits, op, hold, barrier, given, mark, .. } = popped;
                 if TICKING.with(std::cell::Cell::get) && matches!(hold, Some(Hold::Memory(_))) {
                     RELEASED_ON_TICK.fetch_add(1, Ordering::Relaxed);
                 }
@@ -645,7 +651,7 @@ fn drain(mut order: OrderGuard) {
                         };
                         super::sends::behind(queued, rider.is_some());
                         order = unlocked_submit(order, key, lane, Some(given), || {
-                            point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref());
+                            point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref(), mark);
                         });
                         if has_gpu_wait {
                             order.in_flight_gpu_waits -= 1;
@@ -672,7 +678,11 @@ fn drain(mut order: OrderGuard) {
                             }
                         });
                     }
-                    Op::Present(planes, title_frame) => {
+                    Op::Present(planes, title_frame, timing) => {
+                        let timing = timing.map(|call| {
+                            let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
+                            (call, hold_ns)
+                        });
                         order = unlocked(order, key, || {
                             let _submitting = crate::um::bind_stats::submitting();
                             crate::um::flush_at_queue_point();
@@ -682,6 +692,7 @@ fn drain(mut order: OrderGuard) {
                                 &points,
                                 wait_fences,
                                 lane,
+                                timing,
                             );
                             super::flips::sent(super::flips::Flip { point: sync::last_point(sync::GRAPHICS), shown: crate::vk::shown::take_presented() });
                             crate::d3d12x::bound::presented();
@@ -1135,13 +1146,14 @@ fn execute_now(
     fences: Vec<fence::FenceRef>,
     staged: Option<Arc<list::a8_copy::Copy>>,
     signal: Option<&(fence::FenceRef, VkSemaphore, u64)>,
+    mark: Option<crate::frame::PresentMark>,
 ) -> Option<(VkSemaphore, u64)> {
     let _submitting = crate::um::bind_stats::submitting();
     crate::um::flush_at_queue_point();
     let a8_copy = staged.is_some();
     let mut fences = fences;
     fences.extend(signal.map(|(fence, _, _)| fence::FenceRef::new(fence.this())));
-    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)));
+    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)), mark);
     match (&sent, signal) {
         (Ok(point), Some((fence, _, value))) => fence.mark_submitted(*value, lane, *point),
         (Err(_), Some((fence, sem, value))) => {
@@ -1288,6 +1300,16 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         }
     }
     pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch)));
+    // Kept from here, not from the send: a batch can wait behind a fence past the present it
+    // belongs to, and both the run and the boundary must be the ones current at this call.
+    let reported = pending
+        .iter()
+        .filter(|item| matches!(&item.op, Op::Execute(batch) if !batch.is_empty()))
+        .count() as u64;
+    let mark = crate::frame::present_boundary(reported);
+    for item in &mut pending {
+        item.mark = mark;
+    }
     let waits = q.drain_waits();
     if cmds.is_empty() && waits.is_empty() {
         return;
@@ -1478,6 +1500,11 @@ extern "win64" fn present(
     parameters: *const Plane,
     present_parameters: *const PresentParameters,
 ) -> HRESULT {
+    let mut timing = if planes != 0 && !parameters.is_null() {
+        crate::frame::PresentCall::enter()
+    } else {
+        None
+    };
     let mut resolved = Vec::new();
     let given = if parameters.is_null() {
         &[]
@@ -1506,7 +1533,15 @@ extern "win64" fn present(
         let q = queue(this);
         let waits = q.drain_waits();
         super::flips::asked();
-        enqueue(q, waits, Op::Present(resolved, title_frame));
+        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued)));
+    } else if !given.is_empty()
+        && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
+    {
+        if let Some(vk) = backend::get() {
+            let _ = vk.present_native(&[], title_frame, Some((call, 0)));
+        } else {
+            drop(call.begin(0));
+        }
     }
     S_OK
 }

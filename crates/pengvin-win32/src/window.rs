@@ -61,6 +61,22 @@ struct Window {
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static SHOWN: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN: AtomicU8 = AtomicU8::new(0);
+
+fn note_fullscreen(fullscreen: bool) {
+    FULLSCREEN.store(1 + u8::from(fullscreen), Ordering::SeqCst);
+}
+
+fn note_fullscreen_toggled() {
+    let _ = FULLSCREEN.try_update(Ordering::SeqCst, Ordering::SeqCst, |was| (was != 0).then_some(3 - was));
+}
+
+pub fn fullscreen() -> Option<bool> {
+    match FULLSCREEN.load(Ordering::SeqCst) {
+        0 => None,
+        was => Some(was == 2),
+    }
+}
 
 /// X11: the back and forward buttons held (bits 0 and 1) and the wheel's notches not yet taken
 /// (+ up), from the window's button events; the server's pointer query has neither.
@@ -188,6 +204,7 @@ pub fn screen_size() -> Option<(u32, u32)> {
 }
 
 pub fn set_fullscreen(fullscreen: bool) {
+    note_fullscreen(fullscreen);
     match display() {
         Ok(DisplayServer::Wayland(d)) => d.set_fullscreen(fullscreen),
         Ok(DisplayServer::X11(d)) => {
@@ -564,6 +581,7 @@ pub unsafe extern "win64" fn CreateWindowExA(
         handle,
         thread: crate::thread::GetCurrentThreadId(),
     });
+    note_fullscreen(fullscreen);
     drop(slot);
     pump_events(display, handle);
     TITLE_HWND
@@ -581,6 +599,7 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                         match event {
                             wayland::Event::Close => crate::psm::end_title("window closed"),
                             wayland::Event::ToggleFullscreen(fullscreen) => {
+                                note_fullscreen(fullscreen);
                                 display.set_fullscreen(fullscreen);
                                 tracing::info!(fullscreen, "native Wayland window toggled fullscreen");
                             }
@@ -614,6 +633,7 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                     return_down = true;
                                     if (state & x11::MOD1_MASK) != 0 {
                                         display.toggle_fullscreen(xid);
+                                        note_fullscreen_toggled();
                                         tracing::info!("native X11 window toggled fullscreen");
                                     }
                                 }

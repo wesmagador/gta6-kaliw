@@ -257,7 +257,7 @@ fn desired_internal_scale() -> f32 {
     internal_scale(config::upscaler_backend(), config::upscaler_quality())
 }
 
-fn internal_scale(backend: i32, quality: i32) -> f32 {
+pub(super) fn internal_scale(backend: i32, quality: i32) -> f32 {
     let raw = if backend == UpscalerBackend::BuiltIn as i32 {
         config::upscaler_quality_scale(quality)
     } else {
@@ -290,6 +290,42 @@ fn own_scale_code(scale: f32) -> [u8; 10] {
     code[..6].copy_from_slice(&PREFIX);
     code[6..].copy_from_slice(&scale.to_le_bytes());
     code
+}
+
+/// What the boot patch does at `OWN_SCALE_RVA`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScaleStep {
+    /// The bytes there are not the title's set-up.
+    Mismatch,
+    /// The loader already wrote the scale `display.render_scale` asks for (or `display.upscaler = "off"`'s 1.0).
+    LoaderSet,
+    /// The menu's own scale is there already.
+    Already(f32),
+    /// The scale to write: the asked one when the loader did not write it (an ultrawide output skips the loader's
+    /// size patches), the menu's own otherwise.
+    Write(f32),
+}
+
+fn own_scale_step(cur: &[u8], asked: Option<f32>, desired: f32) -> ScaleStep {
+    let want = asked.unwrap_or(desired);
+    let full = own_scale_code(want);
+    if cur.len() != full.len() || cur[..6] != full[..6] {
+        ScaleStep::Mismatch
+    } else if cur == full {
+        if asked.is_some() { ScaleStep::LoaderSet } else { ScaleStep::Already(want) }
+    } else {
+        ScaleStep::Write(want)
+    }
+}
+
+fn write_own_scale(base: usize, own_addr: usize, old_s: f32, want: f32) {
+    if write_code_bytes(own_addr, &own_scale_code(want)) {
+        BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
+        super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) {old_s:.4} -> {want:.4}"));
+        keep_largest_scale_at_render_scale(base, want);
+    } else {
+        BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
+    }
 }
 
 /// Whether the set-up must take its largest render scale from `scale` instead of `max(2/3, scale)`.
@@ -435,33 +471,28 @@ fn install_upscaler_disable_patches(base: usize) {
     //    agree as on the console (#1990).
     let own_addr = base + OWN_SCALE_RVA;
     if let Some(cur) = sys::peek(own_addr, 10) {
-        let want = desired_internal_scale();
-        let full = own_scale_code(want);
-        if cur[..6] != full[..6] {
-            super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) mismatch: {cur:02x?}"));
-        } else {
-            let old_s = f32::from_le_bytes([cur[6], cur[7], cur[8], cur[9]]);
-            if pengvin_loader::settings::settings().render_scale.is_some() {
+        let asked = pengvin_loader::settings::settings().render_scale.map(|scale| scale.get());
+        let step = own_scale_step(&cur, asked, desired_internal_scale());
+        let old_s = f32::from_le_bytes([cur[6], cur[7], cur[8], cur[9]]);
+        match step {
+            ScaleStep::Mismatch => super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) mismatch: {cur:02x?}")),
+            ScaleStep::LoaderSet => {
                 BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
                 super::log(&format!(
                     "ultrawide: OWN_SCALE (+0x28f1e78) left at {old_s:.4}: display.render_scale set it"
                 ));
-            } else if cur == full {
+            }
+            ScaleStep::Already(want) => {
                 BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
                 super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) already {want:.4}"));
                 keep_largest_scale_at_render_scale(base, want);
-            } else if write_code_bytes(own_addr, &full) {
-                BOOT_SCALE_BITS.store(want.to_bits(), Ordering::Release);
-                super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) {old_s:.4} -> {want:.4}"));
-                keep_largest_scale_at_render_scale(base, want);
-            } else {
-                BOOT_SCALE_BITS.store(old_s.to_bits(), Ordering::Release);
             }
+            ScaleStep::Write(want) => write_own_scale(base, own_addr, old_s, want),
         }
     }
 
-    // Disable forced FSR 4K renderer 7 unless `display.fsr4` asks for it.
-    let explicit_fsr4 = crate::settings::get().display.fsr4.preset().is_some();
+    // Disable forced FSR 4K renderer 7 unless `display.upscaler` asks for FidelityFX.
+    let explicit_fsr4 = crate::settings::get().display.fidelityfx().preset().is_some();
     if !explicit_fsr4 && config::upscaler_backend() != UpscalerBackend::BuiltIn as i32 {
         let pick_addr = base + RENDERER_PICK_RVA;
         if sys::peek(pick_addr, 8).as_deref() == Some(&[0xb8, 0x07, 0, 0, 0, 0x90, 0x90, 0x90]) {
@@ -544,6 +575,23 @@ mod tests {
     fn own_scale_code_at_two_thirds_is_the_titles_own_bytes() {
         assert_eq!(own_scale_code(2.0 / 3.0), [0xc7, 0x81, 0x90, 0, 0, 0, 0xab, 0xaa, 0x2a, 0x3f]);
         assert_eq!(own_scale_code(1.0), [0xc7, 0x81, 0x90, 0, 0, 0, 0x00, 0x00, 0x80, 0x3f]);
+    }
+
+    #[test]
+    fn the_boot_patch_writes_an_asked_scale_the_loader_left_alone() {
+        let stock = own_scale_code(2.0 / 3.0);
+        let native = own_scale_code(1.0);
+        let cases: [(&str, [u8; 10], Option<f32>, f32, ScaleStep); 6] = [
+            ("off on an ultrawide output: the loader skipped it", stock, Some(1.0), 0.5, ScaleStep::Write(1.0)),
+            ("render_scale the loader wrote", own_scale_code(0.75), Some(0.75), 1.0, ScaleStep::LoaderSet),
+            ("off the loader wrote", native, Some(1.0), 0.5, ScaleStep::LoaderSet),
+            ("nothing asked: the menu's own scale", stock, None, 1.0, ScaleStep::Write(1.0)),
+            ("nothing asked, already there", native, None, 1.0, ScaleStep::Already(1.0)),
+            ("another build", [0u8; 10], Some(1.0), 1.0, ScaleStep::Mismatch),
+        ];
+        for (case, cur, asked, desired, want) in cases {
+            assert_eq!(own_scale_step(&cur, asked, desired), want, "{case}");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub(crate) mod accounts;
+pub(crate) mod usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
 pub(crate) mod bindless_split;
@@ -188,6 +189,14 @@ pub(crate) fn on_failure(report: fn(&str) -> !) {
 }
 
 static ON_DEVICE_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub fn on_shader_object_cache_opened(report: fn(pengvin_core::bench_stats::ShaderObjectCache)) {
+    object_store::on_cache_opened(report);
+}
+
+pub fn shader_object_cache() -> Option<pengvin_core::bench_stats::ShaderObjectCache> {
+    backend::initialized()?.shader_object_cache()
+}
 
 pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);

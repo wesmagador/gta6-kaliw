@@ -1,7 +1,7 @@
 //! Sign (title): stick right -> yaw delta negative, stick up -> pitch delta positive; mouse raw counts are +x right, +y down (`yaw += -dx * k`, `pitch += -dy * k`).
 
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // Title RVAs (Series 1.0.2.1): S's update 0x14420a0e0 calls aggregator 0x140e4e3d0(S+0xa70, ...) at +0x420a142;
 // normal look component update at +0x98a67c yields S = [component + 0x58] + 0x1250 (S+0x10 yaw, S+0x14 pitch; agg+0x90 last-input clock, agg+0x94 moving flag).
@@ -312,16 +312,131 @@ const BASE_EVAL_CALL: usize = 0x420_a191;
 const BASE_EVAL: usize = 0x20b_7a00;
 type BaseEval = unsafe extern "win64" fn(usize, u8);
 static VEHICLE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCHMARK_CAMERA_ASKED: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA_BOUND: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA_PENDING: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_CAMERA: Mutex<CameraExchange> = Mutex::new(CameraExchange::Idle);
+
+#[derive(Debug)]
+pub struct SavedPlayerLook {
+    component: usize,
+    bits: [u64; 2],
+}
+
+enum CameraExchange {
+    Idle,
+    Capture,
+    Captured(SavedPlayerLook),
+    Restore(SavedPlayerLook),
+    Restored(bool),
+}
+
+pub fn enable_benchmark_camera() {
+    BENCHMARK_CAMERA_ASKED.store(true, Ordering::Relaxed);
+}
+
+pub fn request_player_look_snapshot() -> bool {
+    if !BENCHMARK_CAMERA_BOUND.load(Ordering::Acquire)
+        || crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    queue_camera_exchange(CameraExchange::Capture);
+    true
+}
+
+pub fn take_player_look_snapshot() -> Option<SavedPlayerLook> {
+    let mut exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(*exchange, CameraExchange::Captured(_)) {
+        return None;
+    }
+    let CameraExchange::Captured(saved) = std::mem::replace(&mut *exchange, CameraExchange::Idle) else {
+        unreachable!("checked above");
+    };
+    Some(saved)
+}
+
+pub fn restore_player_look(saved: SavedPlayerLook) {
+    queue_camera_exchange(CameraExchange::Restore(saved));
+}
+
+pub fn player_look_restored() -> Option<bool> {
+    let exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    match *exchange {
+        CameraExchange::Restored(applied) => Some(applied),
+        _ => None,
+    }
+}
+
+pub fn cancel_player_look_exchange() {
+    queue_camera_exchange(CameraExchange::Idle);
+}
+
+fn queue_camera_exchange(exchange: CameraExchange) {
+    let mut slot = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = !matches!(exchange, CameraExchange::Idle);
+    *slot = exchange;
+    BENCHMARK_CAMERA_PENDING.store(pending, Ordering::Release);
+}
+
+const LOOK_PAIR_OFFSETS: [usize; 2] = [0x10, 0x1c88];
+
+impl SavedPlayerLook {
+    fn capture(component: usize, mut read: impl FnMut(usize) -> u64) -> Self {
+        Self { component, bits: LOOK_PAIR_OFFSETS.map(|offset| read(component + offset)) }
+    }
+
+    fn apply(&self, component: usize, in_vehicle: bool, mut write: impl FnMut(usize, u64)) -> bool {
+        if self.component != component || in_vehicle {
+            return false;
+        }
+        for (offset, bits) in LOOK_PAIR_OFFSETS.into_iter().zip(self.bits) {
+            write(component + offset, bits);
+        }
+        true
+    }
+}
+
+fn exchange_player_look(s: usize) {
+    if !BENCHMARK_CAMERA_PENDING.load(Ordering::Acquire) || player_look_state() != Some(s) {
+        return;
+    }
+    let mut exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let in_vehicle = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed);
+    match &*exchange {
+        CameraExchange::Capture if !in_vehicle => {
+            // SAFETY: base_eval is reading the same live component before the title consumes it.
+            let saved = SavedPlayerLook::capture(s, |at| unsafe { (at as *const u64).read_volatile() });
+            tracing::info!(camera_bits = ?saved.bits, "benchmark: saved player camera");
+            *exchange = CameraExchange::Captured(saved);
+        }
+        CameraExchange::Restore(saved) => {
+            // SAFETY: apply checks the component against the snapshot before writing the two pairs.
+            let applied = saved.apply(s, in_vehicle, |at, bits| unsafe { (at as *mut u64).write_volatile(bits) });
+            tracing::info!(applied, camera_bits = ?saved.bits, "benchmark: reapplied player camera when component matched");
+            *exchange = CameraExchange::Restored(applied);
+        }
+        _ => return,
+    }
+    BENCHMARK_CAMERA_PENDING.store(false, Ordering::Release);
+}
 
 fn vehicle_hold_on() -> bool {
     crate::settings::settings().rico.vehicle_hold
 }
 
+/// The hook is also installed for the benchmark camera, so the setting is checked here as well.
+fn holds_vehicle_look(setting: bool, mouse_moved: bool, in_vehicle: bool) -> bool {
+    setting && mouse_moved && in_vehicle
+}
+
 unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     let s = block.wrapping_sub(0x40);
-    if VEHICLE_HOLDING.load(Ordering::Relaxed)
-        && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
-        && !reveal_key_held()
+    if holds_vehicle_look(
+        vehicle_hold_on(),
+        VEHICLE_HOLDING.load(Ordering::Relaxed),
+        crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+    ) && !reveal_key_held()
         && player_look_state() == Some(s)
     {
         // SAFETY: the player's look state, inside its own update on the game's thread: its own
@@ -331,6 +446,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
             std::ptr::write_volatile((s + 0x1c88) as *mut u64, saved);
         }
     }
+    exchange_player_look(s);
     // SAFETY: the title's own function, called as the title called it.
     let original: BaseEval =
         unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + BASE_EVAL) };
@@ -426,7 +542,7 @@ pub unsafe fn install(base: usize) {
     };
     let at = base + BASE_EVAL_CALL;
     // SAFETY: the title's 5-byte call, checked before it changes.
-    let vehicle_hold = vehicle_hold_on()
+    let base_eval_installed = (vehicle_hold_on() || BENCHMARK_CAMERA_ASKED.load(Ordering::Relaxed))
         && unsafe {
             match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
                 (Some(old), Some(new)) => patch(
@@ -437,6 +553,7 @@ pub unsafe fn install(base: usize) {
                 _ => false,
             }
         };
+    BENCHMARK_CAMERA_BOUND.store(base_eval_installed, Ordering::Release);
     {
         // SAFETY: before the title runs.
         if let Some(original) = unsafe {
@@ -449,7 +566,7 @@ pub unsafe fn install(base: usize) {
             LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
         }
     }
-    tracing::info!(target: "turn", stubs = %ok.join(" "), look_at, vehicle_hold, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
+    tracing::info!(target: "turn", stubs = %ok.join(" "), look_at, vehicle_hold = base_eval_installed && vehicle_hold_on(), base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
 }
 
 /// The binoculars' look state is [look-at + 0x20]; `0x140ed5040` builds the camera's matrix from it ([camera + 0x58]).
@@ -760,4 +877,31 @@ unsafe extern "win64" fn look_at_set(look_state: usize, angles: usize) {
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: the title's set, with the arguments its look-at passed, on its thread.
     unsafe { std::mem::transmute::<usize, LookAtSet>(base + LOOK_AT_SET)(look_state, angles) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn look_snapshot_replays_the_same_bits_to_the_same_player_only() {
+        let component = 0x1000;
+        let bits = [0x8000_0000_3fc0_0000, 0x3f80_0000_bfc0_0000];
+        let saved = SavedPlayerLook::capture(component, |at| match at - component {
+            0x10 => bits[0],
+            0x1c88 => bits[1],
+            _ => panic!("read of an unrelated field"),
+        });
+        let mut writes = Vec::new();
+        assert!(saved.apply(component, false, |at, value| writes.push((at, value))));
+        assert_eq!(writes, [(0x1010, bits[0]), (0x2c88, bits[1])]);
+        assert!(!saved.apply(component + 8, false, |_, _| panic!("different component")));
+        assert!(!saved.apply(component, true, |_, _| panic!("in a vehicle")));
+    }
+
+    #[test]
+    fn vehicle_hold_off_never_holds_the_look_even_when_the_mouse_moved_in_a_vehicle() {
+        assert!(!holds_vehicle_look(false, true, true));
+        assert!(holds_vehicle_look(true, true, true));
+    }
 }

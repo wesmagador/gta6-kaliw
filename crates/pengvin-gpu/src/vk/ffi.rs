@@ -3056,8 +3056,7 @@ pub type PFN_vkGetPastPresentationTimingEXT = unsafe extern "system" fn(
 
 
 pub struct VulkanLibrary {
-    #[allow(dead_code)]
-    handle: *mut c_void,
+    _handle: *mut c_void,
     pub get_instance_proc_addr: PFN_vkGetInstanceProcAddr,
 }
 
@@ -3087,7 +3086,7 @@ impl VulkanLibrary {
             let get_instance_proc_addr: PFN_vkGetInstanceProcAddr =
                 unsafe { std::mem::transmute_copy(&sym) };
             Ok(Self {
-                handle,
+                _handle: handle,
                 get_instance_proc_addr,
             })
         }

@@ -13,7 +13,14 @@
 # [display]
 # output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset
 # fullscreen = true              # default: false
-# fsr4 = "quality"               # "off", "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "off"; needs AMD's DLLs: pengvin setup fsr4
+# upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
+# upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# perf_hud = "full"              # F3 cycles off, fps, frame, full and ultra; default: off; benchmark flights start in ultra
+# perf_hud_alpha = 0.9           # Panel opacity from 0 to 1; default: 0.9 in ultra, 1 in the other visible modes
+# perf_hud_scale = 1.0           # Panel scale from 0.5 to 2, limited by the output size; default: 1
+#
+# Window mode, output size, frame rate, VSync and the upscaler are also in the pause menu's PengVIn page: a
+# change made there is written here, to the profile the run read.
 
 # [run]
 # precompile = "first"           # shaders compiled before the title starts: "first" (the ones it used on earlier runs), "all" or "off"; default: "first"

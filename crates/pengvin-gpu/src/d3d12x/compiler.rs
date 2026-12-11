@@ -202,6 +202,9 @@ fn record_built(
 }
 
 pub(crate) fn built(ahead: bool, hit: bool) {
+    if !ahead && !hit {
+        crate::frame::benchmark_urgent_work(crate::frame::UrgentWork::Compile);
+    }
     let start = STARTED_AT.get_or_init(std::time::Instant::now);
     let _ = record_built(
         &TALLY,

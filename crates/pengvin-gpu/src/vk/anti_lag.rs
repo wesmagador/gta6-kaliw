@@ -57,7 +57,7 @@ fn update(ctx: &VkContext, stage: u32, frame: u64) {
     // AMD's frame generation presents through its own swapchain, which RADV's pacer cannot see. Once it gives
     // up, PengVIn's swapchain presents again and the next update turns Anti-Lag back on.
     let generating = super::framegen::holds_queue();
-    if generating && OFF.swap(true, Ordering::Relaxed) {
+    if OFF.swap(generating, Ordering::Relaxed) && generating {
         return;
     }
     let info = VkAntiLagPresentationInfoAMD {

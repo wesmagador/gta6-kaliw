@@ -58,6 +58,9 @@ PAD_VIEW = F1
 # it blocked all 17 of those presses.
 INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
 INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
+# In a vehicle INPUT_FRONTEND_CANCEL is off, so Esc pauses there on INPUT_VEH_ACCELERATE instead.
+INPUT_FRONTEND_PAUSE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
 # A prompt shows the FIRST key written for its action (all of an action's lines together).
 # Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
 # Each of these actions is bound here and nowhere else.
@@ -335,8 +338,10 @@ INPUT_MULTIPLAYER_INFO = Z
 INPUT_QUICK_USE_ITEM = I
 INPUT_QUICK_USE_ITEM_ALT = I
 INPUT_OPEN_EMOTE_WHEEL = N
-INPUT_SWITCH_CHARACTER = Alt
+# The character switch takes a press of its own while the panel is up (the pad holds d-pad right, then
+# presses RB): Alt held shows the panel, T switches to the character shown.
 INPUT_SHOW_SWITCH_CHARACTER = Alt
+INPUT_SWITCH_CHARACTER = T
 INPUT_OPEN_PHOTO_MODE = Home
 INPUT_PHOTO_MODE = Home
 # Home is also the pad button these share (source 0x3001; the headlights, the roof and photo mode

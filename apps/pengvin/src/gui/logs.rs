@@ -42,6 +42,11 @@ pub fn list(folder: &Path) -> Vec<File> {
     files
 }
 
+/// Which file the Logs page shows for a run's own log: that file while the folder holds it, else what it showed.
+pub fn run_log<'a>(shown: Option<&'a Path>, log: &'a Path, files: &[File]) -> Option<&'a Path> {
+    if files.iter().any(|file| file.path == log) { Some(log) } else { shown }
+}
+
 pub fn tail(path: &Path) -> Vec<Line> {
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -105,4 +110,24 @@ pub fn shown<'a>(lines: impl DoubleEndedIterator<Item = &'a Line>, query: &str, 
         .collect();
     kept.reverse();
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_run_log_selects_that_file_or_falls_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let run = folder.path().join("20261210-190912.log");
+        let other = folder.path().join("rest.log");
+        std::fs::write(&run, "INFO run\n").unwrap();
+        std::fs::write(&other, "INFO rest\n").unwrap();
+        let files = list(folder.path());
+
+        assert_eq!(run_log(Some(&other), &run, &files), Some(run.as_path()), "the run's file");
+        let pruned = folder.path().join("20261101-120000.log");
+        assert_eq!(run_log(Some(&other), &pruned, &files), Some(other.as_path()), "pruned: unchanged");
+        assert_eq!(run_log(None, &pruned, &files), None, "pruned, nothing shown: unchanged");
+    }
 }

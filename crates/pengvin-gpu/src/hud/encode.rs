@@ -52,6 +52,13 @@ fn pq10(c: [u8; 3]) -> [u32; 3] {
     })
 }
 
+pub(super) fn plane_pixels(canvas: &super::paint::Canvas, opacity: u8) -> Vec<[u8; 4]> {
+    let premultiply = |component| ((u16::from(component) * u16::from(opacity) + 127) / 255) as u8;
+    canvas.pixels.iter().map(|&[r, g, b]| {
+        [premultiply(r), premultiply(g), premultiply(b), opacity]
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

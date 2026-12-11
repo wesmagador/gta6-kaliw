@@ -1280,6 +1280,21 @@ pub fn thread_description(hThread: HANDLE) -> Option<String> {
     )
 }
 
+/// The description the title set on the live thread `tid`, or `None` when it set none.
+pub fn description_for_tid(tid: u32) -> Option<String> {
+    let obj = THREADS_BY_TID
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .cloned()?;
+    let description = obj
+        .description
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    (!description.is_empty()).then_some(description)
+}
+
 pub extern "win64" fn SetProcessPriorityBoost(
     hProcess: HANDLE,
     _bDisablePriorityBoost: BOOL,
@@ -3636,6 +3651,31 @@ mod tests {
             pengvin_linux::thread::info(tid).is_none(),
             "the exited thread is registered"
         );
+    }
+
+    #[test]
+    fn a_thread_description_is_readable_by_its_tid_while_the_thread_lives() {
+        static GO: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn wait(_: *mut c_void) -> u32 {
+            while GO.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            0
+        }
+        GO.store(0, Ordering::SeqCst);
+        let mut tid = 0u32;
+        let th = unsafe { CreateThread(ptr::null(), 0, Some(wait), ptr::null_mut(), 0, &mut tid) };
+        assert!(!th.is_null());
+        assert_eq!(description_for_tid(tid), None);
+
+        let description: Vec<u16> = "gust of wind\0".encode_utf16().collect();
+        assert_eq!(unsafe { SetThreadDescription(th, description.as_ptr()) }, S_OK);
+        assert_eq!(description_for_tid(tid).as_deref(), Some("gust of wind"));
+
+        GO.store(1, Ordering::SeqCst);
+        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(description_for_tid(tid), None, "an exited thread has no description");
+        assert_eq!(CloseHandle(th), TRUE);
     }
 
     #[test]

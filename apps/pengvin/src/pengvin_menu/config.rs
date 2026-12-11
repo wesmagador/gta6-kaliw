@@ -1,21 +1,22 @@
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use pengvin_loader::frame_rate::Interval;
+use pengvin_loader::resolution::Output;
 use pengvin_probe::Mutex;
 
-pub const DEFAULT_WINDOW_MODE: i32 = 0;       // 0=Fullscreen, 1=Windowed
+use super::shared::{self, Rows};
+
+// Window mode, output size, frame rate, VSync, upscaler and quality are config.toml's: see `shared`.
 pub const DEFAULT_ASPECT_RATIO: i32 = 0;      // 0=Auto (Monitor), 1=16:9, 2=16:10, 3=21:9, 4=32:9
-pub const DEFAULT_OUTPUT_RES: i32 = 0;        // 0=Monitor Native, 1..8=presets
-pub const DEFAULT_FRAME_RATE: i32 = 0;        // 0=Unlocked, 1=240, 2=144, 3=120, 4=90, 5=75, 6=60, 7=45, 8=30
-pub const DEFAULT_VSYNC_ENABLED: bool = true;
 pub const DEFAULT_GAMMA: f32 = 15.0;          // 0..=30
 
 pub const DEFAULT_FOV_SCALE: f32 = 1.0;       // 0.50..=2.00
 pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
 
-pub const DEFAULT_UPSCALER: i32 = 6;          // 0=Off (Native), 2=AMD FSR 3.1, 3=AMD FSR 4.1.2, 6=Rockstar TAAU
-pub const DEFAULT_UPSCALER_QUALITY: i32 = 2;  // 0=Native/AA, 1=UltraQ, 2=Quality, 3=Balanced, 4=Perf, 5=UltraPerf
 pub const DEFAULT_DLSS_PRESET: i32 = 7;       // 0=Auto, 1..6=A..F, 7=J, 8=K, 9=L, 10=M
 pub const DEFAULT_SHARPNESS: f32 = 0.5;       // 0.0..=1.0
 pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: 0=2x, 1=3x, 2=4x
@@ -53,23 +54,35 @@ pub fn mark_dirty() {
 
 pub fn save_if_dirty() -> bool {
     if CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
-        return save();
+        return save_or_retry();
     }
     false
 }
 
-static WINDOW_MODE: AtomicI32 = AtomicI32::new(DEFAULT_WINDOW_MODE);
+/// [`save`], marked dirty again when it fails: what failed stays queued, and the next save, or the one at exit,
+/// tries it again.
+pub fn save_or_retry() -> bool {
+    let saved = save();
+    if !saved {
+        mark_dirty();
+    }
+    saved
+}
+
+// The shared settings, seeded from the resolved config by `seed`.
+static WINDOW_MODE: AtomicI32 = AtomicI32::new(0);
 static ASPECT_RATIO: AtomicI32 = AtomicI32::new(DEFAULT_ASPECT_RATIO);
-static OUTPUT_RES: AtomicI32 = AtomicI32::new(DEFAULT_OUTPUT_RES);
-static FRAME_RATE: AtomicI32 = AtomicI32::new(DEFAULT_FRAME_RATE);
-static VSYNC_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_VSYNC_ENABLED);
+static OUTPUT_RES: AtomicI32 = AtomicI32::new(0);
+static FRAME_RATE: AtomicI32 = AtomicI32::new(0);
+static VSYNC_ENABLED: AtomicBool = AtomicBool::new(false);
+static FRAME_GENERATION: AtomicBool = AtomicBool::new(false);
 static GAMMA_BITS: AtomicU32 = AtomicU32::new(0x4170_0000);
 
 static FOV_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HUD_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
-static UPSCALER_BACKEND: AtomicI32 = AtomicI32::new(DEFAULT_UPSCALER);
-static UPSCALER_QUALITY: AtomicI32 = AtomicI32::new(DEFAULT_UPSCALER_QUALITY);
+static UPSCALER_BACKEND: AtomicI32 = AtomicI32::new(6);
+static UPSCALER_QUALITY: AtomicI32 = AtomicI32::new(2);
 static DLSS_PRESET: AtomicI32 = AtomicI32::new(DEFAULT_DLSS_PRESET);
 static SHARPNESS_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static FG_MODE: AtomicI32 = AtomicI32::new(DEFAULT_FG_MODE);
@@ -103,7 +116,7 @@ pub fn ini_path() -> PathBuf {
     super::data_dir().join(INI)
 }
 
-fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(super) fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines().filter_map(|raw| {
         let line = raw
             .split('#').next().unwrap_or("")
@@ -115,73 +128,146 @@ fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn choice(v: &str, last: i32) -> Option<i32> {
-    v.parse::<i32>().ok().map(|i| i.clamp(0, last))
+// Frame rate and VSync picked in the menu this run. Until one is, the title runs at the config's, as it booted.
+static PICKED_FRAME_RATE: AtomicBool = AtomicBool::new(false);
+static PICKED_VSYNC: AtomicBool = AtomicBool::new(false);
+
+pub fn picked_frame_rate() -> bool { PICKED_FRAME_RATE.load(Ordering::Acquire) }
+pub fn picked_vsync() -> bool { PICKED_VSYNC.load(Ordering::Acquire) }
+
+/// The display and pacing this page changes while the title runs; output size and upscaler wait for the next launch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Applied {
+    window: i32,
+    interval: Interval,
+    vsync: bool,
 }
 
-pub fn preset_size(preset: i32) -> Option<(u32, u32)> {
-    match preset {
-        0 => None,
-        1 => Some((3840, 2160)),
-        2 => Some((3840, 1600)),
-        3 => Some((3440, 1440)),
-        4 => Some((2560, 1440)),
-        5 => Some((2560, 1080)),
-        6 => Some((1920, 1080)),
-        7 => Some((1664, 936)),
-        _ => Some((1280, 720)),
+static BOOT_APPLIED: OnceLock<Applied> = OnceLock::new();
+
+/// What runs once the page's picks are applied: a picked "title timing", an unpicked key or the boot cap's own row
+/// (a written 16.667 is 1000/60) keeps the boot pacing.
+fn applied(boot: Applied, window: i32, interval: Option<Interval>, vsync: Option<bool>) -> Applied {
+    Applied {
+        window,
+        interval: match interval {
+            Some(Interval::Ms(ms)) if !shared::same_interval(Interval::Ms(ms), boot.interval) => Interval::Ms(ms),
+            _ => boot.interval,
+        },
+        vsync: vsync.unwrap_or(boot.vsync),
     }
 }
 
-pub fn quality_preset(quality: i32) -> pengvin_loader::resolution::Fsr4Preset {
-    use pengvin_loader::resolution::Fsr4Preset;
-    match quality {
-        0 => Fsr4Preset::NativeAA,
-        1 => Fsr4Preset::UltraQuality,
-        2 => Fsr4Preset::Quality,
-        3 => Fsr4Preset::Balanced,
-        4 => Fsr4Preset::Performance,
-        _ => Fsr4Preset::UltraPerformance,
+/// Whether the display or pacing the title runs with now differs from what it booted with.
+pub fn display_changed() -> bool {
+    BOOT_APPLIED.get().is_some_and(|&boot| {
+        let interval = picked_frame_rate().then(|| frame_rate_interval(frame_rate_preset()));
+        let vsync = picked_vsync().then(vsync_enabled);
+        let window = pengvin_win32::window::fullscreen().map_or_else(window_mode, |on| i32::from(!on));
+        applied(boot, window, interval, vsync) != boot
+    })
+}
+
+/// Changes to the shared settings not yet written to config.toml: a value, or None to remove the key.
+static PENDING: Mutex<BTreeMap<&'static str, Option<toml::Value>>> = Mutex::new(BTreeMap::new());
+
+struct Labelled<T> {
+    rows: Rows<T>,
+    /// Each row's label as the stepper shows it: `label   N`, NUL-ended.
+    labels: Vec<&'static [u8]>,
+}
+
+impl<T> Labelled<T> {
+    fn new(rows: Rows<T>) -> Self {
+        let labels = rows
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(at, label)| &*Box::leak(format!("{label}   {}\0", at + 1).into_bytes().into_boxed_slice()))
+            .collect();
+        Self { rows, labels }
     }
 }
 
-pub struct SavedDisplay {
-    pub output: pengvin_loader::resolution::Output,
-    pub fsr4: Option<pengvin_loader::resolution::Fsr4Preset>,
+static OUTPUT_ROWS: OnceLock<Labelled<Option<Output>>> = OnceLock::new();
+static RATE_ROWS: OnceLock<Labelled<Interval>> = OnceLock::new();
+
+fn output_rows() -> &'static Labelled<Option<Output>> {
+    OUTPUT_ROWS.get_or_init(|| Labelled::new(shared::output_rows(&[crate::settings::get().display.output, inherited().output])))
 }
 
-pub fn saved_display(text: &str) -> SavedDisplay {
-    let (mut preset, mut upscaler, mut quality) = (DEFAULT_OUTPUT_RES, DEFAULT_UPSCALER, DEFAULT_UPSCALER_QUALITY);
-    for (k, v) in entries(text) {
-        match k {
-            "output_res_preset" => preset = choice(v, 8).unwrap_or(preset),
-            "upscaler_backend" => upscaler = choice(v, 6).unwrap_or(upscaler),
-            "upscaler_quality" => quality = choice(v, 5).unwrap_or(quality),
-            _ => {}
-        }
+fn rate_rows() -> &'static Labelled<Interval> {
+    RATE_ROWS.get_or_init(|| {
+        Labelled::new(shared::rate_rows(&[crate::settings::get().display.frame_interval, inherited().frame_interval]))
+    })
+}
+
+static SEEDED: std::sync::Once = std::sync::Once::new();
+
+/// The shared settings as the run resolved them, once.
+fn seed() {
+    SEEDED.call_once(|| {
+        let display = &crate::settings::get().display;
+        WINDOW_MODE.store(i32::from(!display.fullscreen), Ordering::SeqCst);
+        OUTPUT_RES.store(shared::output_index(&output_rows().rows, display.output) as i32, Ordering::SeqCst);
+        FRAME_RATE.store(shared::rate_index(&rate_rows().rows, display.frame_interval) as i32, Ordering::SeqCst);
+        VSYNC_ENABLED.store(display.vsync, Ordering::SeqCst);
+        FRAME_GENERATION.store(display.frame_generation, Ordering::SeqCst);
+        UPSCALER_BACKEND.store(shared::backend_of(display.upscaler) as i32, Ordering::SeqCst);
+        UPSCALER_QUALITY.store(shared::quality_index(display.upscaler_quality), Ordering::SeqCst);
+        FG_BACKEND.store(shared::fg_backend_of(display.frame_generation), Ordering::SeqCst);
+        HDR_MODE.store(shared::hdr_mode_of(display.hdr), Ordering::SeqCst);
+        AMD_ANTILAG.store(crate::settings::get().dev.anti_lag, Ordering::SeqCst);
+        let boot = Applied {
+            window: window_mode(),
+            interval: display.frame_interval,
+            vsync: display.vsync,
+        };
+        let _ = BOOT_APPLIED.set(boot);
+    });
+}
+
+/// Whether a `--set` gave `key` for this run: it wins over config.toml on the next launch too.
+pub fn pinned(key: &str) -> bool {
+    crate::settings::written().is_some_and(|written| written.pinned.iter().any(|pinned| pinned == key))
+}
+
+/// Writes `value` (None removes the key) to config.toml when the menu next saves.
+fn queue<T: serde::Serialize>(key: &'static str, value: Option<T>) {
+    let value = value.and_then(|value| pengvin_core::config::shown(&value));
+    if pinned(key) {
+        super::log(&format!("config: {key} is saved to config.toml, but this run's --set gives it and wins on the next launch too"));
     }
-    let output = preset_size(preset)
-        .and_then(|(w, h)| pengvin_loader::resolution::Output::size(w, h).ok())
-        .unwrap_or(pengvin_loader::resolution::Output::Monitor);
-    SavedDisplay {
-        output,
-        fsr4: matches!(upscaler, 2 | 3).then(|| quality_preset(quality)),
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.insert(key, value);
     }
 }
 
-static HAS_SAVED_WINDOW_MODE: AtomicBool = AtomicBool::new(false);
-static HAS_SAVED_FRAME_RATE: AtomicBool = AtomicBool::new(false);
-static HAS_SAVED_VSYNC: AtomicBool = AtomicBool::new(false);
+/// The shared settings the next launch gets once the menu removes a key: the file's top part when the run reads a
+/// profile (only the profile's part loses the key), the config's defaults otherwise.
+/// Read once, when the rows are built: the rows and every reset then agree on it, even if the file changes
+/// during the run.
+fn inherited() -> crate::settings::Display {
+    inherited_settings().display.clone()
+}
 
-pub fn has_saved_window_mode() -> bool { HAS_SAVED_WINDOW_MODE.load(Ordering::Acquire) }
-pub fn has_saved_frame_rate() -> bool { HAS_SAVED_FRAME_RATE.load(Ordering::Acquire) }
-pub fn has_saved_vsync() -> bool { HAS_SAVED_VSYNC.load(Ordering::Acquire) }
+fn inherited_settings() -> &'static crate::settings::Settings {
+    static INHERITED: OnceLock<crate::settings::Settings> = OnceLock::new();
+    INHERITED.get_or_init(|| inherited_from(crate::settings::written()))
+}
+
+fn inherited_from(written: Option<&crate::settings::Written>) -> crate::settings::Settings {
+    written
+        .filter(|written| written.profile.is_some())
+        .and_then(|written| crate::settings::resolve(Some(&written.file), None, &[]).ok())
+        .map_or_else(crate::settings::Settings::default, |top| top.settings)
+}
 
 pub fn window_mode() -> i32 { WINDOW_MODE.load(Ordering::Relaxed).clamp(0, 1) }
 pub fn set_window_mode(v: i32) {
     let c = v.clamp(0, 1);
     WINDOW_MODE.store(c, Ordering::SeqCst);
-    HAS_SAVED_WINDOW_MODE.store(true, Ordering::Release);
+    queue(shared::FULLSCREEN, Some(c != super::display::MODE_WINDOWED));
     super::display::apply_live(c, output_res_preset());
 }
 
@@ -210,38 +296,59 @@ pub fn aspect_ratio_value(v: i32) -> Option<f32> {
     }
 }
 
-pub fn output_res_preset() -> i32 { OUTPUT_RES.load(Ordering::Relaxed).clamp(0, 8) }
+pub fn output_res_preset() -> i32 { OUTPUT_RES.load(Ordering::Relaxed).clamp(0, output_res_last()) }
+pub fn output_res_last() -> i32 { output_rows().rows.last() }
+pub fn output_res_name(v: i32) -> &'static str { output_rows().rows.labels.get(v as usize).map_or("", String::as_str) }
+pub fn output_res_label(v: i32) -> Option<&'static [u8]> { output_rows().labels.get(usize::try_from(v).ok()?).copied() }
+/// The output size of row `v`: None is the title's own choice.
+pub fn output_res_value(v: i32) -> Option<Output> { output_rows().rows.value(v) }
 pub fn set_output_res_preset(v: i32) {
-    let c = v.clamp(0, 8);
+    let c = v.clamp(0, output_res_last());
+    let mut c = c;
+    let value = output_res_value(c);
+    if value.is_none() {
+        // "The title's modes" is no key at all: in a profile under a top part that sets an output size, the next
+        // launch gets that size, so the row shows it now.
+        c = shared::output_index(&output_rows().rows, inherited().output) as i32;
+    }
     OUTPUT_RES.store(c, Ordering::SeqCst);
+    queue(shared::OUTPUT, value);
     super::display::apply_live(window_mode(), c);
 }
 
-pub fn frame_rate_preset() -> i32 { FRAME_RATE.load(Ordering::Relaxed).clamp(0, 8) }
+pub fn frame_rate_preset() -> i32 { FRAME_RATE.load(Ordering::Relaxed).clamp(0, frame_rate_last()) }
+pub fn frame_rate_last() -> i32 { rate_rows().rows.last() }
+pub fn frame_rate_name(v: i32) -> &'static str { rate_rows().rows.labels.get(v as usize).map_or("", String::as_str) }
+pub fn frame_rate_label(v: i32) -> Option<&'static [u8]> { rate_rows().labels.get(usize::try_from(v).ok()?).copied() }
+pub fn frame_rate_interval(v: i32) -> Interval { rate_rows().rows.value(v) }
+/// The row of `interval`.
+pub fn frame_rate_index(interval: Interval) -> i32 { shared::rate_index(&rate_rows().rows, interval) as i32 }
 pub fn set_frame_rate_preset(v: i32) {
-    FRAME_RATE.store(v.clamp(0, 8), Ordering::SeqCst);
-    HAS_SAVED_FRAME_RATE.store(true, Ordering::Release);
+    let c = v.clamp(0, frame_rate_last());
+    FRAME_RATE.store(c, Ordering::SeqCst);
+    PICKED_FRAME_RATE.store(true, Ordering::Release);
+    let written = match frame_rate_interval(c) {
+        Interval::Ms(ms) => Interval::Ms(shared::written_ms(ms)),
+        title => title,
+    };
+    queue(shared::FRAME_INTERVAL, Some(written));
     super::engine::sync_gpu_pacing();
-}
-pub fn frame_rate_name(v: i32) -> &'static str {
-    match v {
-        0 => "Unlocked",
-        1 => "240 FPS",
-        2 => "144 FPS",
-        3 => "120 FPS",
-        4 => "90 FPS",
-        5 => "75 FPS",
-        6 => "60 FPS",
-        7 => "45 FPS",
-        _ => "30 FPS",
-    }
 }
 
 pub fn vsync_enabled() -> bool { VSYNC_ENABLED.load(Ordering::Relaxed) }
 pub fn set_vsync_enabled(v: bool) {
     VSYNC_ENABLED.store(v, Ordering::SeqCst);
-    HAS_SAVED_VSYNC.store(true, Ordering::Release);
+    PICKED_VSYNC.store(true, Ordering::Release);
+    queue(shared::VSYNC, Some(v));
     super::engine::sync_gpu_pacing();
+}
+
+pub fn frame_generation() -> bool { FRAME_GENERATION.load(Ordering::Relaxed) }
+pub fn set_frame_generation(v: bool) {
+    FRAME_GENERATION.store(v, Ordering::SeqCst);
+    FG_BACKEND.store(shared::fg_backend_of(v), Ordering::SeqCst);
+    queue(shared::FRAME_GENERATION, Some(v));
+    pengvin_gpu::switch_frame_generation(v);
 }
 
 pub fn gamma() -> f32 { f32::from_bits(GAMMA_BITS.load(Ordering::Relaxed)).clamp(0.0, 30.0) }
@@ -277,12 +384,17 @@ pub fn set_upscaler_backend(v: i32) {
         return;
     }
     UPSCALER_BACKEND.store(c, Ordering::SeqCst);
+    if let Some(upscaler) = shared::upscaler_of(b) {
+        queue(shared::UPSCALER, Some(upscaler));
+    }
     super::ultrawide::sync_upscaler_scale();
 }
 
 pub fn upscaler_quality() -> i32 { UPSCALER_QUALITY.load(Ordering::Relaxed).clamp(0, 5) }
 pub fn set_upscaler_quality(v: i32) {
-    UPSCALER_QUALITY.store(v.clamp(0, 5), Ordering::SeqCst);
+    let c = v.clamp(0, 5);
+    UPSCALER_QUALITY.store(c, Ordering::SeqCst);
+    queue(shared::UPSCALER_QUALITY, Some(shared::quality_of(c)));
     super::ultrawide::sync_upscaler_scale();
 }
 /// Clamped `<= 1.0` so the game never renders above output resolution.
@@ -340,7 +452,15 @@ pub fn frame_gen_mode_name(v: i32) -> &'static str {
 }
 
 pub fn frame_gen_backend() -> i32 { FG_BACKEND.load(Ordering::Relaxed).clamp(0, 3) }
-pub fn set_frame_gen_backend(v: i32) { FG_BACKEND.store(v.clamp(0, 3), Ordering::SeqCst); }
+pub fn set_frame_gen_backend(v: i32) {
+    let v = v.clamp(0, 3);
+    FG_BACKEND.store(v, Ordering::SeqCst);
+    if let Some(on) = shared::frame_generation_of(v) {
+        FRAME_GENERATION.store(on, Ordering::SeqCst);
+        queue(shared::FRAME_GENERATION, Some(on));
+        pengvin_gpu::switch_frame_generation(on);
+    }
+}
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
     match v { 1 => "AMD FSR 3 FG", 2 => "ANR FG", 3 => "NVIDIA DLSS-G", _ => "Off" }
 }
@@ -352,7 +472,10 @@ pub fn reflex_mode_name(v: i32) -> &'static str {
 }
 
 pub fn amd_antilag() -> bool { AMD_ANTILAG.load(Ordering::Relaxed) }
-pub fn set_amd_antilag(v: bool) { AMD_ANTILAG.store(v, Ordering::SeqCst); }
+pub fn set_amd_antilag(v: bool) {
+    AMD_ANTILAG.store(v, Ordering::SeqCst);
+    queue(shared::ANTI_LAG, Some(v));
+}
 
 pub fn taa_mode() -> i32 { TAA_MODE.load(Ordering::Relaxed).clamp(0, 2) }
 pub fn set_taa_mode(v: i32) {
@@ -380,7 +503,11 @@ pub fn texture_detail() -> i32 { TEXTURE_DETAIL.load(Ordering::Relaxed).clamp(0,
 pub fn set_texture_detail(v: i32) { TEXTURE_DETAIL.store(v.clamp(0, 2), Ordering::SeqCst); }
 
 pub fn hdr_mode() -> i32 { HDR_MODE.load(Ordering::Relaxed).clamp(0, 2) }
-pub fn set_hdr_mode(v: i32) { HDR_MODE.store(v.clamp(0, 2), Ordering::SeqCst); }
+pub fn set_hdr_mode(v: i32) {
+    let v = v.clamp(0, 2);
+    HDR_MODE.store(v, Ordering::SeqCst);
+    queue(shared::HDR, shared::hdr_of(v));
+}
 
 pub fn hdr_tonemapper() -> i32 { HDR_TONEMAPPER.load(Ordering::Relaxed).clamp(0, 1) }
 pub fn set_hdr_tonemapper(v: i32) { HDR_TONEMAPPER.store(v.clamp(0, 1), Ordering::SeqCst); }
@@ -456,7 +583,7 @@ pub fn set_icon_opacity(v: f32) {
 pub fn log_forwarders() -> bool { LOG_FORWARDERS.load(Ordering::Relaxed) }
 pub fn set_log_forwarders(v: bool) { LOG_FORWARDERS.store(v, Ordering::SeqCst); }
 
-fn parse_bool(v: &str) -> Option<bool> {
+pub(super) fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
@@ -464,12 +591,27 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// The upscaler `backend` runs as on this GPU: itself when the GPU can run it, FSR 3.1 for FSR 4 where only
+/// that runs (FidelityFX falls back the same way), and Off otherwise.
+pub fn on_this_gpu(backend: i32) -> i32 {
+    fallback(backend, &super::gpu_caps::supported_upscalers())
+}
+
+fn fallback(backend: i32, supported: &[super::gpu_caps::UpscalerBackend]) -> i32 {
+    use super::gpu_caps::UpscalerBackend;
+    let wanted = UpscalerBackend::from_i32(backend);
+    if supported.contains(&wanted) {
+        backend
+    } else if wanted == UpscalerBackend::Fsr4 && supported.contains(&UpscalerBackend::Fsr3) {
+        UpscalerBackend::Fsr3 as i32
+    } else {
+        UpscalerBackend::Native as i32
+    }
+}
+
 pub fn reconcile_with_gpu_caps() {
     let caps = super::gpu_caps::get();
-    let cur = super::gpu_caps::UpscalerBackend::from_i32(upscaler_backend());
-    if !super::gpu_caps::supported_upscalers().contains(&cur) {
-        UPSCALER_BACKEND.store(0, Ordering::SeqCst);
-    }
+    UPSCALER_BACKEND.store(on_this_gpu(upscaler_backend()), Ordering::SeqCst);
     if !super::gpu_caps::supported_fg_backends().contains(&frame_gen_backend()) {
         FG_BACKEND.store(0, Ordering::SeqCst);
     }
@@ -492,6 +634,7 @@ pub fn reload_if_changed_on_disk() {
 }
 
 pub fn load() {
+    seed();
     let _g = INI_LOCK.lock();
     let path = ini_path();
     let cur_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
@@ -512,27 +655,18 @@ pub fn load() {
             "icon_color" => if let Ok(i) = v.parse::<i32>() { ICON_COLOR.store(i.clamp(0, 3), Ordering::SeqCst); },
             "icon_size_preset" => if let Ok(i) = v.parse::<i32>() { ICON_SIZE_PRESET.store(i.clamp(0, 2), Ordering::SeqCst); },
             "icon_opacity" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { ICON_OPACITY_BITS.store(f.clamp(0.2, 1.0).to_bits(), Ordering::SeqCst); },
-            "window_mode" => if let Ok(i) = v.parse::<i32>() { WINDOW_MODE.store(i.clamp(0, 1), Ordering::SeqCst); HAS_SAVED_WINDOW_MODE.store(true, Ordering::Release); },
             "aspect_ratio" => if let Ok(i) = v.parse::<i32>() { ASPECT_RATIO.store(i.clamp(0, 5), Ordering::SeqCst); },
-            "output_res_preset" => if let Some(i) = choice(v, 8) { OUTPUT_RES.store(i, Ordering::SeqCst); },
-            "frame_rate_preset" => if let Ok(i) = v.parse::<i32>() { FRAME_RATE.store(i.clamp(0, 8), Ordering::SeqCst); HAS_SAVED_FRAME_RATE.store(true, Ordering::Release); },
-            "vsync_enabled" => if let Some(b) = parse_bool(v) { VSYNC_ENABLED.store(b, Ordering::SeqCst); HAS_SAVED_VSYNC.store(true, Ordering::Release); },
             "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); },
             "fov_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { FOV_SCALE_BITS.store(f.clamp(0.5, 2.0).to_bits(), Ordering::SeqCst); },
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
-            "upscaler_backend" => if let Some(i) = choice(v, 6) { UPSCALER_BACKEND.store(i, Ordering::SeqCst); },
-            "upscaler_quality" => if let Some(i) = choice(v, 5) { UPSCALER_QUALITY.store(i, Ordering::SeqCst); },
             "dlss_preset" => if let Ok(i) = v.parse::<i32>() { DLSS_PRESET.store(i.clamp(0, 10), Ordering::SeqCst); },
             "upscaler_sharpness" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { SHARPNESS_BITS.store(f.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst); },
             "frame_gen_mode" => if let Ok(i) = v.parse::<i32>() { FG_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
-            "frame_gen_backend" => if let Ok(i) = v.parse::<i32>() { FG_BACKEND.store(i.clamp(0, 3), Ordering::SeqCst); },
             "reflex_mode" => if let Ok(i) = v.parse::<i32>() { REFLEX_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
-            "amd_antilag" => if let Some(b) = parse_bool(v) { AMD_ANTILAG.store(b, Ordering::SeqCst); },
             "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); },
             "motion_blur_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { MOTION_BLUR_SCALE_BITS.store(f.clamp(0.25, 2.0).to_bits(), Ordering::SeqCst); },
             "texture_detail" => if let Ok(i) = v.parse::<i32>() { TEXTURE_DETAIL.store(i.clamp(0, 2), Ordering::SeqCst); },
-            "hdr_mode" => if let Ok(i) = v.parse::<i32>() { HDR_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "hdr_tonemapper" => if let Ok(i) = v.parse::<i32>() { HDR_TONEMAPPER.store(i.clamp(0, 1), Ordering::SeqCst); },
             "hdr_peak_nits" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HDR_PEAK_BITS.store(f.clamp(400.0, 4000.0).to_bits(), Ordering::SeqCst); },
             "input_method" => if let Ok(i) = v.parse::<i32>() { INPUT_METHOD.store(i.clamp(0, 2), Ordering::SeqCst); },
@@ -545,28 +679,35 @@ pub fn load() {
     super::log(&format!("config: loaded {} -> {}", path.display(), summary()));
 }
 
+/// What the menu saves over an ini that holds `before`.
+fn ini_text(before: &str) -> String {
+    with_unmoved_lines(format_ini(), before)
+}
+
+/// `fresh` with the old display lines `before` still holds, as they were: until a run moves them into
+/// config.toml (a move that failed tries again next run), the ini is the only place they are kept.
+fn with_unmoved_lines(mut fresh: String, before: &str) -> String {
+    let unmoved: Vec<&str> = before.lines().filter(|line| shared::is_old_ini_line(line)).collect();
+    if !unmoved.is_empty() {
+        if !fresh.ends_with('\n') {
+            fresh.push('\n');
+        }
+        for line in unmoved {
+            fresh.push_str(line);
+            fresh.push('\n');
+        }
+    }
+    fresh
+}
+
 fn format_ini() -> String {
-    let saved_win = if has_saved_window_mode() {
-        format!("window_mode = {}\n", window_mode())
-    } else {
-        String::new()
-    };
-    let mut saved_pacing = String::new();
-    if has_saved_frame_rate() {
-        saved_pacing.push_str(&format!("frame_rate_preset = {}\n", frame_rate_preset()));
-    }
-    if has_saved_vsync() {
-        saved_pacing.push_str(&format!("vsync_enabled = {}\n", u8::from(vsync_enabled())));
-    }
     format!(
         "// PengVIn native pause-menu options. Saved automatically when changed in-game.\n\
          // Missing or invalid entries use their default; unknown entries are ignored.\n\
+         // Window mode, output size, frame rate, VSync, the upscaler, frame generation, HDR and Anti-Lag 2 are config.toml's.\n\
          \n\
          // Display & Window\n\
-         {}\
          aspect_ratio = {}\n\
-         output_res_preset = {}\n\
-         {}\
          gamma = {:.0}\n\
          \n\
          // Ultrawide (VI-Ultrawide)\n\
@@ -574,21 +715,16 @@ fn format_ini() -> String {
          hud_scale = {:.2}\n\
          \n\
          // Upscaling & Frame Gen (CrossScaler)\n\
-         upscaler_backend = {}\n\
-         upscaler_quality = {}\n\
          dlss_preset = {}\n\
          upscaler_sharpness = {:.2}\n\
          frame_gen_mode = {}\n\
-         frame_gen_backend = {}\n\
          reflex_mode = {}\n\
-         amd_antilag = {}\n\
          \n\
          // Graphics & Controls\n\
          taa_mode = {}\n\
          motion_blur = {}\n\
          motion_blur_scale = {:.2}\n\
          texture_detail = {}\n\
-         hdr_mode = {}\n\
          hdr_tonemapper = {}\n\
          hdr_peak_nits = {:.0}\n\
          input_method = {}\n\
@@ -604,26 +740,18 @@ fn format_ini() -> String {
          icon_size_preset = {}\n\
          icon_opacity = {:.1}\n\
          log_forwarders = {}\n",
-        saved_win,
         aspect_ratio(),
-        output_res_preset(),
-        saved_pacing,
         gamma(),
         fov_scale(),
         hud_scale(),
-        upscaler_backend(),
-        upscaler_quality(),
         dlss_preset(),
         upscaler_sharpness(),
         frame_gen_mode(),
-        frame_gen_backend(),
         reflex_mode(),
-        u8::from(amd_antilag()),
         taa_mode(),
         u8::from(motion_blur()),
         motion_blur_scale(),
         texture_detail(),
-        hdr_mode(),
         hdr_tonemapper(),
         hdr_peak_nits(),
         input_method(),
@@ -641,9 +769,24 @@ fn format_ini() -> String {
 }
 
 pub fn save() -> bool {
+    let ini = save_ini();
+    let config = write_back();
+    ini && config
+}
+
+fn save_ini() -> bool {
     let _g = INI_LOCK.lock();
     let path = ini_path();
-    let content = format_ini();
+    // Read first, so the old display lines it may still hold are kept; one that cannot be read is left alone.
+    let before = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            super::log(&format!("config: FAILED to read {} before saving it: {e}", path.display()));
+            return false;
+        }
+    };
+    let content = ini_text(&before);
     match std::fs::write(&path, content) {
         Ok(()) => {
             if let Ok(mut prev) = LAST_INI_MTIME.lock() {
@@ -659,41 +802,201 @@ pub fn save() -> bool {
     }
 }
 
+/// What [`apply_ini_move`] does to a pause-menu ini from before, worked out without writing anything.
+pub struct IniMove {
+    pub ini: PathBuf,
+    text: String,
+    /// The profile whose part the keys go to; None for the file's top.
+    pub profile: Option<String>,
+    /// The keys config.toml gets, with their values.
+    pub moved: Vec<(&'static str, toml::Value)>,
+    /// The ini's keys left out because config.toml already sets them, with the ini's values.
+    pub kept: Vec<(&'static str, toml::Value)>,
+}
+
+impl IniMove {
+    /// The move in one line, as `pengvin run --dry-run` and the run note it.
+    pub fn note(&self) -> String {
+        let part = self.profile.as_deref().map_or_else(String::new, |profile| format!(" [profile.{profile}]"));
+        let listed = |keys: &[(&str, toml::Value)]| keys.iter().map(|(key, value)| format!("{key} = {value}")).collect::<Vec<_>>().join(", ");
+        let mut note = format!("{}: ", self.ini.display());
+        if !self.moved.is_empty() {
+            note.push_str(&format!("moves {} into config.toml{part}", listed(&self.moved)));
+        }
+        if !self.kept.is_empty() {
+            if !self.moved.is_empty() {
+                note.push_str("; ");
+            }
+            let kept: Vec<&str> = self.kept.iter().map(|(key, _)| *key).collect();
+            note.push_str(&format!(
+                "leaves out its {} (config.toml{part} already sets {}; the old ini is kept as {})",
+                listed(&self.kept),
+                kept.join(", "),
+                INI_BEFORE
+            ));
+        }
+        if self.moved.is_empty() && self.kept.is_empty() {
+            note.push_str("takes out its old display settings");
+        }
+        note
+    }
+}
+
+/// The name of the old ini's copy beside it.
+const INI_BEFORE: &str = "pengvin-menu.ini.before-config";
+
+/// Moves the shared settings a pause-menu ini from before kept into config.toml, once. The ini belongs to the
+/// saves folder it sits in: one a profile's paths.saves names was that profile's, and its keys go to that
+/// profile's part; any other was every profile's, and its keys go to the file's top. A key that part already sets
+/// stays as the file has it. The ini keeps its other keys, and its old text is kept beside it. A run does this in
+/// two steps, [`ini_move`] then [`apply_ini_move`], to tell an ini it cannot read from a file it cannot write.
+#[cfg(test)]
+fn move_shared_from_ini(resolved: &crate::settings::Resolved) -> Result<Option<IniMove>, crate::run::failure::Failure> {
+    match ini_move(resolved)? {
+        Some(planned) => apply_ini_move(&resolved.file, planned).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Makes the move [`ini_move`] worked out, and gives it back as made. Whether a key is set is asked again under
+/// config.toml's lock, so a launcher save since then stays.
+pub fn apply_ini_move(file: &std::path::Path, planned: IniMove) -> Result<IniMove, crate::run::failure::Failure> {
+    use crate::run::failure::At;
+    let IniMove { ini, text, profile, moved, mut kept } = planned;
+    let wrote = if moved.is_empty() {
+        Vec::new()
+    } else {
+        let changes: Vec<(&str, &toml::Value)> = moved.iter().map(|(key, value)| (*key, value)).collect();
+        crate::settings::write_missing(file, profile.as_deref(), &changes)?
+    };
+    let (moved, set_since): (Vec<_>, Vec<_>) = moved.into_iter().partition(|(key, _)| wrote.iter().any(|wrote| wrote == key));
+    kept.extend(set_since);
+    // The first move's copy is the ini as it was before any: a later move keeps it.
+    let before = ini.with_file_name(INI_BEFORE);
+    if !before.exists() {
+        replace(&before, &text).at(before.display())?;
+    }
+    let rest: String = text.lines().filter(|line| !shared::is_old_ini_line(line)).flat_map(|line| [line, "\n"]).collect();
+    replace(&ini, &rest).at(ini.display())?;
+    Ok(IniMove { ini, text, profile, moved, kept })
+}
+
+/// The move [`apply_ini_move`] would make, or None when there is no ini from before to move.
+pub fn ini_move(resolved: &crate::settings::Resolved) -> Result<Option<IniMove>, crate::run::failure::Failure> {
+    use crate::run::failure::At;
+    use pengvin_core::config::Source;
+    if !resolved.settings.title.menu {
+        return Ok(None);
+    }
+    let ini = resolved.settings.paths.saves.join(INI);
+    let text = match std::fs::read_to_string(&ini) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).at(ini.display()),
+    };
+    if !text.lines().any(shared::is_old_ini_line) {
+        return Ok(None);
+    }
+    let profile = match resolved.origins.of("paths.saves") {
+        Source::Profile(name) => Some(name.clone()),
+        _ => None,
+    };
+    let part = if resolved.found {
+        Some(crate::settings::resolve(Some(&resolved.file), profile.as_deref(), &[])?)
+    } else {
+        None
+    };
+    // Unset in the part the keys go to: a profile's part does not hold a key that only the file's top sets.
+    let unset = |key: &str| {
+        part.as_ref()
+            .is_none_or(|part| matches!((part.origins.of(key), &profile), (Source::Default, _) | (Source::File, Some(_))))
+    };
+    let old = shared::from_old_ini(&text);
+    // The ini's quality was its upscaler's. When the part keeps another upscaler, the quality would set that
+    // one's scale, so it stays out too; with the same upscaler on both sides, it moves.
+    let part_upscaler = part.as_ref().map(|part| pengvin_core::config::name(&part.settings.display.upscaler));
+    let other_upscaler = old.iter().any(|(key, value)| {
+        *key == shared::UPSCALER && !unset(key) && part_upscaler.as_deref() != value.as_str()
+    });
+    let (moved, kept) = old
+        .into_iter()
+        .partition(|(key, _)| unset(key) && !(*key == shared::UPSCALER_QUALITY && other_upscaler));
+    Ok(Some(IniMove { ini, text, profile, moved, kept }))
+}
+
+/// Writes `text` to `file` through a file beside it, so that a write cut short leaves the old file whole.
+fn replace(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(std::path::Path::new(".")))?;
+    std::io::Write::write_all(&mut temporary, text.as_bytes())?;
+    temporary.persist(file).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Writes the shared settings changed in the menu to the config.toml and profile the run read. What fails to
+/// write stays queued for the next save.
+fn write_back() -> bool {
+    let Ok(mut pending) = PENDING.lock() else {
+        return false;
+    };
+    write_pending(crate::settings::written(), &mut pending)
+}
+
+/// Writes `pending` to `written`'s file and profile, and empties it once written.
+fn write_pending(
+    written: Option<&crate::settings::Written>,
+    pending: &mut BTreeMap<&'static str, Option<toml::Value>>,
+) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let keys: Vec<&str> = pending.keys().copied().collect();
+    let Some(written) = written else {
+        super::log(&format!("config: no run's config.toml to write {} to", keys.join(", ")));
+        return false;
+    };
+    let changes: Vec<(&str, Option<&toml::Value>)> = pending.iter().map(|(key, value)| (*key, value.as_ref())).collect();
+    match crate::settings::write_all(&written.file, written.profile.as_deref(), &changes) {
+        Ok(()) => {
+            let at = written.profile.as_deref().map_or_else(String::new, |profile| format!(" [profile.{profile}]"));
+            super::log(&format!("config: wrote {} to {}{at}", keys.join(", "), written.file.display()));
+            pending.clear();
+            true
+        }
+        Err(failure) => {
+            super::log(&format!("config: FAILED to write {} to {}: {failure}", keys.join(", "), written.file.display()));
+            false
+        }
+    }
+}
+
 pub fn reset_single(sid: u32) -> &'static str {
     let name = match sid {
-        1 => { set_window_mode(DEFAULT_WINDOW_MODE); "Window Mode" }
+        1 => { reset_window_mode(); "Window Mode" }
         8 => { set_aspect_ratio(DEFAULT_ASPECT_RATIO); "Aspect Ratio" }
-        2 => { set_output_res_preset(DEFAULT_OUTPUT_RES); "Output Resolution" }
-        3 => { set_frame_rate_preset(DEFAULT_FRAME_RATE); "Frame Rate Limit" }
-        4 => { set_vsync_enabled(DEFAULT_VSYNC_ENABLED); "VSync" }
+        2 => { reset_output_res(); "Output Resolution" }
+        3 => { reset_frame_rate(); "Frame Rate Limit" }
+        4 => { reset_vsync(); "VSync" }
         5 => { set_gamma(DEFAULT_GAMMA); "Gamma" }
         6 => { set_fov_scale(DEFAULT_FOV_SCALE); "Player FOV Scale" }
         7 => { set_hud_scale(DEFAULT_HUD_SCALE); "HUD Scale" }
-        10 => {
-            UPSCALER_BACKEND.store(DEFAULT_UPSCALER, Ordering::SeqCst);
-            reconcile_with_gpu_caps();
-            "Upscaling Method"
-        }
-        11 => { set_upscaler_quality(DEFAULT_UPSCALER_QUALITY); "Upscaler Quality" }
+        10 => { reset_upscaler(); "Upscaling Method" }
+        11 => { reset_upscaler_quality(); "Upscaler Quality" }
         12 => { set_dlss_preset(DEFAULT_DLSS_PRESET); "DLSS Model Preset" }
         13 => { set_upscaler_sharpness(DEFAULT_SHARPNESS); "Upscaler Sharpness" }
         19 => { set_frame_gen_mode(DEFAULT_FG_MODE); "Frame Generation" }
-        20 => {
-            FG_BACKEND.store(DEFAULT_FG_BACKEND, Ordering::SeqCst);
-            reconcile_with_gpu_caps();
-            "Frame Gen Backend"
-        }
+        20 => { reset_frame_generation(); "Frame Gen Backend" }
+        21 => { reset_frame_generation(); "Frame Generation" }
         22 => {
             REFLEX_MODE.store(DEFAULT_REFLEX, Ordering::SeqCst);
             reconcile_with_gpu_caps();
             "NVIDIA Reflex"
         }
-        23 => { set_amd_antilag(DEFAULT_AMD_ANTILAG); "AMD Anti-Lag 2" }
+        23 => { reset_anti_lag(); "AMD Anti-Lag 2" }
         30 => { set_taa_mode(DEFAULT_TAA_MODE); "Anti-Aliasing (TAA)" }
         31 => { set_motion_blur(DEFAULT_MOTION_BLUR); "Motion Blur" }
         32 => { set_motion_blur_scale(DEFAULT_MOTION_BLUR_SCALE); "Motion Blur Intensity" }
         33 => { set_texture_detail(DEFAULT_TEXTURE_DETAIL); "Texture Detail" }
-        34 => { set_hdr_mode(DEFAULT_HDR_MODE); "HDR Output" }
+        34 => { reset_hdr(); "HDR Output" }
         35 => { set_hdr_tonemapper(DEFAULT_HDR_TONEMAPPER); "HDR Tonemapper" }
         36 => { set_hdr_peak_nits(DEFAULT_HDR_PEAK); "HDR Peak Brightness" }
         37 => { set_input_method(DEFAULT_INPUT_METHOD); "Input Method" }
@@ -713,35 +1016,94 @@ pub fn reset_single(sid: u32) -> &'static str {
     name
 }
 
+// A reset of a shared setting removes its key from the part of config.toml the run writes, as the launcher's
+// clear does, and shows and applies what the next launch then gets.
+
+fn reset_window_mode() {
+    let c = i32::from(!inherited().fullscreen);
+    WINDOW_MODE.store(c, Ordering::SeqCst);
+    queue::<bool>(shared::FULLSCREEN, None);
+    super::display::apply_live(c, output_res_preset());
+}
+
+fn reset_output_res() {
+    let c = shared::output_index(&output_rows().rows, inherited().output) as i32;
+    OUTPUT_RES.store(c, Ordering::SeqCst);
+    queue::<Output>(shared::OUTPUT, None);
+    super::display::apply_live(window_mode(), c);
+}
+
+fn reset_frame_rate() {
+    FRAME_RATE.store(shared::rate_index(&rate_rows().rows, inherited().frame_interval) as i32, Ordering::SeqCst);
+    PICKED_FRAME_RATE.store(true, Ordering::Release);
+    queue::<Interval>(shared::FRAME_INTERVAL, None);
+    super::engine::sync_gpu_pacing();
+}
+
+fn reset_vsync() {
+    VSYNC_ENABLED.store(inherited().vsync, Ordering::SeqCst);
+    PICKED_VSYNC.store(true, Ordering::Release);
+    queue::<bool>(shared::VSYNC, None);
+    super::engine::sync_gpu_pacing();
+}
+
+fn reset_upscaler() {
+    UPSCALER_BACKEND.store(shared::backend_of(inherited().upscaler) as i32, Ordering::SeqCst);
+    queue::<bool>(shared::UPSCALER, None);
+    reconcile_with_gpu_caps();
+    super::ultrawide::sync_upscaler_scale();
+}
+
+fn reset_upscaler_quality() {
+    UPSCALER_QUALITY.store(shared::quality_index(inherited().upscaler_quality), Ordering::SeqCst);
+    queue::<bool>(shared::UPSCALER_QUALITY, None);
+    super::ultrawide::sync_upscaler_scale();
+}
+
+fn reset_frame_generation() {
+    let inherited = inherited().frame_generation;
+    FRAME_GENERATION.store(inherited, Ordering::SeqCst);
+    FG_BACKEND.store(shared::fg_backend_of(inherited), Ordering::SeqCst);
+    queue::<bool>(shared::FRAME_GENERATION, None);
+    reconcile_with_gpu_caps();
+    pengvin_gpu::switch_frame_generation(inherited);
+}
+
+fn reset_hdr() {
+    HDR_MODE.store(shared::hdr_mode_of(inherited().hdr), Ordering::SeqCst);
+    queue::<bool>(shared::HDR, None);
+}
+
+fn reset_anti_lag() {
+    AMD_ANTILAG.store(inherited_settings().dev.anti_lag, Ordering::SeqCst);
+    queue::<bool>(shared::ANTI_LAG, None);
+}
+
 pub fn reset_defaults() {
-    let had_window = has_saved_window_mode();
-    WINDOW_MODE.store(DEFAULT_WINDOW_MODE, Ordering::SeqCst);
+    reset_window_mode();
     ASPECT_RATIO.store(DEFAULT_ASPECT_RATIO, Ordering::SeqCst);
-    OUTPUT_RES.store(DEFAULT_OUTPUT_RES, Ordering::SeqCst);
-    FRAME_RATE.store(DEFAULT_FRAME_RATE, Ordering::SeqCst);
-    VSYNC_ENABLED.store(DEFAULT_VSYNC_ENABLED, Ordering::SeqCst);
-    HAS_SAVED_WINDOW_MODE.store(false, Ordering::SeqCst);
-    HAS_SAVED_FRAME_RATE.store(false, Ordering::SeqCst);
-    HAS_SAVED_VSYNC.store(false, Ordering::SeqCst);
+    reset_output_res();
+    reset_frame_rate();
+    reset_vsync();
     GAMMA_BITS.store(DEFAULT_GAMMA.to_bits(), Ordering::SeqCst);
 
     FOV_SCALE_BITS.store(DEFAULT_FOV_SCALE.to_bits(), Ordering::SeqCst);
     HUD_SCALE_BITS.store(DEFAULT_HUD_SCALE.to_bits(), Ordering::SeqCst);
 
-    UPSCALER_BACKEND.store(DEFAULT_UPSCALER, Ordering::SeqCst);
-    UPSCALER_QUALITY.store(DEFAULT_UPSCALER_QUALITY, Ordering::SeqCst);
+    reset_upscaler();
+    reset_upscaler_quality();
     DLSS_PRESET.store(DEFAULT_DLSS_PRESET, Ordering::SeqCst);
     SHARPNESS_BITS.store(DEFAULT_SHARPNESS.to_bits(), Ordering::SeqCst);
     FG_MODE.store(DEFAULT_FG_MODE, Ordering::SeqCst);
-    FG_BACKEND.store(DEFAULT_FG_BACKEND, Ordering::SeqCst);
+    reset_frame_generation();
     REFLEX_MODE.store(DEFAULT_REFLEX, Ordering::SeqCst);
-    AMD_ANTILAG.store(DEFAULT_AMD_ANTILAG, Ordering::SeqCst);
+    reset_anti_lag();
 
     TAA_MODE.store(DEFAULT_TAA_MODE, Ordering::SeqCst);
     MOTION_BLUR.store(DEFAULT_MOTION_BLUR, Ordering::SeqCst);
     MOTION_BLUR_SCALE_BITS.store(DEFAULT_MOTION_BLUR_SCALE.to_bits(), Ordering::SeqCst);
     TEXTURE_DETAIL.store(DEFAULT_TEXTURE_DETAIL, Ordering::SeqCst);
-    HDR_MODE.store(DEFAULT_HDR_MODE, Ordering::SeqCst);
+    reset_hdr();
     HDR_TONEMAPPER.store(DEFAULT_HDR_TONEMAPPER, Ordering::SeqCst);
     HDR_PEAK_BITS.store(DEFAULT_HDR_PEAK.to_bits(), Ordering::SeqCst);
     INPUT_METHOD.store(DEFAULT_INPUT_METHOD, Ordering::SeqCst);
@@ -761,22 +1123,17 @@ pub fn reset_defaults() {
     super::ultrawide::apply_fov_scale(fov_scale());
     super::ultrawide::apply_hud_scale(hud_scale());
     super::ultrawide::sync_upscaler_scale();
-    super::engine::reset_gpu_pacing();
     super::engine::mark_engine_dirty();
-    if had_window {
-        let env_fullscreen = crate::settings::get().display.fullscreen;
-        super::display::apply_live(i32::from(!env_fullscreen), output_res_preset());
-    }
     super::theme::sync_background_tint(super::page::is_active());
     super::icon::mark_style_dirty();
-    let _ = save();
+    let _ = save_or_retry();
 }
 
 pub fn summary() -> String {
     format!(
-        "win={} res={} fps={} vsync={} fov={:.2} hud={:.2} ups={} q={} dlss_p={} fg={} red_bg={} icon=({},{:.1},{},{},{:.1})",
+        "win={} res={} fps={} vsync={} fov={:.2} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} anti_lag={} red_bg={} icon=({},{:.1},{},{},{:.1})",
         super::display::mode_name(window_mode()),
-        super::display::res_name(output_res_preset()),
+        output_res_name(output_res_preset()),
         frame_rate_name(frame_rate_preset()),
         u8::from(vsync_enabled()),
         fov_scale(),
@@ -785,6 +1142,9 @@ pub fn summary() -> String {
         upscaler_quality_name(upscaler_quality()),
         dlss_preset_name(dlss_preset()),
         frame_gen_mode_name(frame_gen_mode()),
+        frame_gen_backend_name(frame_gen_backend()),
+        hdr_mode(),
+        u8::from(amd_antilag()),
         u8::from(red_background_tint()),
         u8::from(solid_unfocused_icon()),
         icon_stroke_width(),
@@ -792,4 +1152,321 @@ pub fn summary() -> String {
         icon_size_name(icon_size_preset()),
         icon_opacity(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOT: Applied = Applied { window: 0, interval: Interval::Ms(16.0), vsync: false };
+
+    #[test]
+    fn the_boot_values_and_picks_back_to_them_are_no_display_change() {
+        // Arrange: nothing picked, then a VSync reset and a frame rate pick that land on the boot values.
+        let untouched = applied(BOOT, 0, None, None);
+        let reset_vsync = applied(BOOT, 0, None, Some(false));
+        let same_rate = applied(BOOT, 0, Some(Interval::Ms(16.0)), None);
+
+        // Act + Assert: each still runs as it booted.
+        assert_eq!(untouched, BOOT);
+        assert_eq!(reset_vsync, BOOT, "resetting VSync to its boot value is no change");
+        assert_eq!(same_rate, BOOT);
+    }
+
+    #[test]
+    fn a_saved_cap_picked_again_after_another_is_no_display_change() {
+        for fps in [60.0, 120.0, 144.0] {
+            // Arrange: the cap booted as config.toml saved it, rounded; its row holds the exact value.
+            let row = 1000.0 / fps;
+            let boot = Applied { interval: Interval::Ms(shared::written_ms(row)), ..BOOT };
+
+            // Act: another cap, then that row again.
+            let other = applied(boot, 0, Some(Interval::Ms(1000.0 / 30.0)), None);
+            let back = applied(boot, 0, Some(Interval::Ms(row)), None);
+
+            // Assert
+            assert_ne!(other, boot, "{fps}: another cap is a change");
+            assert_eq!(back, boot, "{fps}: back to the boot cap is no change");
+        }
+    }
+
+    #[test]
+    fn title_timing_keeps_the_boot_pacing() {
+        // Arrange + Act: "title timing" picked on a run that booted with a cap.
+        let title = applied(BOOT, 0, Some(Interval::Title), None);
+
+        // Assert: the frame clock falls back to the boot cap, so the pacing did not change.
+        assert_eq!(title, BOOT);
+    }
+
+    #[test]
+    fn a_live_display_or_pacing_change_differs_from_boot() {
+        // Arrange + Act + Assert: each live key on its own; output size has no live path, so it is not one.
+        assert_ne!(applied(BOOT, 1, None, None), BOOT, "window mode");
+        assert_ne!(applied(BOOT, 0, Some(Interval::Ms(8.0)), None), BOOT, "frame rate");
+        assert_ne!(applied(BOOT, 0, None, Some(true)), BOOT, "VSync");
+    }
+
+    struct Tree {
+        _dir: tempfile::TempDir,
+        file: PathBuf,
+        ini: PathBuf,
+    }
+
+    fn tree(display: &str, menu: bool, ini: &str) -> Tree {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let saves = dir.path().join("saves");
+        std::fs::create_dir_all(&saves).expect("saves");
+        let ini_path = saves.join(INI);
+        std::fs::write(&ini_path, ini).expect("ini");
+        let file = dir.path().join("config.toml");
+        let text = format!(
+            "[paths]\nsaves = {:?}\n\n[title]\nmenu = {menu}\n\n[display]\n{display}",
+            saves.display().to_string()
+        );
+        std::fs::write(&file, text).expect("config.toml");
+        Tree { _dir: dir, file, ini: ini_path }
+    }
+
+    fn moved(tree: &Tree) -> bool {
+        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+        move_shared_from_ini(&resolved).expect("moves").is_some_and(|made| !made.moved.is_empty())
+    }
+
+    #[test]
+    fn an_old_ini_gives_config_toml_the_keys_it_lacks_and_keeps_the_rest_itself() {
+        let tree = tree(
+            "fullscreen = true\n",
+            true,
+            "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\ngamma = 12\n",
+        );
+        assert!(moved(&tree), "config.toml changed");
+        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
+        assert!(display.fullscreen, "a key config.toml sets stays as it has it");
+        assert_eq!(display.output, Some(Output::Size(2560, 1440)));
+        assert_eq!(display.frame_interval, Interval::Ms(16.667));
+        let ini = std::fs::read_to_string(&tree.ini).expect("ini");
+        assert_eq!(ini, "gamma = 12\n", "the menu's own key stays in the ini");
+        let before = std::fs::read_to_string(tree.ini.with_extension("ini.before-config")).expect("the old ini is kept beside it");
+        assert_eq!(before, "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\ngamma = 12\n");
+        assert!(!moved(&tree), "a second run moves nothing");
+    }
+
+    #[test]
+    fn an_ini_moved_before_loses_its_inert_lines_and_keeps_its_first_copy() {
+        // An ini #2169's move already went through: its copy holds the six old keys; the three it left are inert.
+        let tree = tree("hdr = true\n", true, "gamma = 12\nframe_gen_backend = 0\nhdr_mode = 0\namd_antilag = 0\n");
+        let first = "window_mode = 1\ngamma = 12\n";
+        std::fs::write(tree.ini.with_extension("ini.before-config"), first).expect("the first copy");
+        assert!(!moved(&tree), "nothing goes to config.toml");
+        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
+        assert!(display.hdr, "config.toml's HDR stays");
+        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), "gamma = 12\n", "the inert lines are out");
+        let copy = std::fs::read_to_string(tree.ini.with_extension("ini.before-config")).expect("copy");
+        assert_eq!(copy, first, "the first move's copy stays");
+    }
+
+    #[test]
+    fn working_out_the_move_for_a_dry_run_writes_nothing_and_names_what_moves() {
+        let ini = "window_mode = 1\noutput_res_preset = 4\ngamma = 12\n";
+        let tree = tree("fullscreen = true\n", true, ini);
+        let config_before = std::fs::read_to_string(&tree.file).expect("config.toml");
+        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+        let planned = ini_move(&resolved).expect("worked out").expect("an old ini to move");
+        assert_eq!(planned.profile, None);
+        assert_eq!(planned.moved, [(shared::OUTPUT, toml::Value::String("2560x1440".into()))], "fullscreen stays the file's");
+        assert_eq!(planned.kept, [(shared::FULLSCREEN, toml::Value::Boolean(false))], "the ini's windowed is left out");
+        assert_eq!(std::fs::read_to_string(&tree.file).expect("config.toml"), config_before);
+        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), ini);
+        assert!(!tree.ini.with_extension("ini.before-config").exists());
+    }
+
+    #[test]
+    fn a_menu_save_before_the_move_keeps_the_old_keys_for_the_next_run() {
+        // A run whose move failed launches; the menu saves gamma; the next run moves the old keys after all.
+        let old = "window_mode = 1\noutput_res_preset = 4\ngamma = 12\nframe_rate_preset = 6\n";
+        let tree = tree("", true, old);
+        let saved = ini_text(old);
+        let fresh = format_ini();
+        assert!(saved.starts_with(&fresh), "the menu's own keys as it saves them");
+        assert_eq!(&saved[fresh.len()..], "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\n");
+        std::fs::write(&tree.ini, &saved).expect("the menu's save");
+        assert!(moved(&tree), "the next run still moves them");
+        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
+        assert!(!display.fullscreen);
+        assert_eq!(display.output, Some(Output::Size(2560, 1440)));
+        assert_eq!(display.frame_interval, Interval::Ms(16.667));
+        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), fresh, "after the move: the menu's keys only");
+        assert_eq!(ini_text("gamma = 12\n"), fresh, "nothing old: the menu's keys only");
+    }
+
+    #[test]
+    fn the_inis_quality_stays_out_when_its_upscaler_does() {
+        // config.toml has the launcher's old "off"; the ini ran FSR 4 at Performance.
+        let fsr = tree("fsr4 = \"off\"\n", true, "upscaler_backend = 3\nupscaler_quality = 4\n");
+        let resolved = crate::settings::resolve(Some(&fsr.file), None, &[]).expect("resolves");
+        let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
+        assert!(planned.moved.is_empty(), "{:?}", planned.moved);
+        let kept: Vec<&str> = planned.kept.iter().map(|(key, _)| *key).collect();
+        assert_eq!(kept, [shared::UPSCALER, shared::UPSCALER_QUALITY]);
+        let cases = [
+            ("config.toml sets neither", "", vec![shared::UPSCALER, shared::UPSCALER_QUALITY]),
+            // The ini's title upscaler at Performance, against config.toml's title upscaler: the quality is its.
+            ("the same upscaler on both sides", "fsr4 = \"off\"\n", vec![shared::UPSCALER_QUALITY]),
+        ];
+        for (name, display, want) in cases {
+            let tree = tree(display, true, "upscaler_backend = 6\nupscaler_quality = 4\n");
+            let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+            let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
+            let moved: Vec<&str> = planned.moved.iter().map(|(key, _)| *key).collect();
+            assert_eq!(moved, want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn the_note_names_an_ini_value_the_move_leaves_out() {
+        // The ini ran at 60 FPS; config.toml says uncapped, and keeps it.
+        let tree = tree("frame_interval = 0\n", true, "output_res_preset = 4\nframe_rate_preset = 6\ngamma = 12\n");
+        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+        let made = move_shared_from_ini(&resolved).expect("moves").expect("an old ini");
+        assert_eq!(made.kept, [(shared::FRAME_INTERVAL, toml::Value::Float(16.667))]);
+        let note = made.note();
+        for named in ["display.frame_interval = 16.667", "already sets display.frame_interval", INI_BEFORE, "display.output = \"2560x1440\""] {
+            assert!(note.contains(named), "the note names {named}: {note}");
+        }
+        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
+        assert_eq!(display.frame_interval, Interval::Ms(0.0), "config.toml's value stays");
+    }
+
+    #[test]
+    fn a_key_set_after_the_move_was_worked_out_keeps_the_files_value() {
+        let tree = tree("", true, "output_res_preset = 4\nvsync_enabled = 1\n");
+        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+        let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
+        assert_eq!(planned.moved.len(), 2, "both keys are unset when worked out");
+        // The launcher saves an output size in between.
+        crate::settings::write(&tree.file, None, shared::OUTPUT, Some(&toml::Value::String("1920x1080".into()))).expect("a save");
+        let made = apply_ini_move(&tree.file, planned).expect("moves");
+        assert_eq!(made.moved, [(shared::VSYNC, toml::Value::Boolean(true))]);
+        assert_eq!(made.kept, [(shared::OUTPUT, toml::Value::String("2560x1440".into()))]);
+        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
+        assert_eq!(display.output, Some(Output::Size(1920, 1080)), "the launcher's save stays");
+        assert!(display.vsync);
+    }
+
+    #[test]
+    fn the_menus_changes_go_to_the_file_and_profile_the_run_read_and_wait_when_they_cannot() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("own.toml");
+        std::fs::write(&file, "[display]\nvsync = true\n\n[profile.p.display]\nvsync = true\n").expect("config");
+        let written = crate::settings::Written { file: file.clone(), profile: Some("p".into()), pinned: Vec::new() };
+        let mut pending = BTreeMap::from([
+            (shared::VSYNC, None),
+            (shared::OUTPUT, Some(toml::Value::String("1920x1080".into()))),
+        ]);
+        assert!(!write_pending(None, &mut pending), "no run's file: nothing written");
+        assert_eq!(pending.len(), 2, "and the changes wait");
+        assert!(write_pending(Some(&written), &mut pending));
+        assert!(pending.is_empty(), "written changes leave the queue");
+        let p = crate::settings::resolve(Some(&file), Some("p"), &[]).expect("resolves").settings.display;
+        assert_eq!(p.output, Some(Output::Size(1920, 1080)));
+        let top = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings.display;
+        assert_eq!(top.output, None, "the top part is left alone");
+        assert!(top.vsync, "the removal was the profile's key only");
+        assert!(!std::fs::read_to_string(&file).expect("config").contains("[profile.p.display]\nvsync"), "the profile's vsync went");
+    }
+
+    #[test]
+    fn frame_generation_hdr_and_anti_lag_picked_in_the_menu_are_what_the_next_launch_reads() {
+        // (case, frame generation backend, HDR row, anti-lag, what the next launch reads: fg, hdr, anti-lag)
+        let cases = [
+            ("all on", 1, 2, true, (true, true, true)),
+            ("all off over a file that had them on", 0, 1, false, (false, false, false)),
+            ("HDR Auto takes the key out, the default", 1, 0, true, (true, false, true)),
+            ("DLSS-G has no config value: the file's stays", 3, 2, false, (true, true, false)),
+        ];
+        for (name, backend, hdr, anti_lag, want) in cases {
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let file = dir.path().join("config.toml");
+            std::fs::write(&file, "[display]\nframe_generation = true\nhdr = true\n\n[dev]\nanti_lag = true\n").expect("config");
+            let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
+            let mut pending = BTreeMap::new();
+            if let Some(on) = shared::frame_generation_of(backend) {
+                pending.insert(shared::FRAME_GENERATION, Some(toml::Value::Boolean(on)));
+            }
+            pending.insert(shared::HDR, shared::hdr_of(hdr).map(toml::Value::Boolean));
+            pending.insert(shared::ANTI_LAG, Some(toml::Value::Boolean(anti_lag)));
+            assert!(write_pending(Some(&written), &mut pending), "case {name}: written");
+            let next = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings;
+            assert_eq!((next.display.frame_generation, next.display.hdr, next.dev.anti_lag), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_profiles_own_saves_folder_moves_its_ini_into_that_profiles_part() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let saves = dir.path().join("saves-a");
+        std::fs::create_dir_all(&saves).expect("saves");
+        std::fs::write(saves.join(INI), "output_res_preset = 6\n").expect("ini");
+        let file = dir.path().join("config.toml");
+        let text = format!(
+            "[display]\noutput = \"2560x1440\"\n\n[profile.a.paths]\nsaves = {:?}\n",
+            saves.display().to_string()
+        );
+        std::fs::write(&file, text).expect("config.toml");
+        let resolved = crate::settings::resolve(Some(&file), Some("a"), &[]).expect("resolves");
+        let made = move_shared_from_ini(&resolved).expect("moves").expect("an old ini");
+        assert_eq!(made.moved.len(), 1, "config.toml changed");
+        let top = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings.display;
+        assert_eq!(top.output, Some(Output::Size(2560, 1440)), "the top part keeps its own value");
+        let a = crate::settings::resolve(Some(&file), Some("a"), &[]).expect("resolves").settings.display;
+        assert_eq!(a.output, Some(Output::Size(1920, 1080)), "profile a gets its own ini's value");
+    }
+
+    #[test]
+    fn an_ini_that_cannot_be_read_stops_the_move_instead_of_counting_as_none() {
+        let tree = tree("", true, "");
+        std::fs::remove_file(&tree.ini).expect("ini removed");
+        assert!(!moved(&tree), "no ini at all is nothing to move");
+        std::fs::create_dir(&tree.ini).expect("a folder where the ini goes");
+        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
+        assert!(move_shared_from_ini(&resolved).is_err());
+    }
+
+    #[test]
+    fn a_reset_shows_what_the_next_launch_gets() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "[display]\nvsync = true\n\n[profile.p.display]\nvsync = false\n").expect("config.toml");
+        let cases = [
+            ("no profile: the key goes, so the default", None, false),
+            ("a profile: its key goes, so the top part's", Some("p"), true),
+        ];
+        for (name, profile, vsync) in cases {
+            let written = crate::settings::Written { file: file.clone(), profile: profile.map(str::to_owned), pinned: Vec::new() };
+            assert_eq!(inherited_from(Some(&written)).display.vsync, vsync, "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_backend_this_gpu_cannot_run_reads_as_the_one_that_runs() {
+        use super::super::gpu_caps::UpscalerBackend::{BuiltIn, Fsr3, Fsr4, Native};
+        let cases = [
+            ("supported stays", Fsr4, vec![Native, Fsr4, Fsr3], Fsr4),
+            ("FSR 4 falls back to FSR 3.1", Fsr4, vec![Native, Fsr3], Fsr3),
+            ("FSR 4 with no FSR at all is off", Fsr4, vec![Native], Native),
+            ("anything else is off", BuiltIn, vec![Native, Fsr3], Native),
+        ];
+        for (name, backend, supported, want) in cases {
+            assert_eq!(fallback(backend as i32, &supported), want as i32, "case {name}");
+        }
+    }
+
+    #[test]
+    fn with_the_menu_off_the_ini_is_left_as_it_is() {
+        let text = "output_res_preset = 4\n";
+        let tree = tree("", false, text);
+        assert!(!moved(&tree));
+        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), text);
+    }
 }

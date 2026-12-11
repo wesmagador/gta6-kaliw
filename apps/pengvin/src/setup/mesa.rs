@@ -16,7 +16,7 @@ const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
-const OPTIONS: [&str; 18] = [
+const OPTIONS: [&str; 20] = [
     "--buildtype",
     "release",
     "-Dc_args=-march=native",
@@ -35,6 +35,8 @@ const OPTIONS: [&str; 18] = [
     "-Dvideo-codecs=",
     "-Dvulkan-layers=",
     "-Dtools=",
+    "-Dallow-fallback-for=libdrm",
+    "-Dlibdrm:default_library=static",
 ];
 const UNSET: [&str; 8] = [
     "GIT_DIR",
@@ -47,7 +49,7 @@ const UNSET: [&str; 8] = [
     "GIT_NAMESPACE",
 ];
 const GIT: [Need; 1] = [tool("git", "git", "git", "git")];
-const NEEDS: [Need; 25] = [
+const NEEDS: [Need; 22] = [
     tool("git", "git", "git", "git"),
     tool("python3", "python", "python3", "python3 python3-venv"),
     tool("cc", "gcc", "gcc", "gcc"),
@@ -58,8 +60,6 @@ const NEEDS: [Need; 25] = [
     tool("make", "make", "make", "make"),
     tool("flex", "flex", "flex", "flex"),
     tool("bison", "bison", "bison", "bison"),
-    module("libdrm >= 2.4.133", "libdrm", "libdrm-devel", "libdrm-dev"),
-    module("libdrm_amdgpu >= 2.4.133", "libdrm", "libdrm-devel", "libdrm-dev"),
     module("xcb", "libxcb", "libxcb-devel", "libxcb1-dev"),
     module("xcb-randr", "libxcb", "libxcb-devel", "libxcb-randr0-dev"),
     module("x11-xcb", "libx11", "libX11-devel", "libx11-xcb-dev"),
@@ -72,7 +72,6 @@ const NEEDS: [Need; 25] = [
     module("xrandr >= 1.3", "libxrandr", "libXrandr-devel", "libxrandr-dev"),
     module("wayland-client >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
     module("wayland-server >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
-    module("wayland-protocols >= 1.49", "wayland-protocols", "wayland-protocols-devel", "wayland-protocols"),
 ];
 
 fn pin() -> String {

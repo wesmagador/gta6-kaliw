@@ -2,6 +2,8 @@
 
 use super::config;
 use super::hook::hook_vtable_slot;
+use super::shared;
+use pengvin_loader::frame_rate::Interval;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const VT_SETTINGS_MGR_RVA: usize = 0x6194cc0;
@@ -30,32 +32,22 @@ static BOOT_OUT_W: AtomicU32 = AtomicU32::new(0);
 static BOOT_OUT_H: AtomicU32 = AtomicU32::new(0);
 static BOOT_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
 static BOOT_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(1);
-static RESTORE_BOOT_PACING: AtomicBool = AtomicBool::new(false);
 
+/// The frame rate and VSync picked in the menu this run, on our frame clock and the swapchain. Until one is
+/// picked, both run as the config asked at boot.
 pub fn sync_gpu_pacing() {
-    if config::has_saved_frame_rate() {
-        let ms = match config::frame_rate_preset() {
-            0 => Some(0.0),
-            1 => Some(4.167),
-            2 => Some(6.944),
-            3 => Some(8.333),
-            4 => Some(11.111),
-            5 => Some(13.333),
-            6 => Some(16.667),
-            7 => Some(22.222),
-            _ => Some(33.333),
+    if config::picked_frame_rate() {
+        let live = match config::frame_rate_interval(config::frame_rate_preset()) {
+            Interval::Ms(ms) => Some(ms),
+            // The title's own timing: the boot pacing, which is it when the run booted with it. A run that booted
+            // with a cap keeps that cap until the next launch (`shared::rate_waits_for_restart`); the row says so.
+            Interval::Title => None,
         };
-        pengvin_gpu::frame::set_live_interval_ms(ms);
+        pengvin_gpu::frame::set_live_interval_ms(live);
     }
-    if config::has_saved_vsync() {
+    if config::picked_vsync() {
         pengvin_gpu::vk::swapchain::set_live_vsync(Some(config::vsync_enabled()));
     }
-}
-
-pub fn reset_gpu_pacing() {
-    RESTORE_BOOT_PACING.store(true, Ordering::Release);
-    pengvin_gpu::frame::set_live_interval_ms(None);
-    pengvin_gpu::vk::swapchain::set_live_vsync(None);
 }
 
 /// Never writes `OFF_SCALING_MODE` or `OFF_OUT_WIDTH/HEIGHT` mid-game (unpause crashes / freezes).
@@ -114,26 +106,21 @@ fn apply_block_now(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + OFF_CURRENT_BLOCK) as *const u8, blk, BLOCK_SIZE);
 
-        let restore_boot = RESTORE_BOOT_PACING.swap(false, Ordering::AcqRel);
         let has_boot = SEEN_BOOT_BLOCK.load(Ordering::Acquire);
 
-        if config::has_saved_frame_rate() {
-            let fps: u32 = match config::frame_rate_preset() {
-                8 => 30,
-                7 => 45,
-                6 => 60,
-                _ => 0,
-            };
-            (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(fps);
-        } else if restore_boot && has_boot {
-            (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(BOOT_FRAME_RATE.load(Ordering::Relaxed));
+        if config::picked_frame_rate() {
+            match shared::title_rate(config::frame_rate_interval(config::frame_rate_preset())) {
+                Some(fps) => (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(fps),
+                None if has_boot => {
+                    (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(BOOT_FRAME_RATE.load(Ordering::Relaxed));
+                }
+                None => {}
+            }
         }
 
-        if config::has_saved_vsync() {
+        if config::picked_vsync() {
             let sync: u32 = u32::from(config::vsync_enabled());
             (blk.add(OFF_SYNC_INTERVAL) as *mut u32).write_unaligned(sync.max(1));
-        } else if restore_boot && has_boot {
-            (blk.add(OFF_SYNC_INTERVAL) as *mut u32).write_unaligned(BOOT_SYNC_INTERVAL.load(Ordering::Relaxed));
         }
 
         let gamma = (config::gamma().round() as i32).clamp(0, 30) as u32;
@@ -154,10 +141,8 @@ fn apply_block_now(manager: usize) {
         let set_fn: extern "win64" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + SLOT_SET_OFFSET) as *const usize));
         let changed = set_fn(manager, blk as usize);
-        let vsync_desc = if config::has_saved_vsync() {
+        let vsync_desc = if config::picked_vsync() {
             if config::vsync_enabled() { "true" } else { "false" }
-        } else if restore_boot && has_boot {
-            "boot"
         } else {
             "unchanged"
         };

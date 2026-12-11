@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use pengvin_probe::Mutex;
 
@@ -46,6 +46,19 @@ pub struct Device {
 }
 
 static FP8_WANTED: AtomicBool = AtomicBool::new(false);
+
+static UPSCALER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// One upscaling ran on AMD's DLL: the HUD shows the upscaler as active while this count grows.
+pub fn upscaler_dispatched(recorded: bool) {
+    if recorded {
+        UPSCALER_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn upscaler_dispatches() -> u64 {
+    UPSCALER_DISPATCHES.load(Ordering::Relaxed)
+}
 
 pub fn want_fp8() {
     FP8_WANTED.store(true, Ordering::Relaxed);

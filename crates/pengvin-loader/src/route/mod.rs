@@ -168,6 +168,10 @@ pub(crate) fn stretch_end() {
     }
 }
 
+pub(crate) fn unshown() -> Option<u64> {
+    COUNTERS.get().map(|counters| counters().1)
+}
+
 pub(crate) fn stamp(frame: u32) -> String {
     let counted = COUNTERS.get().map_or_else(String::new, |counters| {
         let (presents, unshown) = counters();

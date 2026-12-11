@@ -7,9 +7,16 @@ use super::font::{Atlas, Font};
 #[derive(Clone, Copy)]
 pub(crate) struct Colour(pub u8, pub u8, pub u8, pub u8);
 
+impl Colour {
+    pub(crate) const fn alpha(self, alpha: u8) -> Self {
+        Self(self.0, self.1, self.2, alpha)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Align {
     Left,
+    Center,
     Right,
 }
 
@@ -43,6 +50,112 @@ impl Canvas {
         }
     }
 
+    pub(super) fn fit_text(&self, font: Font, text: &str, width: i32) -> String {
+        if self.text_width(font, text, 0) <= width {
+            return text.into();
+        }
+        let mut line = String::new();
+        let mut advance = self.text_width(font, "...", 0) * 64;
+        for ch in text.chars() {
+            advance += self.atlas.glyph(font, ch).advance_64;
+            if (advance + 32) >> 6 > width {
+                break;
+            }
+            line.push(ch);
+        }
+        line.push_str("...");
+        line
+    }
+
+    pub(super) fn line(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        thickness: i32,
+        colour: Colour,
+    ) {
+        let (mut x, mut y) = from;
+        let (dx, dy) = ((to.0 - x).abs(), -(to.1 - y).abs());
+        let (sx, sy) = ((to.0 - x).signum(), (to.1 - y).signum());
+        let mut error = dx + dy;
+        loop {
+            self.rect(x, y, 1, thickness, colour);
+            if (x, y) == to {
+                break;
+            }
+            let twice = 2 * error;
+            if twice >= dy {
+                error += dy;
+                x += sx;
+            }
+            if twice <= dx {
+                error += dx;
+                y += sy;
+            }
+        }
+    }
+
+    pub(super) fn heading(
+        &mut self,
+        anchor: i32,
+        baseline: i32,
+        text: &str,
+        colour: Colour,
+        align: Align,
+    ) -> i32 {
+        let atlas = super::font::atlases().last().unwrap();
+        let scale = f64::from(self.atlas.scale_milli) / 1000.0;
+        let scaled = |value: f64| (value * scale).round() as i32;
+        let font = Font::Value;
+        let width = scaled(
+            text.chars()
+                .map(|ch| f64::from(atlas.glyph(font, ch).advance_64) / 64.0)
+                .sum(),
+        );
+        let start = match align {
+            Align::Left => anchor,
+            Align::Center => anchor - width / 2,
+            Align::Right => anchor - width,
+        };
+        let mut pen = 0.0;
+        for ch in text.chars() {
+            let g = atlas.glyph(font, ch);
+            let left = start + scaled(pen + f64::from(g.left));
+            let top = baseline + scaled(f64::from(g.top));
+            let source = |pixel: i32, length: u8| {
+                let edge = usize::from(length - 1);
+                let coordinate = ((f64::from(pixel) + 0.5) / scale - 0.5).clamp(0.0, edge as f64);
+                let low = coordinate as usize;
+                (low, (low + 1).min(edge), coordinate.fract())
+            };
+            for y in 0..scaled(f64::from(g.h)) {
+                let py = top + y;
+                if !(0..self.height as i32).contains(&py) {
+                    continue;
+                }
+                let (y0, y1, fy) = source(y, g.h);
+                let row = |offset| (usize::from(g.y) + offset) * atlas.width as usize + usize::from(g.x);
+                let (row0, row1) = (row(y0), row(y1));
+                for x in 0..scaled(f64::from(g.w)) {
+                    let px = left + x;
+                    if (0..self.width as i32).contains(&px) {
+                        let (x0, x1, fx) = source(x, g.w);
+                        let sample = |row| {
+                            let a = f64::from(atlas.coverage[row + x0]);
+                            let b = f64::from(atlas.coverage[row + x1]);
+                            a + (b - a) * fx
+                        };
+                        let (upper, lower) = (sample(row0), sample(row1));
+                        let coverage = (upper + (lower - upper) * fy).round() as u32;
+                        self.blend(py as usize * self.width + px as usize, colour, coverage);
+                    }
+                }
+            }
+            pen += f64::from(g.advance_64) / 64.0;
+        }
+        width
+    }
+
     /// `tracking_64` is the extra space after each glyph, in 1/64 pixel.
     pub(crate) fn text_width(&self, font: Font, s: &str, tracking_64: i32) -> i32 {
         let pen: i32 = s.chars().map(|c| self.atlas.glyph(font, c).advance_64 + tracking_64).sum();
@@ -56,6 +169,7 @@ impl Canvas {
         let width = self.text_width(font, s, tracking_64);
         let mut pen = match align {
             Align::Left => x,
+            Align::Center => x - width / 2,
             Align::Right => x - width,
         } * 64;
         let atlas = self.atlas;
@@ -79,4 +193,36 @@ impl Canvas {
         }
         width
     }
+}
+
+/// A PNG of the canvas, for the goldens and the review pictures.
+#[cfg(test)]
+pub(crate) fn png(image: &Canvas) -> Vec<u8> {
+    use libdeflater::{CompressionLvl, Compressor, crc32};
+
+    fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
+        output.extend((bytes.len() as u32).to_be_bytes());
+        let start = output.len();
+        output.extend(kind);
+        output.extend(bytes);
+        output.extend(crc32(&output[start..]).to_be_bytes());
+    }
+
+    let mut output = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend((image.width as u32).to_be_bytes());
+    header.extend((image.height as u32).to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(&mut output, b"IHDR", &header);
+    let mut raw = Vec::with_capacity((image.width * 3 + 1) * image.height);
+    for row in image.pixels.chunks_exact(image.width) {
+        raw.push(0);
+        raw.extend(row.as_flattened());
+    }
+    let mut compressor = Compressor::new(CompressionLvl::default());
+    let mut compressed = vec![0; compressor.zlib_compress_bound(raw.len())];
+    let length = compressor.zlib_compress(&raw, &mut compressed).unwrap();
+    chunk(&mut output, b"IDAT", &compressed[..length]);
+    chunk(&mut output, b"IEND", &[]);
+    output
 }

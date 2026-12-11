@@ -122,7 +122,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 2] {
         mesa::Installed::Missing if ours => State::Missing,
         mesa::Installed::Missing => State::Unused,
     };
-    let wanted = settings.display.fsr4.preset().is_some() || settings.display.frame_generation;
+    let wanted = settings.display.fidelityfx().preset().is_some() || settings.display.frame_generation;
     let upscaler = match fsr4.installed() {
         true => State::Current,
         false if wanted => State::Missing,

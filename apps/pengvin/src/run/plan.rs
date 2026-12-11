@@ -206,9 +206,10 @@ impl Plan {
             notes.push(note);
         }
         let fsr4 = settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL);
-        if settings.display.fsr4.preset().is_some() && !fsr4.is_file() {
+        if settings.display.fidelityfx().preset().is_some() && !fsr4.is_file() {
             notes.push(format!(
-                "fsr4: display.fsr4 is on but {} is missing, so the title's own upscaler runs: pengvin setup fsr4 fetches it",
+                "fsr4: display.upscaler is {} but {} is missing, so the title's own upscaler runs: pengvin setup fsr4 fetches it",
+                pengvin_core::config::name(&settings.display.upscaler),
                 fsr4.display()
             ));
         }

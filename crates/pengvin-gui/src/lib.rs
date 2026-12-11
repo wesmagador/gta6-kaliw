@@ -17,6 +17,10 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).set_file_name(name).save_file()
+}
+
 struct Platform(Rc<MinimalSoftwareWindow>);
 
 impl slint::platform::Platform for Platform {
@@ -40,13 +44,19 @@ impl Offscreen {
         Ok(Self { surface, width, height })
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    /// The window as it shows now, row by row, after running due timers and animations.
+    pub fn frame(&self) -> Vec<slint::Rgb8Pixel> {
         slint::platform::update_timers_and_animations();
         let mut pixels = vec![slint::Rgb8Pixel::default(); (self.width * self.height) as usize];
         self.surface.request_redraw();
         self.surface.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, self.width as usize);
         });
+        pixels
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let pixels = self.frame();
         let bytes: Vec<u8> = pixels.iter().flat_map(|pixel| [pixel.r, pixel.g, pixel.b]).collect();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

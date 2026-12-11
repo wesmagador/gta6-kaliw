@@ -305,6 +305,7 @@ pub struct OwnedAs {
     pub bda: u64,
     pub size: u64,
     _backing: AsBacking,
+    _hud_usage: Option<crate::d3d12x::usage::Charge>,
 }
 
 impl OwnedAs {
@@ -394,6 +395,7 @@ fn create_as_on(
         bda,
         size: alloc_size,
         _backing: backing,
+        _hud_usage: None,
     })
 }
 
@@ -442,6 +444,7 @@ pub fn create_as_in_pool(
         bda,
         size: alloc_size,
         _backing: backing,
+        _hud_usage: Some(crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
 

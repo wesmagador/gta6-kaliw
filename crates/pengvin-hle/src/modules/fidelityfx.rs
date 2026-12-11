@@ -168,17 +168,17 @@ pub fn ask(dir: &Path) -> Result<String, String> {
     if !dir.join(DLL).is_file() {
         return Err(format!("no {DLL} in {}", dir.display()));
     }
-    let framegen = framegen_asked() && dir.join(FRAMEGEN_DLL).is_file();
+    let framegen = dir.join(FRAMEGEN_DLL).is_file();
     DIR.set(dir.clone()).ok().ok_or_else(|| String::from("FidelityFX is already asked for"))?;
     // FSR 4's FP8 network runs on FP8 cooperative matrices: the device is made with them only for it.
     pengvin_gpu::external::want_fp8();
     // Frame generation's queues are kept when the device is made, which natively is before `attach` serves it.
     if framegen {
-        pengvin_gpu::vk::framegen::want();
+        pengvin_gpu::vk::framegen::keep();
     }
     let mut what = format!("AMD's FidelityFX upscaler from {}", dir.display());
     if framegen {
-        what.push_str(", with AMD's frame generation");
+        what.push_str(if framegen_asked() { ", with AMD's frame generation" } else { ", with AMD's frame generation switched off" });
     } else if framegen_asked() {
         what.push_str(&format!(", without frame generation (no {FRAMEGEN_DLL})"));
     }
@@ -190,12 +190,7 @@ pub fn attach() -> Result<Option<String>, String> {
     let Some(dir) = DIR.get() else {
         return Ok(None);
     };
-    attach_from(dir).map(Some)
-}
-
-/// [`serve_from`]. On failure compute queue 3, kept for frame generation since [`ask`], goes back to urgent work.
-fn attach_from(dir: &Path) -> Result<String, String> {
-    serve_from(dir).inspect_err(|why| pengvin_gpu::vk::framegen::give_up(&format!("AMD's DLLs were not attached: {why}")))
+    serve_from(dir).map(Some)
 }
 
 fn serve_from(dir: &Path) -> Result<String, String> {
@@ -207,16 +202,21 @@ fn serve_from(dir: &Path) -> Result<String, String> {
     HOST.set(host).ok().ok_or_else(|| String::from("FidelityFX is already served"))?;
     let names: Vec<_> = without_device.into_iter().map(|(_, n)| n).collect();
     let mut what = format!("AMD's FidelityFX upscaler {version} (FSR 4 where the device can run it; without a device it offers {})", names.join(", "));
-    if framegen_asked() && dir.join(FRAMEGEN_DLL).is_file() {
-        let (fg, version) = load(dir, FRAMEGEN_DLL)?;
-        pengvin_gpu::vk::framegen::serve(pengvin_gpu::vk::framegen::Fns {
-            create: fg.create,
-            destroy: fg.destroy,
-            configure: fg.configure,
-            query: fg.query,
-            dispatch: fg.dispatch,
-        });
-        what.push_str(&format!(", with AMD's frame generation {version}"));
+    if dir.join(FRAMEGEN_DLL).is_file() {
+        match load(dir, FRAMEGEN_DLL) {
+            Ok((fg, version)) => {
+                pengvin_gpu::vk::framegen::serve(pengvin_gpu::vk::framegen::Fns {
+                    create: fg.create,
+                    destroy: fg.destroy,
+                    configure: fg.configure,
+                    query: fg.query,
+                    dispatch: fg.dispatch,
+                });
+                what.push_str(&format!(", with AMD's frame generation {version}"));
+            }
+            Err(why) if framegen_asked() => return Err(why),
+            Err(why) => tracing::warn!(%why, "FidelityFX: AMD's frame generation DLL did not load; it cannot be switched on in this run"),
+        }
     }
     tracing::info!(folder = %dir.display(), what, "FidelityFX: AMD's upscaler DLL serves the title's upscaler");
     Ok(what)
@@ -680,11 +680,16 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 far: f(6),
                 fov: f(7),
                 metres: f(8),
+                // The title's rendered camera, read by the script hook's last tick.
+                camera: pengvin_loader::script_hook::camera().unwrap_or_default(),
             });
         },
     );
     match done {
-        Ok(_) => code,
+        Ok(recorded) => {
+            pengvin_gpu::external::upscaler_dispatched(recorded);
+            code
+        }
         Err(why) => {
             once!(warn, why, "FidelityFX: an upscaling could not be given to AMD's upscaler DLL");
             PARAMETER
@@ -705,20 +710,3 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Asked for, frame generation keeps compute queue 3. It goes back to urgent work if AMD's DLLs do not load.
-    #[test]
-    fn a_failed_attach_gives_frame_generations_queue_back() {
-        let dir = tempfile::tempdir().unwrap();
-        pengvin_gpu::vk::framegen::want();
-        assert!(pengvin_gpu::vk::framegen::holds_queue());
-        assert!(attach_from(dir.path()).is_err());
-        assert!(!pengvin_gpu::vk::framegen::holds_queue());
-    }
-
-}
-

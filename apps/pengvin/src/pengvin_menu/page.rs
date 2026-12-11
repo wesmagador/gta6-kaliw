@@ -3,7 +3,11 @@
 use super::config;
 use super::gpu_caps::{self, UpscalerBackend};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image};
+use super::shared;
 use super::sys;
+use pengvin_hle::{SettingsAcceptPress, SettingsAcceptTarget};
+use pengvin_loader::script_hook::{BenchmarkAvailability, benchmark_availability};
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
@@ -15,6 +19,10 @@ const SLOT_SETTINGS_ON_EXIT: usize = 12; // +0x60
 const FN_SETTINGS_ON_EXIT_RVA: usize = 0x2350ec0;
 const SLOT_SETTINGS_UPDATE: usize = 19; // +0x98
 const FN_SETTINGS_UPDATE_RVA: usize = 0x2350ff0;
+const SETTINGS_APP_STATE: usize = 0x22;
+const SETTINGS_APP_ACTIVE: u8 = 2;
+const SETTINGS_VM: usize = 0x80;
+const SETTINGS_VM_FOCUSED_ROW: usize = 0x1b70;
 
 const FN_CTEXT_GET_RVA: usize = 0x375d280;
 const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
@@ -117,6 +125,7 @@ const H_SEC_STYLE: u32 = 0x5056_0108;
 const H_SEC_ACTIONS: u32 = 0x5056_0109;
 const H_SEC_ABOUT: u32 = 0x5056_010a;
 const H_SEC_RUNTIME: u32 = 0x5056_010b;
+const H_SEC_BENCHMARK: u32 = 0x5056_010c;
 
 const H_OPT_WIN_MODE: u32 = 0x5056_0201;
 const H_DESC_WIN_MODE: u32 = 0x5056_0202;
@@ -148,6 +157,8 @@ const H_OPT_FG_MODE: u32 = 0x5056_0321;
 const H_DESC_FG_MODE: u32 = 0x5056_0322;
 const H_OPT_FG_BACKEND: u32 = 0x5056_0323;
 const H_DESC_FG_BACKEND: u32 = 0x5056_0324;
+const H_OPT_FRAME_GEN: u32 = 0x5056_0325;
+const H_DESC_FRAME_GEN: u32 = 0x5056_0326;
 const H_OPT_REFLEX: u32 = 0x5056_0327;
 const H_DESC_REFLEX: u32 = 0x5056_0328;
 const H_OPT_AMD_ANTILAG: u32 = 0x5056_0329;
@@ -205,6 +216,10 @@ const H_OPT_ABOUT_TITLE: u32 = 0x5056_0607;
 const H_DESC_ABOUT_TITLE: u32 = 0x5056_0608;
 const H_OPT_DIAG: u32 = 0x5056_0609;
 const H_DESC_DIAG: u32 = 0x5056_060a;
+const H_OPT_RUN_BENCHMARK: u32 = 0x5056_060b;
+const H_DESC_RUN_BENCHMARK: u32 = 0x5056_060c;
+const H_DIS_BENCHMARK: u32 = 0x5056_070e;
+const H_DIS_FRAME_GEN: u32 = 0x5056_070f;
 
 const H_DIS_NEED_DLSS_ACTIVE: u32 = 0x5056_0704;
 const H_DIS_XESS_NO_SHARP: u32 = 0x5056_0705;
@@ -220,6 +235,21 @@ pub const ACT_SAVE_NOW: u32 = 0x5056_a001;
 pub const ACT_RESET_DEFAULTS: u32 = 0x5056_a002;
 pub const ACT_LOG_DIAG: u32 = 0x5056_a003;
 pub const ACT_ABOUT_INFO: u32 = 0x5056_a004;
+const ACT_RUN_BENCHMARK: u32 = 0x5056_a005;
+const ACT_ABOUT_BUILD: u32 = 0x5056_a006;
+const ACT_ABOUT_TITLE: u32 = 0x5056_a007;
+const ACT_LOG_GPU: u32 = 0x5056_a008;
+
+const ABOUT_ACTIONS: [(u32, u32, u32); 3] = [
+    (H_OPT_ABOUT_VER, H_DESC_ABOUT_VER, ACT_ABOUT_INFO),
+    (H_OPT_ABOUT_BUILD, H_DESC_ABOUT_BUILD, ACT_ABOUT_BUILD),
+    (H_OPT_ABOUT_TITLE, H_DESC_ABOUT_TITLE, ACT_ABOUT_TITLE),
+];
+const DIAGNOSTIC_ACTIONS: [(u32, u32, u32); 2] = [
+    (H_OPT_ABOUT_GPU, H_DESC_ABOUT_GPU, ACT_LOG_GPU),
+    (H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG),
+];
+const H_BENCHMARK_REASON_BASE: u32 = 0x5057_0000;
 
 const SID_WIN_MODE: u32 = 1;
 const SID_ASPECT_RATIO: u32 = 8;
@@ -236,6 +266,7 @@ const SID_DLSS_PRESET: u32 = 12;
 const SID_SHARPNESS: u32 = 13;
 const SID_FG_MODE: u32 = 19;
 const SID_FG_BACKEND: u32 = 20;
+const SID_FRAME_GEN: u32 = 21;
 const SID_REFLEX: u32 = 22;
 const SID_AMD_ANTILAG: u32 = 23;
 
@@ -283,6 +314,10 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_SEC_ACTIONS, b"DIAGNOSTICS & ACTIONS\0"),
     (H_SEC_ABOUT, b"PENGVIN BUILD INFORMATION\0"),
     (H_SEC_RUNTIME, b"SYSTEM & DIAGNOSTICS\0"),
+    (H_SEC_BENCHMARK, b"BENCHMARK\0"),
+    (H_OPT_RUN_BENCHMARK, b"Run benchmark\0"),
+    (H_DESC_RUN_BENCHMARK, b"Run the benchmark flight and show its results.\0"),
+    (H_DIS_BENCHMARK, b"The benchmark is unavailable.\0"),
 
     (H_OPT_WIN_MODE, b"Window Mode\0"),
     (H_DESC_WIN_MODE, b"Switch live between Fullscreen and Windowed mode.\0"),
@@ -291,7 +326,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_OUT_RES, b"Output Resolution\0"),
     (H_DESC_OUT_RES, b"Set output resolution. Resizes live in Windowed mode; in Fullscreen, sets the game's native back-buffer resolution on next launch.\0"),
     (H_OPT_FPS_CAP, b"Frame Rate Limit\0"),
-    (H_DESC_FPS_CAP, b"Set live frame rate target (Unlocked, 240, 144, 120, 90, 75, 60, 45, or 30 FPS) on PengVIn's frame clock.\0"),
+    (H_DESC_FPS_CAP, b"Set live frame rate target on PengVIn's frame clock. It is display.frame_interval in config.toml: a cap set there that is not listed shows as its own entry.\0"),
     (H_OPT_VSYNC, b"VSync\0"),
     (H_DESC_VSYNC, b"Toggle live Vulkan swapchain vertical sync (FIFO vs Immediate) in real time.\0"),
     (H_OPT_GAMMA, b"Gamma\0"),
@@ -316,6 +351,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_FG_BACKEND, b"Select Frame Generation model (Off, AMD FSR 3 FG, ANR FG, or NVIDIA DLSS-G on RTX 40+).\0"),
     (H_OPT_REFLEX, b"NVIDIA Reflex Low Latency\0"),
     (H_DESC_REFLEX, b"Reduce render queue latency on NVIDIA GPUs (Off, On, or On + Boost).\0"),
+    (H_OPT_FRAME_GEN, b"Frame Generation\0"),
+    (H_DESC_FRAME_GEN, b"AMD FSR frame generation: one generated frame after each rendered one. Applies at once. Benchmarks run without it.\0"),
     (H_OPT_AMD_ANTILAG, b"AMD Anti-Lag 2\0"),
     (H_DESC_AMD_ANTILAG, b"Reduce render queue input latency on AMD RDNA GPUs via Vulkan Anti-Lag 2.\0"),
 
@@ -376,6 +413,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_FG_OFF, b"Locked: Select a Frame Generation model above to configure Multiplier.\0"),
     (H_DIS_FSR3_2X_ONLY, b"Locked: AMD FSR 3 Frame Generation supports fixed 2x interpolation only.\0"),
     (H_DIS_UPS_OFF, b"Locked: Upscaling is Off (rendering at 100% native resolution).\0"),
+    (H_DIS_FRAME_GEN, b"Locked: AMD frame generation runs with AMD FSR as this session's upscaler and AMD's frame generation file.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Locked: Active super-resolution upscaler handles temporal anti-aliasing.\0"),
 ];
 
@@ -448,28 +486,6 @@ static LBL_ASPECT_RATIO: [&[u8]; 6] = [
     b"21:9   4\0",
     b"32:9   5\0",
     b"4:3   6\0",
-];
-static LBL_OUT_RES: [&[u8]; 9] = [
-    b"Native   1\0",
-    b"3840x2160   2\0",
-    b"3840x1600   3\0",
-    b"3440x1440   4\0",
-    b"2560x1440   5\0",
-    b"2560x1080   6\0",
-    b"1920x1080   7\0",
-    b"1664x936   8\0",
-    b"1280x720   9\0",
-];
-static LBL_FPS_CAP: [&[u8]; 9] = [
-    b"Unlocked   1\0",
-    b"240 FPS   2\0",
-    b"144 FPS   3\0",
-    b"120 FPS   4\0",
-    b"90 FPS   5\0",
-    b"75 FPS   6\0",
-    b"60 FPS   7\0",
-    b"45 FPS   8\0",
-    b"30 FPS   9\0",
 ];
 static LBL_UPS_QUAL: [&[u8]; 6] = [
     b"Native/AA   1\0",
@@ -616,12 +632,15 @@ fn fg_backend_compact_idx(fg_id: i32) -> i32 {
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static PENGVIN_PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SETTINGS_ACCEPT_APP: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_ACTION: Mutex<Option<SettingsAcceptTarget>> = Mutex::new(None);
 static ACTIVE_TAB_ID: AtomicU32 = AtomicU32::new(0);
 static PENDING_UI_REFRESH: AtomicBool = AtomicBool::new(false);
 static REPOLL_PENDING: AtomicBool = AtomicBool::new(false);
 static REPOLL_AFTER_TITLES: AtomicU32 = AtomicU32::new(0);
 static REPOLL_SECOND_PASS: AtomicU32 = AtomicU32::new(0);
 static PAGE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+static BENCHMARK_ACCEPT_ROW_TRACED: AtomicBool = AtomicBool::new(false);
 
 static ORIG_ON_EXIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -814,9 +833,11 @@ pub fn is_active() -> bool {
 }
 
 pub fn enter_pengvin_page() {
+    SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
     let opens = PAGE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     config::reload_if_changed_on_disk();
     PENGVIN_PAGE_ACTIVE.store(true, Ordering::SeqCst);
+    pengvin_hle::capture_settings_accept(Some(capture_focused_action));
     REPOLL_PENDING.store(true, Ordering::Release);
     REPOLL_AFTER_TITLES.store(0, Ordering::Release);
     super::theme::sync_background_tint(true);
@@ -835,7 +856,6 @@ fn title_to_stepper_sid(s: &str) -> Option<u32> {
         "Upscaling Method" => Some(SID_UPS_ACTIVE),
         "Upscaler Quality" => Some(SID_UPS_QUAL),
         "DLSS Model Preset" => Some(SID_DLSS_PRESET),
-        "Frame Generation" => Some(SID_FG_BACKEND),
         "Multiplier" => Some(SID_FG_MODE),
         "NVIDIA Reflex Low Latency" => Some(SID_REFLEX),
         "Anti-Aliasing" | "Anti-Aliasing (TAA)" => Some(SID_TAA),
@@ -858,11 +878,15 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     if sid == SID_FG_BACKEND {
         return compact_choices().fg_labels.get(idx).copied();
     }
+    if sid == SID_OUT_RES {
+        return config::output_res_label(idx as i32);
+    }
+    if sid == SID_FPS_CAP {
+        return config::frame_rate_label(idx as i32);
+    }
     let slice: &[&[u8]] = match sid {
         SID_WIN_MODE => &LBL_WIN_MODE,
         SID_ASPECT_RATIO => &LBL_ASPECT_RATIO,
-        SID_OUT_RES => &LBL_OUT_RES,
-        SID_FPS_CAP => &LBL_FPS_CAP,
         SID_UPS_QUAL => &LBL_UPS_QUAL,
         SID_DLSS_PRESET => &LBL_DLSS_PRESET,
         SID_FG_MODE => &LBL_FG_MODE,
@@ -1034,6 +1058,15 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         return None;
     }
 
+    if s == "Run benchmark"
+        && tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG)
+        && !BENCHMARK_ACCEPT_ROW_TRACED.load(Ordering::Relaxed)
+        && let Some(row) = find_exact_row_node(node)
+        && !BENCHMARK_ACCEPT_ROW_TRACED.swap(true, Ordering::Relaxed)
+    {
+        super::menu::trace_row_accept_behavior(row);
+    }
+
     if let Some(sid) = title_to_stepper_sid(s) {
         if let Ok(mut titles) = ROW_TITLE_NODES.lock() {
             if let Some(e) = titles.iter_mut().find(|e| e.0 == node) {
@@ -1078,10 +1111,23 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     None
 }
 
-pub fn handle_action_hash(h: u32) -> bool {
+fn handle_action_hash(h: u32) -> bool {
     match h {
+        ACT_RUN_BENCHMARK => {
+            let active = is_active();
+            let pause_open = super::menu::pause_is_open();
+            if active && pause_open {
+                tracing::info!(target: "pengvin_menu", active, pause_open, "Pause menu: Run benchmark selected");
+                pengvin_hle::dismiss_benchmark_pause(|| {
+                    is_active() || super::menu::pause_is_open()
+                });
+            } else {
+                tracing::warn!(target: "pengvin_menu", active, pause_open, "Pause menu: Run benchmark reached the handler but was ignored");
+            }
+            true
+        }
         ACT_SAVE_NOW => {
-            let ok = config::save();
+            let ok = config::save_or_retry();
             super::log(&format!(
                 "[PengVIn] Action triggered: Save Settings Now -> ok={ok} ({})",
                 config::summary()
@@ -1097,7 +1143,7 @@ pub fn handle_action_hash(h: u32) -> bool {
             ));
             true
         }
-        ACT_LOG_DIAG => {
+        ACT_LOG_DIAG | ACT_LOG_GPU => {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let opens = PAGE_OPEN_COUNT.load(Ordering::Relaxed);
             let (unfoc, foc) = super::icon::icon_nodes();
@@ -1120,7 +1166,7 @@ pub fn handle_action_hash(h: u32) -> bool {
             ));
             true
         }
-        ACT_ABOUT_INFO => {
+        ACT_ABOUT_INFO | ACT_ABOUT_BUILD | ACT_ABOUT_TITLE => {
             let caps = gpu_caps::get();
             super::log(&format!(
                 "[PengVIn] About: PengVIn v{} build {} (r{}, {}, {}) | GPU: {:?}",
@@ -1194,6 +1240,7 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
         }
         let val = match item.setting_id {
             SID_VSYNC => u8::from(config::vsync_enabled()),
+            SID_FRAME_GEN => u8::from(config::frame_generation()),
             SID_AMD_ANTILAG => u8::from(config::amd_antilag()),
             SID_MBLUR => u8::from(config::motion_blur()),
             SID_INV_Y => u8::from(config::mouse_invert_y()),
@@ -1304,6 +1351,7 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
     }
     let name = match item.setting_id {
         SID_VSYNC => { config::set_vsync_enabled(v); "VSync" }
+        SID_FRAME_GEN => { config::set_frame_generation(v); "Frame Generation" }
         SID_AMD_ANTILAG => { config::set_amd_antilag(v); "AMD Anti-Lag 2" }
         SID_MBLUR => {
             config::set_motion_blur(v);
@@ -1375,7 +1423,7 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         }
         SID_OUT_RES => {
             config::set_output_res_preset(v);
-            super::log(&format!("[PengVIn] Setting changed: Output Resolution = {}", super::display::res_name(v)));
+            super::log(&format!("[PengVIn] Setting changed: Output Resolution = {}", config::output_res_name(v)));
         }
         SID_FPS_CAP => {
             config::set_frame_rate_preset(v);
@@ -1461,7 +1509,7 @@ fn make_header(
     priority: u32,
     title_hash: u32,
     desc_hash: u32,
-    preview_or_action_hash: u32,
+    preview_hash: u32,
     disabled_hash: u32,
     template_hash: u32,
     format_hash: u32,
@@ -1474,9 +1522,9 @@ fn make_header(
         priority,
         title_hash,
         desc_hash,
-        preview_hash: preview_or_action_hash,
+        preview_hash,
         disabled_hash: if disabled { disabled_hash } else { 0 },
-        action_hash: preview_or_action_hash,
+        action_hash: 0,
         extra_hash: 0,
         template_hash,
         state: u8::from(disabled),
@@ -1566,14 +1614,83 @@ fn new_int_item(
     Box::into_raw(b) as *mut u8
 }
 
-fn new_action_item(priority: u32, title: u32, desc: u32, action_hash: u32) -> *mut u8 {
-    let b = Box::new(PengActionItem {
-        hdr: make_header(
-            (&raw const VT_ACTION_MAIN) as *const usize,
-            priority, title, desc, action_hash, 0, TPL_ACTION, 0, false,
-        ),
-    });
-    Box::into_raw(b) as *mut u8
+fn new_action_item(
+    priority: u32,
+    title: u32,
+    desc: u32,
+    action_hash: u32,
+    disabled_reason: Option<u32>,
+) -> *mut u8 {
+    let preview_hash = if action_hash == ACT_RUN_BENCHMARK {
+        0
+    } else {
+        action_hash
+    };
+    let mut hdr = make_header(
+        (&raw const VT_ACTION_MAIN) as *const usize,
+        priority,
+        title,
+        desc,
+        preview_hash,
+        disabled_reason.unwrap_or_default(),
+        TPL_ACTION,
+        0,
+        disabled_reason.is_some(),
+    );
+    if disabled_reason.is_none() {
+        hdr.action_hash = action_hash;
+    }
+    Box::into_raw(Box::new(PengActionItem { hdr })) as *mut u8
+}
+
+static BENCHMARK_REASONS: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
+fn benchmark_reason_hash(why: String) -> u32 {
+    let Ok(reason) = CString::new(why) else {
+        return H_DIS_BENCHMARK;
+    };
+    // Keep strings allocated because the native view can retain the CText pointer.
+    let mut reasons = BENCHMARK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = reasons.iter().position(|existing| existing == &reason) {
+        return H_BENCHMARK_REASON_BASE + index as u32;
+    }
+    let Ok(index) = u16::try_from(reasons.len()) else {
+        return H_DIS_BENCHMARK;
+    };
+    reasons.push(reason);
+    H_BENCHMARK_REASON_BASE + u32::from(index)
+}
+
+fn benchmark_reason_text(hash: u32) -> Option<*const u8> {
+    let index = hash.checked_sub(H_BENCHMARK_REASON_BASE)?;
+    let reasons = BENCHMARK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    reasons.get(index as usize).map(|reason| reason.as_ptr().cast())
+}
+
+fn new_benchmark_item(availability: BenchmarkAvailability) -> *mut u8 {
+    let (disabled_reason, reason) = match availability {
+        BenchmarkAvailability::Available => (None, None),
+        BenchmarkAvailability::Unavailable(why) => (Some(benchmark_reason_hash(why.clone())), Some(why)),
+    };
+    let item = new_action_item(
+        1000,
+        H_OPT_RUN_BENCHMARK,
+        disabled_reason.unwrap_or(H_DESC_RUN_BENCHMARK),
+        ACT_RUN_BENCHMARK,
+        disabled_reason,
+    );
+    let hdr = unsafe { &(*item.cast::<PengActionItem>()).hdr };
+    tracing::info!(
+        target: "pengvin_menu",
+        available = disabled_reason.is_none(),
+        reason = reason.as_deref().unwrap_or(""),
+        preview = format_args!("{:#x}", hdr.preview_hash),
+        action = format_args!("{:#x}", hdr.action_hash),
+        disabled = format_args!("{:#x}", hdr.disabled_hash),
+        state = hdr.state,
+        "Pause menu: Run benchmark row built"
+    );
+    item
 }
 
 unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8) {
@@ -1612,6 +1729,11 @@ unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8)
 unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
     let saved = if was_pengvin {
+        SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
+        pengvin_hle::capture_settings_accept(None);
+        if let Ok(mut pending) = NATIVE_ACTION.lock() {
+            pending.take();
+        }
         ACTIVE_TAB_ID.store(0, Ordering::Release);
         PENDING_UI_REFRESH.store(false, Ordering::Release);
         REPOLL_PENDING.store(false, Ordering::Release);
@@ -1777,11 +1899,58 @@ unsafe fn repoll_active_tab_steppers() {
     ));
 }
 
+/// Focus has no callback we hook, so this samples it four times a second while the page is open and logs only moves.
+fn probe_focused_row(app: usize) {
+    static LAST: Mutex<(u32, i32, Option<std::time::Instant>)> = Mutex::new((0, -1, None));
+    let now = std::time::Instant::now();
+    let Ok(mut last) = LAST.lock() else { return };
+    if last.2.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(250)) {
+        return;
+    }
+    let tab = ACTIVE_TAB_ID.load(Ordering::Relaxed);
+    let Some(focus) = read32(app + SETTINGS_VM + SETTINGS_VM_FOCUSED_ROW).map(|v| v as i32) else { return };
+    if last.0 == tab && last.1 == focus {
+        return;
+    }
+    *last = (tab, focus, Some(now));
+    drop(last);
+    let entry = ACTIVE_TAB_ITEMS
+        .lock()
+        .ok()
+        .and_then(|items| usize::try_from(focus).ok().and_then(|i| items.get(i).copied()));
+    let (title, action) = entry.map_or((0, 0), |(_, ptr, _)| {
+        (read32(ptr + 0x1c).unwrap_or(0), read32(ptr + 0x2c).unwrap_or(0))
+    });
+    tracing::debug!(
+        target: "pengvin_menu",
+        tab = format_args!("{tab:#x}"),
+        focus,
+        title = format_args!("{title:#x}"),
+        action = format_args!("{action:#x}"),
+        "Pause menu: focused row"
+    );
+}
+
 unsafe extern "win64" fn hk_settings_update(app: usize) {
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_UPDATE.load(Ordering::Acquire)) };
     orig(app);
+    if SETTINGS_ACCEPT_APP.load(Ordering::Acquire) == app {
+        let native = NATIVE_ACTION.lock().ok().and_then(|mut pending| pending.take());
+        let native = native.and_then(|target| {
+            native_action(app, target.action).filter(|(current, _)| *current == target)
+        });
+        dispatch_focused_action(
+            native,
+            pengvin_hle::pop_settings_accept_press,
+            || focused_action(app),
+            handle_action_hash,
+        );
+    }
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
+        if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
+            probe_focused_row(app);
+        }
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let select_tab: extern "win64" fn(usize) =
@@ -1816,6 +1985,123 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
                 }
             }
         }
+    }
+}
+
+fn capture_focused_action() -> Result<SettingsAcceptTarget, &'static str> {
+    focused_action(SETTINGS_ACCEPT_APP.load(Ordering::Acquire)).map(|(target, _)| target)
+}
+
+fn check_action_page(app: usize) -> Result<(), &'static str> {
+    if app == 0 || !is_active() || !super::menu::pause_is_open()
+        || SETTINGS_ACCEPT_APP.load(Ordering::Acquire) != app
+    {
+        return Err("page_detached");
+    }
+    if sys::peek(app + SETTINGS_APP_STATE, 1).as_deref() != Some(&[SETTINGS_APP_ACTIVE])
+        || !pengvin_win32::window::focused()
+        || pengvin_core::menu::captures(0x0d)
+    {
+        return Err("page_inactive");
+    }
+    Ok(())
+}
+
+pub(super) fn queue_native_action(hash: u32) -> bool {
+    if !matches!(hash, ACT_RUN_BENCHMARK | ACT_SAVE_NOW | ACT_RESET_DEFAULTS | ACT_ABOUT_INFO
+        | ACT_ABOUT_BUILD | ACT_ABOUT_TITLE | ACT_LOG_DIAG | ACT_LOG_GPU)
+    {
+        return false;
+    }
+    let app = SETTINGS_ACCEPT_APP.load(Ordering::Acquire);
+    let Some((target, _)) = native_action(app, hash) else {
+        return false;
+    };
+    let Ok(mut pending) = NATIVE_ACTION.lock() else {
+        return false;
+    };
+    pending.get_or_insert(target);
+    true
+}
+
+fn native_action(app: usize, hash: u32) -> Option<(SettingsAcceptTarget, u32)> {
+    check_action_page(app).ok()?;
+    let items = ACTIVE_TAB_ITEMS.lock().ok()?;
+    let tab = ACTIVE_TAB_ID.load(Ordering::Acquire);
+    if tab == 0 {
+        return None;
+    }
+    let page = PAGE_OPEN_COUNT.load(Ordering::Relaxed);
+    bound_action(&items, page, tab, hash)
+}
+
+fn bound_action(
+    items: &[(u32, usize, ItemKind)],
+    page: u64,
+    tab: u32,
+    hash: u32,
+) -> Option<(SettingsAcceptTarget, u32)> {
+    items.iter().copied().enumerate().find_map(|(row, item)| {
+        let (action, title) = read_action_row(Some(item)).ok()?;
+        (action == hash).then_some((SettingsAcceptTarget { page, tab, row: row as u32, action }, title))
+    })
+}
+
+fn focused_action(app: usize) -> Result<(SettingsAcceptTarget, u32), &'static str> {
+    check_action_page(app)?;
+    let items = ACTIVE_TAB_ITEMS.lock().map_err(|_| "rows_unreadable")?;
+    let tab = ACTIVE_TAB_ID.load(Ordering::Acquire);
+    if tab == 0 {
+        return Err("tab_unavailable");
+    }
+    let row = read32(app + SETTINGS_VM + SETTINGS_VM_FOCUSED_ROW).ok_or("focus_unreadable")?;
+    let (action, title) = read_action_row(items.get(row as usize).copied())?;
+    let page = PAGE_OPEN_COUNT.load(Ordering::Relaxed);
+    Ok((SettingsAcceptTarget { page, tab, row, action }, title))
+}
+
+fn read_action_row(item: Option<(u32, usize, ItemKind)>) -> Result<(u32, u32), &'static str> {
+    let Some((_, item, ItemKind::Action)) = item else { return Err("no_action_focused") };
+    let state = read32(item + std::mem::offset_of!(PengItemHeader, state)).ok_or("row_unreadable")?;
+    let action = read32(item + std::mem::offset_of!(PengItemHeader, action_hash)).ok_or("row_unreadable")?;
+    if state as u8 != 0 || action == 0 {
+        return Err("action_unavailable");
+    }
+    let title = read32(item + std::mem::offset_of!(PengItemHeader, title_hash)).unwrap_or(0);
+    Ok((action, title))
+}
+
+fn dispatch_focused_action(
+    native: Option<(SettingsAcceptTarget, u32)>,
+    mut next_press: impl FnMut() -> Option<SettingsAcceptPress>,
+    mut focused_action: impl FnMut() -> Result<(SettingsAcceptTarget, u32), &'static str>,
+    dispatch: impl FnOnce(u32) -> bool,
+) {
+    if let Some((target, title)) = native {
+        let handled = dispatch(target.action);
+        tracing::debug!(target: "pengvin_menu", ?target, title, handled, "Native settings action dispatched");
+        return;
+    }
+    while let Some(SettingsAcceptPress { input, target }) = next_press() {
+        let reason = match focused_action() {
+            Ok((current, _)) if current.page != target.page => "page_changed",
+            Ok((current, _)) if current != target => "focused_row_changed",
+            Err(reason) => reason,
+            Ok((_, title)) => {
+                let action = target.action;
+                let handled = dispatch(action);
+                tracing::info!(
+                    target: "pengvin_menu",
+                    ?input,
+                    title = format_args!("{title:#x}"),
+                    action = format_args!("{action:#x}"),
+                    handled,
+                    "PengVIn settings action dispatched"
+                );
+                return;
+            }
+        };
+        tracing::info!(target: "pengvin_menu", ?input, ?target, reason, "PengVIn settings accept dropped");
     }
 }
 
@@ -1897,6 +2183,9 @@ unsafe extern "win64" fn hk_restore_focused(vm: usize) {
         restore_focused_item(vm, "RESTORE DEFAULT (X/F)");
         return;
     }
+    if super::menu::pause_is_open() {
+        tracing::debug!(target: "pengvin_menu", "Stock settings: restore focused callback");
+    }
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_RESTORE_FOCUSED.load(Ordering::Acquire)) };
     orig(vm);
@@ -1906,6 +2195,9 @@ unsafe extern "win64" fn hk_restore_all_ui(vm: usize) {
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
         restore_current_tab_items("RESTORE TAB (Space/Y)");
         return;
+    }
+    if super::menu::pause_is_open() {
+        tracing::debug!(target: "pengvin_menu", "Stock settings: restore all UI callback");
     }
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_RESTORE_ALL_UI.load(Ordering::Acquire)) };
@@ -1917,6 +2209,9 @@ unsafe extern "win64" fn hk_restore_tab_ui(vm: usize) {
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
         restore_current_tab_items("RESTORE TAB");
         return;
+    }
+    if super::menu::pause_is_open() {
+        tracing::debug!(target: "pengvin_menu", "Stock settings: restore tab UI callback");
     }
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_RESTORE_TAB_UI.load(Ordering::Acquire)) };
@@ -1953,99 +2248,135 @@ unsafe extern "win64" fn hk_restore_single(vm: usize) {
     orig(vm);
 }
 
-static DYN_DESC_UPS_ACTIVE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static DYN_DESC_UPS_QUAL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static DYN_DESC_ASPECT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static DYN_DESC_OUT_RES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Descriptions with a note appended, by hash. A row's buffer is rebuilt each time its description is asked for.
+static DYN_DESC: Mutex<std::collections::BTreeMap<u32, Vec<u8>>> = Mutex::new(std::collections::BTreeMap::new());
 
-fn dynamic_boot_desc(hash: u32) -> Option<*const u8> {
+/// The size the title started at, as a note names it.
+fn boot_size(st: &super::BootAppliedState) -> String {
+    if st.sized { format!("{}x{}", st.rx, st.ry) } else { "the title's modes".to_owned() }
+}
+
+/// The note a row's description gets when the value chosen now waits for the next launch.
+fn boot_note(hash: u32) -> Option<String> {
     let st = super::boot_state()?;
-    let (slot, base_s, mismatch_note): (&Mutex<Vec<u8>>, &str, Option<String>) = match hash {
+    match hash {
         H_DESC_UPS_ACTIVE => {
             let cur = config::upscaler_backend();
-            let note = (cur != st.upscaler).then(|| {
+            // What runs: the GPU check turns a backend this card cannot run into the one it falls back to.
+            let booted = config::on_this_gpu(st.upscaler);
+            let fsr = cur == UpscalerBackend::Fsr3 as i32 || cur == UpscalerBackend::Fsr4 as i32;
+            if st.fsr_missing && fsr {
+                return Some(format!(
+                    "\nActive this session: {} (the AMD FSR files are missing: pengvin setup fsr4 fetches them).",
+                    UpscalerBackend::from_i32(booted).name()
+                ));
+            }
+            (cur != booted).then(|| {
                 format!(
                     "\nActive this session: {} (restart game to apply {}).",
-                    UpscalerBackend::from_i32(st.upscaler).name(),
+                    UpscalerBackend::from_i32(booted).name(),
                     UpscalerBackend::from_i32(cur).name()
                 )
-            });
-            (
-                &DYN_DESC_UPS_ACTIVE,
-                "Select super-resolution upscaler (applies on next launch).\nOff renders 100% native; AMD FSR 4.1.2 / 3.1 run on AMD FidelityFX Vulkan; Rockstar TAAU uses GTA VI's temporal upscaler managed by PengVIn.",
-                note,
-            )
+            })
         }
         H_DESC_UPS_QUAL => {
             let cur = config::upscaler_quality();
-            let note = (st.upscaler != UpscalerBackend::Native as i32 && cur != st.quality).then(|| {
+            (st.upscaler != UpscalerBackend::Native as i32 && cur != st.quality).then(|| {
                 format!(
                     "\nActive this session: {} (restart game to apply {}).",
                     config::upscaler_quality_name(st.quality),
                     config::upscaler_quality_name(cur)
                 )
-            });
-            (
-                &DYN_DESC_UPS_QUAL,
-                "Choose internal render scale (Native/AA 100%, Ultra Quality 77%, Quality 67%, Balanced 59%, Performance 50%, Ultra Perf 33%; applies on next launch). Never renders above output resolution.",
-                note,
-            )
+            })
         }
         H_DESC_ASPECT => {
             let cur = config::aspect_ratio();
-            let note = (cur != st.aspect).then(|| {
+            (cur != st.aspect).then(|| {
                 format!(
-                    "\nActive this session: {} ({}x{}) — restart game to apply {}.",
+                    "\nActive this session: {} ({}) — restart game to apply {}.",
                     config::aspect_ratio_name(st.aspect),
-                    st.rx,
-                    st.ry,
+                    boot_size(&st),
                     config::aspect_ratio_name(cur)
                 )
-            });
-            (
-                &DYN_DESC_ASPECT,
-                "Choose display aspect ratio using built-in VI-Ultrawide patches (Auto uses your monitor's native aspect, e.g. 21:9 with no black bars). Applies on next launch.",
-                note,
-            )
+            })
+        }
+        H_DESC_FPS_CAP => {
+            let booted = crate::settings::get().display.frame_interval;
+            let cur = config::frame_rate_interval(config::frame_rate_preset());
+            shared::rate_waits_for_restart(cur, booted).then(|| {
+                format!(
+                    "\nActive this session: {} — restart game to apply {}.",
+                    config::frame_rate_name(config::frame_rate_index(booted)),
+                    config::frame_rate_name(config::frame_rate_preset())
+                )
+            })
         }
         H_DESC_OUT_RES => {
             let cur = config::output_res_preset();
-            let note = (cur != st.res_preset && config::window_mode() != super::display::MODE_WINDOWED).then(|| {
+            (cur != st.res_preset && config::window_mode() != super::display::MODE_WINDOWED).then(|| {
                 format!(
-                    "\nActive this session: {}x{} — restart game to apply {}.",
-                    st.rx,
-                    st.ry,
-                    super::display::res_name(cur)
+                    "\nActive this session: {} — restart game to apply {}.",
+                    boot_size(&st),
+                    config::output_res_name(cur)
                 )
-            });
-            (
-                &DYN_DESC_OUT_RES,
-                "Set output resolution. Resizes live in Windowed mode; in Fullscreen, sets the game's native back-buffer resolution on next launch.",
-                note,
-            )
+            })
         }
-        _ => return None,
-    };
-    let note = mismatch_note?;
-    if let Ok(mut buf) = slot.lock() {
-        buf.clear();
-        buf.extend_from_slice(base_s.as_bytes());
-        buf.extend_from_slice(note.as_bytes());
-        buf.push(0);
-        return Some(buf.as_ptr());
+        _ => None,
     }
-    None
+}
+
+/// The config.toml key of a row the menu shares with it.
+fn shared_key(hash: u32) -> Option<&'static str> {
+    match hash {
+        H_DESC_WIN_MODE => Some(shared::FULLSCREEN),
+        H_DESC_OUT_RES => Some(shared::OUTPUT),
+        H_DESC_FPS_CAP => Some(shared::FRAME_INTERVAL),
+        H_DESC_VSYNC => Some(shared::VSYNC),
+        H_DESC_UPS_ACTIVE => Some(shared::UPSCALER),
+        H_DESC_UPS_QUAL => Some(shared::UPSCALER_QUALITY),
+        H_DESC_FRAME_GEN => Some(shared::FRAME_GENERATION),
+        _ => None,
+    }
+}
+
+/// The note a shared row's description gets when this run's `--set` gives its key.
+fn pinned_note(hash: u32) -> Option<String> {
+    let key = shared_key(hash)?;
+    config::pinned(key).then(|| {
+        format!("\nA launch option (--set) gives {key} this run: a change here is saved to config.toml, but the launch option wins on the next launch too.")
+    })
+}
+
+fn dynamic_desc(hash: u32) -> Option<*const u8> {
+    let notes: String = [boot_note(hash), pinned_note(hash)].into_iter().flatten().collect();
+    if notes.is_empty() {
+        return None;
+    }
+    let base = PENGVIN_STRINGS.iter().find(|&&(k, _)| k == hash).map(|&(_, v)| v.strip_suffix(b"\0").unwrap_or(v))?;
+    let mut descs = DYN_DESC.lock().ok()?;
+    let buf = descs.entry(hash).or_default();
+    buf.clear();
+    buf.extend_from_slice(base);
+    buf.extend_from_slice(notes.as_bytes());
+    buf.push(0);
+    Some(buf.as_ptr())
 }
 
 unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *const u8 {
+    if hash & 0xffff_0000 == H_BENCHMARK_REASON_BASE
+        && let Some(reason) = benchmark_reason_text(hash)
+    {
+        return reason;
+    }
     if (hash & 0xffff_0000) == 0x5056_0000 {
         match hash {
             H_DESC_ABOUT_VER => return about_strings().ver_desc.as_ptr(),
             H_DESC_ABOUT_BUILD => return about_strings().build_desc.as_ptr(),
             H_DESC_ABOUT_TITLE => return about_strings().title_desc.as_ptr(),
             H_DESC_ABOUT_GPU => return about_strings().gpu_desc.as_ptr(),
-            H_DESC_UPS_ACTIVE | H_DESC_UPS_QUAL | H_DESC_ASPECT | H_DESC_OUT_RES => {
-                if let Some(p) = dynamic_boot_desc(hash) {
+            H_DESC_UPS_ACTIVE | H_DESC_UPS_QUAL | H_DESC_ASPECT | H_DESC_OUT_RES | H_DESC_WIN_MODE | H_DESC_FPS_CAP
+            | H_DESC_VSYNC | H_DESC_FRAME_GEN => {
+                if let Some(p) = dynamic_desc(hash) {
                     return p;
                 }
             }
@@ -2066,17 +2397,27 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
 }
 
 unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -> u8 {
-    if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
-        if handle_action_hash(event_hash) {
-            return 1;
-        }
-        if config::verbose_logging() {
-            super::log(&format!("[PengVIn] UIFlow::TriggerEvent(flow={flow:#x}, hash={event_hash:#x})"));
-        }
+    let active = is_active();
+    if active && queue_native_action(event_hash) {
+        return 1;
     }
     let orig: extern "win64" fn(usize, u32) -> u8 =
         unsafe { std::mem::transmute(ORIG_UIFLOW_TRIGGER.load(Ordering::Acquire)) };
-    orig(flow, event_hash)
+    let result = orig(flow, event_hash);
+    if active || super::menu::pause_is_open() {
+        tracing::debug!(
+            target: "pengvin_menu",
+            flow = format_args!("{flow:#x}"),
+            event = format_args!("{event_hash:#x}"),
+            pengvin_page = active,
+            handled = result != 0,
+            "Pause menu: UIFlow::TriggerEvent"
+        );
+    }
+    if active && config::verbose_logging() {
+        super::log(&format!("[PengVIn] UIFlow::TriggerEvent(flow={flow:#x}, hash={event_hash:#x})"));
+    }
+    result
 }
 
 unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
@@ -2118,6 +2459,7 @@ unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
     if config::verbose_logging() {
         super::log("[PengVIn] PopulateTabs: injected 5 custom tabs (DISPLAY, UPSCALING, GRAPHICS, PENGVIN, ABOUT)");
     }
+    SETTINGS_ACCEPT_APP.store(vm - SETTINGS_VM, Ordering::Release);
 }
 
 unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u32) {
@@ -2129,16 +2471,18 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
     }
     let tab_id = if tab_id_ptr.is_null() { 0 } else { unsafe { *tab_id_ptr } };
 
+    // Hide the tab from the input poll before native code frees its rows.
+    let prev_tab = ACTIVE_TAB_ID.swap(0, Ordering::AcqRel);
+    if let Ok(mut items_vec) = ACTIVE_TAB_ITEMS.lock() {
+        items_vec.clear();
+    }
     let zero: u32 = 0;
     orig(items, &zero);
     if tab_id == 0 {
         return;
     }
 
-    if let Ok(mut items_vec) = ACTIVE_TAB_ITEMS.lock() {
-        items_vec.clear();
-    }
-    let prev_tab = ACTIVE_TAB_ID.swap(tab_id, Ordering::AcqRel);
+    BENCHMARK_ACCEPT_ROW_TRACED.store(false, Ordering::Relaxed);
     if prev_tab != tab_id {
         if let Ok(mut map) = ROW_SID_MAP.lock() {
             map.clear();
@@ -2160,12 +2504,17 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
 
         match tab_id {
             TAB_DISPLAY_ID => {
+                let benchmark = get_sec(
+                    items,
+                    &SectionKey { hash: H_SEC_BENCHMARK, sort_order: 110 },
+                );
+                push_item_to_section(base, benchmark, new_benchmark_item(benchmark_availability()));
                 let win_val = config::window_mode().min(1);
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_DISPLAY, sort_order: 100 });
                 push_item_to_section(base, s1, new_int_item(1000, H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
                 push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, config::aspect_ratio(), 0, 5, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, config::output_res_preset(), 0, 8, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, config::frame_rate_preset(), 0, 8, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, config::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, config::frame_rate_preset(), 0, config::frame_rate_last(), 1, false, 0));
                 push_item_to_section(base, s1, new_bool_item(970, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, config::vsync_enabled(), false, 0));
                 push_item_to_section(base, s1, new_float_item(960, H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, config::gamma(), 0.0, 30.0, 1.0, false, 0));
 
@@ -2181,6 +2530,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_UPSCALER, sort_order: 100 });
                 push_item_to_section(base, s1, new_int_item(1000, H_OPT_UPS_ACTIVE, H_DESC_UPS_ACTIVE, SID_UPS_ACTIVE, upscaler_compact_idx(active_ups), 0, ups_max, 1, false, 0));
                 push_item_to_section(base, s1, new_int_item(990, H_OPT_UPS_QUAL, H_DESC_UPS_QUAL, SID_UPS_QUAL, config::upscaler_quality(), 0, 5, 1, ups_is_off, H_DIS_UPS_OFF));
+                push_item_to_section(base, s1, new_bool_item(987, H_OPT_FRAME_GEN, H_DESC_FRAME_GEN, SID_FRAME_GEN, config::frame_generation(), !pengvin_gpu::frame_generation_can_run(), H_DIS_FRAME_GEN));
                 push_item_to_section(base, s1, new_int_item(985, H_OPT_TAA, H_DESC_TAA, SID_TAA, config::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
             }
             TAB_GRAPHICS_ID => {
@@ -2194,14 +2544,16 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, s2, new_bool_item(990, H_OPT_LOG_FWD, H_DESC_LOG_FWD, SID_LOG_FWD, config::log_forwarders(), false, 0));
             }
             TAB_ABOUT_ID => {
-                let s1 = get_sec(items, &SectionKey { hash: H_SEC_ABOUT, sort_order: 100 });
-                push_item_to_section(base, s1, new_action_item(1000, H_OPT_ABOUT_VER, H_DESC_ABOUT_VER, ACT_ABOUT_INFO));
-                push_item_to_section(base, s1, new_action_item(990, H_OPT_ABOUT_BUILD, H_DESC_ABOUT_BUILD, ACT_ABOUT_INFO));
-                push_item_to_section(base, s1, new_action_item(980, H_OPT_ABOUT_TITLE, H_DESC_ABOUT_TITLE, ACT_ABOUT_INFO));
-
-                let s2 = get_sec(items, &SectionKey { hash: H_SEC_RUNTIME, sort_order: 90 });
-                push_item_to_section(base, s2, new_action_item(1000, H_OPT_ABOUT_GPU, H_DESC_ABOUT_GPU, ACT_LOG_DIAG));
-                push_item_to_section(base, s2, new_action_item(990, H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG));
+                for (hash, sort_order, actions) in [
+                    (H_SEC_ABOUT, 100, ABOUT_ACTIONS.as_slice()),
+                    (H_SEC_RUNTIME, 90, DIAGNOSTIC_ACTIONS.as_slice()),
+                ] {
+                    let section = get_sec(items, &SectionKey { hash, sort_order });
+                    for (index, &(title, desc, action)) in actions.iter().enumerate() {
+                        let priority = 1000 - 10 * index as u32;
+                        push_item_to_section(base, section, new_action_item(priority, title, desc, action, None));
+                    }
+                }
             }
             _ => {}
         }
@@ -2221,6 +2573,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
             std::mem::transmute(base + FN_NOTIFY_COUNT_RVA);
         notify_cnt(items + 0x228, vis_items, 0);
     }
+    ACTIVE_TAB_ID.store(tab_id, Ordering::Release);
 }
 
 pub fn install(base: usize, cave_cursor: &mut usize) {
@@ -2316,4 +2669,160 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     hook_inline_n("SettingsVM::RestoreAllConfirm", base + FN_RESTORE_ALL_CONFIRM_RVA, &[0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce], hk_restore_all_confirm as *const () as usize, &ORIG_RESTORE_ALL_CONFIRM, cave_cursor);
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pengvin_hle::SettingsAcceptInput;
+    use std::cell::Cell;
+    use std::ffi::CStr;
+
+    const FIRST: SettingsAcceptTarget =
+        SettingsAcceptTarget { page: 1, tab: TAB_ABOUT_ID, row: 0, action: ACT_LOG_DIAG };
+
+    #[test]
+    fn focused_action_rows_dispatch_a_matching_accept() {
+        let benchmark = new_benchmark_item(BenchmarkAvailability::Available);
+        let rows = [(benchmark, ACT_RUN_BENCHMARK)].into_iter().chain(
+            ABOUT_ACTIONS.into_iter().chain(DIAGNOSTIC_ACTIONS).map(|(title, desc, action)| {
+                (new_action_item(1000, title, desc, action, None), action)
+            }),
+        );
+
+        for (row, expected) in rows {
+            let row = unsafe { Box::from_raw(row.cast::<PengActionItem>()) };
+            for input in [SettingsAcceptInput::Enter, SettingsAcceptInput::PadA] {
+                let mut dispatched = Vec::new();
+                let target = SettingsAcceptTarget { action: expected, ..FIRST };
+                let mut presses = [SettingsAcceptPress { input, target }].into_iter();
+                dispatch_focused_action(
+                    None,
+                    || presses.next(),
+                    || {
+                        let (action, title) =
+                            read_action_row(Some((0, (&raw const *row) as usize, ItemKind::Action)))?;
+                        Ok((SettingsAcceptTarget { action, ..FIRST }, title))
+                    },
+                    |hash| {
+                        dispatched.push(hash);
+                        true
+                    },
+                );
+                assert_eq!(dispatched, [expected], "row {:#x} via {input:?}", row.hdr.title_hash);
+            }
+        }
+    }
+
+    #[test]
+    fn native_action_events_identify_each_row_that_shares_a_handler() {
+        let actions: Vec<_> = ABOUT_ACTIONS.into_iter().chain(DIAGNOSTIC_ACTIONS).collect();
+        let rows: Vec<_> = actions
+            .iter()
+            .map(|&(title, desc, action)| {
+                let item = new_action_item(1000, title, desc, action, None);
+                unsafe { Box::from_raw(item.cast::<PengActionItem>()) }
+            })
+            .collect();
+        let items: Vec<_> = rows
+            .iter()
+            .map(|row| (0, (&raw const **row) as usize, ItemKind::Action))
+            .collect();
+
+        for (index, row) in rows.iter().enumerate() {
+            let (target, title) = bound_action(&items, 1, TAB_ABOUT_ID, row.hdr.action_hash).unwrap();
+            assert_eq!(target.row as usize, index);
+            assert_eq!(title, actions[index].0);
+        }
+    }
+
+    #[test]
+    fn accept_drops_when_the_page_or_focused_row_no_longer_matches() {
+        let disabled = new_benchmark_item(BenchmarkAvailability::Unavailable("unavailable".into()));
+        let toggle = new_bool_item(1000, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, false, false, 0);
+        let disabled = unsafe { Box::from_raw(disabled.cast::<PengActionItem>()) };
+        let toggle = unsafe { Box::from_raw(toggle.cast::<PengBoolItem>()) };
+
+        for current in [
+            Ok((SettingsAcceptTarget { page: 2, ..FIRST }, 0)),
+            Ok((SettingsAcceptTarget { row: 1, ..FIRST }, 0)),
+            Ok((SettingsAcceptTarget { tab: TAB_DISPLAY_ID, ..FIRST }, 0)),
+            Ok((SettingsAcceptTarget { action: ACT_SAVE_NOW, ..FIRST }, 0)),
+            Err("page_inactive"),
+            read_action_row(Some((0, (&raw const *disabled) as usize, ItemKind::Action)))
+                .map(|(action, title)| (SettingsAcceptTarget { action, ..FIRST }, title)),
+            read_action_row(Some((SID_VSYNC, (&raw const *toggle) as usize, ItemKind::Bool)))
+                .map(|(action, title)| (SettingsAcceptTarget { action, ..FIRST }, title)),
+        ] {
+            let mut presses = [SettingsAcceptInput::Enter, SettingsAcceptInput::PadA]
+                .map(|input| SettingsAcceptPress { input, target: FIRST })
+                .into_iter();
+            dispatch_focused_action(
+                None,
+                || presses.next(),
+                || current,
+                |hash| panic!("unexpected dispatch {hash:#x} with focus {current:?}"),
+            );
+            assert_eq!(presses.len(), 0);
+        }
+    }
+
+    #[test]
+    fn queued_accepts_recheck_focus_on_the_next_update_after_an_action() {
+        let next = SettingsAcceptTarget { row: 1, action: ACT_SAVE_NOW, ..FIRST };
+        let mut presses = [
+            SettingsAcceptPress { input: SettingsAcceptInput::Enter, target: FIRST },
+            SettingsAcceptPress { input: SettingsAcceptInput::PadA, target: FIRST },
+            SettingsAcceptPress { input: SettingsAcceptInput::Enter, target: next },
+        ].into_iter();
+        let focus = Cell::new(FIRST);
+        let mut dispatched = Vec::new();
+
+        dispatch_focused_action(
+            None,
+            || presses.next(),
+            || Ok((focus.get(), 0)),
+            |action| {
+                dispatched.push(action);
+                focus.set(next);
+                true
+            },
+        );
+        assert_eq!(dispatched, [ACT_LOG_DIAG]);
+        assert_eq!(presses.len(), 2);
+
+        dispatch_focused_action(
+            None,
+            || presses.next(),
+            || Ok((focus.get(), 0)),
+            |action| {
+                dispatched.push(action);
+                true
+            },
+        );
+        assert_eq!(dispatched, [ACT_LOG_DIAG, ACT_SAVE_NOW]);
+        assert_eq!(presses.len(), 0);
+    }
+
+    #[test]
+    fn the_benchmark_action_remains_visible_and_explains_why_it_is_disabled() {
+        let unavailable = "benchmark route cannot be opened";
+        let disabled = new_benchmark_item(BenchmarkAvailability::Unavailable(unavailable.into()));
+        let enabled = new_benchmark_item(BenchmarkAvailability::Available);
+
+        let mut disabled = unsafe { Box::from_raw(disabled.cast::<PengActionItem>()) };
+        let enabled = unsafe { Box::from_raw(enabled.cast::<PengActionItem>()) };
+        let text = benchmark_reason_text(disabled.hdr.disabled_hash).expect("native reason string");
+        let reason = unsafe { CStr::from_ptr(text.cast()) };
+
+        assert_eq!(unsafe { eval_visibility(&mut disabled.hdr) }, 1);
+        assert_eq!(disabled.hdr.state, 1);
+        assert_eq!(disabled.hdr.desc_hash, disabled.hdr.disabled_hash);
+        assert_eq!(disabled.hdr.action_hash, 0);
+        assert_eq!(reason.to_str().unwrap(), unavailable);
+        assert_eq!(enabled.hdr.state, 0);
+        assert_eq!(enabled.hdr.disabled_hash, 0);
+        assert_eq!(enabled.hdr.preview_hash, 0);
+        assert_eq!(enabled.hdr.action_hash, ACT_RUN_BENCHMARK);
+    }
 }

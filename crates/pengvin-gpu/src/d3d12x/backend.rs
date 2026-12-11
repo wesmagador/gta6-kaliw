@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use crate::frame::{CompositionClock, CompositionQuery};
 use pengvin_probe::{Condvar, Mutex};
 
 use crate::vk::ffi::VkPhysicalDeviceSubgroupSizeControlProperties;
@@ -626,6 +628,7 @@ struct VkSemaphoreSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkCommandBufferSubmitInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -634,6 +637,7 @@ struct VkCommandBufferSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkSubmitInfo2 {
     s_type: u32,
     p_next: *const c_void,
@@ -1808,6 +1812,85 @@ pub(crate) struct VkBackend {
     presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
 }
 
+const QUERY_SLOTS_PER_LANE: usize = 64;
+
+#[derive(Default)]
+struct SubmissionQueries {
+    clock: OnceLock<Option<CompositionClock>>,
+    pool: Option<VkCommandPool>,
+    slots: Vec<SubmissionQuery>,
+}
+
+struct SubmissionQuery {
+    query: Arc<CompositionQuery>,
+    markers: [VkCommandBuffer; 2],
+    point: Option<(VkSemaphore, u64)>,
+}
+
+static SUBMISSION_QUERIES: [Mutex<SubmissionQueries>; super::sync::LANES] = [const {
+    Mutex::new(SubmissionQueries {
+        clock: OnceLock::new(),
+        pool: None,
+        slots: Vec::new(),
+    })
+}; super::sync::LANES];
+
+#[derive(Clone, Copy)]
+struct TitleBatch {
+    index: usize,
+    completion: Option<(VkSemaphore, u64)>,
+    /// The sampled run and present boundary the batch was enqueued under, not the ones current
+    /// when it is sent.
+    mark: Option<crate::frame::PresentMark>,
+}
+
+impl TitleBatch {
+    fn new(
+        inline_prologue: bool,
+        signals: &[(VkSemaphore, u64)],
+        mark: Option<crate::frame::PresentMark>,
+    ) -> Self {
+        Self {
+            index: usize::from(inline_prologue),
+            completion: signals.last().copied(),
+            mark,
+        }
+    }
+
+    fn timestamp_commands(
+        self,
+        batches: &[VkSubmitInfo2],
+        [start, end]: [VkCommandBuffer; 2],
+    ) -> Vec<VkCommandBufferSubmitInfo> {
+        let batch = &batches[self.index];
+        let marker = |command_buffer| VkCommandBufferSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            p_next: std::ptr::null(),
+            command_buffer,
+            device_mask: 0,
+        };
+        let mut commands = Vec::with_capacity(batch.command_buffer_info_count as usize + 2);
+        commands.push(marker(start));
+        if batch.command_buffer_info_count != 0 {
+            // The caller keeps the original title command slice alive through the submit.
+            commands.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(
+                    batch.p_command_buffer_infos,
+                    batch.command_buffer_info_count as usize,
+                )
+            });
+        }
+        commands.push(marker(end));
+        commands
+    }
+
+    fn install(self, batches: &mut [VkSubmitInfo2], commands: &[VkCommandBufferSubmitInfo]) {
+        let batch = &mut batches[self.index];
+        batch.command_buffer_info_count = commands.len() as u32;
+        batch.p_command_buffer_infos = commands.as_ptr();
+    }
+}
+
 unsafe impl Send for VkBackend {}
 unsafe impl Sync for VkBackend {}
 
@@ -2153,6 +2236,10 @@ pub(crate) fn initialized() -> Option<&'static VkBackend> {
 }
 
 impl VkBackend {
+    pub(super) fn shader_object_cache(&self) -> Option<pengvin_core::bench_stats::ShaderObjectCache> {
+        self.object_store.cache_observation()
+    }
+
     pub(crate) fn stored_object(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         self.object_store.load(key)
     }
@@ -2539,7 +2626,7 @@ impl VkBackend {
         signals: &[(VkSemaphore, u64)],
     ) -> Result<(), VkResult> {
         let card = self.ctx.card_waits_unlocked()?;
-        self.queue_submit_batches(lane, cmds, waits, signals, &card, false)
+        self.queue_submit_batches(lane, cmds, waits, signals, &card, false, false, None)
     }
 
     pub(crate) fn queue_submit2_with_card(
@@ -2550,18 +2637,21 @@ impl VkBackend {
         signals: &[(VkSemaphore, u64)],
         card_waits: &[(VkSemaphore, u64)],
     ) -> Result<(), VkResult> {
-        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, false)
+        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, false, false, None)
     }
 
-    pub(crate) fn queue_submit_with_ordered_completion(
+    pub(crate) fn queue_submit_title_batch(
         &self,
         lane: usize,
         cmds: &[VkCommandBuffer],
         waits: &[(VkSemaphore, u64)],
         signals: &[(VkSemaphore, u64)],
         card_waits: &[(VkSemaphore, u64)],
+        ordered_completion: bool,
+        title: bool,
+        mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
-        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, true)
+        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, ordered_completion, title, mark)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2576,6 +2666,8 @@ impl VkBackend {
         signals: &[(VkSemaphore, u64)],
         ordered_completion: bool,
         card_waits: &[(VkSemaphore, u64)],
+        title: bool,
+        mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
         let sem_info = |&(sem, value): &(VkSemaphore, u64)| VkSemaphoreSubmitInfo {
             s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -2646,7 +2738,8 @@ impl VkBackend {
         };
         let batches = [prologue_batch, submit, completion_batch];
         let count = if completion.is_empty() { 2 } else { 3 };
-        self.submit_raw(lane, &batches[..count], true)
+        let timing = title.then(|| TitleBatch::new(true, signals, mark));
+        self.submit_raw(lane, &batches[..count], true, timing)
     }
 
     fn queue_submit_batches(
@@ -2657,6 +2750,8 @@ impl VkBackend {
         signals: &[(VkSemaphore, u64)],
         card_waits: &[(VkSemaphore, u64)],
         ordered_completion: bool,
+        title: bool,
+        mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
         let with_card = card_wait_lists(&[waits], Ok(card_waits.to_vec()))?;
@@ -2728,10 +2823,93 @@ impl VkBackend {
         };
         let batches = [submit, completion_batch];
         let count = if completion.is_empty() { 1 } else { 2 };
-        self.submit_raw(lane, &batches[..count], false)
+        let timing = title.then(|| TitleBatch::new(false, signals, mark));
+        self.submit_raw(lane, &batches[..count], false, timing)
     }
 
-    fn submit_raw(&self, lane: usize, batches: &[VkSubmitInfo2], inline: bool) -> Result<(), VkResult> {
+    fn submission_markers(
+        &self,
+        lane: usize,
+        point: (VkSemaphore, u64),
+        epoch: u64,
+    ) -> Option<([VkCommandBuffer; 2], Arc<CompositionQuery>)> {
+        let mut queries = SUBMISSION_QUERIES
+            .get(lane)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let SubmissionQueries { clock, pool, slots } = &mut *queries;
+        let family = self.lane_family(lane);
+        let clock = clock
+            .get_or_init(|| CompositionClock::for_queue(self.ctx, family))
+            .as_ref()?;
+        let completed = self.semaphore_read(point.0).ok();
+        let reusable = slots.iter_mut().find(|slot| {
+            Arc::strong_count(&slot.query) == 1
+                && slot.point.is_none_or(|(sem, value)| {
+                    sem == point.0 && completed.is_some_and(|done| done >= value)
+                })
+        });
+        let slot = if let Some(slot) = reusable {
+            slot
+        } else {
+            if slots.len() == QUERY_SLOTS_PER_LANE {
+                return None;
+            }
+            if pool.is_none() {
+                *pool = self.create_family_pool(family);
+            }
+            let query = clock.allocate(self.ctx)?;
+            let markers = self.record_submission_markers((*pool)?, &query)?;
+            slots.push(SubmissionQuery {
+                query,
+                markers,
+                point: None,
+            });
+            slots.last_mut()?
+        };
+        // The existing lane timeline protects marker command buffers and their query pool from reuse in flight.
+        clock.reset(Arc::get_mut(&mut slot.query)?, epoch);
+        slot.point = Some(point);
+        Some((slot.markers, Arc::clone(&slot.query)))
+    }
+
+    fn record_submission_markers(
+        &self,
+        pool: VkCommandPool,
+        query: &CompositionQuery,
+    ) -> Option<[VkCommandBuffer; 2]> {
+        let start = self.allocate_command_buffer(pool, false)?;
+        let Some(end) = self.allocate_command_buffer(pool, false) else {
+            self.free_command_buffers(pool, &[start]);
+            return None;
+        };
+        let markers = [start, end];
+        for (index, (cmd, stage)) in markers
+            .into_iter()
+            .zip([
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+            ])
+            .enumerate()
+        {
+            if !self.begin_command_buffer(cmd)
+                || !self.write_timestamp(cmd, stage, query.pool, index as u32)
+                || !self.end_command_buffer(cmd)
+            {
+                self.free_command_buffers(pool, &markers);
+                return None;
+            }
+        }
+        Some(markers)
+    }
+
+    fn submit_raw(
+        &self,
+        lane: usize,
+        batches: &[VkSubmitInfo2],
+        inline: bool,
+        title_timing: Option<TitleBatch>,
+    ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
         };
@@ -2747,13 +2925,47 @@ impl VkBackend {
             crate::d3d12x::sends::sent(lane, &counted, inline);
         }
         let queue = queue_handle.lock();
-        let res = unsafe { (self.fns.queue_submit2)(*queue, batches.len() as u32, batches.as_ptr(), VK_NULL_HANDLE) };
+        let mut timed_batches;
+        let command_infos;
+        let submission = if let Some(title) = title_timing
+            && let Some(mark) = title.mark
+            && batches[title.index].command_buffer_info_count != 0
+        {
+            let graphics = lane == super::sync::GRAPHICS;
+            if let Some((markers, query)) = title
+                .completion
+                .and_then(|point| self.submission_markers(lane, point, mark.epoch))
+            {
+                timed_batches = batches.to_vec();
+                command_infos = title.timestamp_commands(batches, markers);
+                title.install(&mut timed_batches, &command_infos);
+                if crate::frame::record_title_submission(mark, graphics, Some(query)) {
+                    &timed_batches
+                } else {
+                    batches
+                }
+            } else {
+                crate::frame::record_title_submission(mark, graphics, None);
+                batches
+            }
+        } else {
+            batches
+        };
+        let res = unsafe {
+            (self.fns.queue_submit2)(
+                *queue,
+                submission.len() as u32,
+                submission.as_ptr(),
+                VK_NULL_HANDLE,
+            )
+        };
         let handle = *queue;
         drop(queue);
         if res == VK_SUCCESS && crate::vk::probe::on() {
             let cmds = batches.iter().flat_map(|batch| {
-                (0..batch.command_buffer_info_count as usize)
-                    .map(move |at| unsafe { (*batch.p_command_buffer_infos.add(at)).command_buffer })
+                (0..batch.command_buffer_info_count as usize).map(move |at| unsafe {
+                    (*batch.p_command_buffer_infos.add(at)).command_buffer
+                })
             });
             crate::vk::probe::submitted(handle, self.lane_family(lane), lane as u32, cmds);
         }
@@ -3280,11 +3492,16 @@ impl VkBackend {
         &self,
         planes: &[crate::vk::Plane],
         title_frame: u64,
+        timing: Option<(crate::frame::QueuedPresent, u64)>,
     ) -> Option<bool> {
-        if planes.is_empty() {
+        if planes.is_empty() && timing.is_none() {
             return None;
         }
         let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attempt = timing.and_then(|(call, hold_ns)| call.begin(hold_ns));
+        if planes.is_empty() {
+            return None;
+        }
         if guard.is_none()
             && let Some(native) = pengvin_win32::window::title_window()
         {
@@ -3353,7 +3570,7 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present(planes, title_frame) {
+            return match presenter.present_sampled(planes, title_frame, &mut attempt) {
                 Ok(true) => Some(presenter.is_opaque()),
                 Ok(false) => None,
                 Err(why) => {
@@ -3663,6 +3880,7 @@ pub(crate) fn present_planes(
     waits: &[(VkSemaphore, u64)],
     wait_fences: Vec<super::fence::FenceRef>,
     lane: usize,
+    timing: Option<(crate::frame::QueuedPresent, u64)>,
 ) {
     let _presenting = pengvin_probe::span!("present: composed and handed over");
     let n = PRESENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3703,10 +3921,11 @@ pub(crate) fn present_planes(
             .find(|p| p.color_space == crate::vk::compose::SDR_COLOR_SPACE)
             .map(|p| p.image);
         let splash = crate::splash::planes(vk.ctx, ui);
+        let timing = if splash.is_empty() { timing } else { None };
         if !splash.is_empty() {
             shown = splash;
         }
-        let present_opaque = vk.present_native(&shown, title_frame);
+        let present_opaque = vk.present_native(&shown, title_frame, timing);
         presented = present_opaque.is_some();
         clock.mark("present");
         if let Ok(point) = ready
@@ -3722,6 +3941,8 @@ pub(crate) fn present_planes(
             crate::d3d12x::sync::retire_unrecorded(shown);
         }
         clock.mark("retire");
+    } else if let Some((call, hold_ns)) = timing {
+        drop(call.begin(hold_ns));
     }
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if crate::frame::first_presented(&FIRST, presented) {
@@ -4165,6 +4386,49 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
+        use super::*;
+
+        let command = |handle| VkCommandBufferSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            p_next: std::ptr::null(),
+            command_buffer: handle,
+            device_mask: 1,
+        };
+        let batch = |commands: &[VkCommandBufferSubmitInfo]| VkSubmitInfo2 {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            p_next: std::ptr::null(),
+            flags: 0,
+            wait_semaphore_info_count: 0,
+            p_wait_semaphore_infos: std::ptr::null(),
+            command_buffer_info_count: commands.len() as u32,
+            p_command_buffer_infos: commands.as_ptr(),
+            signal_semaphore_info_count: 0,
+            p_signal_semaphore_infos: std::ptr::null(),
+        };
+        let prologue = [command(10)];
+        let title = [command(20), command(21)];
+        let original = [batch(&prologue), batch(&title), batch(&[])];
+        for (inline, batches) in [(true, &original[..]), (false, &original[1..])] {
+            let batch = TitleBatch::new(inline, &[(1, 2), (3, 4)], None);
+            let commands = batch.timestamp_commands(batches, [30, 31]);
+            assert_eq!(batch.index, usize::from(inline));
+            assert_eq!(batch.completion, Some((3, 4)));
+            assert_eq!(commands.iter().map(|command| command.command_buffer).collect::<Vec<_>>(), [30, 20, 21, 31]);
+            assert_eq!(commands[1].device_mask, 1);
+            let mut measured = batches.to_vec();
+            batch.install(&mut measured, &commands);
+            assert_eq!(measured[batch.index].command_buffer_info_count, 4);
+            assert_eq!(measured[batch.index].p_command_buffer_infos, commands.as_ptr());
+            if inline {
+                assert_eq!(measured[0].p_command_buffer_infos, prologue.as_ptr());
+                assert_eq!(measured[0].command_buffer_info_count, 1);
+            }
+            assert_eq!(measured.last().unwrap().command_buffer_info_count, 0);
+        }
+    }
+
     use super::*;
     use crate::d3d12x::views::encode_gfx10_ssharp;
     use crate::vk::host::wave_lanes;

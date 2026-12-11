@@ -112,6 +112,14 @@ impl Provider {
         }
     }
 
+    /// What `card_waits` would hand a submission without flushing the feed: the last bind and the last copy.
+    pub fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
+        match self {
+            Self::Driver(_) => Vec::new(),
+            Self::Arena(memory) => memory.standing_waits(),
+        }
+    }
+
     pub(crate) fn pages_from(&self, pool: u64) -> Option<PagesFrom> {
         match self {
             Self::Driver(driver) => Some(PagesFrom {
@@ -653,6 +661,10 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
             )),
             feed::Flushed::Wait(sem, val) => Ok(CardWaits::Wait(sem, val)),
         }
+    }
+
+    fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
+        self.arena.wait().into_iter().chain(self.feed.wait()).collect()
     }
 }
 
@@ -2071,6 +2083,33 @@ mod tests {
 
     fn fed(memory: &SentMemory) {
         memory.card_waits(&|| Ok(Vec::new())).unwrap();
+    }
+
+    #[test]
+    fn standing_waits_name_the_last_bind_and_copy_without_sending_or_taking_changes() {
+        let (memory, sent) = sent_memory();
+        let one = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+        let two = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+        let other = AT + 4 * CARD_PAGE;
+        assert!(memory.standing_waits().is_empty());
+
+        give(&memory, &[pages(AT, CARD_PAGE, one, 0)]);
+        let bound = memory.arena.wait().expect("the bind has a point");
+        assert_eq!(memory.standing_waits(), [bound]);
+        assert!(sent.borrow().is_empty(), "standing waits sent a copy");
+
+        let CardWaits::Ready(waits) = memory.card_waits(&|| Ok(Vec::new())).unwrap() else {
+            panic!("ring unexpectedly full");
+        };
+        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE)]);
+        assert_eq!(memory.standing_waits(), waits);
+
+        give(&memory, &[pages(other, CARD_PAGE, two, 0)]);
+        let rebound = memory.arena.wait().expect("the bind has a point");
+        assert_ne!(rebound, bound);
+        assert_eq!(memory.standing_waits(), [rebound, waits[1]]);
+        fed(&memory);
+        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE), (other, CARD_PAGE)]);
     }
 
     #[test]

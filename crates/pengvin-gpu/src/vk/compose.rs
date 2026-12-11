@@ -36,6 +36,11 @@ pub(crate) struct HdrComposition<'a> {
     hdr: Hdr,
 }
 
+pub(crate) struct PerfHud<'a> {
+    pub plane: Plane<'a>,
+    pub query: Option<VkQueryPool>,
+}
+
 #[derive(Clone, Copy)]
 enum Hdr {
     Grid((VkImage, VkImageView, VkExtent2D)),
@@ -416,6 +421,10 @@ struct Push {
     key: [f32; 4],
 }
 
+#[cfg(test)]
+const ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
+#[cfg(test)]
+const COLOR_ATTACHMENT_READ: u64 = 0x80;
 const PUSH_STAGES: VkFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
 enum Composition {
@@ -994,7 +1003,7 @@ impl Composer {
         final_layout: VkImageLayout,
         mode: Composition,
     ) {
-        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, true);
+        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None, true);
     }
 
     pub(crate) fn prepare_hdr10<'a>(
@@ -1062,6 +1071,7 @@ impl Composer {
             final_layout,
             Composition::Legacy,
             Some(composition.hdr),
+            None,
             true,
         );
     }
@@ -1098,7 +1108,7 @@ impl Composer {
         final_layout: VkImageLayout,
     ) {
         let scene = &planes[..planes.len().min(1)];
-        self.record_into(cmd, scene, target, view, extent, final_layout, Composition::PreserveNativeSdr, None, false);
+        self.record_into(cmd, scene, target, view, extent, final_layout, Composition::PreserveNativeSdr, None, None, false);
     }
 
     /// A frame frame generation shows: `frame` (generated or rendered, in its layout) copied to `output`, then the
@@ -1138,6 +1148,56 @@ impl Composer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_with_perf_hud(
+        &self,
+        cmd: VkCommandBuffer,
+        planes: &[Plane],
+        target: VkImage,
+        view: VkImageView,
+        extent: VkExtent2D,
+        sdr_output: bool,
+        hdr: Option<&HdrComposition<'_>>,
+        hud: PerfHud<'_>,
+    ) -> Option<u64> {
+        let planes = hdr.map_or(planes, |prepared| prepared.planes.as_slice());
+        let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
+        self.record_into(cmd, planes, target, view, extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            mode, hdr.map(|prepared| prepared.hdr), Some(hud), true)
+    }
+
+    fn draw_perf_hud(&self, cmd: VkCommandBuffer, onto: usize, extent: VkExtent2D, hud: PerfHud<'_>) -> u64 {
+        let cpu = std::time::Instant::now();
+        let [left, top, right, bottom] = hud.plane.placement.expect("HUD placement");
+        let width = ((right - left) * extent.width as f32).round();
+        let height = ((bottom - top) * extent.height as f32).round();
+        let image = hud.plane.image;
+        let size = (image.desc.width, image.desc.height);
+        let placed = Placed {
+            viewport: VkViewport {
+                x: (left * extent.width as f32).round(),
+                y: (top * extent.height as f32).round(),
+                width,
+                height,
+                minDepth: 0.0,
+                maxDepth: 1.0,
+            },
+            uv: [0.0, 0.0, 1.0, 1.0],
+            footprint: [size.0 as f32 / width, size.1 as f32 / height],
+        };
+        let stamp = |index| {
+            if let Some(pool) = hud.query {
+                unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, pool, index) };
+            }
+        };
+        let sampling = filter(placed.footprint).max(onto * usize::from(self.grid_format == VK_FORMAT_R16G16B16A16_SFLOAT));
+        stamp(2);
+        self.draw(cmd, self.pipelines[onto][1][0][sampling], image.default_view,
+            VK_IMAGE_LAYOUT_GENERAL, size, &placed, None);
+        stamp(3);
+        cpu.elapsed().as_nanos() as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_into(
         &self,
         cmd: VkCommandBuffer,
@@ -1147,9 +1207,18 @@ impl Composer {
         extent: VkExtent2D,
         final_layout: VkImageLayout,
         mode: Composition,
-        hdr: Option<Hdr>,
+        mut hdr: Option<Hdr>,
+        mut hud: Option<PerfHud<'_>>,
         menu: bool,
-    ) {
+    ) -> Option<u64> {
+        if hud.is_some() && matches!(hdr, Some(Hdr::Unchanged)) {
+            if let Some(grid) = self.grid(extent) {
+                hdr = Some(Hdr::Grid(grid));
+            } else {
+                hud = None;
+            }
+        }
+        let mut hud_cpu_ns = None;
         let shapes: Vec<_> = planes.iter().map(Plane::shape).collect();
         let placed = place(&shapes, extent);
         let shrunk = placed
@@ -1211,6 +1280,9 @@ impl Composer {
                 self.barrier(cmd, Some(&written), &[to_grid]);
                 self.begin(cmd, grid_view, want, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw_planes(cmd, 1, planes, &place(&shapes, want));
+                if hdr.is_some() && let Some(hud) = hud.take() {
+                    hud_cpu_ns = Some(self.draw_perf_hud(cmd, 1, want, hud));
+                }
                 unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
                 let to_read = transition(
                     grid,
@@ -1274,6 +1346,9 @@ impl Composer {
                 }
             }
         }
+        if let Some(hud) = hud {
+            hud_cpu_ns = Some(self.draw_perf_hud(cmd, 0, extent, hud));
+        }
         if menu {
             crate::menu_overlay::draw(self.ctx, cmd, extent);
         }
@@ -1288,6 +1363,7 @@ impl Composer {
             ),
         );
         self.barrier(cmd, None, &[shown]);
+        hud_cpu_ns
     }
 }
 
@@ -2068,3 +2144,138 @@ fn fragment_spirv_with_transfer(
 #[cfg(test)]
 #[path = "compose_tests.rs"]
 mod tests;
+
+
+#[cfg(test)]
+mod results_tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::vk::harness::{Runner, SAMPLED};
+    use crate::vk::image::NativeImageDesc;
+
+    #[test]
+    fn performance_hud_blends_only_inside_its_output_rectangle() {
+        let ctx = VkContext::global().unwrap();
+        let runner = Runner::new(ctx).unwrap();
+        let overlay = runner.texture(NativeImageDesc::tex2d(28, 1, 1, 1), &[20, 40, 80, 128]).unwrap();
+        let clock = crate::frame::CompositionClock::for_queue(ctx, ctx.graphics_queue().family()).unwrap();
+        let mut query = clock.allocate_present(ctx).unwrap();
+        clock.reset(Arc::get_mut(&mut query).unwrap(), 1);
+        let actual = graphics_swatch(|composer, cmd, image, attachment, extent, general| {
+            let source = (SAMPLED, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            let sampled = (VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            let cleared = (general, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            let drawn = (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                COLOR_ATTACHMENT_READ | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            composer.barrier(cmd, None, &[transition(overlay.image, source, sampled), transition(image, cleared, drawn)]);
+            composer.begin(cmd, attachment, extent, ATTACHMENT_LOAD_OP_LOAD);
+            composer.draw_perf_hud(cmd, 0, extent, PerfHud {
+                plane: Plane { image: &overlay, color_space: 0, source: None, placement: Some([0.25, 0.25, 0.75, 0.75]), key: None },
+                query: Some(query.pool),
+            });
+            unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
+            composer.barrier(cmd, None, &[transition(image, drawn,
+                (general, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT))]);
+        });
+        for (i, pixel) in actual.chunks_exact(4).enumerate() {
+            if [5, 6, 9, 10].contains(&i) {
+                let expected = [120u8, 102, 105, 255];
+                assert!(pixel.iter().zip(expected).all(|(&seen, want)| seen.abs_diff(want) <= 1), "{pixel:?}");
+            } else {
+                assert_eq!(pixel, [200, 125, 50, 255]);
+            }
+        }
+        let mut stamps = [0u64; 2];
+        let read = unsafe {
+            (ctx.dev.get_query_pool_results)(ctx.device, query.pool, 2, 2, size_of_val(&stamps),
+                stamps.as_mut_ptr().cast(), size_of::<u64>() as u64, VK_QUERY_RESULT_64_BIT)
+        };
+        assert_eq!(read, VK_SUCCESS);
+    }
+
+    fn graphics_swatch(
+        draw: impl FnOnce(&Composer, VkCommandBuffer, VkImage, VkImageView, VkExtent2D, VkImageLayout),
+    ) -> Vec<u8> {
+        let ctx = VkContext::global().unwrap();
+        let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM).unwrap();
+        let extent = VkExtent2D {
+            width: 4,
+            height: 4,
+        };
+        let desc = NativeImageDesc::render_target(28, extent.width, extent.height);
+        let image = NativeImage::create(ctx, desc).unwrap();
+        let range = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 0,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let attachment = image
+            .create_custom_view(
+                VK_IMAGE_VIEW_TYPE_2D,
+                composer.format(),
+                VkComponentMapping::default(),
+                range,
+            )
+            .unwrap();
+        let bytes = u64::from(extent.width * extent.height * 4);
+        let readback = ctx.create_buffer(
+            bytes,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            false,
+        ).unwrap();
+
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            let general = (
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            );
+            composer.barrier(cmd, None, &[transition(
+                image.image,
+                (VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE),
+                general,
+            )]);
+            unsafe {
+                (ctx.dev.cmd_clear_color_image)(
+                    cmd, image.image, general.0, &[200.0 / 255.0, 125.0 / 255.0, 50.0 / 255.0, 1.0], 1, &range,
+                );
+            }
+            draw(&composer, cmd, image.image, attachment, extent, general.0);
+            let region = VkBufferImageCopy2 {
+                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                pNext: std::ptr::null(),
+                bufferOffset: 0,
+                bufferRowLength: 0,
+                bufferImageHeight: 0,
+                imageSubresource: VkImageSubresourceLayers {
+                    aspectMask: range.aspectMask,
+                    mipLevel: 0,
+                    baseArrayLayer: 0,
+                    layerCount: 1,
+                },
+                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+                imageExtent: VkExtent3D { width: extent.width, height: extent.height, depth: 1 },
+            };
+            let copy = VkCopyImageToBufferInfo2 {
+                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+                pNext: std::ptr::null(),
+                srcImage: image.image,
+                srcImageLayout: general.0,
+                dstBuffer: readback.buffer,
+                regionCount: 1,
+                pRegions: &region,
+            };
+            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+            Ok(())
+        })
+        .unwrap();
+
+        let actual = unsafe { std::slice::from_raw_parts(readback.mapped, bytes as usize) }.to_vec();
+        ctx.destroy_buffer_alloc(readback);
+        unsafe { (ctx.dev.destroy_image_view)(ctx.device, attachment, std::ptr::null()) };
+        actual
+    }
+}

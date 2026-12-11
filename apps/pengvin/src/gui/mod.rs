@@ -1,6 +1,9 @@
 pub mod ask;
+mod benchmark;
+mod details;
 mod logs;
 mod notices;
+mod preferences;
 mod view;
 
 use std::cell::RefCell;
@@ -13,7 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use pengvin_core::logging::Line;
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
-use pengvin_gui::{Activity as Shown, App as Ui, AppWindow, Component, LogItem, Page, SettingItem, StepState};
+use pengvin_gui::{
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact, RunStat,
+    SettingItem, StepState, Theme,
+};
 
 use crate::install::{self, Updated};
 use crate::run::failure::Failure;
@@ -22,6 +28,7 @@ use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
 use notices::{Check, Notices};
+use preferences::Preferences;
 use view::{Snapshot, s, short, strings};
 
 #[derive(clap::Args)]
@@ -41,6 +48,7 @@ enum Activity {
     Playing,
     SettingUp(Step),
     Updating,
+    Benchmarking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +62,7 @@ enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
+    Benchmarked(Result<ExitCode, String>),
     Panicked,
 }
 
@@ -62,6 +71,8 @@ struct State {
     snapshot: Option<Snapshot>,
     reading: u64,
     activity: Activity,
+    watch: Option<child::Watch>,
+    benchmark_report: Option<&'static str>,
     output: Output,
     progress: f32,
     failed: Option<(Step, String)>,
@@ -72,6 +83,7 @@ struct State {
     lines: Vec<Line>,
     level: usize,
     notices: Notices,
+    preferences: Preferences,
     closing: bool,
 }
 
@@ -131,6 +143,15 @@ fn first_line(failure: &Failure) -> String {
     failure.message().lines().next().unwrap_or_default().to_owned()
 }
 
+/// The in-game screen's one-decimal frame rate, or the page's placeholder.
+fn fps_value(value: Option<f64>) -> String {
+    value.map_or_else(|| details::NOT_RECORDED.into(), |value| format!("{value:.1}"))
+}
+
+fn frame_value(value: Option<f64>) -> String {
+    value.map_or_else(|| details::NOT_RECORDED.into(), |value| format!("{value:.1} ms"))
+}
+
 impl App {
     fn app(&self) -> Ui<'_> {
         self.ui.global::<Ui>()
@@ -169,11 +190,12 @@ impl App {
             app.set_default_profile(profile.is_none());
             app.set_config_shown(s(short(&snapshot.file())));
             app.set_config_path(s(snapshot.file().to_string_lossy()));
+            app.set_config_exists(snapshot.file().is_file());
             app.set_profiles(view::model(view::profiles(snapshot)));
             app.set_checks(view::model(view::checks(snapshot)));
             app.set_ready(snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.plan.is_ok()));
             app.set_headline(s(view::headline(snapshot)));
-            app.set_subline(s(view::subline(snapshot)));
+            app.set_caption(s(view::caption(snapshot)));
             app.set_command(s(match profile {
                 Some(profile) => format!("pengvin run --profile {profile}"),
                 None => "pengvin run".to_owned(),
@@ -181,10 +203,10 @@ impl App {
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
             app.set_has_last(last.is_some());
             if let Some(last) = last {
-                let (title, detail, bad) = view::last(last);
-                app.set_last_title(s(title));
-                app.set_last_detail(s(detail));
-                app.set_last_bad(bad);
+                let last = view::last(last);
+                app.set_last_title(s(last.title));
+                app.set_last_detail(s(last.detail));
+                app.set_last_bad(last.bad);
             }
             app.set_places(view::model(view::places(snapshot)));
             app.set_overrides(view::model(view::overrides(snapshot)));
@@ -199,6 +221,7 @@ impl App {
         self.fill_steps();
         self.fill_settings();
         self.fill_logs();
+        self.fill_benchmarks();
         self.fill_notices();
     }
 
@@ -237,13 +260,14 @@ impl App {
             groups.first().copied().unwrap_or_default().to_owned()
         };
         let own = snapshot.own();
-        let items: Vec<SettingItem> = snapshot
+        let mut entries: Vec<_> = snapshot
             .loaded
             .iter()
             .flat_map(|loaded| &loaded.entries)
             .filter(|entry| entry.group == group)
-            .map(|entry| view::setting(entry, &own))
             .collect();
+        entries.sort_by_key(|entry| view::section(entry).0);
+        let items: Vec<SettingItem> = entries.into_iter().map(|entry| view::setting(entry, &own)).collect();
         let same = items.len() == self.settings.row_count()
             && items.iter().zip(self.settings.iter()).all(|(new, old)| new.key == old.key);
         if same {
@@ -291,6 +315,32 @@ impl App {
         self.show_log();
     }
 
+    /// Logs, on the last run's own log while the folder still holds it.
+    fn open_run_log(&self) {
+        self.app().set_page(Page::Logs);
+        self.fill_logs();
+        {
+            let mut state = self.state.borrow_mut();
+            let log = state
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.loaded.as_ref().ok())
+                .and_then(|loaded| loaded.last.as_ref())
+                .map(|last| last.log.clone());
+            let Some(log) = log else { return };
+            let shown = match &state.opened {
+                Opened::File(path) => Some(path.as_path()),
+                Opened::None | Opened::Live => None,
+            };
+            let picked = logs::run_log(shown, &log, &state.files).filter(|picked| Some(*picked) != shown).map(Path::to_path_buf);
+            if let Some(path) = picked {
+                state.lines = logs::tail(&path);
+                state.opened = Opened::File(path);
+            }
+        }
+        self.show_log();
+    }
+
     fn show_log(&self) {
         let app = self.app();
         let state = self.state.borrow();
@@ -312,13 +362,165 @@ impl App {
     fn show_output(&self) {
         let app = self.app();
         match app.get_page() {
-            Page::Setup | Page::Updates => {
+            Page::Setup | Page::Updates | Page::Benchmark => {
                 let state = self.state.borrow();
                 app.set_output(strings(logs::shown(state.output.lines(), "", None)));
             }
             Page::Logs if self.state.borrow().opened == Opened::Live => self.show_log(),
             _ => {}
         }
+    }
+
+    fn fill_benchmarks(&self) {
+        let app = self.app();
+        let dir = benchmark::folder();
+        let runs: Vec<BenchmarkRunItem> = benchmark::exports(&dir)
+            .iter()
+            .map(|export| BenchmarkRunItem {
+                id: s(&export.run_id),
+                when: s(benchmark::when(export)),
+            })
+            .collect();
+        app.set_benchmark_folder(s(dir.to_string_lossy()));
+        app.set_benchmark_runs(view::model(runs));
+    }
+
+    /// Opens one export on the details page. A file that cannot be read is reported on the page.
+    fn show_details(&self, run_id: &str) {
+        let app = self.app();
+        app.set_page(Page::Details);
+        app.set_benchmark_detail_id(s(run_id));
+        app.set_benchmark_detail_error(s(""));
+        let path = benchmark::export_path(&benchmark::folder(), run_id);
+        let meta = std::fs::metadata(&path)
+            .ok()
+            .map(|data| {
+                let when = data.modified().map(view::ago).unwrap_or_else(|_| "unknown time".into());
+                format!("{when} \u{b7} {} \u{b7} {}", view::bytes(data.len()), short(&path))
+            })
+            .unwrap_or_default();
+        app.set_benchmark_detail_meta(s(meta));
+        let report = match details::read(&path) {
+            Ok(report) => report,
+            Err(error) => {
+                app.set_benchmark_detail_verdict(s("Unreadable"));
+                app.set_benchmark_detail_valid(false);
+                app.set_benchmark_detail_reasons(s(""));
+                app.set_benchmark_detail_note(s(""));
+                app.set_benchmark_detail_fps(view::model(Vec::new()));
+                app.set_benchmark_detail_frames(view::model(Vec::new()));
+                app.set_benchmark_detail_bands(view::model(Vec::new()));
+                app.set_benchmark_detail_graph_note(s(""));
+                app.set_benchmark_detail_graph_max(s(""));
+                app.set_benchmark_detail_system(view::model(Vec::new()));
+                app.set_benchmark_detail_settings(view::model(Vec::new()));
+                app.set_benchmark_detail_error(s(error));
+                return;
+            }
+        };
+        let fps = |label: &str, value: Option<f64>, hero: bool| RunStat {
+            label: s(label),
+            value: s(fps_value(value)),
+            hero,
+        };
+        let frame = |label: &str, value: Option<f64>| RunFact {
+            label: s(label),
+            value: s(frame_value(value)),
+        };
+        let measurements = report.measurements;
+        app.set_benchmark_detail_fps(view::model(vec![
+            fps(
+                "Average FPS",
+                measurements.mean_fps,
+                measurements.mean_fps.is_some(),
+            ),
+            fps("1% low FPS", measurements.low_1_percent_fps, false),
+            fps("Fastest 1% FPS", measurements.fastest_1_percent_fps, false),
+            fps("0.1% low FPS", measurements.low_0_1_percent_fps, false),
+            fps("Min FPS", measurements.min_fps, false),
+        ]));
+        app.set_benchmark_detail_frames(view::model(vec![
+            frame("P5 frame time", measurements.p5_frame_ms),
+            frame("P50 frame time", measurements.p50_frame_ms),
+            frame("P95 frame time", measurements.p95_frame_ms),
+            frame("P99 frame time", measurements.p99_frame_ms),
+            frame("Max frame time", measurements.max_frame_ms),
+        ]));
+        app.set_benchmark_detail_bands(view::model(
+            report
+                .graph
+                .bands
+                .iter()
+                .map(|band| FrameBand {
+                    x: band.x as f32,
+                    mean: band.mean as f32,
+                    low: band.low as f32,
+                    high: band.high as f32,
+                })
+                .collect(),
+        ));
+        app.set_benchmark_detail_graph_note(s(match measurements.intervals {
+            Some(intervals) => {
+                let duration = report
+                    .graph
+                    .duration_s
+                    .map_or_else(String::new, |s| format!(" \u{b7} {s:.1} s"));
+                format!("{intervals} intervals{duration} \u{b7} p5\u{2013}p95 band")
+            }
+            None => "No measured frame intervals recorded".into(),
+        }));
+        app.set_benchmark_detail_graph_max(s(if report.graph.bands.is_empty() {
+            String::new()
+        } else {
+            format!("{:.1} ms", report.graph.max_ms)
+        }));
+        app.set_benchmark_detail_verdict(s(&report.verdict));
+        app.set_benchmark_detail_valid(report.qualifies);
+        app.set_benchmark_detail_reasons(s(if !report.reasons.is_empty() {
+            report.reasons.join(" \u{b7} ")
+        } else if report.qualifies && measurements.intervals.is_some() {
+            "Every benchmark requirement passed.".into()
+        } else {
+            String::new()
+        }));
+        app.set_benchmark_detail_note(s(if report.diagnostic {
+            "Diagnostic: figures come from the valid measured intervals; this run does not count."
+        } else {
+            ""
+        }));
+        let facts = |facts: Vec<details::Fact>| {
+            view::model(
+                facts
+                    .into_iter()
+                    .map(|fact| RunFact {
+                        label: s(fact.label),
+                        value: s(fact.value),
+                    })
+                    .collect(),
+            )
+        };
+        app.set_benchmark_detail_system(facts(report.system));
+        app.set_benchmark_detail_settings(facts(report.settings));
+    }
+
+    fn export_benchmark(&self, run_id: &str) {
+        let source = benchmark::export_path(&benchmark::folder(), run_id);
+        let Some(destination) = pengvin_gui::pick_save_file(
+            &format!("Save benchmark {run_id}"),
+            &format!("{run_id}.json"),
+        ) else {
+            return;
+        };
+        let message = match benchmark::copy_export(&source, &destination) {
+            Ok(()) => format!("Benchmark {run_id} saved to {}", destination.display()),
+            Err(error) => format!("Could not save benchmark {run_id}: {error}"),
+        };
+        self.app().set_message(s(message));
+    }
+
+    fn back_to_benchmark(&self) {
+        self.app().set_page(Page::Benchmark);
+        self.fill_benchmarks();
     }
 
     fn fill_notices(&self) {
@@ -338,6 +540,7 @@ impl App {
             Activity::SettingUp(Step::Mesa) => (Shown::SettingUp, "Setting up patched RADV", "pengvin setup mesa".to_owned()),
             Activity::SettingUp(Step::Fsr4) => (Shown::SettingUp, "Setting up FSR 4", "pengvin setup fsr4".to_owned()),
             Activity::Updating => (Shown::Updating, "Updating", "pengvin update".to_owned()),
+            Activity::Benchmarking => (Shown::Benchmarking, "Starting the benchmark…", "pengvin benchmark".to_owned()),
         };
         app.set_activity(shown);
         app.set_job(s(job));
@@ -374,6 +577,11 @@ impl App {
                 return;
             }
             state.activity = activity;
+            // Watch from the UI thread before the Cancel affordance appears, so a click that lands
+            // before the work starts is still one this activity honours. Nested watches (the
+            // worker's, and the one a session takes) keep it pending.
+            state.watch = Some(child::watch());
+            state.benchmark_report = None;
             state.output.clear();
             state.progress = 0.0;
             state.failed = None;
@@ -418,6 +626,11 @@ impl App {
                     Done::Updated(install::update(&reporter))
                 });
             }
+            Activity::Benchmarking => {
+                app.set_page(Page::Benchmark);
+                app.set_benchmark_status(s("Starting the benchmark…"));
+                work(move || Done::Benchmarked(benchmark::run(profile.as_deref(), &reporter)));
+            }
         }
     }
 
@@ -437,13 +650,49 @@ impl App {
                     Said::Event(Event::Started { run, log, .. }) => {
                         state.output.line(&format!("run {run}, log {}", short(&log)));
                     }
+                    Said::Event(Event::SessionStarted { session_id, log, .. }) => {
+                        state.output.line(&format!("benchmark session {session_id}, log {}", short(&log)));
+                        app.set_benchmark_status(s("Starting the benchmark…"));
+                    }
+                    Said::Event(Event::BenchmarkStarted { run }) => {
+                        state.output.line(&format!("benchmark {run} started"));
+                        app.set_benchmark_status(s("Benchmark running"));
+                    }
+                    Said::Event(Event::BenchmarkEnded {
+                        run, status, verdict, path, ..
+                    }) => {
+                        let outcome = match &verdict {
+                            crate::benchmark::Verdict::Yes => "valid",
+                            crate::benchmark::Verdict::No { .. } => "does not count",
+                            crate::benchmark::Verdict::NotShown { .. } => "not shown",
+                        };
+                        let export = path
+                            .as_ref()
+                            .map_or_else(String::new, |path| format!(", export {}", short(path)));
+                        state.output.line(&format!("benchmark {run}: {status}, verdict {outcome}{export}"));
+                        state.benchmark_report = path.as_ref().map(|_| match verdict {
+                            crate::benchmark::Verdict::Yes => "Benchmark finished",
+                            crate::benchmark::Verdict::No { .. } => "Benchmark did not count. Report saved.",
+                            crate::benchmark::Verdict::NotShown { .. } => "Diagnostic report saved.",
+                        });
+                        if let Some(message) = state.benchmark_report {
+                            app.set_benchmark_status(s(message));
+                        }
+                    }
                     Said::Event(Event::Note { text }) => state.output.line(&text),
                     Said::Event(Event::Phase { phase, state: stage, .. }) => {
-                        app.set_job(s(match (phase, stage) {
+                        let message = match (phase, stage) {
                             (Phase::Shaders, Stage::Started) => "Compiling shaders…",
                             (Phase::Title, Stage::Started) => "Playing",
+                            (Phase::Warmup, Stage::Started) => "Warming up…",
+                            (Phase::Measured, Stage::Started) => "Measuring…",
+                            (Phase::Cooldown, Stage::Started) => "Cooling down…",
                             (_, Stage::Finished) => "Finishing…",
-                        }));
+                        };
+                        app.set_job(s(message));
+                        if state.activity == Activity::Benchmarking {
+                            app.set_benchmark_status(s(message));
+                        }
                         app.set_job_progress(0.0);
                     }
                     Said::Event(Event::Shaders(progress)) => {
@@ -478,6 +727,7 @@ impl App {
         let closing = {
             let mut state = self.state.borrow_mut();
             state.activity = Activity::Idle;
+            state.watch = None;
             state.progress = 0.0;
             match done {
                 Done::Played | Done::SetUp(_, Ok(())) => {}
@@ -500,6 +750,22 @@ impl App {
                     state.output.line(&format!("pengvin: {failure}"));
                     app.set_update_message(s(format!("{} What is installed is unchanged.", first_line(&failure))));
                 }
+                Done::Benchmarked(Ok(code)) => {
+                    app.set_benchmark_status(s(if code == ExitCode::from(130) {
+                        "Benchmark cancelled"
+                    } else if let Some(message) = state.benchmark_report {
+                        message
+                    } else if code == ExitCode::SUCCESS {
+                        "Benchmark finished"
+                    } else {
+                        "The benchmark did not finish a report"
+                    }));
+                }
+                Done::Benchmarked(Err(error)) => {
+                    state.output.line(&format!("pengvin: {error}"));
+                    app.set_benchmark_status(s("The benchmark could not start"));
+                    app.set_message(s(&error));
+                }
                 Done::Panicked => app.set_message(s("That stopped on an error of PengVIn's own. The terminal it was started from has the details.")),
             }
             state.closing || signalled
@@ -507,6 +773,7 @@ impl App {
         self.show_activity();
         self.show_output();
         self.fill_steps();
+        self.fill_benchmarks();
         if closing {
             let _ = slint::quit_event_loop();
         } else {
@@ -563,6 +830,25 @@ impl App {
         if let Some(folder) = pengvin_gui::pick_folder(title) {
             self.set_text(key, &folder.to_string_lossy());
         }
+    }
+
+    /// Settings, on the group that holds `key`, with its row picked out. A diagnostic key turns the diagnostic
+    /// groups on so its row is there.
+    fn edit_setting(&self, key: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(entries) = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()).map(|loaded| &loaded.entries) else {
+                return;
+            };
+            let Some((group, diagnostic)) = view::group_of(entries, key) else { return };
+            let group = group.to_owned();
+            state.group = group;
+            state.diagnostics |= diagnostic;
+        }
+        let app = self.app();
+        app.set_focus_key(s(key));
+        app.set_page(Page::Settings);
+        self.fill_settings();
     }
 
     fn select_profile(&self, index: usize) {
@@ -632,14 +918,50 @@ impl App {
         self.app().set_update_message(s(format!("Could not start the installed one: {error}")));
     }
 
+    /// The theme changes on screen only once it is saved.
+    fn set_theme(&self, theme: Theme) {
+        let saved = self.state.borrow_mut().preferences.set_theme(theme);
+        match saved {
+            Ok(()) => self.take_preferences(),
+            Err(failure) => self.app().set_message(s(failure.message())),
+        }
+    }
+
+    /// Shows what was just saved, which also holds any change another launcher window made.
+    fn take_preferences(&self) {
+        let (theme, enabled) = {
+            let state = self.state.borrow();
+            (state.preferences.theme(), state.preferences.notify_updates())
+        };
+        self.ui.global::<Ink>().set_theme(theme);
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.notices.enabled != enabled;
+            if changed {
+                state.notices.enabled = enabled;
+                state.notices.check = Check::Idle;
+            }
+            changed
+        };
+        if changed {
+            self.check_updates();
+        }
+        self.fill_notices();
+    }
+
     fn wire(self: &Rc<Self>) {
         let app = self.app();
         let me = self.clone();
         app.on_navigate(move |page| {
+            me.app().set_focus_key(s(""));
             me.app().set_page(page);
             match page {
                 Page::Logs => me.fill_logs(),
                 Page::Setup | Page::Updates => me.show_output(),
+                Page::Benchmark => {
+                    me.fill_benchmarks();
+                    me.show_output();
+                }
                 _ => {}
             }
         });
@@ -649,6 +971,14 @@ impl App {
         app.on_create_profile(move |name| me.create_profile(&name));
         let me = self.clone();
         app.on_play(move || me.start(Activity::Playing));
+        let me = self.clone();
+        app.on_benchmark(move || me.start(Activity::Benchmarking));
+        let me = self.clone();
+        app.on_export_benchmark(move |id| me.export_benchmark(&id));
+        let me = self.clone();
+        app.on_open_benchmark(move |id| me.show_details(&id));
+        let me = self.clone();
+        app.on_back_to_benchmark(move || me.back_to_benchmark());
         app.on_stop(child::stop);
         let me = self.clone();
         app.on_setup(move |component| {
@@ -672,12 +1002,14 @@ impl App {
         app.on_restart(move || me.restart());
         let me = self.clone();
         app.on_set_update_notice(move |enabled| {
-            let saved = me.state.borrow_mut().notices.set_enabled(enabled);
+            let saved = me.state.borrow_mut().preferences.set_notify_updates(enabled);
             match saved {
-                Ok(()) => me.check_updates(),
-                Err(failure) => me.app().set_message(s(failure.message())),
+                Ok(()) => me.take_preferences(),
+                Err(failure) => {
+                    me.app().set_message(s(failure.message()));
+                    me.fill_notices();
+                }
             }
-            me.fill_notices();
         });
         let me = self.clone();
         app.on_dismiss_update_notice(move || {
@@ -685,10 +1017,12 @@ impl App {
             me.fill_notices();
         });
         let me = self.clone();
+        app.on_set_theme(move |theme| me.set_theme(theme));
+        let me = self.clone();
         app.on_refresh(move || me.refresh());
         app.on_open(|path| open(&path));
         let me = self.clone();
-        app.on_choose_game(move || me.pick("game", "The game folder: game_scarlett_master.exe and shaders.rpf"));
+        app.on_choose_game(move || me.pick("game", "The title's folder: game_scarlett_master.exe and shaders.rpf"));
         let me = self.clone();
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
@@ -700,7 +1034,10 @@ impl App {
         let me = self.clone();
         app.on_clear(move |key| me.write(&key, None));
         let me = self.clone();
+        app.on_edit_setting(move |key| me.edit_setting(&key));
+        let me = self.clone();
         app.on_select_group(move |group| {
+            me.app().set_focus_key(s(""));
             me.state.borrow_mut().group = group.to_string();
             me.fill_settings();
         });
@@ -721,6 +1058,8 @@ impl App {
             }
             me.show_log();
         });
+        let me = self.clone();
+        app.on_open_run_log(move || me.open_run_log());
         let me = self.clone();
         app.on_filter_log(move |index| {
             me.state.borrow_mut().level = usize::try_from(index).unwrap_or(0).min(logs::LEVELS.len() - 1);
@@ -749,42 +1088,53 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("logs", Page::Logs),
         ("setup", Page::Setup),
         ("updates", Page::Updates),
+        ("benchmark", Page::Benchmark),
     ];
     for (name, page) in pages {
         app.app().set_page(page);
+        if page == Page::Benchmark {
+            app.fill_benchmarks();
+        }
         let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
+        app.show_details(&export.run_id);
+        let path = folder.join("details.png");
         surface.save(&path)?;
         println!("{}", path.display());
     }
     Ok(())
 }
 
-fn opened(args: Args) -> Result<(), String> {
-    let failed = |error: slint::PlatformError| error.to_string();
-    let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
-    let _ = slint::set_xdg_app_id("pengvin");
-    let ui = AppWindow::new().map_err(failed)?;
-    let (notices, refused) = match Notices::load() {
-        Ok(notices) => (notices, None),
-        Err(failure) => (Notices { enabled: true, check: Check::Idle }, Some(failure)),
+/// The launcher's state around its window, wired to it and with the parts that never change filled in.
+fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, group: Option<String>) -> Rc<App> {
+    ui.global::<Ink>().set_theme(preferences.theme());
+    let notices = Notices {
+        enabled: preferences.notify_updates(),
+        check: Check::Idle,
     };
     let app = Rc::new(App {
         ui,
         state: RefCell::new(State {
-            profile: args.profile,
+            profile,
             snapshot: None,
             reading: 0,
             activity: Activity::Idle,
+            watch: None,
+            benchmark_report: None,
             output: Output::default(),
             progress: 0.0,
             failed: None,
-            group: args.group.unwrap_or_default(),
+            group: group.unwrap_or_default(),
             diagnostics: false,
             files: Vec::new(),
             opened: Opened::None,
             lines: Vec::new(),
             level: 0,
             notices,
+            preferences,
             closing: false,
         }),
         feed: Arc::new(Feed::default()),
@@ -792,11 +1142,25 @@ fn opened(args: Args) -> Result<(), String> {
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     app.wire();
+    let shown = app.app();
+    shown.set_settings(ModelRc::from(app.settings.clone()));
+    shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
+    shown.set_setup_title(s("Setup"));
+    shown.set_setup_sub(s("What the title runs on: the patched Mesa driver of an AMD card, and AMD's FSR 4 files."));
+    app
+}
+
+fn opened(args: Args) -> Result<(), String> {
+    let failed = |error: slint::PlatformError| error.to_string();
+    let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
+    let _ = slint::set_xdg_app_id("pengvin");
+    let ui = AppWindow::new().map_err(failed)?;
+    let (preferences, refused) = match Preferences::load() {
+        Ok(preferences) => (preferences, None),
+        Err(failure) => (Preferences::fresh(preferences::file()), Some(failure)),
+    };
+    let app = assemble(ui, preferences, args.profile, args.group);
     let ui = app.app();
-    ui.set_settings(ModelRc::from(app.settings.clone()));
-    ui.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
-    ui.set_setup_title(s("Setup"));
-    ui.set_setup_sub(s("What the title runs on: the patched Mesa driver of an AMD card, and AMD's FSR 4 files."));
     if let Some(failure) = refused {
         ui.set_message(s(failure.message()));
     }
@@ -805,12 +1169,33 @@ fn opened(args: Args) -> Result<(), String> {
         let profile = app.state.borrow().profile.clone();
         app.state.borrow_mut().snapshot = Some(Snapshot::read(profile));
         app.fill();
+        // Captures show settled frames: no opening, no transition caught halfway.
+        app.ui.global::<Ink>().set_motion(false);
+        app.ui.invoke_skip_intro();
         app.ui.show().map_err(failed)?;
         return screenshots(&app, surface, folder).map_err(|error| format!("{}: {error}", folder.display()));
     }
     app.refresh();
     app.check_updates();
+    // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
+    let window = app.ui.as_weak();
+    let mut waiting = true;
+    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+        if waiting && matches!(state, slint::RenderingState::AfterRendering) {
+            waiting = false;
+            let window = window.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = window.upgrade() {
+                    ui.invoke_play_intro();
+                }
+            });
+        }
+    });
     app.ui.show().map_err(failed)?;
+    // A renderer without frame notifications plays it straight away.
+    if notified.is_err() {
+        app.ui.invoke_play_intro();
+    }
     let ran = slint::run_event_loop_until_quit().map_err(failed);
     APP.with(|slot| slot.borrow_mut().take());
     ran
@@ -823,5 +1208,58 @@ pub fn run(args: Args) -> ExitCode {
             eprintln!("pengvin: the window cannot open: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window after its timers ran and the layout settled: changes that wait for a laid-out frame are shown.
+    fn settled(surface: &pengvin_gui::Offscreen) -> Vec<slint::Rgb8Pixel> {
+        surface.frame();
+        surface.frame()
+    }
+
+    #[test]
+    fn an_override_pencil_brings_its_row_into_view() {
+        let surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None);
+        app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+        app.ui.global::<Ink>().set_motion(false);
+        app.ui.invoke_skip_intro();
+        app.ui.show().unwrap();
+
+        // The longest group, and its last row in the order Settings lists them.
+        let (group, last, rows) = {
+            let state = app.state.borrow();
+            let snapshot = state.snapshot.as_ref().unwrap();
+            let entries = &snapshot.loaded.as_ref().unwrap().entries;
+            let group = snapshot
+                .groups(false)
+                .into_iter()
+                .max_by_key(|group| entries.iter().filter(|entry| entry.group == *group).count())
+                .unwrap()
+                .to_owned();
+            let mut rows: Vec<_> = entries.iter().filter(|entry| entry.group == group).collect();
+            rows.sort_by_key(|entry| view::section(entry).0);
+            (group, rows.last().unwrap().key.clone(), rows.len())
+        };
+        assert!(rows >= 12, "{group} has {rows} rows, too few to run past a 700 px window");
+
+        // The group opened from its tab: the top of it, nothing picked.
+        app.state.borrow_mut().group = group;
+        app.app().set_page(Page::Settings);
+        app.fill_settings();
+        let top = settled(&surface);
+
+        // The pencil for its last row, through the same handoff the Profiles page uses.
+        app.edit_setting(&last);
+        assert_eq!(app.app().get_focus_key(), last.as_str());
+        let picked = settled(&surface);
+        assert!(top != picked, "the picked row {last} stays out of view");
     }
 }

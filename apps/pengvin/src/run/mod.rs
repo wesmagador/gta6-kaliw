@@ -9,10 +9,14 @@ pub mod plan;
 pub mod precompile;
 pub mod record;
 mod recording;
-mod report;
+pub(crate) mod report;
 pub mod rest;
-mod session;
-mod spec;
+pub(crate) mod session;
+pub(crate) mod spec;
+
+/// Serializes tests that change the process-global stop/signal state or spawn a watched child.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::fs::File;
 use std::os::fd::RawFd;
@@ -117,16 +121,20 @@ pub struct Args {
 #[derive(Serialize, Deserialize)]
 pub struct TitleHandoff {
     pub settings: Settings,
+    /// Where the in-game menu writes a change to a setting it shares with the config.
+    pub written: crate::settings::Written,
     pub exe: PathBuf,
     pub probes: Option<RawFd>,
+    #[serde(default)]
+    pub(crate) benchmark: Option<session::TitleBenchmark>,
 }
 
-fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
+pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
     reporter.refused(failures);
     ExitCode::from(failures.first().map_or(1, Failure::code))
 }
 
-fn title_spec(plan: &Plan, title_args: &[String], probes: Option<RawFd>) -> Spec<TitleHandoff> {
+pub(crate) fn title_spec(plan: &Plan, written: crate::settings::Written, title_args: &[String], probes: Option<RawFd>) -> Spec<TitleHandoff> {
     Spec {
         unit: plan.scope.then(|| Unit {
             name: format!("pengvin-title-{}", std::process::id()),
@@ -139,8 +147,10 @@ fn title_spec(plan: &Plan, title_args: &[String], probes: Option<RawFd>) -> Spec
         env: plan.title_env(),
         handoff: TitleHandoff {
             settings: plan.settings.clone(),
+            written,
             exe: plan.game.exe(),
             probes,
+            benchmark: None,
         },
         channel: true,
         inherit: probes.into_iter().collect(),
@@ -221,7 +231,8 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let _awake = record::keep_gpus_awake(&plan.gpus);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    if precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log))? == Passed::Interrupted {
+    let passed = precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log));
+    if passed? == Passed::Interrupted {
         return Ok(ExitCode::from(130));
     }
 
@@ -232,8 +243,37 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         code: None,
     });
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
-    let spec = title_spec(plan, title_args, recording.probes());
-    let Some(ran) = child::watched(&spec, reporter, Some(&log), &|pid| recording.watch(pid))? else {
+    let written = session.resolved.written(&crate::pengvin_menu::shared::KEYS);
+    let mut spec = title_spec(plan, written, title_args, recording.probes());
+    // Only the PengVIn page, its landing shortcut and the mod menu can ask for a run in play.
+    let in_game_benchmark = plan.settings.title.menu || plan.settings.dev.mod_menu.is_some();
+    let benchmark = match in_game_benchmark.then(|| session.interactive_benchmark(reporter)) {
+        Some(Ok(benchmark)) => {
+            benchmark.wire(&mut spec);
+            Some(benchmark)
+        }
+        Some(Err(failure)) => {
+            reporter.note(&format!("In-game benchmarking unavailable: {}", failure.message()));
+            spec.handoff.settings.dev.script.benchmark_session = None;
+            None
+        }
+        None => None,
+    };
+    let result = child::watched_with_messages(
+        &spec,
+        reporter,
+        Some(&log),
+        &|pid| recording.watch(pid),
+        &|message, lost| {
+            if let Some(benchmark) = &benchmark {
+                benchmark.heard(message, lost);
+            }
+        },
+    );
+    if let Some(benchmark) = benchmark {
+        benchmark.finish(&result);
+    }
+    let Some(ran) = result? else {
         return Ok(ExitCode::from(130));
     };
     let exit = ran.exit;
@@ -306,11 +346,21 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
     };
     let entries = resolved.entries();
     let planned = Plan::new(resolved.settings.clone(), &resolved.file);
-    let prepared = planned.as_ref().ok().map(|plan| title_spec(plan, title_args, None).prepare());
+    let written = resolved.written(&crate::pengvin_menu::shared::KEYS);
+    let prepared = planned.as_ref().ok().map(|plan| title_spec(plan, written, title_args, None).prepare());
+    // A real run moves an old pause-menu ini's display settings into config.toml first: say what that changes.
+    // An ini that cannot be read stops a real run, so it stops the dry run too.
+    let ini_move = match crate::pengvin_menu::config::ini_move(&resolved) {
+        Ok(planned) => planned.map(|planned| planned.note()),
+        Err(failure) => return refused(&reporter, &[failure]),
+    };
     let notes: Vec<String> = planned
         .as_ref()
-        .map(|plan| plan.notes.iter().cloned().chain(profiling.then(|| recording::note(&plan.settings))).collect())
-        .unwrap_or_default();
+        .map(|plan| plan.notes.iter().cloned().chain(profiling.then(|| recording::note(&plan.settings))).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(ini_move)
+        .collect();
     let command = match &prepared {
         Some(Ok(prepared)) => Some(&prepared.command),
         Some(Err(failure)) => return refused(&reporter, std::slice::from_ref(failure)),

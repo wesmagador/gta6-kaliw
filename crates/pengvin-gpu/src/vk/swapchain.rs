@@ -1,8 +1,11 @@
 use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+
+use crate::frame::{CompositionClock, CompositionQuery, CompositionTiming, HudPresent, PresentAttempt};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use super::VkError;
-use super::compose::{Composer, HDR10_PQ_COLOR_SPACE, Plane};
+use super::compose::{Composer, HDR10_PQ_COLOR_SPACE, PerfHud, Plane};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
@@ -115,6 +118,8 @@ pub struct SwapchainPresenter {
     acquire_semaphores: [VkSemaphore; FRAMES_IN_FLIGHT],
     render_finished_semaphores: Vec<VkSemaphore>,
     in_flight_fences: [VkFence; FRAMES_IN_FLIGHT],
+    composition_clock: OnceLock<Option<CompositionClock>>,
+    composition_queries: [Option<Arc<CompositionQuery>>; FRAMES_IN_FLIGHT],
     frame_index: usize,
     hud: crate::hud::Hud,
     framegen: Option<super::framegen::Swapchain>,
@@ -339,6 +344,8 @@ impl SwapchainPresenter {
             acquire_semaphores,
             render_finished_semaphores: Vec::new(),
             in_flight_fences,
+            composition_clock: OnceLock::new(),
+            composition_queries: Default::default(),
             frame_index: 0,
             hud: crate::hud::Hud::new(FRAMES_IN_FLIGHT),
             framegen: None,
@@ -451,10 +458,11 @@ impl SwapchainPresenter {
         }
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
 
+        let mut stands = super::framegen::stands();
         let formats = surface_formats(self.ctx, self.surface)?;
         let chosen_format = if self.hdr10 {
             // AMD's frame generation swapchain takes A2B10G10R10 alone (`framegen`): it is preferred then.
-            let for_framegen = super::framegen::holds_queue()
+            let for_framegen = stands
                 .then(|| {
                     formats.iter().copied().find(|f| {
                         f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
@@ -592,11 +600,22 @@ impl SwapchainPresenter {
         let mut old_swapchain = old_swapchain;
         // AMD's swapchain made again in place keeps the images it made at first, in their first format: after
         // a format change (SDR to HDR10) the interpolation read 10-bit frames as 8-bit ones. It is made anew.
-        if format_changed && let Some(framegen) = self.framegen.take() {
+        if let Some(framegen) = self.framegen.take_if(|_| format_changed || !stands) {
             framegen.destroy(self.ctx, old_swapchain);
             old_swapchain = VK_NULL_HANDLE;
             new_swapchain = VK_NULL_HANDLE;
             ci.oldSwapchain = VK_NULL_HANDLE;
+        }
+        if stands {
+            super::framegen::take_queue();
+            if self.framegen.is_none() && old_swapchain != VK_NULL_HANDLE {
+                unsafe { destroy_sc(self.ctx.device, old_swapchain, std::ptr::null()) };
+                old_swapchain = VK_NULL_HANDLE;
+                new_swapchain = VK_NULL_HANDLE;
+                ci.oldSwapchain = VK_NULL_HANDLE;
+            }
+        } else {
+            super::framegen::release_queue();
         }
         // AMD's swapchain is remade in place; on failure it is destroyed and our own is made, so the surface always has one.
         let remade = self.framegen.as_mut().map(|framegen| framegen.recreate(self.ctx, &ci, &mut new_swapchain));
@@ -605,6 +624,7 @@ impl SwapchainPresenter {
                 framegen.destroy(self.ctx, old_swapchain);
             }
             super::framegen::give_up(&format!("AMD's swapchain could not be made again (VkResult {res})"));
+            stands = false;
             old_swapchain = VK_NULL_HANDLE;
             new_swapchain = VK_NULL_HANDLE;
             ci.oldSwapchain = VK_NULL_HANDLE;
@@ -612,7 +632,7 @@ impl SwapchainPresenter {
         let created = match &mut self.framegen {
             Some(_) => VK_SUCCESS,
             None => {
-                let framegen = (old_swapchain == VK_NULL_HANDLE && super::framegen::holds_queue())
+                let framegen = stands
                     .then(|| super::framegen::Swapchain::create(self.ctx, &ci, &mut new_swapchain))
                     .flatten();
                 match framegen {
@@ -803,6 +823,39 @@ impl SwapchainPresenter {
 
     /// `title_frame` is the title's frame current at its PresentX, for Anti-Lag's PRESENT update.
     pub fn present(&mut self, planes: &[Plane], title_frame: u64) -> Result<bool, VkError> {
+        self.present_sampled(planes, title_frame, &mut None)
+    }
+
+    fn composition_query(
+        &mut self,
+        slot: usize,
+        attempt: &PresentAttempt,
+    ) -> Option<Arc<CompositionQuery>> {
+        let clock = self
+            .composition_clock
+            .get_or_init(|| {
+                CompositionClock::for_queue(self.ctx, self.ctx.graphics_queue().family())
+            })
+            .as_ref()?;
+        let pool = &mut self.composition_queries[slot];
+        if pool.is_none() {
+            *pool = clock.allocate_present(self.ctx);
+        }
+        let pool = pool.as_mut()?;
+        if Arc::get_mut(pool).is_none() {
+            attempt.refresh_queries();
+        }
+        // The slot fence has already completed and exclusive ownership rules out a concurrent reader.
+        clock.reset_present(Arc::get_mut(pool)?, attempt.key());
+        Some(Arc::clone(pool))
+    }
+
+    pub(crate) fn present_sampled(
+        &mut self,
+        planes: &[Plane],
+        title_frame: u64,
+        attempt: &mut Option<PresentAttempt>,
+    ) -> Result<bool, VkError> {
         super::shown::presented(Err("nothing was presented"));
         if planes.is_empty() {
             return Ok(false);
@@ -822,6 +875,9 @@ impl SwapchainPresenter {
         let rgen = LIVE_RESIZE_GEN.load(Ordering::Acquire);
         if rgen != self.seen_resize_gen {
             self.seen_resize_gen = rgen;
+            self.needs_recreate = true;
+        }
+        if self.framegen.is_some() != super::framegen::stands() {
             self.needs_recreate = true;
         }
         if self.needs_recreate && !self.recreate_swapchain()? {
@@ -903,6 +959,18 @@ impl SwapchainPresenter {
             (self.ctx.dev.begin_command_buffer)(cmd, &begin)
         })?;
         crate::vk::probe::began(cmd, 0);
+        let query = attempt.as_ref().and_then(|attempt| {
+            if self.framegen.is_none() && self.composer.is_some() {
+                self.composition_query(slot, attempt)
+            } else {
+                None
+            }
+        });
+        if let Some(query) = &query {
+            unsafe {
+                (self.ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, query.pool, 0);
+            }
+        }
 
         let image = image_index as usize;
         let sdr_output = self.format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -910,59 +978,106 @@ impl SwapchainPresenter {
             (Some(framegen), Some(composer), None) if framegen.shows_over() => composer.split(planes, self.extent, sdr_output),
             _ => None,
         };
-        let mut hud = None;
+        let mut curtain = false;
+        let mut hud = HudPresent::default();
+        let mut hud_query = false;
+        let mut shown_hud = None;
         if let Some(composer) = &self.composer {
-            if let Some(composition) = &hdr_composition {
-                composer.record_prepared_hdr10(
-                    cmd,
-                    composition,
-                    self.images[image],
-                    self.views[image],
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                );
-            } else if over.is_some() {
-                composer.record_scene(
-                    cmd,
-                    planes,
-                    self.images[image],
-                    self.views[image],
-                    self.extent,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                );
-            } else {
-                composer.record(
-                    cmd,
-                    planes,
-                    self.images[image],
-                    self.views[image],
-                    self.extent,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    sdr_output,
-                );
-            }
+            let started = attempt.is_some().then(std::time::Instant::now);
+            let layer = crate::hud::BenchmarkLayer::for_present();
+            let level = pengvin_core::hud::level();
             let picture = crate::hud::Picture {
                 image: self.images[image],
                 extent: self.extent,
-                title: planes
-                    .iter()
-                    .map(|p| (p.image.desc.width, p.image.desc.height))
-                    .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
-                    .unwrap_or_default(),
+                title: planes.iter().map(|p| (p.image.desc.width, p.image.desc.height))
+                    .max_by_key(|&(w, h)| u64::from(w) * u64::from(h)).unwrap_or_default(),
                 format: self.format.format,
                 pq: self.hdr10,
                 shown: self.framegen.is_some().then(pengvin_win32::vk_thunk::dll_presents),
             };
-            if self.framegen.as_ref().is_some_and(|f| f.shows_over()) {
-                hud = self.hud.record_held(self.ctx, cmd, slot, &picture);
+            if self.framegen.is_some() {
+                // AMD generates from the image it is handed: the panel goes onto each frame it shows.
+                if let Some(composition) = &hdr_composition {
+                    composer.record_prepared_hdr10(
+                        cmd,
+                        composition,
+                        self.images[image],
+                        self.views[image],
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    );
+                } else if over.is_some() {
+                    composer.record_scene(
+                        cmd,
+                        planes,
+                        self.images[image],
+                        self.views[image],
+                        self.extent,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    );
+                } else {
+                    composer.record(
+                        cmd,
+                        planes,
+                        self.images[image],
+                        self.views[image],
+                        self.extent,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        sdr_output,
+                    );
+                }
+                if hud_after_generation(
+                    self.framegen.as_ref().is_some_and(|framegen| framegen.shows_over()),
+                    over.is_some(),
+                ) {
+                    shown_hud = self.hud.record_held(self.ctx, cmd, slot, &picture);
+                } else {
+                    self.hud.record(self.ctx, cmd, slot, &picture);
+                }
             } else {
-                self.hud.record(self.ctx, cmd, slot, &picture);
+                let plane = self.hud.prepare(self.ctx, cmd, slot, &picture, &layer, level);
+                hud.cpu_ns = started.map(|start| start.elapsed().as_nanos() as u64);
+                hud.no_plane = !crate::hud::enabled(level);
+                if let Some(plane) = plane {
+                    let drawn = composer.record_with_perf_hud(
+                        cmd, planes, picture.image, self.views[image], picture.extent,
+                        sdr_output,
+                        hdr_composition.as_ref(),
+                        PerfHud { plane, query: query.as_ref().map(|query| query.pool) },
+                    );
+                    hud.cpu_ns = hud.cpu_ns.zip(drawn).map(|(prepare, draw)| prepare + draw);
+                    hud_query = drawn.is_some();
+                } else if let Some(composition) = &hdr_composition {
+                    composer.record_prepared_hdr10(
+                        cmd,
+                        composition,
+                        self.images[image],
+                        self.views[image],
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    );
+                } else {
+                    composer.record(
+                        cmd,
+                        planes,
+                        self.images[image],
+                        self.views[image],
+                        self.extent,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        sdr_output,
+                    );
+                }
             }
+            curtain = self.hud.record_benchmark(self.ctx, cmd, slot, &picture, layer);
         }
 
+        if let Some(query) = &query {
+            unsafe {
+                (self.ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, query.pool, 1);
+            }
+        }
         crate::vk::probe::ending(cmd);
         VkError::check("vkEndCommandBuffer(present)", unsafe {
             (self.ctx.dev.end_command_buffer)(cmd)
-        })?;
+        }).inspect_err(|_| self.hud.invalidate_upload())?;
 
         let render_done_sem = self.render_finished_semaphores[image_index as usize];
         let wait_info = VkSemaphoreSubmitInfo {
@@ -998,11 +1113,20 @@ impl SwapchainPresenter {
             signalSemaphoreInfoCount: 1,
             pSignalSemaphoreInfos: &signal_info,
         };
-        self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)?;
+        let composition = match query {
+            Some(query) => CompositionTiming::Pending { query, submitted_ns: crate::frame::monotonic_ns(), with_hud: hud_query },
+            None if attempt.is_some() && self.composer.is_some()
+                && self.composition_clock.get().is_some_and(Option::is_some) => CompositionTiming::Lost,
+            None => CompositionTiming::Unavailable,
+        };
+        self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
+            .inspect_err(|_| self.hud.invalidate_upload())?;
 
+        // Held through AMD's present, which takes the frame configured now.
+        let mut presenting = None;
         let present_fn = match &mut self.framegen {
             Some(framegen) => {
-                framegen.configure(self.swapchain);
+                presenting = Some(framegen.configure(self.swapchain));
                 framegen.present()
             }
             None => self.ctx.dev.queue_present_khr.unwrap(),
@@ -1044,18 +1168,40 @@ impl SwapchainPresenter {
         let pres_res = if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
-            let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud };
+            let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud: shown_hud };
             super::framegen::presenting(&shown, || unsafe { present_fn(q, &present_info) })
         } else {
             let q = self.ctx.graphics_queue().lock();
             unsafe { present_fn(*q, &present_info) }
         };
+        if let Some(attempt) = attempt.take() {
+            let present_id = attempt.id();
+            if self.framegen.is_some() {
+                // AMD's replacement does not expose the base frame's host WSI result.
+                attempt.unobserved();
+            } else {
+                attempt.wsi(pres_res, composition, self.ctx.extensions.calibrated_timestamps, hud);
+            }
+            // INFO is an unbuffered stderr write: only curtain changes, not every measured present.
+            static LAST_CURTAIN: AtomicU8 = AtomicU8::new(2);
+            let now = u8::from(curtain);
+            if LAST_CURTAIN.swap(now, Ordering::Relaxed) != now {
+                tracing::info!(
+                    target: "pengvin::benchmark",
+                    present_id,
+                    curtain = if curtain { "on" } else { "off" },
+                    accepted = pres_res == VK_SUCCESS || pres_res == VK_SUBOPTIMAL_KHR,
+                    "benchmark present curtain"
+                );
+            }
+        }
         pengvin_probe::emit!(Present {
             id: present_id.unwrap_or(0),
             frame: crate::frame::current(),
             step: pengvin_probe::facts::PresentStep::Handed,
             at: 0,
         });
+        drop(presenting);
         match pres_res {
             VK_SUCCESS => {}
             VK_SUBOPTIMAL_KHR | VK_ERROR_OUT_OF_DATE_KHR => {
@@ -1161,6 +1307,31 @@ impl Drop for SwapchainPresenter {
             && let Some(destroy_surface) = self.ctx.inst.destroy_surface_khr
         {
             unsafe { destroy_surface(self.ctx.instance, self.surface, std::ptr::null()) };
+        }
+    }
+}
+
+/// Whether the performance HUD is copied onto each frame AMD shows, after generation, instead of
+/// being recorded into the image generation interpolates. AMD composes over the title's planes
+/// whenever its swapchain shows over them; `split` only says the composer could split an SDR frame,
+/// so on HDR output the panel is still held back from the generated image.
+fn hud_after_generation(shows_over: bool, split: bool) -> bool {
+    shows_over || split
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hud_after_generation;
+
+    #[test]
+    fn the_performance_hud_is_held_back_after_generation_on_hdr_output_too() {
+        let cases = [
+            ("HDR output: AMD shows over, the composer cannot split", true, false, true),
+            ("SDR output split", true, true, true),
+            ("no frame generation", false, false, false),
+        ];
+        for (case, shows_over, split, want) in cases {
+            assert_eq!(hud_after_generation(shows_over, split), want, "case {case}");
         }
     }
 }

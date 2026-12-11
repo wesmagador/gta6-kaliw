@@ -67,6 +67,7 @@ pub struct VkExtensions {
     pub swapchain: bool,
     pub present_wait: bool,
     pub present_timing: bool,
+    pub calibrated_timestamps: bool,
     pub anti_lag: bool,
     pub surface_capabilities2: bool,
     pub surface: bool,
@@ -263,6 +264,8 @@ pub struct VkContext {
 
     pub api_version: u32,
     pub device_name: String,
+    /// The selected physical device's `VkPhysicalDeviceProperties::vendorID`.
+    pub vendor_id: u32,
     pub(super) pci_address: Option<[u32; 4]>,
     pub extensions: VkExtensions,
     pub hdr10_colorspace: bool,
@@ -419,6 +422,7 @@ impl VkContext {
                 "{device_name}: Vulkan 1.3+ required"
             )));
         }
+        super::report_physical_device(props.vendorID, props.deviceID, &device_name);
 
         let mut memory_properties: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe {
@@ -738,10 +742,28 @@ impl VkContext {
             chain!(q_present_id);
             chain!(q_present_wait);
         }
+        let calibrated_timestamps = [
+            (
+                "VK_KHR_calibrated_timestamps",
+                c"VK_KHR_calibrated_timestamps",
+                c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
+            ),
+            (
+                "VK_EXT_calibrated_timestamps",
+                c"VK_EXT_calibrated_timestamps",
+                c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
+            ),
+        ]
+        .into_iter()
+        .find(|&(extension, _, query)| {
+            avail_dev_exts.contains(extension)
+                && supports_device_time_domain(&lib, instance, physical_device, query)
+        })
+        .map(|(_, extension, _)| extension);
         let present_timing_exts = present_wait_exts
             && surface_capabilities2
             && avail_dev_exts.contains("VK_KHR_present_id2")
-            && avail_dev_exts.contains("VK_KHR_calibrated_timestamps")
+            && calibrated_timestamps == Some(c"VK_KHR_calibrated_timestamps")
             && avail_dev_exts.contains("VK_EXT_present_timing");
         if present_timing_exts {
             chain!(q_present_id2);
@@ -1202,6 +1224,10 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_swapchain".as_ptr());
             exts.swapchain = true;
         }
+        if let Some(extension) = calibrated_timestamps {
+            enabled_dev_exts.push(extension.as_ptr());
+            exts.calibrated_timestamps = true;
+        }
         if present_wait_exts && q_present_id.enabled != 0 && q_present_wait.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_present_id".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_present_wait".as_ptr());
@@ -1210,7 +1236,6 @@ impl VkContext {
             chain_en!(en_present_wait);
             if present_timing_exts && q_present_id2.enabled != 0 && q_present_timing.presentTiming != 0 {
                 enabled_dev_exts.push(c"VK_KHR_present_id2".as_ptr());
-                enabled_dev_exts.push(c"VK_KHR_calibrated_timestamps".as_ptr());
                 enabled_dev_exts.push(c"VK_EXT_present_timing".as_ptr());
                 exts.present_timing = true;
                 chain_en!(en_present_id2);
@@ -1495,6 +1520,7 @@ impl VkContext {
             dev,
             api_version,
             device_name,
+            vendor_id: props.vendorID,
             pci_address,
             extensions: exts,
             hdr10_colorspace,
@@ -1703,7 +1729,16 @@ impl VkContext {
 
 
     pub fn heap_budget(&self, heap: u32) -> Option<(u64, u64)> {
-        if !self.extensions.memory_budget || heap >= 16 {
+        let (budgets, usages) = self.heap_budgets()?;
+        let heap = heap as usize;
+        Some((*budgets.get(heap)?, *usages.get(heap)?))
+    }
+
+    /// Every heap's budget and usage (`VK_EXT_memory_budget`), from one
+    /// `vkGetPhysicalDeviceMemoryProperties2`: a probe that needs several heaps no longer asks the
+    /// driver once per heap. `None` without the extension.
+    pub fn heap_budgets(&self) -> Option<([u64; 16], [u64; 16])> {
+        if !self.extensions.memory_budget {
             return None;
         }
         let mut budget = VkPhysicalDeviceMemoryBudgetPropertiesEXT {
@@ -1718,7 +1753,7 @@ impl VkContext {
             memoryProperties: unsafe { std::mem::zeroed() },
         };
         unsafe { (self.inst.get_physical_device_memory_properties2)(self.physical_device, &mut props) };
-        Some((budget.heapBudget[heap as usize], budget.heapUsage[heap as usize]))
+        Some((budget.heapBudget, budget.heapUsage))
     }
 
     pub fn heap_headroom(&self, heap: u32) -> u64 {
@@ -2183,6 +2218,11 @@ impl VkContext {
             })
     }
 
+    pub fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
+        self.title_provider()
+            .map_or_else(|_| Vec::new(), super::provider::Provider::standing_waits)
+    }
+
     pub fn wait_card(&self, semaphore: VkSemaphore, value: u64) -> Result<(), VkResult> {
         let info = VkSemaphoreWaitInfo {
             sType: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -2420,6 +2460,26 @@ fn max_buffer_size(inst: &VkInstanceFns, physical: VkPhysicalDevice) -> u64 {
     };
     unsafe { (inst.get_physical_device_properties2)(physical, &mut props2) };
     maintenance4.maxBufferSize
+}
+
+fn supports_device_time_domain(
+    lib: &VulkanLibrary,
+    instance: VkInstance,
+    physical: VkPhysicalDevice,
+    name: &std::ffi::CStr,
+) -> bool {
+    type Domains = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut i32) -> VkResult;
+    const DEVICE_TIME_DOMAIN: i32 = 0;
+    let Some(domains) = (unsafe { lib.load_instance_fn::<Domains>(instance, name) }) else {
+        return false;
+    };
+    let mut count = 0;
+    if unsafe { domains(physical, &mut count, std::ptr::null_mut()) } != VK_SUCCESS {
+        return false;
+    }
+    let mut values = vec![-1; count as usize];
+    let result = unsafe { domains(physical, &mut count, values.as_mut_ptr()) };
+    result == VK_SUCCESS && values[..count as usize].contains(&DEVICE_TIME_DOMAIN)
 }
 
 fn plan_queues(

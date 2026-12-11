@@ -1,6 +1,250 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use pengvin_core::bench_stats::{Segment, ShaderObjectCache, Summary, segment_stats};
+use pengvin_core::hud::Level;
+use pengvin_gpu::hud::{
+    Results, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings, ResultsVerdict,
+    SystemInfo,
+};
+use pengvin_loader::script_hook::{BenchmarkResults, BenchmarkResultsHooks};
+use pengvin_loader::settings::SessionRunState;
+
+use crate::benchmark::{CacheState, Provenance, Verdict, measured_hud_levels, shader_object_cache_label};
+
+#[derive(serde::Deserialize)]
+struct ResultsSession {
+    system: Provenance,
+    runs: Vec<ResultsRun>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResultsRun {
+    run_id: String,
+    state: SessionRunState,
+    path: Option<PathBuf>,
+    provisional_verdict: Verdict,
+    final_verdict: Option<Verdict>,
+    shader_object_cache: Option<ShaderObjectCache>,
+}
+
+impl ResultsSession {
+    fn read() -> Option<Self> {
+        let path = pengvin_loader::settings::settings()
+            .benchmark_session
+            .as_deref()?;
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    fn take_run(&mut self, run_id: &str) -> Option<ResultsRun> {
+        let index = self.runs.iter().position(|run| run.run_id == run_id)?;
+        Some(self.runs.swap_remove(index))
+    }
+}
+
+struct ShownBenchmark {
+    run_id: String,
+    handle: ResultsHandle,
+    summary: Option<Summary>,
+    hud_level: Option<Level>,
+    next_read: Instant,
+}
+
+struct BenchmarkReports {
+    shown: Option<ShownBenchmark>,
+    previous: BTreeMap<Level, Summary>,
+}
+
+static BENCHMARK_REPORTS: Mutex<BenchmarkReports> = Mutex::new(BenchmarkReports {
+    shown: None,
+    previous: BTreeMap::new(),
+});
+
+impl BenchmarkReports {
+    fn comparable(&self, hud_level: Option<Level>) -> Option<Summary> {
+        self.previous.get(&hud_level?).cloned()
+    }
+}
+
+fn stable_hud_level(changes: &[(u64, Level)], start: u64, end: u64) -> Option<Level> {
+    let levels = measured_hud_levels(changes, start, end);
+    match levels.as_slice() {
+        [level] => Some(level.level),
+        _ => None,
+    }
+}
+
+/// The level the HUD held through the measured window, from the history frozen with the run.
+fn results_hud_level(results: &BenchmarkResults) -> Option<Level> {
+    let window = results.windows.iter().find(|window| window.segment == Segment::Measured)?;
+    stable_hud_level(&results.hud_changes, window.start_ns, window.end_ns)
+}
+
+const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+fn hud_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
+    let (verdict, reasons) = match verdict {
+        Verdict::Yes => (ResultsVerdict::Yes, Vec::new()),
+        Verdict::No { reasons } => (ResultsVerdict::No, reasons),
+        Verdict::NotShown { reasons } => (ResultsVerdict::NotShown, reasons),
+    };
+    let reasons = reasons
+        .into_iter()
+        .filter_map(|reason| {
+            let serde_json::Value::String(reason) = serde_json::to_value(reason).ok()? else {
+                return None;
+            };
+            Some(reason.replace('_', " "))
+        })
+        .collect();
+    (verdict, reasons)
+}
+
+fn provisional_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
+    if matches!(&verdict, Verdict::NotShown { reasons } if reasons == &[crate::benchmark::Reason::IncompleteFlush])
+    {
+        return (ResultsVerdict::Pending, Vec::new());
+    }
+    hud_verdict(verdict)
+}
+
+fn show_benchmark_results(results: BenchmarkResults) {
+    let mut system = SystemInfo::default();
+    let mut settings = ResultsSettings::default();
+    let mut verdict = ResultsVerdict::Pending;
+    let mut reasons = Vec::new();
+    if let Some(mut session) = ResultsSession::read() {
+        let shader_object_cache = session.take_run(&results.run_id).and_then(|run| {
+            (verdict, reasons) = provisional_verdict(run.provisional_verdict);
+            run.shader_object_cache.as_ref().map(shader_object_cache_label)
+        });
+        let source = session.system;
+        system = SystemInfo {
+            cpu: source.cpu,
+            gpu: source.gpu,
+            driver: source.driver,
+            kernel: source.kernel_release,
+        };
+        settings = ResultsSettings {
+            render_extent: source.render_extent_px,
+            output_extent: source.output_extent_px,
+            upscaler: source.upscaler,
+            frame_generation: source.frame_generation,
+            shader_object_cache,
+            cache: source.cache.map(|state| match state {
+                CacheState::Cold => "Cold".into(),
+                CacheState::Warm => "Warm".into(),
+            }),
+        };
+    }
+    let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let summary = segment_stats(&results.samples, Segment::Measured).map(|stats| stats.summary);
+    let hud_level = results_hud_level(&results);
+    let handle = pengvin_gpu::hud::show_benchmark_results(
+        Results {
+            origin: results.origin,
+            samples: results.samples,
+            windows: results.windows,
+            previous: reports.comparable(hud_level),
+            verdict,
+            reasons,
+            system,
+            settings,
+            timestamp: None,
+            file_name: None,
+        },
+        |_| {},
+    );
+    reports.shown = Some(ShownBenchmark {
+        run_id: results.run_id,
+        handle,
+        summary,
+        hud_level,
+        next_read: Instant::now() + EXPORT_POLL_INTERVAL,
+    });
+}
+
+fn poll_benchmark_results_export() {
+    let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(shown) = reports
+        .shown
+        .as_mut()
+        .filter(|shown| now >= shown.next_read)
+    else {
+        return;
+    };
+    shown.next_read = now + EXPORT_POLL_INTERVAL;
+    if let Some(run) =
+        ResultsSession::read().and_then(|mut session| session.take_run(&shown.run_id))
+        && matches!(run.state, SessionRunState::Saving)
+    {
+        let (verdict, reasons) = provisional_verdict(run.provisional_verdict);
+        pengvin_gpu::hud::update_benchmark_results_export(
+            shown.handle,
+            ResultsExport {
+                state: ResultsExportState::Saving,
+                path: None,
+                verdict,
+                reasons,
+            },
+        );
+    }
+}
+
+fn completed_export(run: Option<ResultsRun>) -> ResultsExport {
+    if let Some(run) = run
+        && matches!(run.state, SessionRunState::Saved)
+        && let (Some(path), Some(verdict)) = (run.path, run.final_verdict)
+    {
+        let (verdict, reasons) = hud_verdict(verdict);
+        ResultsExport {
+            state: ResultsExportState::Saved,
+            path: Some(path),
+            verdict,
+            reasons,
+        }
+    } else {
+        ResultsExport {
+            state: ResultsExportState::Failed,
+            path: None,
+            verdict: ResultsVerdict::NotShown,
+            reasons: vec!["The export could not be saved.".into()],
+        }
+    }
+}
+
+fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader::script_hook::BenchmarkExportAck) {
+    let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shown) = reports.shown.take_if(|shown| shown.run_id == run_id) else {
+        return;
+    };
+    use pengvin_loader::script_hook::BenchmarkExportAck;
+
+    let run = (acknowledgement == BenchmarkExportAck::Saved)
+        .then(ResultsSession::read)
+        .flatten()
+        .and_then(|mut session| session.take_run(run_id));
+    let export = if acknowledgement == BenchmarkExportAck::Unconfirmed {
+        ResultsExport {
+            state: ResultsExportState::Unconfirmed,
+            path: None,
+            verdict: ResultsVerdict::NotShown,
+            reasons: Vec::new(),
+        }
+    } else {
+        completed_export(run)
+    };
+    if export.verdict == ResultsVerdict::Yes
+        && let (Some(level), Some(summary)) = (shown.hud_level, shown.summary)
+    {
+        reports.previous.insert(level, summary);
+    }
+    pengvin_gpu::hud::update_benchmark_results_export(shown.handle, export);
+}
 
 pub enum Mode {
     Bind { imports: bool },
@@ -24,7 +268,11 @@ fn check_cpu_features() -> Result<()> {
 
 fn fsr4_asked() -> Option<pengvin_loader::resolution::Fsr4Preset> {
     let preset = pengvin_loader::resolution::Fsr4Preset::asked()?;
-    let dir = crate::settings::get().paths.fsr4();
+    let settings = crate::settings::get();
+    pengvin_hle::modules::fidelityfx::set_prefer_fsr3(
+        settings.display.upscaler == pengvin_loader::resolution::Upscaler::Fsr3,
+    );
+    let dir = settings.paths.fsr4();
     match pengvin_hle::modules::fidelityfx::ask(&dir) {
         Ok(what) => {
             println!("fsr4: {what}");
@@ -34,6 +282,30 @@ fn fsr4_asked() -> Option<pengvin_loader::resolution::Fsr4Preset> {
             println!("fsr4: {why}: the title's own upscaler runs");
             None
         }
+    }
+}
+
+/// The display the benchmark reports: the output the patches applied (the title's own default when
+/// they refused), its render extent and the upscaler that is really in place.
+struct DisplayReport {
+    output: [u32; 2],
+    render: [u32; 2],
+    upscaler: String,
+}
+
+fn display_report(
+    applied_output: Option<(u32, u32)>,
+    fsr4: Option<(pengvin_loader::resolution::Fsr4Preset, bool)>,
+    settings: &crate::settings::Settings,
+) -> DisplayReport {
+    let output = applied_output.unwrap_or_else(pengvin_loader::resolution::default_output);
+    // Only a FidelityFX patch that applied sets the render size and names the upscaler.
+    let applied = fsr4.and_then(|(preset, applied)| applied.then_some(preset));
+    let (render, upscaler) = crate::benchmark::provenance::rendered(settings, output, applied);
+    DisplayReport {
+        output: [output.0, output.1],
+        render,
+        upscaler,
     }
 }
 
@@ -106,6 +378,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     };
     // SAFETY: nothing else maps at the images' ranges; they stay mapped for the process.
     let title = unsafe { pengvin_loader::map_native_title(exe, &wanted)? };
+    crate::run::channel::benchmark_title_loaded(&title.main.info)?;
     let base = title.main.image_base as usize;
     pengvin_hle::runtime::set_main_image(base);
     pengvin_hle::runtime::set_image_path(base, exe);
@@ -268,15 +541,19 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         unsafe { pengvin_loader::haptics::install_asked(base, size) };
     }
     let output = crate::pengvin_menu::boot_state()
+        .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
-    if !(crate::pengvin_menu::enabled() && crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())) {
-        unsafe { pengvin_loader::resolution::apply_asked(base, size, output) };
-    }
+    let applied_output = if crate::pengvin_menu::enabled()
+        && crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
+    {
+        output
+    } else {
+        unsafe { pengvin_loader::resolution::apply_asked(base, size, output) }
+    };
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
-    if let Some(preset) = fsr4 {
-        unsafe { pengvin_loader::resolution::apply_fsr4(base, size, preset) };
-    }
+    let fsr4_applied = fsr4
+        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_fsr4(base, size, preset) });
     if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::install(base, &saves);
     }
@@ -299,9 +576,40 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         );
         pengvin_loader::vehicle_pool::watch(base, size, pengvin_gpu::title_memory_off_limits);
     }
-    unsafe { pengvin_loader::script_hook::install_asked(base, &title.main.info, pengvin_gpu::presents) };
-    let output = output.unwrap_or_else(pengvin_loader::resolution::output);
+    if pengvin_loader::settings::settings()
+        .benchmark_session
+        .is_some()
+    {
+        pengvin_loader::script_hook::install_benchmark_results_hooks(BenchmarkResultsHooks {
+            show: show_benchmark_results,
+            poll_export: poll_benchmark_results_export,
+            update_export: update_benchmark_results_export,
+            input: pengvin_gpu::hud::results_input,
+            visible: pengvin_gpu::hud::benchmark_results_visible,
+            before_exit: crate::run::channel::await_benchmark_exports,
+        })
+        .map_err(|_| anyhow::anyhow!("benchmark results hooks already installed"))?;
+    }
+    unsafe {
+        pengvin_loader::script_hook::install_asked(base, &title.main.info, pengvin_gpu::presents)
+    };
+    let display = display_report(
+        applied_output,
+        fsr4.map(|preset| (preset, fsr4_applied)),
+        crate::settings::get(),
+    );
+    let output = (display.output[0], display.output[1]);
     let render = fsr4.map(|preset| pengvin_loader::pool_sizes::render_size(output, preset.scale()));
+    // Frame generation rides on the FSR 4 patch: a requested preset that did not apply never
+    // generates frames, whatever the settings and the DLL say.
+    let frame_generation =
+        fsr4_applied && crate::benchmark::provenance::frame_generation(crate::settings::get());
+    crate::run::channel::benchmark_display(
+        display.output,
+        display.render,
+        display.upscaler,
+        frame_generation,
+    );
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::pool_sizes::apply(base, size, render) };
     pengvin_gpu::set_table_drain(
@@ -509,5 +817,93 @@ fn stack_bounds() -> (usize, usize) {
         libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
         libc::pthread_attr_destroy(&mut attr);
         (addr as usize, addr as usize + size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reported_display_follows_what_the_patches_applied() {
+        use pengvin_loader::resolution::{Fsr4Preset, RenderScale, Upscaler};
+
+        let half = RenderScale::new(0.5).ok();
+        let cases = [
+            ("the title's upscaler at half render scale", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Quality, half, true), ([1920, 1080], [960, 540], "title")),
+            ("fsr4 quality applied", Some((1920, 1080)), Some((Fsr4Preset::Quality, true)), (Upscaler::Fsr4, Fsr4Preset::Quality, None, true), ([1920, 1080], [1280, 720], "fsr4:quality")),
+            ("an applied preset beats the manual scale", Some((1920, 1080)), Some((Fsr4Preset::Quality, true)), (Upscaler::Fsr3, Fsr4Preset::Quality, half, true), ([1920, 1080], [1280, 720], "fsr3:quality")),
+            ("requested but the patch did not apply", Some((1920, 1080)), Some((Fsr4Preset::Quality, false)), (Upscaler::Fsr4, Fsr4Preset::Quality, half, true), ([1920, 1080], [960, 540], "title")),
+            ("off renders at the output size over a scale", Some((1920, 1080)), None, (Upscaler::Off, Fsr4Preset::Quality, half, true), ([1920, 1080], [1920, 1080], "off")),
+            ("the pause-menu page sets the title's upscaler quality", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Balanced, None, true), ([1920, 1080], [1128, 634], "title")),
+            ("the title's upscaler stops at half", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::UltraPerformance, None, true), ([1920, 1080], [960, 540], "title")),
+            ("without the page the quality does not apply", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Balanced, None, false), ([1920, 1080], [1920, 1080], "title")),
+            ("the output was refused", None, None, (Upscaler::Off, Fsr4Preset::Quality, None, true), ([3840, 2160], [3840, 2160], "off")),
+        ];
+        for (case, applied, fsr4, (upscaler, quality, render_scale, menu), (output, render, name)) in cases {
+            let mut settings = crate::settings::Settings::default();
+            settings.display.upscaler = upscaler;
+            settings.display.upscaler_quality = quality;
+            settings.display.render_scale = render_scale;
+            settings.title.menu = menu;
+            let report = display_report(applied, fsr4, &settings);
+            assert_eq!(
+                (report.output, report.render, report.upscaler.as_str()),
+                (output, render, name),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn deltas_use_the_level_at_the_start_and_reject_a_mid_window_change() {
+        let full = pengvin_core::bench_stats::summarize_intervals([20_000_000]).unwrap();
+        let ultra = pengvin_core::bench_stats::summarize_intervals([25_000_000]).unwrap();
+        let reports = BenchmarkReports {
+            shown: None,
+            previous: BTreeMap::from([(Level::Full, full), (Level::Ultra, ultra)]),
+        };
+        // The payload carries the history: the global flight is already over when the card is built.
+        pengvin_core::hud::finish_flight();
+        let mut results = BenchmarkResults {
+            run_id: "fixture".into(),
+            origin: pengvin_loader::script_hook::BenchmarkOrigin::InGame,
+            samples: Vec::new(),
+            windows: vec![pengvin_core::bench_stats::SegmentWindow { segment: Segment::Measured, start_ns: 10, end_ns: 20 }],
+            hud_changes: vec![(0, Level::Ultra), (9, Level::Full)],
+        };
+        let prior = reports.comparable(results_hud_level(&results)).unwrap();
+        assert_eq!(prior.mean_fps, 50.0);
+        results.hud_changes.extend([(11, Level::Ultra), (12, Level::Full)]);
+        assert!(reports.comparable(results_hud_level(&results)).is_none());
+    }
+
+    #[test]
+    fn failed_export_replaces_the_provisional_verdict_and_stays_on_its_run() {
+        let system = crate::benchmark::stats::test_fixture::complete_run(&[16]).provenance;
+        let mut session: ResultsSession = serde_json::from_value(serde_json::json!({
+            "system": system,
+            "runs": [
+                {"run_id": "session-1", "state": "saved", "path": "/local/session-1.json",
+                 "provisional_verdict": {"status": "yes"}, "final_verdict": {"status": "yes"}},
+                {"run_id": "session-2", "state": "failed", "path": null,
+                 "provisional_verdict": {"status": "yes"},
+                 "final_verdict": {"status": "not_shown", "reasons": []}}
+            ]
+        }))
+        .unwrap();
+
+        let failed = completed_export(session.take_run("session-2"));
+        let saved = completed_export(session.take_run("session-1"));
+
+        assert_eq!(failed.state, ResultsExportState::Failed);
+        assert_eq!(failed.verdict, ResultsVerdict::NotShown);
+        assert!(failed.path.is_none());
+        assert_eq!(saved.state, ResultsExportState::Saved);
+        assert_eq!(saved.verdict, ResultsVerdict::Yes);
+        assert_eq!(
+            saved.path.as_deref(),
+            Some(Path::new("/local/session-1.json"))
+        );
     }
 }
