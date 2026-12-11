@@ -26,25 +26,42 @@ curl -fsSL https://iris.radicle.network/raw/z2K8fticzSEZb5PF9YDFk2GHY3V3b/head/i
 
 - 2SHY
 - AnitaNothahit
+- Arisechikun
 - Boobaloo
 - Cadyx
 - cbd
+- cerealfordinner
 - Communist Austin Ayers
 - d@wgson
 - Dazd
+- deadkid14
+- eryk (larp)
+- Exo
 - FLOPPY
+- Florens
 - Fufunatorious
+- goldfishdev
 - Hellbound
+- HeroOfOlympus
 - Hufflez
 - igotinfected
+- Kroete
+- ligmaballs
 - lobomfz
 - LOCKhart
 - luke was here :)
+- Noranumi
+- owlw
 - P@bc
+- post
 - Rollins
+- sandhu-s
 - Semog
 - SenNerd
+- Smimo
 - tav5c
 - umceko
 - v.v
+- VC12
 - volcie
+- zocram
