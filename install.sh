@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-rid=
+rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 seed=https://seed.radicle.xyz
 
 needs=(
