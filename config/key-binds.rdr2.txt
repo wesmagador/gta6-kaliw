@@ -51,11 +51,13 @@ PAD_VIEW = F1
 # frame (with its accept, option and tab actions; RICO_LISTEN watch 2026-12-11 00:56 to 01:03, and
 # never in the 35 minutes of play before it), so there Esc is the phone's back and not the pause.
 # INPUT_GAME_MENU_CANCEL being on does not tell: it is on in all of play.
-# A phone call holds nothing exclusive: its hang up and decline (0xed3bb0ff, 0x514cdf47, below) are
-# on only during the call (off with the phone in hand and no call, 2026-12-11 00:56), and while
-# either is on Esc is that and not the pause.
-INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + 0x514cdf47
-INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + 0x514cdf47
+# A phone call holds nothing exclusive: 0xed3bb0ff (below) is the action its prompt asks
+# (2026-12-11 01:06) and is off in play and in menus (17 Esc presses, 01:26 to 01:47), and while
+# it is on Esc is that and not the pause. 0x514cdf47, the other action on B in a call, does not
+# tell: it is on in play and in menus (off with the phone in hand, 00:56), and as an `unless` here
+# it blocked all 17 of those presses.
+INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
 # A prompt shows the FIRST key written for its action (all of an action's lines together).
 # Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
 # Each of these actions is bound here and nowhere else.
