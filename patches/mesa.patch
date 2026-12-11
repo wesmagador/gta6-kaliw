@@ -744,20 +744,47 @@ index 5053bf4..4331b20 100644
     VkImageLayout dst_image_layout = pResolveImageInfo->dstImageLayout;
  
 diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
-index 163399e..cc940a7 100644
+index 163399e..2444595 100644
 --- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
 +++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
-@@ -630,6 +630,9 @@ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_int
+@@ -570,6 +570,23 @@ lower_descriptors_early_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void
+    return true;
+ }
+ 
++/* Image loads from raw T#s don't go through get_sampler_desc, so apply its image load DCC
++ * workaround here: WRITE_COMPRESS_ENABLE must be 0.
++ */
++static bool
++lower_raw_image_load(nir_builder *b, lower_descriptors_state *state, nir_intrinsic_instr *intrin)
++{
++   nir_def *desc = intrin->src[0].ssa;
++
++   if (!state->has_image_load_dcc_bug || nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_BUF ||
++       desc->num_components != 8)
++      return false;
++
++   nir_def *rsrc6 = nir_iand_imm(b, nir_channel(b, desc, 6), C_00A018_WRITE_COMPRESS_ENABLE);
++   nir_src_rewrite(&intrin->src[0], nir_vector_insert_imm(b, desc, rsrc6, 6));
++   return true;
++}
++
+ static bool
+ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_intrinsic_instr *intrin)
+ {
+@@ -630,6 +647,12 @@ lower_descriptors_intrin(nir_builder *b, lower_descriptors_state *state, nir_int
     case nir_intrinsic_image_heap_descriptor_amd:
        lower_image_heap_intrinsic(b, state, intrin);
        break;
 +   case nir_intrinsic_bindless_image_descriptor_amd:
 +      nir_def_replace(&intrin->def, intrin->src[0].ssa);
 +      break;
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++      return lower_raw_image_load(b, state, intrin);
     default:
        return false;
     }
-@@ -662,6 +665,9 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
+@@ -662,6 +685,9 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
        case nir_tex_src_plane:
           plane = nir_src_as_int(tex->src[i].src);
           break;
@@ -767,7 +794,7 @@ index 163399e..cc940a7 100644
        case nir_tex_src_sampler_handle:
           sampler = tex->src[i].src.ssa;
           break;
-@@ -676,20 +682,22 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
+@@ -676,20 +702,22 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
        }
     }
  

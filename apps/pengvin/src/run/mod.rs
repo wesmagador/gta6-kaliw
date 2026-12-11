@@ -218,7 +218,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     if profiling {
         reporter.note(&recording::note(&plan.settings));
     }
-    record::keep_gpus_awake(&plan.gpus);
+    let _awake = record::keep_gpus_awake(&plan.gpus);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
     if precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log))? == Passed::Interrupted {

@@ -25,13 +25,35 @@ fn tee(path: &Path, text: &str) {
     }
 }
 
-pub fn keep_gpus_awake(gpus: &[Gpu]) {
-    for gpu in gpus.iter().filter(|gpu| gpu.vendor == AMD) {
-        let control = gpu.sysfs.join("power/control");
-        if std::fs::read_to_string(&control).is_ok_and(|mode| mode.trim() != "on") {
-            tee(&control, "on");
+pub struct Awake {
+    woken: Vec<(PathBuf, String)>,
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        for (control, mode) in &self.woken {
+            tee(control, mode);
         }
     }
+}
+
+pub fn keep_gpus_awake(gpus: &[Gpu]) -> Awake {
+    let mut woken = Vec::new();
+    for gpu in gpus.iter().filter(|gpu| gpu.vendor == AMD) {
+        let control = gpu.sysfs.join("power/control");
+        let Ok(mode) = std::fs::read_to_string(&control) else {
+            continue;
+        };
+        let mode = mode.trim();
+        if mode == "on" {
+            continue;
+        }
+        tee(&control, "on");
+        if std::fs::read_to_string(&control).is_ok_and(|now| now.trim() == "on") {
+            woken.push((control, mode.to_owned()));
+        }
+    }
+    Awake { woken }
 }
 
 fn gpu_dumps(gpus: &[Gpu]) -> Vec<PathBuf> {
