@@ -9,6 +9,8 @@
 #
 # Extras: "Key unless ACTION" / "Key if ACTION" (only while that action is off / on), and "Key!"
 # (the action gets an input of its own, apart from the key's other actions).
+# "exclusive ACTION" in a condition is that action held exclusive by a screen (the title then
+# silences its button's other actions, each frame the screen asks), not just on.
 # Key names: A-Z, 0-9, F1-F12, Space, Shift, Ctrl, Alt, Tab, CapsLock, Enter, Backspace,
 # Insert, Delete, Home, End, PageUp, PageDown, ArrowUp/Down/Left/Right, Comma, Period, Minus,
 # Equals, LeftBracket, RightBracket, Semicolon, Quote, Slash, Backslash, Backquote, Numpad0-9,
@@ -44,8 +46,16 @@ PAD_VIEW = F1
 # Esc pauses only while INPUT_FRONTEND_CANCEL is on: in play and in the pause menu it is, in the
 # wardrobe (and screens like it) it is not, and there Esc is the held Exit (INPUT_GAME_MENU_CANCEL),
 # which the pause would take over. P always pauses.
-INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL
-INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL
+# With the phone in hand INPUT_FRONTEND_CANCEL stays on, and Esc opened the pause menu with the
+# phone still up (2026-12-10 23:42:17). The phone holds INPUT_GAME_MENU_CANCEL exclusive every
+# frame (with its accept, option and tab actions; RICO_LISTEN watch 2026-12-11 00:56 to 01:03, and
+# never in the 35 minutes of play before it), so there Esc is the phone's back and not the pause.
+# INPUT_GAME_MENU_CANCEL being on does not tell: it is on in all of play.
+# A phone call holds nothing exclusive: its hang up and decline (0xed3bb0ff, 0x514cdf47, below) are
+# on only during the call (off with the phone in hand and no call, 2026-12-11 00:56), and while
+# either is on Esc is that and not the pause.
+INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + 0x514cdf47
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + 0x514cdf47
 # A prompt shows the FIRST key written for its action (all of an action's lines together).
 # Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
 # Each of these actions is bound here and nowhere else.
@@ -343,7 +353,7 @@ INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE = Home
 0x5d1bfa76 = Home
 
 # --- In-game menus, the phone and cutscenes ----------------------------------------------
-# Enter accepts (Esc goes back: above), Backspace declines a call; Q / E change
+# Enter accepts (Esc goes back: above), Esc or Backspace ends a call; Q / E change
 # tabs, X / Z the secondary tabs, Space / F the extra options. These keys keep their own jobs
 # in play.
 INPUT_FRONTEND_ACCEPT = Enter
@@ -355,8 +365,10 @@ INPUT_SKIP_CUTSCENE = Enter
 INPUT_SKIP_SEQUENCE = Enter
 INPUT_MINIGAME_ACTION = Enter
 # Phone calls: decline / hang up (the two unnamed actions on B during a call), accept on Enter.
-0xed3bb0ff = Backspace
-0x514cdf47 = Backspace
+# Esc first, as the phone's back is: with Backspace alone, Esc was tried on a call before the
+# Backspace its prompt showed (2026-12-11 01:06).
+0xed3bb0ff = Esc, Backspace
+0x514cdf47 = Esc, Backspace
 0x085e9ac1 = Enter
 INPUT_CONTEXT_B = Backspace
 INPUT_RELEASE = Backspace
@@ -431,6 +443,12 @@ INPUT_SCRIPT_RT = LeftClick
 # --- Planes (GTA style) ------------------------------------------------------------------
 # Throttle W / S and roll A / D are the native keys' lines. Yaw Z / C (in a plane Z is the rudder,
 # not the radio), pitch Shift (nose up) / Ctrl (nose down); E gets out as in any vehicle.
+# A key on a stick direction's action is that stick pushed that way while the action is on, as its
+# pad binding has it: PITCH_UP_ONLY is the left stick pulled back (the half MOVE_DOWN_ONLY has),
+# PITCH_DOWN_ONLY pushed forward. The plane reads the stick: with only an input of its own on
+# PITCH_UP_ONLY, Shift held that action at 1.0 and the plane stayed on the runway (23 presses),
+# and Ctrl's on PITCH_DOWN_ONLY never held it, its record being the stick's negative half
+# (2026-12-11 00:34 to 00:40).
 # A flight-sim preset (W / S pitch, Shift / Ctrl throttle) is kept in the notes for a keybind menu.
 INPUT_VEH_PLANE_YAW_LEFT = Z
 INPUT_VEH_FLY_YAW_LEFT = Z

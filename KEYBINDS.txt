@@ -59,7 +59,7 @@ KEYS
 
 MENUS (also)
   Arrow keys        Move in menus (Up also opens the phone)
-  Esc               Pause menu (in play) | Menus and map: back / close
+  Esc               Pause menu (in play) | Menus, map and phone: back / close | Phone: decline / hang up
   Number pad 8 4 5 6  Right stick (8 up, 5 or 2 down, 4 left, 6 right), everywhere: wheels, menus, hotwiring. NumLock on.
 
 HOTWIRING A CAR

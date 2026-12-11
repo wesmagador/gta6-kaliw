@@ -1,5 +1,6 @@
 //! The title subscribes its event buffer (`+0x41c94d0`) to the first pad and none to the keyboard (registry slot 0); each RAGE device keeps a null-terminated subscriber list `{object, handler, next}` at `device+8`.
 
+mod exclusive;
 mod listen;
 
 use pengvin_linux::title;
@@ -215,10 +216,9 @@ pub(crate) fn note_prompt_picture(number: u32) {
 /// camera's look (INPUT_LOOK_LR) on the right stick or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rotate {
-    /// No such prompt asked.
+    /// No such screen: the prompt not asked, or asked with the look still on the right stick (a
+    /// hint that only shows the picture: up for two minutes on foot and driving, 2026-12-11 00:26).
     Idle,
-    /// The prompt asked; the look still on the right stick.
-    On,
     /// The prompt asked and the look off the right stick: the screen has the stick.
     LookOff,
     /// The look came back while the prompt was still asked: the screen is over and its hint is
@@ -232,13 +232,14 @@ fn rotate_step(state: Rotate, asked: bool, look: bool) -> (Rotate, bool) {
         (_, false, _) => (Rotate::Idle, false),
         (Rotate::Ended, true, _) | (Rotate::LookOff, true, true) => (Rotate::Ended, false),
         (_, true, false) => (Rotate::LookOff, true),
-        (Rotate::Idle | Rotate::On, true, true) => (Rotate::On, true),
+        (Rotate::Idle, true, true) => (Rotate::Idle, false),
     }
 }
 
-/// Whether the mouse goes on the right stick for a screen that reads its angle: its prompt asked,
-/// until the camera's look comes back to the right stick (the hint stays up a while after a lock
-/// breaks, and the stick held at its edge would turn the camera).
+/// Whether the mouse goes on the right stick for a screen that reads its angle: its prompt asked
+/// with the camera's look off the right stick, until the look comes back (a hint beside a live
+/// camera, or one still up after a lock breaks, would turn the camera with the stick held at its
+/// edge).
 fn rotate_screen(asked: bool, look: bool) -> bool {
     static STATE: pengvin_probe::Mutex<Rotate> = pengvin_probe::Mutex::new(Rotate::Idle);
     let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -1697,7 +1698,8 @@ pub(crate) fn parse_deep_binds(spec: &str) -> Result<Vec<(u32, Vec<u32>)>, Strin
 }
 
 /// A key's conditions: "K unless A + B" (blocked while any is active), "K if A + B" (only while all
-/// are), or both, "K if A unless B". Up to four in all; None without one.
+/// are), or both, "K if A unless B". "exclusive A" is A held exclusive by a screen, not A active.
+/// Up to four in all; None without one.
 fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
     let (rest, unless) = match key.split_once(" unless ") {
         Some((k, c)) => (k, Some(c)),
@@ -1710,16 +1712,22 @@ fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
     if unless.is_none() && when.is_none() {
         return None;
     }
-    let id_of = |name: &str| -> u32 {
-        name.strip_prefix("0x")
-            .map_or_else(|| joaat(name), |hex| u32::from_str_radix(hex, 16).unwrap_or(0))
+    let id_of = |term: &str| -> u64 {
+        let (name, mark) = match term.strip_prefix("exclusive ") {
+            Some(name) => (name.trim(), EXCLUSIVE_MARK),
+            None => (term, 0),
+        };
+        let id = name
+            .strip_prefix("0x")
+            .map_or_else(|| joaat(name), |hex| u32::from_str_radix(hex, 16).unwrap_or(0));
+        u64::from(id) | mark
     };
     let terms = |c: Option<&str>, mark: u64| -> Vec<u64> {
         c.map(|c| {
             c.split('+')
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
-                .map(|n| u64::from(id_of(n)) | mark)
+                .map(|n| id_of(n) | mark)
                 .collect()
         })
         .unwrap_or_default()
@@ -2027,11 +2035,51 @@ fn cond_blocked(base: usize, cond: &[u64; 4]) -> Vec<u64> {
     cond.iter()
         .filter(|&&id| id != 0)
         .filter(|&&id| {
-            let active = cond_active(base, (id & !IF_MARK) as u32);
+            let action = id as u32;
+            let active = if id & EXCLUSIVE_MARK != 0 {
+                exclusive::now(base, find_action(base, action, &mut 0))
+            } else {
+                cond_active(base, action)
+            };
             if id & IF_MARK != 0 { !active } else { active }
         })
         .copied()
         .collect()
+}
+
+fn is_stick(source: u32) -> bool {
+    matches!(source, 0x3010..=0x3013)
+}
+
+fn key_stick(base: usize, vk: u32) -> Option<(u32, bool, f32)> {
+    if base == 0 || matches!(real_key(vk), 0x81 | 0x82) {
+        return None;
+    }
+    let actions = DEEP.get()?.iter().find(|(k, _)| *k == vk).map(|(_, ids)| ids.clone())?;
+    actions.iter().find_map(|&id| {
+        let (_, sources) = resolve_active_sources(base, &[id])?;
+        match sources[..] {
+            [stick] if is_stick(stick.0) => Some(stick),
+            _ => None,
+        }
+    })
+}
+
+fn hold_stick(me: &Relay, base: usize, vk: u32, press: bool) {
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    let stick = if press { key_stick(base, vk) } else { None };
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if !press {
+        apply_release(&mut held, DEEP_MARK | vk, send);
+    } else if let Some(stick) = stick {
+        apply_press_many(&mut held, DEEP_MARK | vk, &[stick], send);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            tracing::info!(target: "keyboard_events", key = format_args!("{vk:#x}"), source = format_args!("{:#x}", stick.0), value = stick.2, "deep bind: key held as its stick action's stick");
+        }
+    }
 }
 
 fn bound_key(key: u32, kind: u32) -> bool {
@@ -2079,6 +2127,7 @@ static DEEP_CONDS: pengvin_probe::Mutex<Vec<(u32, u32, [u64; 4])>> = pengvin_pro
 /// 32-bit name hash (inside it, a name whose hash had the top bit, `RICO_LEGEND_OPEN`, was an
 /// `if` both ways, and its `unless` and `if` keys were one).
 const IF_MARK: u64 = 1 << 32;
+const EXCLUSIVE_MARK: u64 = 1 << 33;
 static DEEP_COND_HELD: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
 
 /// The source map slot of `code` (its 0x78 bytes start at the code), for `dev.rico.listen`.
@@ -2178,6 +2227,8 @@ unsafe fn translate(me: &Relay, e: &Event) {
         for &code in &codes {
             send_pad_event_now(me.object as usize, me.handler, code, kind, value);
         }
+        let base = IMAGE.load(Ordering::Relaxed);
+        hold_stick(me, base, key, kind == 7);
         let wheel_action = BINDS.get().and_then(|b| {
             b.iter().find_map(|&(id, k, _)| {
                 (k == DEEP_MARK | key
@@ -2200,7 +2251,6 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 set_in_wheel(false);
             }
         }
-        let base = IMAGE.load(Ordering::Relaxed);
         let conds: Vec<(u32, u32, [u64; 4])> = DEEP_CONDS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2223,11 +2273,13 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 for code in deep_codes(stand_in) {
                     send_pad_event_now(me.object as usize, me.handler, code, 7, 1.0);
                 }
+                hold_stick(me, base, stand_in, true);
             } else if kind == 11 && pressed {
                 held.retain(|&k| k != stand_in);
                 for code in deep_codes(stand_in) {
                     send_pad_event_now(me.object as usize, me.handler, code, 11, 0.0);
                 }
+                hold_stick(me, base, stand_in, false);
             }
         }
         if kind == 7 && IN_MAP.load(Ordering::Relaxed) {
@@ -3152,6 +3204,8 @@ pub fn start(base: usize) {
         if !binds.is_empty() && BINDS.set(binds).is_ok() {
             // SAFETY: called before the title runs (run.rs, with the other image patches).
             unsafe { hook_activation(base) };
+            // SAFETY: as above.
+            unsafe { exclusive::install(base) };
         }
     }
     listen::start(base);
@@ -3233,16 +3287,15 @@ mod tests {
     }
 
     #[test]
-    fn a_turned_stick_screen_ends_when_the_look_comes_back() {
+    fn a_turned_stick_screen_holds_the_stick_only_while_the_look_is_off_it() {
         use Rotate::*;
         let cases = [
             ("no prompt", Idle, false, true, Idle, false),
-            ("prompt, look still on", Idle, true, true, On, true),
-            ("prompt, look off", On, true, false, LookOff, true),
+            ("a hint beside a live camera", Idle, true, true, Idle, false),
+            ("prompt, look off", Idle, true, false, LookOff, true),
             ("look back while the hint stays", LookOff, true, true, Ended, false),
             ("ended until the prompt goes", Ended, true, false, Ended, false),
             ("prompt gone", Ended, false, true, Idle, false),
-            ("look never left", On, true, true, On, true),
         ];
         for (case, state, asked, look, next, on) in cases {
             assert_eq!(rotate_step(state, asked, look), (next, on), "{case}");
