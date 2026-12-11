@@ -34,12 +34,12 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetsOnCard {
-    /// All images in title memory, as before.
-    #[default]
+    /// All images in title memory.
     Off,
     /// Render targets and depth that would be bound at the title's address are held at addresses of ours
     /// instead, and every held image used as a render target or depth (not aliased) goes to card-only memory.
     /// Console-linear targets (the title's CPU reads them) stay bound; shared depth aliases are untouched.
+    #[default]
     All,
 }
 

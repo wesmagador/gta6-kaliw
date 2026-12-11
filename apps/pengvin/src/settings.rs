@@ -368,7 +368,7 @@ pengvin_core::section! {
         pub mod_menu: Option<Place> = None,
         pub fly_where: bool = false,
         pub anti_lag: bool = false,
-        pub targets_on_card: TargetsOnCard = TargetsOnCard::Off,
+        pub targets_on_card: TargetsOnCard = TargetsOnCard::All,
         pub discard_zero: DiscardZero = DiscardZero::Need,
         pub discard_poison: DiscardPoison = DiscardPoison::None,
         pub discard_tally: bool = false,
