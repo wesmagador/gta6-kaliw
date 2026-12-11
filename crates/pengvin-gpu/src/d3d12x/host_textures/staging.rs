@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
@@ -11,6 +12,7 @@ use crate::vk::texture_heap::ranges::{Fit, Place, Ranges};
 pub(super) const BLOCK: u64 = 16 << 20;
 pub(super) const GUARD: u64 = 64 << 10;
 pub(super) const SPARE: usize = 4;
+pub(super) const HELD_FOR: Duration = Duration::from_secs(300);
 /// Where a range starts: the staging buffer's start keeps the alignment the retiler's reads have at
 /// a title address (`staged::ALIGN`).
 pub(super) const ALIGN: u64 = 256;
@@ -86,9 +88,57 @@ pub(super) struct Pool<B: Backing> {
 struct State<M> {
     ranges: Ranges,
     blocks: Vec<Option<M>>,
+    most: Most,
+}
+
+struct Most {
+    now: usize,
+    before: usize,
+    since: Instant,
+}
+
+impl Most {
+    fn note(&mut self, busy: usize, at: Instant) {
+        let passed = at.saturating_duration_since(self.since);
+        if passed >= HELD_FOR {
+            self.before = if passed >= 2 * HELD_FOR { 0 } else { self.now };
+            self.now = 0;
+            self.since = at;
+        }
+        self.now = self.now.max(busy);
+    }
+
+    fn held(&self) -> usize {
+        self.now.max(self.before)
+    }
 }
 
 impl<M> State<M> {
+    fn busy(&self) -> usize {
+        (0..self.blocks.len())
+            .filter(|&block| self.blocks[block].is_some() && !self.ranges.is_empty(block))
+            .count()
+    }
+
+    fn trim(&mut self, at: Instant) -> Vec<M> {
+        let busy = self.busy();
+        self.most.note(busy, at);
+        let keep = self.most.held().max(busy + SPARE);
+        let mut live = self.blocks.iter().flatten().count();
+        let mut freed = Vec::new();
+        for block in (0..self.blocks.len()).rev() {
+            if live <= keep {
+                break;
+            }
+            if self.blocks[block].is_some() && self.ranges.is_empty(block) {
+                self.ranges.retire(block);
+                freed.extend(self.blocks[block].take());
+                live -= 1;
+            }
+        }
+        freed
+    }
+
     fn range<B: Backing<Memory = M>>(&self, place: Place, size: u64) -> Range<M> {
         let block = self.blocks[place.block]
             .as_ref()
@@ -121,6 +171,11 @@ impl<B: Backing> Pool<B> {
             state: Mutex::new(State {
                 ranges: Ranges::new(BLOCK),
                 blocks: Vec::new(),
+                most: Most {
+                    now: 0,
+                    before: 0,
+                    since: Instant::now(),
+                },
             }),
             allocs: AtomicU64::new(0),
             frees: AtomicU64::new(0),
@@ -136,7 +191,11 @@ impl<B: Backing> Pool<B> {
         let key = {
             let mut state = self.state();
             match state.ranges.fit(0, size, ALIGN) {
-                Fit::Placed(place) => return Some(state.range::<B>(place, size)),
+                Fit::Placed(place) => {
+                    let busy = state.busy();
+                    state.most.note(busy, Instant::now());
+                    return Some(state.range::<B>(place, size));
+                }
                 Fit::NewBlock(key) => Some(key),
                 Fit::Own => None,
             }
@@ -158,6 +217,8 @@ impl<B: Backing> Pool<B> {
                     .ranges
                     .take_in(block, size, ALIGN)
                     .expect("a new block holds a range no larger than a block");
+                let busy = state.busy();
+                state.most.note(busy, Instant::now());
                 return Some(state.range::<B>(place, size));
             }
         }
@@ -178,14 +239,9 @@ impl<B: Backing> Pool<B> {
                 let freed = {
                     let mut state = self.state();
                     state.ranges.give(place);
-                    if state.ranges.is_empty(place.block) && state.ranges.empty_blocks() > SPARE {
-                        state.ranges.retire(place.block);
-                        state.blocks[place.block].take()
-                    } else {
-                        None
-                    }
+                    state.trim(Instant::now())
                 };
-                if let Some(memory) = freed {
+                for memory in freed {
                     self.backing.free(memory);
                     self.frees.fetch_add(1, Relaxed);
                 }

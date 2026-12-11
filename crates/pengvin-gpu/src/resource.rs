@@ -3,6 +3,7 @@
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use pengvin_formats::texture;
 
@@ -126,7 +127,13 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+const LAYOUTS_KEPT: usize = 8192;
+
+type Layouts = crate::d3d12x::slot_map::FastMap<(texture::Resource, texture::Pipes), Option<Arc<texture::Texture>>>;
+
+static LAYOUTS: LazyLock<RwLock<Layouts>> = LazyLock::new(|| RwLock::new(Layouts::default()));
+
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture>> {
     use texture::{Dimension, Resource};
     let dimension = match desc.dimension {
         2 => Dimension::Tex1d,
@@ -134,21 +141,27 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    texture::Texture::of(
-        &Resource {
-            dimension,
-            width: u32::try_from(desc.width).ok()?,
-            height: desc.height,
-            depth_or_array: u32::from(desc.depth_or_array_size),
-            mips: u32::from(desc.mip_levels),
-            format: desc.format,
-            samples: desc.sample_count,
-            layout: desc.layout,
-            flags: desc.flags,
-        },
-        crate::console::current().pipes(),
-    )
-    .ok()
+    let resource = Resource {
+        dimension,
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array_size),
+        mips: u32::from(desc.mip_levels),
+        format: desc.format,
+        samples: desc.sample_count,
+        layout: desc.layout,
+        flags: desc.flags,
+    };
+    let key = (resource, crate::console::current().pipes());
+    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return known.clone();
+    }
+    let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
+    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+    if layouts.len() >= LAYOUTS_KEPT {
+        layouts.clear();
+    }
+    layouts.entry(key).or_insert(made).clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

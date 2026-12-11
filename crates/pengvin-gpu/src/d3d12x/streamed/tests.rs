@@ -65,7 +65,7 @@ impl Card for Numbered {
     type View = u64;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
-        texture.image().desc.mip_levels
+        texture.desc().mip_levels
     }
 
     fn make(&self, _: &HostTexture, _: &ImageViewKey) -> Option<u64> {

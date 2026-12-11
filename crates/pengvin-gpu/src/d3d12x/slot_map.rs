@@ -550,6 +550,40 @@ fn slot_bit(at: u64) -> u64 {
     1u64 << ((at >> 5) & 63)
 }
 
+const HOLDER_PAGE: usize = 1 << 12;
+const _: () = assert!(SHARDS <= u64::BITS as usize);
+
+struct HolderShards {
+    pages: Box<[OnceLock<Box<[AtomicU64]>>]>,
+}
+
+impl HolderShards {
+    fn new() -> Self {
+        let pages = crate::d3d12x::streamed_textures::handles::INDICES / HOLDER_PAGE;
+        Self {
+            pages: (0..pages).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    fn gained(&self, index: usize, bit: u64) {
+        let page = self.pages[index / HOLDER_PAGE]
+            .get_or_init(|| (0..HOLDER_PAGE).map(|_| AtomicU64::new(0)).collect());
+        page[index % HOLDER_PAGE].fetch_or(bit, Ordering::SeqCst);
+    }
+
+    fn lost(&self, index: usize, bit: u64) {
+        if let Some(page) = self.pages[index / HOLDER_PAGE].get() {
+            page[index % HOLDER_PAGE].fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
+
+    fn of(&self, index: usize) -> u64 {
+        self.pages[index / HOLDER_PAGE]
+            .get()
+            .map_or(0, |page| page[index % HOLDER_PAGE].load(Ordering::SeqCst))
+    }
+}
+
 struct SlotShard {
     heaps: Arc<Vec<(u64, Heap)>>,
     slots: FastMap<u64, Slot>,
@@ -564,11 +598,14 @@ struct SlotShard {
     unknown_slots: FastSet<u64>,
     /// NV06's reverse index: for each streamed handle the slots, in heaps or outside, that name it, as a set so an entry going is O(1).
     holders: FastMap<u64, FastMap<u64, u32>>,
+    held: FastMap<usize, u32>,
+    holder_shards: Arc<HolderShards>,
+    bit: u64,
     stats: ShardStats,
 }
 
 impl SlotShard {
-    fn new(heaps: Arc<Vec<(u64, Heap)>>) -> Self {
+    fn new(heaps: Arc<Vec<(u64, Heap)>>, holder_shards: Arc<HolderShards>, index: usize) -> Self {
         Self {
             heaps,
             slots: FastMap::default(),
@@ -580,6 +617,9 @@ impl SlotShard {
             freed: FastMap::default(),
             unknown_slots: FastSet::default(),
             holders: FastMap::default(),
+            held: FastMap::default(),
+            holder_shards,
+            bit: 1 << index,
             stats: ShardStats::default(),
         }
     }
@@ -602,10 +642,31 @@ impl SlotShard {
             }
             if v.is_empty() {
                 self.holders.remove(&o);
+                let index = crate::d3d12x::streamed_textures::handles::index_of(o);
+                if let std::collections::hash_map::Entry::Occupied(mut handles) = self.held.entry(index) {
+                    *handles.get_mut() -= 1;
+                    if *handles.get() == 0 {
+                        handles.remove();
+                        self.holder_shards.lost(index, self.bit);
+                    }
+                }
             }
         }
         if n & HANDLE_IMAGE != 0 {
-            *self.holders.entry(n).or_default().entry(at).or_default() += 1;
+            match self.holders.entry(n) {
+                std::collections::hash_map::Entry::Occupied(mut slots) => {
+                    *slots.get_mut().entry(at).or_default() += 1;
+                }
+                std::collections::hash_map::Entry::Vacant(slots) => {
+                    slots.insert(FastMap::default()).insert(at, 1);
+                    let index = crate::d3d12x::streamed_textures::handles::index_of(n);
+                    let handles = self.held.entry(index).or_default();
+                    *handles += 1;
+                    if *handles == 1 {
+                        self.holder_shards.gained(index, self.bit);
+                    }
+                }
+            }
             HANDLE_ENTRIES.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -973,6 +1034,7 @@ impl Meta {
 struct SlotMap {
     meta: Mutex<Meta>,
     slots: Box<[Padded<SlotShardSlot>; SHARDS]>,
+    holder_shards: Arc<HolderShards>,
     handles: Box<[Padded<RwLock<HandleShard>>; SHARDS]>,
     counts: Box<[Padded<Mutex<CountShard>>; SHARDS]>,
     next_id: AtomicU64,
@@ -1307,14 +1369,16 @@ impl SlotMap {
     fn new() -> Box<Self> {
         let empty_heaps = Arc::new(Vec::new());
         let floor_lowered = Arc::new(AtomicBool::new(false));
+        let holder_shards = Arc::new(HolderShards::new());
         Box::new(Self {
             meta: Mutex::new(Meta::new()),
-            slots: Box::new(std::array::from_fn(|_| {
+            slots: Box::new(std::array::from_fn(|index| {
                 Padded(SlotShardSlot {
                     view_gen: AtomicU64::new(0),
-                    inner: Mutex::new(SlotShard::new(Arc::clone(&empty_heaps))),
+                    inner: Mutex::new(SlotShard::new(Arc::clone(&empty_heaps), Arc::clone(&holder_shards), index)),
                 })
             })),
+            holder_shards,
             handles: Box::new(std::array::from_fn(|_| {
                 Padded(RwLock::new(HandleShard::default()))
             })),
@@ -2024,27 +2088,37 @@ impl SlotMap {
     }
 
     fn held_by_impl(&self, id: u64) -> Vec<(u64, Tsharp)> {
+        let index = crate::d3d12x::streamed_textures::handles::index_of(id);
         let mut out = Vec::new();
-        for s in 0..SHARDS {
-            let mut shard = self.lock_slot(s);
-            let Some(v) = shard.holders.get(&id) else {
-                continue;
-            };
-            let at: Vec<u64> = v.keys().copied().collect();
-            for at in at {
-                // Read as every recorded slot is (`crumbs::peek`), under the lock our writes of it
-                // take: a holder outside the heaps can outlive its memory (only a heap going drops
-                // holders). One that cannot be read is marked unknown and is no holder here, so
-                // no show or release writes it.
-                let mut bytes = [0u8; SLOT as usize];
-                if crate::d3d12x::crumbs::peek(at, &mut bytes) {
-                    out.push((at, words_of(&bytes)));
-                } else {
-                    self.note_unknown(&mut shard, at);
+        let mut asked = 0u64;
+        loop {
+            let mut ask = self.holder_shards.of(index) & !asked;
+            if ask == 0 {
+                return out;
+            }
+            asked |= ask;
+            while ask != 0 {
+                let s = ask.trailing_zeros() as usize;
+                ask &= ask - 1;
+                let mut shard = self.lock_slot(s);
+                let Some(v) = shard.holders.get(&id) else {
+                    continue;
+                };
+                let at: Vec<u64> = v.keys().copied().collect();
+                for at in at {
+                    // Read as every recorded slot is (`crumbs::peek`), under the lock our writes of it
+                    // take: a holder outside the heaps can outlive its memory (only a heap going drops
+                    // holders). One that cannot be read is marked unknown and is no holder here, so
+                    // no show or release writes it.
+                    let mut bytes = [0u8; SLOT as usize];
+                    if crate::d3d12x::crumbs::peek(at, &mut bytes) {
+                        out.push((at, words_of(&bytes)));
+                    } else {
+                        self.note_unknown(&mut shard, at);
+                    }
                 }
             }
         }
-        out
     }
 
     fn holders_total(&self) -> (usize, usize) {
@@ -5029,7 +5103,7 @@ mod tests {
         assert_eq!(w.since(8), 0b1000);
         assert_eq!(w.since(10), 0);
 
-        let mut shard = super::SlotShard::new(std::sync::Arc::new(Vec::new()));
+        let mut shard = super::SlotShard::new(std::sync::Arc::new(Vec::new()), std::sync::Arc::new(super::HolderShards::new()), 0);
         let base = 0x9300_0000u64;
         let ep = super::DRAIN_EPOCH.load(Ordering::Acquire);
         shard.mark_written_range(base + 63 * 32, base + 66 * 32);

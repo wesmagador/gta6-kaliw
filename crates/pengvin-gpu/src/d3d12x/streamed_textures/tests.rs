@@ -165,16 +165,10 @@ fn an_index_at_its_last_generation_is_retired() {
 }
 
 #[test]
-fn a_read_gets_zeroed_memory_and_completes_its_change_when_its_bytes_land() {
+fn a_read_completes_its_change_when_its_bytes_land() {
     let m = Model::default();
     let h = m.hand_out(&range(Kind::Whole, 0, 3 << 12, 2), tex(1));
     let at = m.read_into(h, 0, 3 << 12) as usize;
-    // SAFETY: the buffer's memory, live until its bytes land.
-    assert!(
-        unsafe { std::slice::from_raw_parts(at as *const u8, 3 << 12) }
-            .iter()
-            .all(|&b| b == 0)
-    );
     m.issued(h);
     assert_eq!(open(&m, h), Some((1, 1)));
     let pieces: Vec<Destination> = (0..3)

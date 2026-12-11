@@ -368,9 +368,8 @@ pub(crate) struct TrackedTexture {
 impl TrackedTexture {
     fn new(va: u64, desc: &ResourceDesc) -> TrackedTexture {
         let console_layout = resource::texture_layout(desc);
-        let size = compute_size(desc, &console_layout);
-        let spans = console_layout.as_ref().and_then(Spans::of);
-        let console_layout = console_layout.map(Arc::new);
+        let size = compute_size(desc, console_layout.as_deref());
+        let spans = console_layout.as_deref().and_then(Spans::of);
         let mut t = TrackedTexture {
             va,
             size,
@@ -1831,7 +1830,7 @@ fn visit_entries_chunked(step: usize, mut visit: impl FnMut(u64, &TrackedTexture
     }
 }
 
-fn compute_size(desc: &ResourceDesc, layout: &Option<texture::Texture>) -> u64 {
+fn compute_size(desc: &ResourceDesc, layout: Option<&texture::Texture>) -> u64 {
     let base = if let Some(t) = layout {
         t.size.max(4096)
     } else {

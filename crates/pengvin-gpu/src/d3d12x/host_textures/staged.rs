@@ -41,6 +41,9 @@ impl HostTextures {
         layout: &Arc<Layout>,
         shift: u32,
     ) {
+        if landed.texture.image().is_none() {
+            return model.unstaged(landed);
+        }
         let bytes = landed.bytes();
         let len = bytes.len() as u64;
         let mut held = pieces::held(layout, shift, landed.new, landed.offset, len);

@@ -1282,11 +1282,12 @@ fn into_buffer(
     }
     // SAFETY: the request's hold keeps `room` bytes at `at` writable, and written by nothing
     // else, until it has landed or is dropped (`read_buffers::Held`); `len <= room`.
-    let out = unsafe { std::slice::from_raw_parts_mut(at, len) };
-    let n = fill(out)?;
+    let hold = unsafe { std::slice::from_raw_parts_mut(at, room) };
+    let n = fill(&mut hold[..len])?;
     if n > len {
         return Err(E_INVALIDARG);
     }
+    hold[n..].fill(0);
     Ok(())
 }
 

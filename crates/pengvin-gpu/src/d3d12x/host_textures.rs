@@ -2,7 +2,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Condvar, Mutex};
 
 pub mod pieces;
@@ -32,6 +32,7 @@ pub struct HostTextures {
     retire: Box<dyn Fn(Retiring) + Send + Sync>,
     title_lanes: bool,
     counts: [AtomicU64; COUNTS],
+    ids: AtomicU64,
     shows: Mutex<()>,
     show_moved: Condvar,
     next_show: AtomicU64,
@@ -58,9 +59,10 @@ pub struct Counts {
     pub texture_bytes: u64,
     pub retiring_bytes: u64,
     pub staged_live_bytes: u64,
+    pub refused: u64,
 }
 
-const COUNTS: usize = 19;
+const COUNTS: usize = 20;
 const MADE: usize = 0;
 const DESTROYED: usize = 1;
 const UPLOADS_STAGED: usize = 2;
@@ -80,6 +82,7 @@ const UNSHOWN: usize = 15;
 const TEXTURE_BYTES: usize = 16;
 const RETIRING_BYTES: usize = 17;
 const STAGED_LIVE_BYTES: usize = 18;
+const REFUSED: usize = 19;
 
 struct Placed {
     image: NativeImage,
@@ -88,7 +91,8 @@ struct Placed {
 
 pub struct HostTexture {
     owner: Arc<HostTextures>,
-    placed: Option<Placed>,
+    desc: NativeImageDesc,
+    placed: OnceLock<Option<Placed>>,
     first: u32,
     id: u64,
     inited: AtomicBool,
@@ -146,6 +150,7 @@ impl HostTextures {
             retire,
             title_lanes,
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            ids: AtomicU64::new(0),
             shows: Mutex::new(()),
             show_moved: Condvar::new(),
             next_show: AtomicU64::new(0),
@@ -167,40 +172,48 @@ impl HostTextures {
                 full.mip_levels
             ))
         })?;
-        let neither = || {
-            VkError::Unsupported(format!(
-                "DXGI format {} ({}): the retiler writes it neither itself nor through a staging \
-                 image",
-                desc.dxgi_format,
-                if desc.image_type == VK_IMAGE_TYPE_3D {
-                    "a volume"
-                } else {
-                    "2D"
-                },
-            ))
-        };
-        if dxgi_format_info(desc.dxgi_format).is_some_and(|info| !writes_staged(&info)) {
-            return Err(neither());
+        let info = dxgi_format_info(desc.dxgi_format).ok_or_else(|| {
+            VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
+        })?;
+        if !writes_staged(&info) {
+            return Err(neither(&desc));
         }
-        let (mut image, heap_image) = NativeImage::create_in_heap(self.ctx, desc, &self.heap)?;
-        if !writes_directly(&image) && !writes_staged(&image.format_info) {
-            let why = neither();
-            image.image = VK_NULL_HANDLE;
-            drop(image);
-            self.heap.destroy(heap_image);
-            return Err(why);
-        }
-        let id = self.counts[MADE].fetch_add(1, Relaxed);
-        self.count(TEXTURE_BYTES, heap_image.requirements.size);
         Ok(Arc::new(HostTexture {
             owner: self.clone(),
-            placed: Some(Placed { image, heap_image }),
+            desc,
+            placed: OnceLock::new(),
             first,
-            id,
+            id: self.ids.fetch_add(1, Relaxed),
             inited: AtomicBool::new(false),
             shown: AtomicU8::new(Shown::No as u8),
             unwritten: AtomicU8::new(WRITTEN),
         }))
+    }
+
+    fn place(&self, desc: NativeImageDesc) -> Option<Placed> {
+        let made = NativeImage::create_in_heap(self.ctx, desc, &self.heap).and_then(
+            |(mut image, heap_image)| {
+                if writes_directly(&image) || writes_staged(&image.format_info) {
+                    return Ok(Placed { image, heap_image });
+                }
+                image.image = VK_NULL_HANDLE;
+                drop(image);
+                self.heap.destroy(heap_image);
+                Err(neither(&desc))
+            },
+        );
+        match made {
+            Ok(placed) => {
+                self.count(MADE, 1);
+                self.count(TEXTURE_BYTES, placed.heap_image.requirements.size);
+                Some(placed)
+            }
+            Err(why) => {
+                self.count(REFUSED, 1);
+                tracing::debug!(%why, "streamed: the card refused a texture");
+                None
+            }
+        }
     }
 
     pub fn heap(&self) -> &TextureHeap {
@@ -237,6 +250,7 @@ impl HostTextures {
             texture_bytes: c(TEXTURE_BYTES),
             retiring_bytes: c(RETIRING_BYTES),
             staged_live_bytes: c(STAGED_LIVE_BYTES),
+            refused: c(REFUSED),
         }
     }
 
@@ -284,6 +298,18 @@ impl HostTextures {
     }
 }
 
+fn neither(desc: &NativeImageDesc) -> VkError {
+    VkError::Unsupported(format!(
+        "DXGI format {} ({}): the retiler writes it neither itself nor through a staging image",
+        desc.dxgi_format,
+        if desc.image_type == VK_IMAGE_TYPE_3D {
+            "a volume"
+        } else {
+            "2D"
+        },
+    ))
+}
+
 fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
     let levels = full.mip_levels.max(1);
     (first < levels).then(|| NativeImageDesc {
@@ -300,12 +326,19 @@ fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
 }
 
 impl HostTexture {
-    pub fn image(&self) -> &NativeImage {
-        &self
-            .placed
+    pub fn image(&self) -> Option<&NativeImage> {
+        self.placed
+            .get_or_init(|| self.owner.place(self.desc))
             .as_ref()
-            .expect("a texture's image until its drop")
-            .image
+            .map(|placed| &placed.image)
+    }
+
+    pub fn placed(&self) -> bool {
+        self.placed.get().is_some()
+    }
+
+    pub fn desc(&self) -> &NativeImageDesc {
+        &self.desc
     }
 
     pub fn first(&self) -> u32 {
@@ -318,7 +351,8 @@ impl HostTexture {
 
     pub fn bytes(&self) -> u64 {
         self.placed
-            .as_ref()
+            .get()
+            .and_then(Option::as_ref)
             .map_or(0, |p| p.heap_image.requirements.size)
     }
 
@@ -377,7 +411,7 @@ impl Drop for HostTexture {
         self.owner.count(RETIRING_BYTES, bytes);
         let retiring = Retiring {
             owner: self.owner.clone(),
-            placed: self.placed.take(),
+            placed: self.placed.take().flatten(),
             #[cfg(test)]
             id: self.id,
         };

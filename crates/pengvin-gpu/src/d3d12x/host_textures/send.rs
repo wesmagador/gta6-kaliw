@@ -276,7 +276,10 @@ impl HostTextures {
                 Step::Init(which) => {
                     for &i in which {
                         inited.push(textures[i].clone());
-                        let image = textures[i].image();
+                        let Some(image) = textures[i].image() else {
+                            leave_out(&textures[i]);
+                            continue;
+                        };
                         cmd_transition_image(
                             ctx,
                             cmd,
@@ -377,7 +380,10 @@ impl HostTextures {
         tally: &mut Tally,
     ) -> bool {
         tally.add(UPLOADS, 1);
-        let image = into.image();
+        let Some(image) = into.image() else {
+            tally.add(NOT_RECORDED, 1);
+            return false;
+        };
         let direct = writes_directly(image);
         let mut flips = None;
         let mut whole = true;
@@ -456,7 +462,10 @@ impl HostTextures {
         pieces: &[(u32, u32)],
         tally: &mut Tally,
     ) -> bool {
-        let (src, dst) = (from.image(), into.image());
+        let (Some(src), Some(dst)) = (from.image(), into.image()) else {
+            tally.add(NOT_RECORDED, 1);
+            return false;
+        };
         let three_d = dst.desc.image_type == VK_IMAGE_TYPE_3D;
         let aspect = dst.format_info.aspect_mask();
         let mut regions = Vec::new();

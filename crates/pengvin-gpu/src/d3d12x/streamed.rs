@@ -57,7 +57,7 @@ pub fn start() -> Result<(), String> {
         crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) => {
             let views = HandleViews::after_lists(CardViews::new(ctx, indexed));
             let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape);
+            let front = Front::new(hosts, views, range_shape).making_by(maker());
             front.keep(kept_cap(), true, card_room);
             Box::new(front)
         }
@@ -65,7 +65,7 @@ pub fn start() -> Result<(), String> {
             let views =
                 HandleViews::native_after_lists(NativeViews::new(ctx, native, native.host_gfx()));
             let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape);
+            let front = Front::new(hosts, views, range_shape).making_by(maker());
             front.keep(kept_cap(), false, card_room);
             Box::new(front)
         }
@@ -76,6 +76,33 @@ pub fn start() -> Result<(), String> {
 
 pub fn started() -> bool {
     FRONT.get().is_some()
+}
+
+type Unmade = (u64, u64, Arc<HostTexture>);
+
+enum Maker {
+    Here,
+    Worker(std::sync::mpsc::Sender<Unmade>),
+}
+
+fn maker() -> Maker {
+    let (send, taken) = std::sync::mpsc::channel::<Unmade>();
+    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "streamed textures", 0, move || {
+        crate::topology::pin_background_worker();
+        for (handle, change, texture) in taken {
+            let ok = texture.image().is_some();
+            if let Some(front) = front() {
+                front.model().made(handle, change, ok);
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => Maker::Worker(send),
+        Err(why) => {
+            tracing::warn!(%why, "streamed: no textures' worker; a change that waits for no read has its image made by the thread that issues it");
+            Maker::Here
+        }
+    }
 }
 
 fn kept_cap() -> u64 {
@@ -206,10 +233,7 @@ fn shaped(desc: &Desc) -> Result<(Shape, Layout), ShapeError> {
     full.is_cube = !volume && !line && pieces >= 6 && width == height;
     let console = crate::resource::texture_layout(&d)
         .ok_or_else(|| ShapeError::Layout("the layout library gives none".into()))?;
-    let [plane] = <[_; 1]>::try_from(console.planes).map_err(|planes| {
-        ShapeError::Layout(format!("{} planes: a host texture has one", planes.len()))
-    })?;
-    let layout = plane.layout;
+    let layout = one_plane(&console)?;
     if layout.desc.mips != levels {
         return Err(ShapeError::Layout(format!(
             "{} levels in the console layout, {levels} in the description",
@@ -245,10 +269,17 @@ fn shifted_layout(desc: &Desc, first: u32) -> Result<Layout, ShapeError> {
     let console = crate::resource::texture_layout(&d).ok_or_else(|| {
         ShapeError::Layout(format!("the layout library gives none shifted by {first}"))
     })?;
-    let [plane] = <[_; 1]>::try_from(console.planes).map_err(|planes| {
-        ShapeError::Layout(format!("{} planes: a host texture has one", planes.len()))
-    })?;
-    Ok(plane.layout)
+    one_plane(&console)
+}
+
+fn one_plane(console: &pengvin_formats::texture::Texture) -> Result<Layout, ShapeError> {
+    match console.planes.as_slice() {
+        [plane] => Ok(plane.layout.clone()),
+        planes => Err(ShapeError::Layout(format!(
+            "{} planes: a host texture has one",
+            planes.len()
+        ))),
+    }
 }
 
 pub(crate) struct RangeShape {
@@ -918,6 +949,7 @@ pub(crate) struct Front<C: Card<Texture = HostTexture>> {
     level0: Mutex<HashMap<u64, Arc<Plain>>>,
     counts: Counts,
     sender: Sender,
+    maker: Maker,
     kept: OnceLock<fn(&HostTextures) -> Option<Room>>,
 }
 
@@ -948,8 +980,14 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             level0: Mutex::new(HashMap::new()),
             counts: Counts::default(),
             sender: Sender::Prologue,
+            maker: Maker::Here,
             kept: OnceLock::new(),
         }
+    }
+
+    fn making_by(mut self, maker: Maker) -> Self {
+        self.maker = maker;
+        self
     }
 
     #[cfg(test)]
@@ -1118,7 +1156,18 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
 
     pub(crate) fn issued(&self, handle: u64) {
         add(&self.counts.issued);
-        self.model.issued(handle)
+        let Some((change, texture)) = self.model.issued_unless(handle, |t| !t.placed()) else {
+            return;
+        };
+        let unmade = match &self.maker {
+            Maker::Worker(send) => match send.send((handle, change, texture)) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            Maker::Here => (handle, change, texture),
+        };
+        let (handle, change, texture) = unmade;
+        self.model.made(handle, change, texture.image().is_some());
     }
 
     pub(crate) fn release(&self, handle: u64) {
@@ -1166,6 +1215,9 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             shifted: false,
         };
         let (mut texture, shaped) = self.texture(&range, 0);
+        if texture.as_ref().is_some_and(|t| t.image().is_none()) {
+            texture = None;
+        }
         let mut staged = None;
         let mut unstaged = false;
         if let (Some(_), Some(s)) = (&texture, &shaped) {
@@ -1459,7 +1511,10 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         let (unshown_handles, unshown_views) = self.views.unshown();
         Stats {
             handed_out: load(&c.handed_out),
-            no_texture: load(&c.no_texture),
+            no_texture: {
+                let [shape, card] = load(&c.no_texture);
+                [shape, card + self.hosts.counts().refused]
+            },
             no_shape: {
                 let mut by: Vec<(String, u64)> = locked(&c.no_shape)
                     .iter()

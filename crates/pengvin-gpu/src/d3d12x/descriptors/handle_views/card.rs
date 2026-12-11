@@ -28,11 +28,11 @@ impl Card for CardViews {
     type View = VkImageView;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
-        texture.image().desc.mip_levels.max(1)
+        texture.desc().mip_levels.max(1)
     }
 
     fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<VkImageView> {
-        sampled_view(self.ctx, texture.image(), key)
+        sampled_view(self.ctx, texture.image()?, key)
     }
 
     fn placeholder(&self, key: &ImageViewKey) -> Option<VkImageView> {
