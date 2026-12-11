@@ -2,7 +2,7 @@
 set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
-seed=https://seed.radicle.xyz
+seed=https://iris.radicle.network
 
 needs=(
   "git|git|git|git"

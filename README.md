@@ -19,7 +19,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 ## Install
 
 ```sh
-curl -fsSL https://seed.radicle.xyz/raw/z2K8fticzSEZb5PF9YDFk2GHY3V3b/head/install.sh | bash
+curl -fsSL https://iris.radicle.network/raw/z2K8fticzSEZb5PF9YDFk2GHY3V3b/head/install.sh | bash
 ```
 
 ## Credits
