@@ -75,7 +75,6 @@ export global App {
     out property <bool> preparing: root.shader-stage != "";
     in property <string> installed;
     in property <string> running;
-    in property <bool> managed;
     in property <bool> restart-offered;
     in property <bool> has-install;
     in property <bool> stopping;
@@ -141,7 +140,6 @@ export global App {
     callback force-stop();
     callback setup(Component);
     callback update();
-    callback install();
     callback remove-shortcut();
     callback restart();
     callback set-update-notice(bool);
@@ -1174,21 +1172,19 @@ component UpdatesPage inherits Rectangle {
                     if !App.restart-offered: BodyText { text: App.installed; }
                     if !App.has-install: Caption { text: App.running; }
                     if App.restart-offered && App.update-message == "": BodyText { text: "A different version is installed."; }
-                    if !App.managed && !App.restart-offered: Caption { text: "Built-in updates unavailable."; }
                     if App.update-offer != "": Caption { text: "Update available: " + App.update-offer; }
                     if App.update-message != "": BodyText { text: App.update-message; }
                     HorizontalLayout { spacing: Ink.space-3; alignment: start; padding-top: Ink.space-2;
-                        if App.managed && !App.restart-offered && App.activity != Activity.updating: Action { label: "Update and restart"; icon: "download"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } }
-                        if !App.has-install && !App.managed: Action { label: "Install PengVIn"; kind: ActionKind.primary; enabled: App.free; activate => { App.install(); } }
+                        if !App.restart-offered && App.activity != Activity.updating: Action { label: App.has-install ? "Update and restart" : "Install PengVIn"; icon: "download"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } }
                         if App.restart-offered: Action { label: "Restart PengVIn"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
                     }
                 }
             }
-            if App.managed && !App.restart-offered: Card {
+            if App.has-install && !App.restart-offered: Card {
                 VerticalLayout {
                     padding-left: Ink.space-5; padding-right: Ink.space-5; padding-bottom: Ink.space-4; spacing: Ink.space-3; alignment: start;
                     Row { title: "Update notifications"; help: App.update-check; control-width: 44px; divider: false;
-                        Toggle { label: "Update notifications"; checked: App.notify-updates; enabled: App.managed; toggled(value) => { App.set-update-notice(value); } } }
+                        Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
                 }
             }
         }

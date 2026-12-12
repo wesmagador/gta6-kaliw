@@ -42,7 +42,6 @@ pub struct Snapshot {
     pub repair: Option<(String, String)>,
     pub installed: Option<Installed>,
     pub runs_installed: bool,
-    pub managed: bool,
 }
 
 impl Snapshot {
@@ -74,7 +73,6 @@ impl Snapshot {
             loaded,
             installed: install::installed(),
             runs_installed: install::runs_installed(),
-            managed: install::managed(),
         }
     }
 

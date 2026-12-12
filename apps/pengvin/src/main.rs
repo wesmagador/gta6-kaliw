@@ -55,9 +55,9 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     /// Make this build the installed one: a copy under ~/.local/share/PengVIn/versions, the
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
     Install,
-    #[command(about = "Update the installed copy from its release or source checkout.")]
+    #[command(about = "Build and install the latest signed source from Radicle.")]
     #[command(after_help = "\
-Exit codes: 10 a tool failed, 12 no source to update from, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
+Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
     Profiling(profiling::Cli),

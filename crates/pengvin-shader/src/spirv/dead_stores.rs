@@ -76,10 +76,48 @@ fn overwritten_in(words: &[u32], from: usize, to: usize, dead: &mut Vec<usize>) 
         .map(|(_, _, a)| a[1])
         .collect();
     for (_, op, a) in instructions(words, from, to) {
-        let (before, after) = match op {
+        if op == OP_SWITCH {
+            // OpSwitch selector default [literal target]...
+            for id in a.iter().take(2) {
+                vars.remove(id);
+            }
+            for pair in a.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+                vars.remove(&pair[1]);
+            }
+            continue;
+        }
+        // Check only ID operands so literal words (component indices, GLSL.std.450 opcodes,
+        // memory/image operand masks, merge controls, group operations) never collide with low
+        // Function variable IDs and silently suppress dead-store elimination.
+        let (before, after): (&[u32], &[u32]) = match op {
             OP_VARIABLE => (&a[..0], &a[..0]),
-            OP_LOAD => (&a[..2], &a[3..]),
-            OP_STORE => (&a[..0], &a[1..]),
+            OP_FUNCTION => (&a[..a.len().min(2)], a.get(3..).unwrap_or(&[])),
+            OP_LOAD => (&a[..a.len().min(2)], &a[..0]),
+            OP_STORE => (&a[..0], a.get(1..2).unwrap_or(&[])),
+            OP_COMPOSITE_EXTRACT => (&a[..a.len().min(3)], &a[..0]),
+            OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => (&a[..a.len().min(4)], &a[..0]),
+            OP_EXT_INST
+            | OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
+                (&a[..a.len().min(3)], a.get(4..).unwrap_or(&[]))
+            }
+            OP_SELECTION_MERGE => (&a[..a.len().min(1)], &a[..0]),
+            OP_LOOP_MERGE => (&a[..a.len().min(2)], &a[..0]),
+            OP_IMAGE_WRITE => (&a[..a.len().min(3)], a.get(4..).unwrap_or(&[])),
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_READ => (&a[..a.len().min(4)], a.get(5..).unwrap_or(&[])),
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER
+            | OP_IMAGE_DREF_GATHER => (&a[..a.len().min(5)], a.get(6..).unwrap_or(&[])),
             _ => (a, &a[..0]),
         };
         for id in before.iter().chain(after) {
@@ -134,5 +172,60 @@ mod tests {
         let before = words.clone();
         drop_overwritten_stores(&mut words, None);
         assert_eq!(words, before);
+    }
+
+    #[test]
+    fn literal_operands_matching_function_var_id_do_not_suppress_dead_store_removal() {
+        // Use a low Function variable id (%6) that collides with common SPIR-V literal words
+        // (component index, GLSL.std.450 opcode, memory alignment / operand mask, switch case,
+        // image operand mask).
+        let (ptr_ty, u32_ty, var, a, b, ext_set, comp, other_ptr, sampled, coord, lod) =
+            (1, 2, 6, 20, 21, 22, 23, 24, 25, 26, 27);
+        let cases: &[(&str, Vec<u32>, bool)] = &[
+            ("OpCompositeExtract index", inst(OP_COMPOSITE_EXTRACT, &[u32_ty, 40, comp, var]), true),
+            ("OpExtInst opcode", inst(OP_EXT_INST, &[u32_ty, 40, ext_set, var, a]), true),
+            ("OpLoad aligned literal", inst(OP_LOAD, &[u32_ty, 40, other_ptr, 2, var]), true),
+            ("OpStore aligned literal", inst(OP_STORE, &[other_ptr, a, 2, var]), true),
+            ("OpSwitch case literal", inst(OP_SWITCH, &[a, 50, var, 51]), true),
+            (
+                "OpImageSampleExplicitLod mask",
+                inst(OP_IMAGE_SAMPLE_EXPLICIT_LOD, &[u32_ty, 40, sampled, coord, var, lod]),
+                true,
+            ),
+            // Real ID use in OpExtInst argument (e.g. Modf/Frexp pointer arg) must keep the store.
+            ("OpExtInst id operand", inst(OP_EXT_INST, &[u32_ty, 40, ext_set, 35, a, var]), false),
+            // Real ID use as OpStore value operand must keep the store.
+            ("OpStore value operand", inst(OP_STORE, &[other_ptr, var]), false),
+        ];
+
+        for (label, extra, should_drop) in cases {
+            let body = [
+                inst(OP_FUNCTION, &[u32_ty, 30, 0, 31]),
+                inst(OP_LABEL, &[32]),
+                inst(OP_VARIABLE, &[ptr_ty, var, SC_FUNCTION]),
+                inst(OP_STORE, &[var, a]),
+                extra.clone(),
+                inst(OP_STORE, &[var, b]),
+                inst(OP_RETURN_VALUE, &[b]),
+                inst(OP_FUNCTION_END, &[]),
+            ];
+            let mut words = vec![0x0723_0203, 0x0001_0600, 0, 60, 0];
+            words.extend(body.iter().flatten());
+            let before_len = words.len();
+            drop_overwritten_stores(&mut words, None);
+            if *should_drop {
+                assert_eq!(
+                    words.len(),
+                    before_len - 3,
+                    "{label}: overwritten OpStore to %{var} should be dropped"
+                );
+            } else {
+                assert_eq!(
+                    words.len(),
+                    before_len,
+                    "{label}: real ID use of %{var} must preserve earlier OpStore"
+                );
+            }
+        }
     }
 }

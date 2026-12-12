@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,20 +5,12 @@ use pengvin_core::paths;
 
 use crate::revision;
 use crate::run::Reporter;
-use crate::run::clock;
 use crate::run::failure::{At, Failure};
-use crate::run::lock::{self, Holder};
-use crate::setup::{mesa, tool};
-
-mod package;
+use crate::setup::tool;
 
 const EXE: &str = "pengvin";
 const ENTRY: &str = "applications/pengvin.desktop";
 const ICON: &str = "icons/hicolor/256x256/apps/pengvin.png";
-
-pub fn source() -> PathBuf {
-    paths::data_home().join("src")
-}
 
 fn versions() -> PathBuf {
     paths::data_home().join("versions")
@@ -27,10 +18,6 @@ fn versions() -> PathBuf {
 
 pub fn current() -> PathBuf {
     paths::data_home().join("current")
-}
-
-pub fn managed() -> bool {
-    if mesa::bundled() { runs_installed() } else { source().join(".git").exists() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,43 +141,25 @@ pub fn remove_shortcut() -> Result<(), Failure> {
     Ok(())
 }
 
-fn git(args: &[&str]) -> Command {
-    let mut git = Command::new("git");
-    git.arg("-C").arg(source()).args(args).env("GIT_TERMINAL_PROMPT", "0");
-    git
-}
-
-fn unmanaged() -> Failure {
-    Failure::Requirement(format!(
-        "update: no source in {}: this build updates where it was built, and install.sh sets up a copy that updates itself",
-        source().display()
-    ))
+fn installer(mode: &str) -> Command {
+    let mut command = Command::new("bash");
+    command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
+    command
 }
 
 pub fn available() -> Result<Option<String>, Failure> {
-    if !managed() {
-        return Ok(None);
+    let Some(current) = installed() else { return Ok(None) };
+    let output = installer("--check").output().at("update check")?;
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if output.status.code() == Some(12) { Failure::Requirement(why) } else { Failure::Fetch(why) });
     }
-    if mesa::bundled() {
-        return package::available();
+    let commit = String::from_utf8_lossy(&output.stdout);
+    let newest = commit.trim();
+    if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Failure::Fetch("Invalid signed release ID".into()));
     }
-    let mut remote = git(&["ls-remote", "origin", "HEAD"]);
-    remote.env("SSH_ASKPASS_REQUIRE", "never");
-    let listed = tool::output(remote).map_err(|why| Failure::Fetch(format!("update: {why}")))?;
-    let Some(newest) = listed.split_whitespace().next().filter(|commit| commit.len() >= 12) else {
-        return Err(Failure::Fetch("update: the source's origin names no HEAD".to_owned()));
-    };
-    let ours = installed().map(|installed| installed.commit);
-    Ok((ours.as_deref() != Some(short(newest))).then(|| short(newest).to_owned()))
-}
-
-fn with_cargo() -> OsString {
-    let cargo = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths::home().join(".cargo"))
-        .join("bin");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::join_paths(std::iter::once(cargo).chain(std::env::split_paths(&path))).unwrap_or(path)
+    Ok((current.commit != short(newest)).then(|| short(newest).to_owned()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,42 +169,23 @@ pub enum Updated {
 }
 
 pub fn update(reporter: &Reporter) -> Result<Updated, Failure> {
-    if !managed() {
-        return Err(unmanaged());
+    let previous = installed();
+    reporter.note("update: syncing with Radicle");
+    let status = tool::status(installer("--update"), reporter).at("update")?;
+    if !status.success() {
+        return Err(match status.code() {
+            Some(12) => Failure::Requirement("Missing update requirements".into()),
+            Some(14) => Failure::Locked("Another update is running".into()),
+            Some(20) => Failure::Fetch("Could not fetch a verified release".into()),
+            Some(30) => Failure::Source("Could not update the source checkout".into()),
+            Some(40) => Failure::Build("Could not install the release".into()),
+            _ => Failure::Tool(format!("update: {status}")),
+        });
     }
-    let src = source();
-    let holder = Holder {
-        pid: std::process::id(),
-        command: "pengvin update".to_owned(),
-        profile: None,
-        started: clock::iso(clock::now()),
-    };
-    let _lock = lock::acquire(&paths::data_home().join("update.lock"), &holder, "update")?;
-    if mesa::bundled() {
-        return package::update(reporter);
-    }
-    reporter.note("update: fetching");
-    let mut fetch = git(&["fetch", "--no-tags", if reporter.terminal() { "--progress" } else { "-q" }, "origin", "HEAD"]);
-    fetch.env("SSH_ASKPASS_REQUIRE", "never");
-    tool::shows(fetch, reporter).map_err(|why| Failure::Fetch(format!("update: {why}")))?;
-    let source_failure = |why: String| Failure::Source(format!("update: {why}"));
-    let newest = tool::output(git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).map_err(source_failure)?;
-    if installed().is_some_and(|installed| installed.commit == short(&newest)) {
-        return Ok(Updated::Already(short(&newest).to_owned()));
-    }
-    tool::output(git(&["-c", "advice.detachedHead=false", "checkout", "-q", "--detach", &newest])).map_err(source_failure)?;
-    reporter.note(&format!("update: building {}", short(&newest)));
-    let target = src.join("target");
-    let mut cargo = Command::new("cargo");
-    cargo
-        .args(["build", "--release", "--locked", "-p", "pengvin"])
-        .current_dir(&src)
-        .env("PATH", with_cargo())
-        .env("CARGO_TARGET_DIR", &target);
-    tool::shows(cargo, reporter).map_err(|why| Failure::Build(format!("update: {why}")))?;
-    let built = target.join("release").join(EXE);
-    let mut install = Command::new(&built);
-    install.arg("install");
-    tool::shows(install, reporter).map_err(|why| Failure::Build(format!("update: {why}")))?;
-    Ok(Updated::To(short(&newest).to_owned()))
+    let current = installed().ok_or_else(|| Failure::Build("No installed build found".into()))?;
+    Ok(if previous.as_ref() == Some(&current) {
+        Updated::Already(current.commit)
+    } else {
+        Updated::To(current.commit)
+    })
 }

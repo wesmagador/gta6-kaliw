@@ -3,7 +3,7 @@ pub enum Check {
     Idle,
     Checking,
     Available(String),
-    Failed,
+    Failed(String),
 }
 
 pub struct Notices {
@@ -19,11 +19,11 @@ impl Notices {
         }
     }
 
-    pub fn status(&self) -> String {
+    pub fn status(&self) -> &str {
         match &self.check {
-            Check::Checking => "Checking for updates…".to_owned(),
-            Check::Failed => "Could not check for updates.".to_owned(),
-            Check::Idle | Check::Available(_) => String::new(),
+            Check::Checking => "Checking for updates…",
+            Check::Failed(why) => why,
+            Check::Idle | Check::Available(_) => "",
         }
     }
 }

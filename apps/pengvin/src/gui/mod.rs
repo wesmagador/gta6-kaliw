@@ -233,7 +233,6 @@ impl App {
             app.set_has_install(snapshot.installed.is_some());
             app.set_installed(s(view::installed(snapshot)));
             app.set_running(s(view::running()));
-            app.set_managed(snapshot.managed);
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
         self.fill_steps();
@@ -675,7 +674,7 @@ impl App {
     fn check_updates(&self) {
         {
             let mut state = self.state.borrow_mut();
-            if !state.notices.enabled || !install::managed() || self.app().get_restart_offered() {
+            if !state.notices.enabled || !install::runs_installed() {
                 return;
             }
             state.notices.check = Check::Checking;
@@ -691,9 +690,10 @@ impl App {
                 state.notices.check = match found {
                     Ok(Some(commit)) => Check::Available(format!("Build {commit}")),
                     Ok(None) => Check::Idle,
+                    Err(Failure::Requirement(why)) => Check::Failed(why),
                     Err(failure) => {
                         eprintln!("pengvin: {failure}");
-                        Check::Failed
+                        Check::Failed("Could not check for updates.".into())
                     }
                 };
                 drop(state);
@@ -1133,22 +1133,6 @@ impl App {
         }
     }
 
-    fn install(&self) {
-        if self.state.borrow().activity != Activity::Idle {
-            return;
-        }
-        let app = self.app();
-        if install::installed().is_some() {
-            self.refresh();
-            return;
-        }
-        match install::install() {
-            Ok(_) => app.set_update_message(s("PengVIn installed.")),
-            Err(failure) => app.set_update_message(s(failure.message())),
-        }
-        self.refresh();
-    }
-
     fn restart(&self) {
         let state = self.state.borrow();
         if state.activity != Activity::Idle {
@@ -1261,8 +1245,6 @@ impl App {
         });
         let me = self.clone();
         app.on_update(move || me.start(Activity::Updating));
-        let me = self.clone();
-        app.on_install(move || me.install());
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {

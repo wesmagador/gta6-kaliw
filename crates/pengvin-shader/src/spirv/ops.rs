@@ -265,11 +265,9 @@ pub const OP_ACCESS_CHAIN: u32 = 65;
 pub const OP_DECORATE: u32 = 71;
 pub const OP_MEMBER_DECORATE: u32 = 72;
 pub const OP_VECTOR_EXTRACT_DYNAMIC: u32 = 77;
-#[cfg(test)]
 pub const OP_VECTOR_SHUFFLE: u32 = 79;
 pub const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 pub const OP_COMPOSITE_EXTRACT: u32 = 81;
-#[cfg(test)]
 pub const OP_COMPOSITE_INSERT: u32 = 82;
 pub const OP_COPY_OBJECT: u32 = 83;
 pub const OP_SAMPLED_IMAGE: u32 = 86;

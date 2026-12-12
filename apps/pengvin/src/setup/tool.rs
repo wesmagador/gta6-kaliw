@@ -135,23 +135,26 @@ pub fn bytes(mut command: Command) -> Result<Vec<u8>, String> {
     }
 }
 
-pub fn shows(mut command: Command, reporter: &Reporter) -> Result<(), String> {
-    let shown = shown(&command);
-    let failed = |error: std::io::Error| format!("{shown}: {error}");
+pub fn status(mut command: Command, reporter: &Reporter) -> std::io::Result<std::process::ExitStatus> {
     command.stdin(Stdio::null());
-    let status = if reporter.listens() {
-        let (mut output, sink) = std::io::pipe().map_err(failed)?;
-        command.stdout(sink.try_clone().map_err(failed)?).stderr(sink);
-        let (mut child, _tracked) = spawn(&mut command, reporter).map_err(failed)?;
+    if reporter.listens() {
+        let (mut output, sink) = std::io::pipe()?;
+        command.stdout(sink.try_clone()?).stderr(sink);
+        let (mut child, _tracked) = spawn(&mut command, reporter)?;
         drop(command);
         let mut chunk = [0u8; 4096];
         while let Ok(read @ 1..) = output.read(&mut chunk) {
             reporter.output(&chunk[..read]);
         }
-        child.wait().map_err(failed)?
+        child.wait()
     } else {
-        command.status().map_err(failed)?
-    };
+        command.status()
+    }
+}
+
+pub fn shows(command: Command, reporter: &Reporter) -> Result<(), String> {
+    let shown = shown(&command);
+    let status = status(command, reporter).map_err(|error| format!("{shown}: {error}"))?;
     if status.success() { Ok(()) } else { Err(format!("{shown}: {status}")) }
 }
 
