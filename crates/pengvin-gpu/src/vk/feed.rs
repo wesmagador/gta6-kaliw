@@ -1207,11 +1207,27 @@ impl Pages {
             .take_card_views(card_generation)
             .unwrap_or_else(|| title.card(0, u64::MAX));
         let unwatched_lookups = u64::from(saw_unwatched);
+        let key = |&(pool, offset, _): &(u64, u64, bool)| (pool, offset);
+        let sparse = written.len() < card_views.len();
+        let mut lower = (0, 0);
+        let mut upper = (0, 0);
         for view in &card_views {
             let from = view.offset(view.at);
             let end = from + (view.end - view.at);
-            let first = written
-                .partition_point(|&(pool, offset, _)| (pool, offset) < (view.pool, from));
+            // A miss leaves a clean gap between dirty keys. Views can revisit it in any order.
+            if sparse && (view.pool, from) > lower && (view.pool, end) <= upper {
+                continue;
+            }
+            let first = written.partition_point(|mark| key(mark) < (view.pool, from));
+            if sparse
+                && written
+                    .get(first)
+                    .is_none_or(|mark| key(mark) >= (view.pool, end))
+            {
+                lower = written[..first].last().map_or((0, 0), key);
+                upper = written.get(first).map_or((u64::MAX, u64::MAX), key);
+                continue;
+            }
             for &(pool, offset, unwatched) in &written[first..] {
                 if pool != view.pool || offset >= end {
                     break;

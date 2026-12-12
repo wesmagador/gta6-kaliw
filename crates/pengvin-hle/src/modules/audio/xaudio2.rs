@@ -120,7 +120,6 @@ const MAX_RATIO: f32 = 1024.0;
 const MAX_FILTER_FREQUENCY: f32 = 1.0;
 const MAX_FILTER_ONE_OVER_Q: f32 = 1.5;
 const MAX_VOLUME: f32 = 16_777_216.0;
-const DEFAULT_CHANNELS: u32 = 2;
 const DEFAULT_RATE: u32 = 48_000;
 const QUANTUM_MS: u32 = 10;
 
@@ -579,17 +578,6 @@ pub fn default_matrix(src: u32, dst: u32) -> Vec<f32> {
     m
 }
 
-fn channel_mask(channels: u32) -> u32 {
-    match channels {
-        1 => 0x4,
-        2 => 0x3,
-        4 => 0x33,
-        6 => 0x3F,
-        8 => 0x63F,
-        n => (1u32 << n) - 1,
-    }
-}
-
 impl Source {
     fn pull(&mut self, callback: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
         loop {
@@ -719,7 +707,7 @@ impl Graph {
         let id = self.add(Voice {
             object,
             kind: Kind::Master {
-                mask: channel_mask(channels),
+                mask: super::speakers::mask_for(channels as u16),
             },
             flags: 0,
             channels,
@@ -1188,9 +1176,13 @@ impl Engine {
         let spec = AudioSpec {
             sample_rate: rate,
             channels: channels as u16,
+            channel_mask: super::speakers::mask_for(channels as u16),
             format: SampleFormat::F32,
             period_frames: quantum,
             buffer_frames: quantum * 4,
+            // None: the engine's own thread renders each quantum as soon as there is room, so no late
+            // title write leaves the device short.
+            reserve_frames: 0,
         };
         let sink = match self.backend {
             Some(kind) => AudioSink::open_with_backend_for(spec, kind, "xaudio2"),
@@ -2111,8 +2103,10 @@ extern "win64" fn CreateMasteringVoice(
         return E_POINTER;
     }
     title_out(out, ptr::null_mut());
+    // XAUDIO2_DEFAULT_CHANNELS: the device's own, the layout WASAPI's mix format reports, so both sinks share one
+    // native stream.
     let channels = if channels == 0 {
-        DEFAULT_CHANNELS
+        u32::from(super::speakers::layout().channels)
     } else {
         channels
     };

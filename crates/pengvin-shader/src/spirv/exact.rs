@@ -1219,7 +1219,7 @@ impl super::lower::LoweringCtx<'_> {
         let offset = self.b.const_u64(i64::from(both.offset & !3) as u64);
         let address = self.b.emit_res(OP_I_ADD, ty, &[base, offset]);
         let words = self.load_words(address, 4, true);
-        let descriptor = std::array::from_fn(|i| words[i].0);
+        let descriptor = std::array::from_fn(|i| words[i]);
         let [w0, w1, records, _] = descriptor;
         let desc = self.native_scalar_vsharp(w0, w1, records);
         let zero = self.b.const_u32(0);

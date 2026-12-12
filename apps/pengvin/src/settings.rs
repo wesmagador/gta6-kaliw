@@ -87,8 +87,8 @@ pengvin_core::section! {
         pub skip_bink: SkipBink = SkipBink::Intro,
         #[title = "Splash screen"]
         pub splash: bool = true,
-        #[title = "PengVIn pause menu"]
-        #[help = "Display settings are shared with the launcher."]
+        #[title = "PengVIn page in pause menu"]
+        #[help = "Adds a PengVIn page to the pause menu, to change display settings while you play."]
         pub menu: bool = true,
         #[title = "CPU affinity"]
         pub affinity: Affinity = Affinity::Split,
@@ -191,6 +191,9 @@ pengvin_core::section! {
         #[title = "DualSense speaker"]
         #[help = "Wired controllers only. When off, sounds play through the main audio output."]
         pub controller_speaker: bool = true,
+        #[title = "Speakers"]
+        #[help = "Auto uses the default output’s speaker layout and falls back to stereo."]
+        pub speakers: pengvin_hle::settings::Speakers = pengvin_hle::settings::Speakers::Auto,
     }
 }
 
@@ -1284,6 +1287,7 @@ pub fn install(settings: &Settings) {
         text_entry: crate::gui::ask::from_the_title,
         frame_generation: s.display.frame_generation,
         mute: s.audio.mute,
+        speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
         mouse_sensitivity: s.input.mouse_sensitivity,
         mouse_aim_sensitivity: s.input.mouse_aim_sensitivity,

@@ -681,6 +681,70 @@ impl<'a> LoweringCtx<'a> {
         self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[cond, fits])
     }
 
+    /// Evaluates `cond && within(bounds, ends[k])` for every monotonically increasing `ends[k]`
+    /// using a single `limit - byte_off` subtraction (and single `extent - start` for vertex buffers).
+    /// Every `end` in `ends` must be non-zero so `start > extent` (which clamps vertex room to `0`)
+    /// fails every check.
+    fn guards(&mut self, cond: u32, bounds: Bounds, ends: &[u64]) -> Vec<u32> {
+        debug_assert!(ends.iter().all(|&e| e > 0), "guards requires non-zero end offsets");
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let gated_cond = match bounds.gate {
+            Some(gate) => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[cond, gate]),
+            None => cond,
+        };
+        let old_avail = if bounds.checks_offset.is_none() && !bounds.check_offset_const {
+            None
+        } else {
+            let in_old = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bounds.byte_off, bounds.limit]);
+            let room_old = self.b.emit_res(OP_I_SUB, u32_ty, &[bounds.limit, bounds.byte_off]);
+            let base_old = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[gated_cond, in_old]);
+            let avail_old = match bounds.checks_offset {
+                Some(checks) => {
+                    let max = self.b.const_u32(u32::MAX);
+                    self.b.select(u32_ty, checks, room_old, max)
+                }
+                None => room_old,
+            };
+            Some((base_old, avail_old))
+        };
+        let vertex_avail = bounds.vertex.map(|(is_ia, extent, start)| {
+            let u64_ty = self.b.ty_u64();
+            let zero = self.b.const_u32(0);
+            let ext64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[extent]);
+            let in_v = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[start, ext64]);
+            let room64 = self.b.emit_res(OP_I_SUB, u64_ty, &[ext64, start]);
+            let max_end = ends.iter().copied().max().unwrap_or(0);
+            let cap64 = self.b.const_u64(max_end);
+            let cap32 = self.b.const_u32(max_end as u32);
+            let full_room = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[room64, cap64]);
+            let room32 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[room64]);
+            let clamped32 = self.b.select(u32_ty, full_room, cap32, room32);
+            let avail_v = self.b.select(u32_ty, in_v, clamped32, zero);
+            (is_ia, avail_v)
+        });
+        ends.iter()
+            .map(|&e| {
+                let end = self.b.const_u32(e as u32);
+                let old = match old_avail {
+                    None => gated_cond,
+                    Some((base_old, avail_old)) => {
+                        let fits = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[avail_old, end]);
+                        self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[base_old, fits])
+                    }
+                };
+                match vertex_avail {
+                    None => old,
+                    Some((is_ia, avail_v)) => {
+                        let fits_v = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[avail_v, end]);
+                        let fits_v = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[gated_cond, fits_v]);
+                        self.b.select(bool_ty, is_ia, fits_v, old)
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// Whether a typed access by index goes to the card's own formatted instruction (`card_host`), and the `V#` it reads; `None` where it never does.
     /// The card gives a missing channel the format's first, and its stores follow DST_SEL: selectors become SEL_0/SEL_1 and X, Y, Z, W (RX 9070 XT).
     fn card_formatted(
@@ -2939,7 +3003,7 @@ impl<'a> LoweringCtx<'a> {
                 words[0] = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v]);
             }
             32 | 64 | 96 | 128 => {
-                for (w, (v, _)) in words.iter_mut().zip(self.load_words(elem_va, bits as usize / 32, false)) {
+                for (w, v) in words.iter_mut().zip(self.load_words(elem_va, bits as usize / 32, false)) {
                     *w = v;
                 }
             }
@@ -3160,7 +3224,7 @@ impl<'a> LoweringCtx<'a> {
             for (lbl, n) in [(l32, 1usize), (l64, 2), (l96, 3), (l128, 4)] {
                 self.b.label(lbl);
                 let mut vals = [zero; 4];
-                for (d, (v, _)) in self.load_words(elem_va, n, false).into_iter().enumerate() {
+                for (d, v) in self.load_words(elem_va, n, false).into_iter().enumerate() {
                     vals[d] = v;
                 }
                 arm_vals.push((vals, self.b.current_label()));
@@ -3822,11 +3886,7 @@ impl<'a> LoweringCtx<'a> {
                 self.b.branch_cond(whole, wide_lbl, parts_lbl);
                 self.b.label(wide_lbl);
                 self.invalidate_cache();
-                let wide_vals: Vec<u32> = self
-                    .load_words(elem_va, count, false)
-                    .into_iter()
-                    .map(|(v, _)| v)
-                    .collect();
+                let wide_vals = self.load_words(elem_va, count, false);
                 let wide_end = self.b.current_label();
                 self.b.branch(merge_lbl);
                 self.b.label(parts_lbl);
@@ -3897,9 +3957,6 @@ impl<'a> LoweringCtx<'a> {
                     vec![self.b.emit_res(OP_S_CONVERT, u32_ty, &[h0])]
                 } else {
                     self.load_words(elem_va, count, false)
-                        .into_iter()
-                        .map(|(v, _)| v)
-                        .collect()
                 };
                 let then_end = self.b.current_label();
                 self.b.branch(merge_lbl);
@@ -3955,8 +4012,11 @@ impl<'a> LoweringCtx<'a> {
         // a word not kept is read at title address 0, the arena's start, aligned for every size:
         // never at an address the title did not give in range, or under a lane that is off
         let nowhere = self.b.const_u64(0);
-        if ranges.is_some_and(|(_, ends)| ends.len() > 1) {
-            let whole = self.guard(cond, ranges, count - 1);
+        if let Some((bounds, ends)) = ranges
+            && ends.len() > 1
+        {
+            let kept = self.guards(cond, bounds, ends);
+            let whole = kept[count - 1];
             // The ends increase by four, so a word that fits implies all earlier words fit.
             let bytes = self.b.const_u64(4 * count as u64);
             let (_, size) = self.b.arena_and_size();
@@ -3966,16 +4026,15 @@ impl<'a> LoweringCtx<'a> {
             let elem_va = self.b.select(u64_ty, redirect, nowhere, elem_va);
             return (0..count)
                 .map(|k| {
-                    let kept = self.guard(cond, ranges, k);
                     let at = if k == 0 {
                         elem_va
                     } else {
                         let off = self.b.const_u64(4 * k as u64);
                         self.b.emit_res(OP_I_ADD, u64_ty, &[elem_va, off])
                     };
-                    let at = self.b.select(u64_ty, kept, at, nowhere);
+                    let at = self.b.select(u64_ty, kept[k], at, nowhere);
                     let word = self.phys_load_u32(at);
-                    self.b.select(u32_ty, kept, word, zero)
+                    self.b.select(u32_ty, kept[k], word, zero)
                 })
                 .collect();
         }
@@ -3994,7 +4053,7 @@ impl<'a> LoweringCtx<'a> {
             let h0 = self.phys_load_u16(elem_va);
             vec![self.b.emit_res(OP_S_CONVERT, u32_ty, &[h0])]
         } else {
-            self.load_words(elem_va, count, false).into_iter().map(|(v, _)| v).collect()
+            self.load_words(elem_va, count, false)
         };
         words.into_iter().map(|word| self.b.select(u32_ty, first, word, zero)).collect()
     }

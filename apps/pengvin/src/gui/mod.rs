@@ -6,6 +6,7 @@ mod logs;
 mod notices;
 mod preferences;
 mod shaders;
+mod updates;
 mod view;
 
 use std::cell::RefCell;
@@ -112,6 +113,7 @@ struct App {
     ui: AppWindow,
     state: RefCell<State>,
     feed: Arc<Feed>,
+    update_timer: slint::Timer,
     settings: Rc<VecModel<SettingItem>>,
     bindings: RefCell<Option<bindings::Editor>>,
 }
@@ -231,7 +233,7 @@ impl App {
             app.set_overrides(view::model(view::overrides(snapshot)));
             app.set_settings_place(s(view::settings_place(snapshot)));
             app.set_has_install(snapshot.installed.is_some());
-            app.set_installed(s(view::installed(snapshot)));
+            app.set_installed(s(snapshot.installed.as_ref().map_or("", |installed| installed.commit.as_str())));
             app.set_running(s(view::running()));
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
@@ -648,7 +650,12 @@ impl App {
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
         app.set_update_offer(s(if app.get_restart_offered() || state.activity == Activity::Updating { "" } else { state.notices.offer() }));
-        app.set_update_check(s(state.notices.status()));
+        app.set_checking(state.notices.check == Check::Checking);
+        app.set_up_to_date(state.notices.check == Check::Current);
+        app.set_check_error(s(match &state.notices.check {
+            Check::Failed(why) => why,
+            _ => "",
+        }));
     }
 
     fn show_activity(&self) {
@@ -660,7 +667,7 @@ impl App {
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
             Activity::SettingUp(Step::Mesa) => (Shown::SettingUp, "Installing patched RADV…", "pengvin setup mesa".to_owned()),
             Activity::SettingUp(Step::Fsr4) => (Shown::SettingUp, "Installing AMD FSR…", "pengvin setup fsr4".to_owned()),
-            Activity::Updating => (Shown::Updating, "Updating PengVIn…", "pengvin update".to_owned()),
+            Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
             Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
         app.set_stopping(false);
@@ -671,13 +678,19 @@ impl App {
         app.set_output_name(s(name));
     }
 
-    fn check_updates(&self) {
+    fn check_updates(&self, manual: bool) {
         {
             let mut state = self.state.borrow_mut();
-            if !state.notices.enabled || !install::runs_installed() {
+            if (!manual && !state.notices.enabled)
+                || state.activity == Activity::Updating
+                || state.notices.check == Check::Checking
+                || !install::runs_installed()
+            {
                 return;
             }
             state.notices.check = Check::Checking;
+            self.app().set_update_message(s(""));
+            self.app().set_update_error(s(""));
         }
         self.fill_notices();
         std::thread::spawn(|| {
@@ -688,12 +701,12 @@ impl App {
                     return;
                 }
                 state.notices.check = match found {
-                    Ok(Some(commit)) => Check::Available(format!("Build {commit}")),
-                    Ok(None) => Check::Idle,
-                    Err(Failure::Requirement(why)) => Check::Failed(why),
+                    Ok(Some(commit)) => Check::Available(commit),
+                    Ok(None) => Check::Current,
                     Err(failure) => {
                         eprintln!("pengvin: {failure}");
-                        Check::Failed("Could not check for updates.".into())
+                        let reason = failure.message().lines().next_back().unwrap_or("No release information received.");
+                        Check::Failed(pengvin_core::logging::line(reason).text)
                     }
                 };
                 drop(state);
@@ -729,7 +742,7 @@ impl App {
         let app = self.app();
         app.set_message(s(""));
         if activity == Activity::Updating {
-            app.set_update_message(s(""));
+            self.start_update();
         }
         app.set_output(s(""));
         // A new job's output: the panes drop a selection made in the last one's.
@@ -787,6 +800,9 @@ impl App {
             let mut state = self.state.borrow_mut();
             for said in said {
                 match said {
+                    Said::Output(bytes) if state.activity == Activity::Updating => {
+                        state.output.filtered(&bytes, |line| updates::keep_line(&app, line));
+                    }
                     Said::Output(bytes) => state.output.bytes(&bytes),
                     Said::Event(Event::Started { run, log, .. }) => {
                         state.output.line(&format!("run {run}, log {}", short(&log)));
@@ -882,6 +898,7 @@ impl App {
         let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
         let closing = {
             let mut state = self.state.borrow_mut();
+            self.update_timer.stop();
             state.activity = Activity::Idle;
             state.watch = None;
             state.progress = 0.0;
@@ -900,18 +917,18 @@ impl App {
                     state.failed = Some((step, problem));
                 }
                 Done::Updated(Ok(updated)) => {
-                    state.notices.check = Check::Idle;
+                    state.notices.check = Check::Current;
                     app.set_has_install(true);
                     app.set_restart_offered(!install::runs_installed());
-                    app.set_update_message(s(match updated {
-                        Updated::To(_) => "Update installed.",
-                        Updated::Already(_) => "You're up to date.",
-                    }));
+                    if let Updated::To(commit) = updated {
+                        app.set_installed(s(commit));
+                        app.set_update_message(s("Update installed"));
+                    }
                 }
-                Done::Updated(Err(_)) if stopped => app.set_update_message(s("Update cancelled.")),
+                Done::Updated(Err(_)) if stopped => app.set_update_message(s("Update cancelled")),
                 Done::Updated(Err(failure)) => {
+                    updates::failure(&app, &state.output, &failure);
                     state.output.line(&format!("pengvin: {failure}"));
-                    app.set_update_message(s("Update failed. The installed version is unchanged."));
                 }
                 Done::Benchmarked(Ok(code)) => {
                     app.set_benchmark_status(s(if code == ExitCode::from(130) {
@@ -933,6 +950,7 @@ impl App {
             state.closing || signalled
         };
         self.show_activity();
+        self.fill_notices();
         self.show_output();
         self.fill_steps();
         self.fill_benchmarks();
@@ -1144,7 +1162,8 @@ impl App {
             next.arg(format!("--profile={profile}"));
         }
         let error = next.exec();
-        self.app().set_update_message(s(format!("Couldn't restart PengVIn: {error}")));
+        self.app().set_update_message(s("Couldn’t restart PengVIn"));
+        self.app().set_update_error(s(error.to_string()));
     }
 
     /// The theme changes on screen only once it is saved.
@@ -1173,7 +1192,7 @@ impl App {
             changed
         };
         if changed {
-            self.check_updates();
+            self.check_updates(false);
         }
         self.fill_notices();
     }
@@ -1245,6 +1264,8 @@ impl App {
         });
         let me = self.clone();
         app.on_update(move || me.start(Activity::Updating));
+        let me = self.clone();
+        app.on_check_updates(move || me.check_updates(true));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -1416,6 +1437,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
             closing: false,
         }),
         feed: Arc::new(Feed::default()),
+        update_timer: slint::Timer::default(),
         settings: Rc::new(VecModel::default()),
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -1456,7 +1478,7 @@ fn opened(args: Args) -> Result<(), String> {
         return screenshots(&app, surface, folder).map_err(|error| format!("{}: {error}", folder.display()));
     }
     app.refresh();
-    app.check_updates();
+    app.check_updates(false);
     // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
     let window = app.ui.as_weak();
     let mut waiting = true;

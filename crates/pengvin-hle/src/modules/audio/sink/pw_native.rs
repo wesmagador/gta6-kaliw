@@ -20,7 +20,7 @@ const PW_STREAM_STATE_STREAMING: c_int = 3;
 const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
-const SCRATCH_FRAMES: usize = 8192;
+pub(super) const SCRATCH_FRAMES: usize = 8192;
 const STREAMING_TIMEOUT: Duration = Duration::from_secs(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -32,7 +32,7 @@ static STREAM_STATE: (Mutex<c_int>, Condvar) = (Mutex::new(0), Condvar::new());
 
 struct HubEntry {
     rate: u32,
-    channels: u16,
+    channel_mask: u32,
     sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
     stream: Weak<StreamGuard>,
 }
@@ -91,26 +91,28 @@ impl Pacer {
         let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
         let written = ring.frames_written();
         let padding = ring.available_read_frames() as u64;
-        let capacity = ring.capacity_frames() as u64;
+        let capacity = ring.queue_limit() as u64;
+        let reserve = ring.reserve_frames as u64;
+        let refill = reserve > 0 && padding < reserve + cycle.saturating_sub(self.period_frames);
         drop(ring);
         if (drained, written) == self.last_request {
             return false;
         }
-        if capacity - padding < self.period_frames {
+        if capacity.saturating_sub(padding) < self.period_frames {
             self.notified = drained;
             return false;
         }
         if drained.saturating_sub(self.notified) >= self.period_frames {
             self.notified =
                 (self.notified + self.period_frames).max(drained.saturating_sub(capacity));
-        } else if cycle > self.period_frames && padding < cycle {
+        } else if refill || (cycle > self.period_frames && padding < cycle) {
             self.notified = drained;
         } else {
             return false;
         }
         self.last_request = (drained, written);
         let earliest = now + self.period * 9 / 10;
-        self.next = (self.next + self.period).max(earliest);
+        self.next = if refill { earliest } else { (self.next + self.period).max(earliest) };
         true
     }
 }
@@ -413,7 +415,7 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         let Some(mut ring) = try_lock_rt(&sink.ring) else {
             continue;
         };
-        let read = ring.read_frames(&mut scratch[..samples]);
+        let read = ring.read_cycle(&mut scratch[..samples]);
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
         sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);
@@ -493,17 +495,27 @@ unsafe fn fill(st: &mut State, buf: *mut PwBuffer) {
     tick_quantum();
 }
 
-/// Built as little-endian words: pod header, object header, then five properties of 6 words each.
-fn format_pod(rate: u32, channels: u16) -> Vec<u32> {
-    let body: Vec<u32> = vec![
+/// Built as little-endian words: pod header, object header, then five properties of 6 words each,
+/// and for more than two channels the speaker of each (`SPA_FORMAT_AUDIO_position`, an array of
+/// ids), in the Windows order the title mixes in ([`super::super::speakers::spa_positions`]).
+fn format_pod(rate: u32, channel_mask: u32) -> Vec<u32> {
+    let mut body: Vec<u32> = vec![
         SPA_TYPE_OBJECT_FORMAT,
         SPA_PARAM_ENUM_FORMAT,
         1, 0, 4, 3, 1, 0,
         2, 0, 4, 3, 1, 0,
         0x10001, 0, 4, 3, 0x206, 0,
         0x10003, 0, 4, 4, rate, 0,
-        0x10004, 0, 4, 4, u32::from(channels), 0,
+        0x10004, 0, 4, 4, channel_mask.count_ones(), 0,
     ];
+    if let Some(positions) = super::super::speakers::spa_positions(channel_mask) {
+        // Key, flags, then an Array pod (type 13) of Id children (size 4, type 3), padded to 8 bytes.
+        body.extend([0x10005, 0, (8 + 4 * positions.len()) as u32, 13, 4, 3]);
+        body.extend(&positions);
+        if positions.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
     let mut pod = vec![(body.len() * 4) as u32, SPA_TYPE_OBJECT];
     pod.extend(body);
     pod
@@ -539,27 +551,27 @@ fn sym<F: Copy>(lib: *mut c_void, name: &str) -> Result<F, String> {
     dl_sym(lib, name).ok_or_else(|| format!("symbol {name} missing from libpipewire"))
 }
 
-fn format_matches(stream_rate: u32, stream_channels: u16, spec: AudioSpec) -> Result<(), String> {
-    if stream_rate == spec.sample_rate && stream_channels == spec.channels {
+fn format_matches(stream_rate: u32, stream_mask: u32, spec: AudioSpec) -> Result<(), String> {
+    if stream_rate == spec.sample_rate && stream_mask == spec.channel_mask {
         Ok(())
     } else {
         Err(format!(
-            "shared native stream is {stream_rate} Hz {} ch; sink wants {} Hz {} ch",
-            stream_channels, spec.sample_rate, spec.channels
+            "shared native stream is {stream_rate} Hz mask {stream_mask:#x}; sink wants {} Hz mask {:#x}",
+            spec.sample_rate, spec.channel_mask
         ))
     }
 }
 
 pub(super) fn open(spec: AudioSpec, shared: Arc<SharedState>) -> Result<Handle, String> {
-    if !(1..=2).contains(&spec.channels) {
-        return Err(format!("{} channels: only mono and stereo are native", spec.channels));
+    if !(1..=8).contains(&spec.channels) {
+        return Err(format!("{} channels: up to 8 are native", spec.channels));
     }
     let mut hub = HUB.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = hub.as_ref()
         && let Some(stream) = entry.stream.upgrade()
         && !native_failed()
     {
-        format_matches(entry.rate, entry.channels, spec)?;
+        format_matches(entry.rate, entry.channel_mask, spec)?;
         let sink_id = shared.id;
         let count = {
             let mut list = entry.sinks.lock().unwrap_or_else(|e| e.into_inner());
@@ -586,7 +598,7 @@ pub(super) fn open(spec: AudioSpec, shared: Arc<SharedState>) -> Result<Handle, 
     let stream = Arc::new(open_stream(spec, Arc::clone(&sinks))?);
     *hub = Some(HubEntry {
         rate: spec.sample_rate,
-        channels: spec.channels,
+        channel_mask: spec.channel_mask,
         sinks: Arc::clone(&sinks),
         stream: Arc::downgrade(&stream),
     });
@@ -670,7 +682,7 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         if stream.is_null() {
             Err("pw_stream_new_simple returned null".to_string())
         } else {
-            let pod = format_pod(spec.sample_rate, spec.channels);
+            let pod = format_pod(spec.sample_rate, spec.channel_mask);
             let mut params: [*const c_void; 1] = [pod.as_ptr().cast()];
             let rc = connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, PW_STREAM_FLAGS, params.as_mut_ptr(), 1);
             if rc < 0 {
@@ -766,7 +778,7 @@ mod tests {
 
     #[test]
     fn format_pod_declares_planar_f32_with_rate_and_channels() {
-        let pod = format_pod(48_000, 2);
+        let pod = format_pod(48_000, 0x3);
         // Header size is the object body in bytes: object type and param id, then the properties.
         assert_eq!(pod[0] as usize, (pod.len() - 2) * 4);
         assert_eq!(pod[1], SPA_TYPE_OBJECT);
@@ -779,6 +791,32 @@ mod tests {
         assert_eq!(pod[26], 48_000);
         assert_eq!(pod[28], 0x10004);
         assert_eq!(pod[32], 2);
+    }
+
+    /// `SPA_FORMAT_AUDIO_position`: an Array pod of Id children naming each channel's speaker in the Windows
+    /// order (FL FR FC LFE, then the back pair, then the side pair), with no position for stereo.
+    #[test]
+    fn format_pod_names_each_surround_channel() {
+        // SPA ids: FL 3, FR 4, FC 5, LFE 6, SL 7, SR 8, RL 12, RR 13.
+        let cases: [(u32, &[u32]); 3] = [
+            (0x3, &[]),
+            (0x3f, &[3, 4, 5, 6, 12, 13]),
+            (0x63f, &[3, 4, 5, 6, 12, 13, 7, 8]),
+        ];
+        for (mask, want) in cases {
+            let channels = mask.count_ones();
+            let pod = format_pod(48_000, mask);
+            assert_eq!(pod[0] as usize, (pod.len() - 2) * 4, "{channels} channels: object size");
+            let position = &pod[34..];
+            if want.is_empty() {
+                assert!(position.is_empty(), "{channels} channels: no position");
+                continue;
+            }
+            let n = want.len();
+            assert_eq!(&position[..6], [0x10005, 0, 8 + 4 * n as u32, 13, 4, 3], "{channels} channels: array header");
+            assert_eq!(&position[6..6 + n], want, "{channels} channels: positions");
+            assert_eq!(pod.len() % 2, 0, "{channels} channels: 8-byte aligned");
+        }
     }
 
     #[test]

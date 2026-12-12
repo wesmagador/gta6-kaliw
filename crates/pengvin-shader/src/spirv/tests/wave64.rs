@@ -3854,3 +3854,163 @@ fn paired_uniform_w64_mesh_hoists_multi_exit_loop_and_dispatch() {
         assert_eq!(mem[&(OUT + 4 * u64::from(lane))], want, "mesh lane {lane}");
     }
 }
+
+#[test]
+fn paired_structured_w64_compute_uses_local_half_and_loop_recursion() {
+    // Arrange
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let sop1 = |op_code: u32, dst: u32, src: u32| 0xBE80_0000u32 | (dst << 16) | (op_code << 8) | src;
+    let sopp = |code: u32, imm: i16| vec![0xBF80_0000 | (code << 16) | u32::from(imm as u16)];
+    const OUT: u64 = 0x2000_0000;
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: true,
+        vgprs: 16,
+        user_sgpr_count: 4,
+        workgroup_size: [128, 1, 1],
+        target: paired_target(),
+        ..ShaderOptions::default()
+    };
+    let append_store_v1 = |w: &mut Vec<u32>| {
+        w.extend(op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+        w.extend(op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+        w.extend(op("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+        w.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]); // global_store_dword v[4:5], v1
+        w.push(S_ENDPGM);
+    };
+
+    // Case 1: Non-coop structured 128-thread Wave64 compute shader with a half-local diamond
+    // (`40 > v0`) followed by a cross-half `v_readfirstlane_b32`. Wave 0 (lanes 0..63) diverges
+    // across both halves; Wave 1 (lanes 64..127) skips the diamond entirely.
+    let mut seq_words: Vec<u32> = Vec::new();
+    seq_words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::V(0)]));
+    seq_words.extend(op("v_cmp_gt_u32", None, &[Arg::Lit(40), Arg::V(0)]));
+    seq_words.push(sop1(0x24, 4, 106)); // s_and_saveexec_b64 s[4:5], vcc
+    let br_idx = seq_words.len();
+    seq_words.extend(sopp(0x08, 0)); // s_cbranch_execz -> join
+    seq_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Lit(100), Arg::V(1)]));
+    let join_idx = seq_words.len();
+    seq_words[br_idx] = sopp(0x08, (join_idx as i64 - br_idx as i64 - 1) as i16)[0];
+    seq_words.push(sop1(0x04, 126, 4)); // s_mov_b64 exec, s[4:5]
+    seq_words.extend(op("v_readfirstlane_b32", Some(Arg::S(6)), &[Arg::V(1)]));
+    seq_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::S(6), Arg::V(1)]));
+    append_store_v1(&mut seq_words);
+
+    // Case 2: Structured loop containing both an inner half-local diamond and a cross-half
+    // `v_readfirstlane_b32` (preventing the whole loop from becoming half-local). Recursion into
+    // `Region::Loop` must still keep the inner diamond half-local.
+    let mut loop_words: Vec<u32> = Vec::new();
+    loop_words.extend(op("s_mov_b32", Some(Arg::S(8)), &[Arg::Lit(2)]));
+    loop_words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::V(0)]));
+    let loop_hdr = loop_words.len();
+    loop_words.extend(op("v_cmp_gt_u32", None, &[Arg::Lit(40), Arg::V(0)]));
+    loop_words.push(sop1(0x24, 4, 106)); // s_and_saveexec_b64 s[4:5], vcc
+    let lbr_idx = loop_words.len();
+    loop_words.extend(sopp(0x08, 0)); // s_cbranch_execz -> ljoin
+    loop_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Lit(10), Arg::V(1)]));
+    let ljoin_idx = loop_words.len();
+    loop_words[lbr_idx] = sopp(0x08, (ljoin_idx as i64 - lbr_idx as i64 - 1) as i16)[0];
+    loop_words.push(sop1(0x04, 126, 4)); // s_mov_b64 exec, s[4:5]
+    loop_words.extend(op("v_readfirstlane_b32", Some(Arg::S(6)), &[Arg::V(1)]));
+    loop_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::S(6), Arg::V(1)]));
+    loop_words.extend(op("s_add_u32", Some(Arg::S(8)), &[Arg::S(8), Arg::Lit(u32::MAX)]));
+    loop_words.extend(op("s_cmp_gt_u32", None, &[Arg::S(8), Arg::Code(128)]));
+    let back_idx = loop_words.len();
+    loop_words.extend(sopp(0x05, (loop_hdr as i64 - back_idx as i64 - 1) as i16));
+    append_store_v1(&mut loop_words);
+
+    // Case 3: Soundness negative case exercising `exit_reconverges`. The leading diamond (`items[0]`)
+    // narrows `exec` to `v0 >= 40` (only active in the high half of Wave 0) and leaves `exec`
+    // narrowed on exit; the following `Region::Block` (`items[1]`) runs `v_readfirstlane_b32`
+    // before restoring `exec`. `step_region` succeeds on `items[0]`, so `exit_reconverges` must
+    // reject `items[0]` because non-uniform `exec` is live into `items[1]`.
+    let mut cross_words: Vec<u32> = Vec::new();
+    cross_words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::V(0)]));
+    cross_words.extend(op("v_cmp_le_u32", None, &[Arg::Lit(40), Arg::V(0)]));
+    cross_words.push(sop1(0x24, 4, 106)); // s_and_saveexec_b64 s[4:5], vcc
+    let cbr_idx = cross_words.len();
+    cross_words.extend(sopp(0x08, 0)); // s_cbranch_execz -> cjoin
+    cross_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Lit(100), Arg::V(1)]));
+    let cjoin_idx = cross_words.len();
+    cross_words[cbr_idx] = sopp(0x08, (cjoin_idx as i64 - cbr_idx as i64 - 1) as i16)[0];
+    cross_words.extend(op("v_readfirstlane_b32", Some(Arg::S(6)), &[Arg::V(1)]));
+    cross_words.push(sop1(0x04, 126, 4)); // s_mov_b64 exec, s[4:5]
+    cross_words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::S(6), Arg::V(1)]));
+    append_store_v1(&mut cross_words);
+
+    struct Case<'a> {
+        name: &'a str,
+        words: Vec<u32>,
+        want_syncs: usize,
+        sync_msg: &'a str,
+        want_lane: fn(u32) -> u32,
+    }
+    let cases = [
+        Case {
+            name: "seq_diamond",
+            words: seq_words,
+            want_syncs: 1,
+            sync_msg: "the half-local diamond must add no w64_pair_sync (only v_readfirstlane_b32 syncs)",
+            want_lane: |lane| {
+                let base = if lane < 40 { lane + 100 } else { lane };
+                let wave_first = if lane < 64 { 100 } else { 64 };
+                base + wave_first
+            },
+        },
+        Case {
+            name: "loop_inner_diamond",
+            words: loop_words,
+            want_syncs: 1,
+            sync_msg: "the inner half-local diamond inside the loop must add no w64_pair_sync",
+            want_lane: |lane| {
+                if lane < 64 {
+                    // iter 1: v1 = lane + add, lane0 = 10 -> v1 += 10
+                    // iter 2: v1 += add, lane0 = 30 -> v1 += 30
+                    let add = if lane < 40 { 10 } else { 0 };
+                    lane + add + 10 + add + 30
+                } else {
+                    // Wave 1 skips the diamond: iter 1 adds lane64 (64), iter 2 adds lane64 (128).
+                    lane + 64 + 128
+                }
+            },
+        },
+        Case {
+            name: "exit_reconverges_rejects_live_exec",
+            words: cross_words,
+            want_syncs: 2,
+            sync_msg: "narrowed exec live into v_readfirstlane_b32 must keep both the ballot and readfirstlane cross-half",
+            want_lane: |lane| {
+                if lane < 40 {
+                    lane + 140
+                } else if lane < 64 {
+                    lane + 100 + 140
+                } else {
+                    // Wave 1 has all lanes >= 40: v1 = lane + 100, lane64 = 164 -> v1 += 164.
+                    lane + 100 + 164
+                }
+            },
+        },
+    ];
+
+    for case in cases {
+        // Act
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&case.words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let syncs = count_named_fn_calls(&compiled.words, "w64_pair_sync");
+        let mut mem = HashMap::new();
+        simt::run_workgroup(&compiled.words, 128, &mut mem);
+
+        // Assert
+        assert_eq!(syncs, case.want_syncs, "{}: {}", case.name, case.sync_msg);
+        for lane in 0..128u32 {
+            assert_eq!(
+                mem[&(OUT + 4 * u64::from(lane))],
+                (case.want_lane)(lane),
+                "{} lane {lane}",
+                case.name
+            );
+        }
+    }
+}

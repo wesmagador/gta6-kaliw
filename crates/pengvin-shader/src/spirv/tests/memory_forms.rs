@@ -102,7 +102,7 @@ fn around(sgprs: &[(u8, u32)], vgprs: &[(u8, u32)], exec: Exec, access: &[u32], 
 
 /// Where the title's memory is: at its own addresses, or rebased into an arena that answers at
 /// every address.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Memory {
     Identity,
     Arena,
@@ -614,6 +614,56 @@ fn only_whole_buffer_elements_rebase_as_a_span_at_the_arena_end() {
         eval_spirv_lane0(&module, &mut mem);
         EVAL_SPACE.set(0);
         assert_eq!([mem[&OUT], mem[&(OUT + 4)]], expected, "op {op:#x}, {bytes} bytes");
+    }
+}
+
+#[test]
+fn buffer_load_with_dynamic_oob_select_disabled_skips_offset_end_check() {
+    // Arrange: load V# dynamically via s_load_dwordx4 so `known.oob_select` is None and
+    // `guards` (called for multi-word raw loads) emits the runtime `checks_offset` select.
+    // OOB_SELECT=2 (disabled) sets `checks_offset = false` and `limit = u32::MAX`; with
+    // `voffset = u32::MAX - 7`, `limit - byte_off == 7 < 8`, so word 1 of `buffer_load_dwordx2`
+    // must still succeed when `checks_offset` is false.
+    const DESC: u64 = 0x1000_0000;
+    const TARGET: u64 = 0x2_0000_0000;
+    const VOFF: u32 = 0xffff_fff8;
+    let base_va = TARGET - u64::from(VOFF);
+    let mem = HashMap::from([
+        (DESC, base_va as u32),
+        (DESC + 4, (base_va >> 32) as u32),
+        (DESC + 8, 1),           // num_records > 0 so has_records is true
+        (DESC + 12, 2u32 << 28), // OOB_SELECT = 2 (disabled)
+        (TARGET, 0x1234_5678),
+        (TARGET + 4, 0x9abc_def0),
+    ]);
+    // s_load_dwordx4 s[4:7], s[8:9], 0x0 (SMEM op 0x02, sdata=4/4=1, sbase=8/2=4)
+    let load_vsharp = [0xF408_0104u32, 0xFA00_0000];
+    let c = Case {
+        idxen: false,
+        offen: true,
+        voffset: VOFF,
+        ..case("dynamic oob_select=2 near u32::MAX", 2, |_| 0, |_| 1, 0)
+    };
+    let mut body = Vec::from(load_vsharp);
+    body.extend(mubuf(0x0d, &c)); // buffer_load_dwordx2 v[4:5], v0, s[4:7], 0 offen
+    let sgprs = [(8, DESC as u32), (9, (DESC >> 32) as u32)];
+    let vgprs = [(0, VOFF), (4, held(4)), (5, held(5))];
+    let code = around(&sgprs, &vgprs, Exec::All, &body, &[4, 5], false);
+
+    // Act & Assert
+    for memory in [Memory::Identity, Memory::Arena] {
+        let mut run_mem = mem.clone();
+        let module = translate_on(&code, false, memory);
+        if memory == Memory::Arena {
+            EVAL_SPACE.set(ARENA);
+        }
+        eval_spirv_lane0(&module, &mut run_mem);
+        EVAL_SPACE.set(0);
+        assert_eq!(
+            [run_mem[&OUT], run_mem[&(OUT + 4)]],
+            [0x1234_5678, 0x9abc_def0],
+            "{memory:?}: buffer_load_dwordx2 with runtime OOB_SELECT=2 must not fail limit - byte_off < 8"
+        );
     }
 }
 

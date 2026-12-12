@@ -7,6 +7,8 @@ export { AskWindow } from "ask.slint";
 
 export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
+export enum UpdateStage { sync, verify, build, install }
+export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
@@ -82,7 +84,12 @@ export global App {
     in property <string> update-message;
     in property <bool> notify-updates;
     in property <string> update-offer;
-    in property <string> update-check;
+    in property <UpdateProgress> update-progress;
+    in property <string> update-elapsed;
+    in property <string> update-error;
+    in property <string> check-error;
+    in property <bool> checking;
+    in property <bool> up-to-date;
     in-out property <string> message;
     in property <[string]> groups;
     in property <string> group;
@@ -140,6 +147,7 @@ export global App {
     callback force-stop();
     callback setup(Component);
     callback update();
+    callback check-updates();
     callback remove-shortcut();
     callback restart();
     callback set-update-notice(bool);
@@ -167,7 +175,9 @@ component Dot inherits Rectangle { in property <color> colour; width: 8px; heigh
 
 // What runs now, with its progress; a click opens the page that shows it.
 component JobPill inherits Pressable {
-    property <string> status: App.stopping ? "Stopping…" : App.preparing && App.shader-percent != "" ? "Shaders " + App.shader-percent : App.job;
+    property <string> status: App.stopping ? "Stopping…"
+        : App.preparing && App.shader-percent != "" ? "Shaders " + App.shader-percent
+        : App.activity == Activity.updating && App.update-progress.count != "" ? "Building " + App.update-progress.count : App.job;
     height: Ink.pill-height;
     min-width: 120px; preferred-width: min(caption.preferred-width + Ink.space-8, 240px); max-width: 240px; horizontal-stretch: 0;
     feedback-radius: self.height / 2;
@@ -277,6 +287,8 @@ component Wordmark inherits Image {
 
 component Header inherits Rectangle {
     height: Ink.header-height; background: Ink.page;
+    property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
+        || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     HorizontalLayout {
         padding-left: Ink.page-padding - Ink.space-1; padding-right: Ink.page-padding - Ink.space-1; spacing: Ink.space-4;
@@ -292,7 +304,7 @@ component Header inherits Rectangle {
             tab-benchmark := Tab { label: "Benchmark"; selected: App.page == Page.benchmark || App.page == Page.details; activate => { App.navigate(Page.benchmark); } }
         }
         Rectangle { horizontal-stretch: 1; min-width: 0px; }
-        if App.job != "" && !(App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking))): VerticalLayout { alignment: center; JobPill {} }
+        if App.job != "" && !root.showing-job: VerticalLayout { alignment: center; JobPill {} }
         if App.page != Page.bindings: VerticalLayout { alignment: center; ProfileSwitcher {} }
     }
     // One accent underline that slides to the chosen tab.
@@ -1064,18 +1076,23 @@ component LogPane inherits Rectangle {
             // Follows the end, as tail -f does, while the view sat at the end: a scroll up holds the view still
             // (and a selection holds the shown text). New text shorter than the last always goes to its end.
             property <length> last-height;
+            property <length> last-visible;
             // A pane that opens on text already there starts at its end too.
             init => {
                 self.content-y = min(0px, self.visible-height - self.content-height);
                 self.last-height = self.content-height;
+                self.last-visible = self.visible-height;
             }
-            changed content-height => {
-                let was-at-end = self.content-y <= self.visible-height - self.last-height + 1px;
-                if self.content-height < self.last-height || was-at-end {
-                    self.content-y = min(0px, self.visible-height - self.content-height);
+            function follow-end() {
+                let was-at-end = log.content-y <= log.last-visible - log.last-height + 1px;
+                if log.content-height < log.last-height || was-at-end {
+                    log.content-y = min(0px, log.visible-height - log.content-height);
                 }
-                self.last-height = self.content-height;
+                log.last-height = log.content-height;
+                log.last-visible = log.visible-height;
             }
+            changed content-height => { self.follow-end(); }
+            changed visible-height => { self.follow-end(); }
             body := TextInput {
                 x: Ink.space-4; y: Ink.space-4;
                 width: max(self.preferred-width, log.visible-width - Ink.space-4 * 2); height: self.preferred-height;
@@ -1159,35 +1176,130 @@ component Banner inherits Rectangle {
     }
 }
 
+component UpdateStep inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> done;
+    property <string> count: root.active ? App.update-progress.count : "";
+    min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+    VerticalLayout {
+        spacing: Ink.space-3;
+        HorizontalLayout {
+            spacing: Ink.space-2;
+            Icon { name: root.done ? "check" : root.active ? "active-dot" : "pending-ring";
+                colour: root.done ? Ink.ok : root.active ? Ink.link : Ink.disabled; }
+            Text { text: root.label; color: root.active ? Ink.text : Ink.muted; font-size: Ink.label-size;
+                font-weight: root.active ? Ink.semibold : Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
+            if root.count != "": MonoText { text: root.count; color: Ink.muted; vertical-alignment: center; }
+        }
+        Rectangle {
+            height: 5px; border-radius: 3px; background: root.done ? Ink.ok : root.active ? Ink.selected : Ink.line;
+            accessible-role: progress-indicator; accessible-label: root.label;
+            accessible-value: root.done ? "Complete" : !root.active ? "Pending" : root.count != "" ? root.count : App.job;
+            if root.active: Rectangle {
+                x: 0; width: parent.width * (root.count != "" ? App.job-progress : 1);
+                border-radius: 3px; background: root.count != "" ? Ink.accent : Ink.link.transparentize(55%);
+            }
+        }
+    }
+}
+
+component UpdateBuilds inherits HorizontalLayout {
+    in property <string> target;
+    alignment: start; spacing: Ink.space-2;
+    if App.has-install: Caption { text: "Installed"; vertical-alignment: center; }
+    if App.has-install: MonoText { text: App.installed; vertical-alignment: center; }
+    if root.target != "" && root.target != App.installed: HorizontalLayout {
+        padding-left: App.has-install ? Ink.space-4 : 0px; spacing: Ink.space-2;
+        Caption { text: "New build"; vertical-alignment: center; }
+        MonoText { text: root.target; vertical-alignment: center; }
+    }
+}
+
 component UpdatesPage inherits Rectangle {
-    ToolPage {
-        title: "Updates";
-        log-name: App.output-name == "pengvin update" ? "Update log" : "";
-        VerticalLayout {
-            horizontal-stretch: 1; spacing: Ink.space-5; alignment: start;
-            Card {
-                VerticalLayout {
-                    padding: Ink.space-5; spacing: Ink.space-3; alignment: start;
-                    SectionTitle { text: "Installation"; }
-                    if !App.restart-offered: BodyText { text: App.installed; }
-                    if !App.has-install: Caption { text: App.running; }
-                    if App.restart-offered && App.update-message == "": BodyText { text: "A different version is installed."; }
-                    if App.update-offer != "": Caption { text: "Update available: " + App.update-offer; }
-                    if App.update-message != "": BodyText { text: App.update-message; }
-                    HorizontalLayout { spacing: Ink.space-3; alignment: start; padding-top: Ink.space-2;
-                        if !App.restart-offered && App.activity != Activity.updating: Action { label: App.has-install ? "Update and restart" : "Install PengVIn"; icon: "download"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } }
-                        if App.restart-offered: Action { label: "Restart PengVIn"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
+    property <bool> busy: App.activity == Activity.updating;
+    property <bool> has-log: App.output-name == "pengvin update" && App.output != "";
+    property <bool> hide-log;
+    property <bool> show-log: root.has-log && !root.hide-log;
+    property <string> error: App.update-error != "" ? App.update-error : App.check-error;
+    property <bool> failed: root.error != "";
+    property <bool> current: App.up-to-date && !App.restart-offered;
+    property <string> title: root.busy ? (App.stopping ? "Cancelling update" : App.job)
+        : App.update-message != "" ? App.update-message : App.restart-offered ? "Restart to use the installed build"
+        : !App.has-install ? "PengVIn is not installed" : App.update-offer != "" ? "Update available"
+        : root.failed ? "Couldn’t check for updates" : App.checking ? "Checking for updates"
+        : root.current ? "PengVIn is up to date" : "PengVIn";
+    property <string> detail: root.busy ? App.update-progress.detail : root.failed ? root.error : !App.has-install ? App.running : "";
+    property <int> step: App.update-progress.stage == UpdateStage.sync ? 0 : App.update-progress.stage == UpdateStage.verify ? 1
+        : App.update-progress.stage == UpdateStage.build ? 2 : 3;
+    property <color> tone: root.failed ? Ink.warn-text : root.current ? Ink.ok : Ink.link;
+    property <string> icon: root.failed ? "alert" : root.current ? "check" : App.restart-offered ? "refresh"
+        : root.busy && App.update-progress.stage == UpdateStage.build ? "cpu"
+        : root.busy && App.update-progress.stage == UpdateStage.verify ? "file-code"
+        : root.busy && App.update-progress.stage == UpdateStage.install ? "box" : "download";
+    property <bool> recheck: root.current || App.check-error != "";
+    changed busy => { if root.busy { root.hide-log = false; } }
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
+        spacing: Ink.space-5;
+        PageHeader { title: "Updates";
+            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
+        }
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-5;
+                HorizontalLayout {
+                    height: Ink.space-8; spacing: Ink.space-4;
+                    VerticalLayout { alignment: center;
+                        Rectangle { width: Ink.space-8; height: Ink.space-8; border-radius: Ink.card-radius; background: root.tone.transparentize(89%);
+                            Glyph { name: root.icon; colour: root.tone; width: Ink.space-5; height: Ink.space-5; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
+                        SectionTitle { text: root.title; font-size: 20px; }
+                        if root.detail != "": Text { text: root.detail; color: Ink.muted; font-size: Ink.label-size; overflow: elide; }
+                        if root.detail == "": UpdateBuilds { target: App.update-offer; }
+                    }
+                    if root.busy: MonoText { text: App.update-elapsed; color: Ink.muted; vertical-alignment: center; }
+                    if !root.busy && root.has-log && !root.failed: VerticalLayout { alignment: center;
+                        TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.hide-log = !root.hide-log; } }
+                    }
+                    VerticalLayout { alignment: center;
+                        if root.busy && App.update-progress.stage != UpdateStage.install: StopAction {}
+                        if !root.busy && App.restart-offered: Action { label: "Restart PengVIn"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
+                        if !root.busy && !App.restart-offered && !App.checking: Action {
+                            label: root.failed ? "Try again" : root.recheck ? "Check again" : App.has-install ? "Update and restart" : "Install PengVIn";
+                            icon: root.recheck ? "refresh" : "download";
+                            kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
+                            activate => { if root.recheck { App.check-updates(); } else { App.update(); } }
+                        }
                     }
                 }
-            }
-            if App.has-install && !App.restart-offered: Card {
-                VerticalLayout {
-                    padding-left: Ink.space-5; padding-right: Ink.space-5; padding-bottom: Ink.space-4; spacing: Ink.space-3; alignment: start;
-                    Row { title: "Update notifications"; help: App.update-check; control-width: 44px; divider: false;
-                        Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
+                if root.busy: HorizontalLayout {
+                    height: Ink.compact-height; spacing: Ink.space-4;
+                    for label[i] in ["Sync", "Verify", "Build", "Install and restart"]: UpdateStep {
+                        label: label; active: root.step == i; done: root.step > i;
+                    }
+                }
+                if root.busy || (root.failed && root.has-log): HorizontalLayout {
+                    height: Ink.space-5; spacing: Ink.space-3;
+                    UpdateBuilds { target: App.update-progress.target; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.has-log: TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.hide-log = !root.hide-log; } }
                 }
             }
         }
+        if root.show-log: LogPane { vertical-stretch: 1; name: "Update log"; text: App.output; source: App.output-source; }
+        if App.has-install && !App.restart-offered: Card {
+            VerticalLayout {
+                padding-left: Ink.space-5; padding-right: Ink.space-5;
+                Row { title: "Update notifications"; control-width: 44px; divider: false;
+                    Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
+            }
+        }
+        if !root.show-log: Rectangle { vertical-stretch: 1; }
     }
 }
 
@@ -1342,8 +1454,8 @@ export component AppWindow inherits Window {
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
-        if App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
-            icon: "download"; tone: Ink.accent; title: "Update available"; detail: App.update-offer;
+        if App.notify-updates && App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
+            icon: "download"; tone: Ink.accent; title: "Update available"; detail: "Build " + App.update-offer;
             VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismiss-update-notice(); } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
         }

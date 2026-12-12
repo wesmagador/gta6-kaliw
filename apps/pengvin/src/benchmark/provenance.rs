@@ -416,6 +416,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "driver.vulkan" => Rule::Vulkan,
         "run.precompile" => Rule::Choice(&["first", "all", "off"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
+        "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
         _ => return None,
     })
 }
@@ -777,11 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn every_hud_level_and_corner_the_config_offers_is_a_valid_benchmark_value() {
+    fn every_choice_the_config_offers_is_a_valid_benchmark_value() {
         use pengvin_core::config::Setting;
         let cases = [
             ("display.perf_hud", pengvin_core::hud::Level::shape()),
             ("display.perf_hud_corner", pengvin_core::hud::Corner::shape()),
+            ("audio.speakers", pengvin_hle::settings::Speakers::shape()),
         ];
         for (key, shape) in cases {
             let Shape::Choice { options, .. } = shape else {

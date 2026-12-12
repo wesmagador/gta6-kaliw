@@ -171,7 +171,15 @@ pub enum Updated {
 pub fn update(reporter: &Reporter) -> Result<Updated, Failure> {
     let previous = installed();
     reporter.note("update: syncing with Radicle");
-    let status = tool::status(installer("--update"), reporter).at("update")?;
+    let mut command = installer("--update");
+    if reporter.listens() {
+        command
+            .arg("--progress")
+            .env("CARGO_TERM_PROGRESS_WHEN", "always")
+            .env("CARGO_TERM_PROGRESS_WIDTH", "120")
+            .env("CARGO_TERM_COLOR", "never");
+    }
+    let status = tool::status(command, reporter).at("update")?;
     if !status.success() {
         return Err(match status.code() {
             Some(12) => Failure::Requirement("Missing update requirements".into()),

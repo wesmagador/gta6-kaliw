@@ -73,6 +73,20 @@ pub(crate) fn object_key(
     *hasher.finalize().as_bytes()
 }
 
+fn hash_spirv(hasher: &mut blake3::Hasher, words: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u32 has no padding. The byte slice covers exactly the borrowed words
+        // and is only read during this update.
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) };
+        hasher.update(bytes);
+    }
+    #[cfg(target_endian = "big")]
+    for word in words {
+        hasher.update(&word.to_le_bytes());
+    }
+}
+
 pub(crate) fn spirv_object_key(
     words: &[u32],
     stage: u32,
@@ -82,9 +96,7 @@ pub(crate) fn spirv_object_key(
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"d33-spirv-object");
-    for &word in words {
-        hasher.update(&word.to_le_bytes());
-    }
+    hash_spirv(&mut hasher, words);
     for word in [stage, next_stage, flags, required_subgroup_size.unwrap_or(0)] {
         hasher.update(&word.to_le_bytes());
     }
@@ -448,9 +460,7 @@ fn stage_in(
 pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result<Arc<Bound>, String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"internal-compute");
-    for word in words {
-        hasher.update(&word.to_le_bytes());
-    }
+    hash_spirv(&mut hasher, words);
     let input = StageInput {
         translation: *hasher.finalize().as_bytes(),
         stage: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -636,6 +646,8 @@ mod tests {
     fn an_object_key_is_of_everything_the_driver_compiles_the_stage_for() {
         let by_translation = |code: u8, stage, next_stage, flags, size| object_key(&[code; 32], stage, next_stage, flags, size);
         let by_spirv = |code: u8, stage, next_stage, flags, size| spirv_object_key(&[0x0723_0203, u32::from(code)], stage, next_stage, flags, size);
+        let encoded = b"d33-spirv-object\x03\x02\x23\x07\x07\0\0\0\x01\0\0\0\x10\0\0\0\0\0\0\0\0\0\0\0";
+        assert_eq!(by_spirv(7, VS, PS, 0, None), *blake3::hash(encoded).as_bytes());
         type Key<'a> = &'a dyn Fn(u8, u32, u32, u32, Option<u32>) -> [u8; 32];
         let keys: [Key<'_>; 2] = [&by_translation, &by_spirv];
         for (k, key) in keys.into_iter().enumerate() {

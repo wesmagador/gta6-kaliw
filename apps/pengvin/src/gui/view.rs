@@ -129,6 +129,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     for entry in &mut entries {
         entry.group = match entry.key.as_str() {
             "audio.controller_speaker" => "Input",
+            "audio.speakers" => "General",
             "title.skip_bink" | "title.splash" | "title.menu" | "run.precompile" | "run.rest" => "General",
             "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
             | "display.vignette" | "display.depth_of_field" => "Graphics",
@@ -147,7 +148,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.title = "Mute audio".to_owned();
             }
             "display.render_scale" => entry.help = "Custom scale for built-in TAAU (0.5 to 1.0).",
-            "title.menu" | "game" => entry.help = "",
+            "game" => entry.help = "",
             "run.precompile" => entry.title = "Before launch".to_owned(),
             "run.rest" => entry.title = "Compile remaining shaders after exit".to_owned(),
             "display.hud_config" => entry.title = "MangoHud file".to_owned(),
@@ -176,7 +177,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.help = match display.upscaler {
                     Upscaler::Off => "Requires upscaling.",
                     Upscaler::Title if display.render_scale.is_some() => "Overridden by render scale.",
-                    Upscaler::Title if !resolved.settings.title.menu => "Requires the PengVIn pause menu.",
+                    Upscaler::Title if !resolved.settings.title.menu => "Requires the PengVIn page in the pause menu (General).",
                     _ => "",
                 };
             }
@@ -488,7 +489,7 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 /// Sub-sections of the larger groups on the Settings page; presentation only. A key of these groups missing here
 /// shows under Other, and the other groups show as one section with the group's name.
 const SECTIONS: &[(&str, &str, &[&str])] = &[
-    ("General", "Title", &["game", "audio.mute", "title.skip_bink", "title.splash", "title.menu"]),
+    ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.splash", "title.menu"]),
     ("General", "Shader compilation", &["run.precompile", "run.rest"]),
     ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.frame_interval", "display.frame_start", "display.vsync"]),
     (
@@ -633,13 +634,6 @@ pub fn step(status: &Status) -> StepItem {
         state,
         meta: s(meta),
         progress: 0.0,
-    }
-}
-
-pub fn installed(snapshot: &Snapshot) -> String {
-    match &snapshot.installed {
-        Some(installed) => format!("Build {}", installed.commit),
-        None => "Not installed".to_owned(),
     }
 }
 

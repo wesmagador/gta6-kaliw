@@ -10781,6 +10781,27 @@ impl<'a> LoweringCtx<'a> {
         res
     }
 
+    pub(crate) fn lower_structured_paired_w64(
+        &mut self,
+        region: &Region,
+    ) -> Result<bool, SpirvError> {
+        let block_yields = compute_block_yields(
+            self.cfg,
+            &self.w64.plan,
+            &self.lane_regs,
+            &self.w64.uniform_readfirstlanes,
+            &self.w64.local_ballots,
+            &self.barriers_left_out,
+        );
+        if !region_has_yield(region, &block_yields) {
+            return self.lower_region(region);
+        }
+        let local_meta = CoopLocalMeta::new(self.cfg, self.w64.plan, &self.lane_regs);
+        let no_live = [false; 128];
+        let cont_live = Some((&no_live, false, local_meta.no_lanes_live.as_slice()));
+        self.lower_region_local_half_rec(region, &local_meta, &block_yields, cont_live, false)
+    }
+
     fn region_is_trivial_exit(&self, r: &Region) -> bool {
         match r {
             Region::Return => true,
@@ -10936,70 +10957,80 @@ impl<'a> LoweringCtx<'a> {
                         .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
                 }
                 self.lower_block_body(&self.cfg.blocks[*header])?;
-                let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));
-                let merge_lbl = self.b.alloc_id();
-                let then_lbl = self.b.alloc_id();
-                if let Some(else_r) = else_body.as_deref() {
-                    let else_lbl = self.b.alloc_id();
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(cond, then_lbl, else_lbl);
-
-                    self.b.label(then_lbl);
-                    self.invalidate_cache();
-                    let then_ended = self.lower_region_local_half_rec(
-                        then_body,
-                        local_meta,
-                        block_yields,
-                        cont_live,
-                        after_has_code,
-                    )?;
-                    if !then_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(else_lbl);
-                    self.invalidate_cache();
-                    let else_ended = self.lower_region_local_half_rec(
-                        else_r,
-                        local_meta,
-                        block_yields,
-                        cont_live,
-                        after_has_code,
-                    )?;
-                    if !else_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    if then_ended && else_ended {
-                        self.b.label(merge_lbl);
-                        self.b.emit(OP_UNREACHABLE, &[]);
-                        self.invalidate_cache();
-                        return Ok(true);
-                    }
-                    self.b.label(merge_lbl);
-                    self.invalidate_cache();
-                    Ok(false)
-                } else {
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(cond, then_lbl, merge_lbl);
-
-                    self.b.label(then_lbl);
-                    self.invalidate_cache();
-                    let then_ended = self.lower_region_local_half_rec(
-                        then_body,
-                        local_meta,
-                        block_yields,
-                        cont_live,
-                        after_has_code,
-                    )?;
-                    if !then_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(merge_lbl);
-                    self.invalidate_cache();
-                    Ok(false)
+                let then_empty = self.region_is_empty(then_body);
+                let else_empty = else_body
+                    .as_deref()
+                    .is_none_or(|er| self.region_is_empty(er));
+                if then_empty && else_empty {
+                    return Ok(false);
                 }
+                let _tally = super::op_tally::structure(cond_op, "if");
+                let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));
+                self.lower_if_arms(
+                    cond,
+                    then_empty,
+                    else_empty,
+                    |ctx| {
+                        ctx.lower_region_local_half_rec(
+                            then_body,
+                            local_meta,
+                            block_yields,
+                            cont_live,
+                            after_has_code,
+                        )
+                    },
+                    |ctx| {
+                        ctx.lower_region_local_half_rec(
+                            else_body.as_deref().expect("checked non-empty"),
+                            local_meta,
+                            block_yields,
+                            cont_live,
+                            after_has_code,
+                        )
+                    },
+                )
+            }
+            Region::Loop(body) => {
+                let env = local_meta.env(
+                    self.cfg,
+                    &self.lane_regs,
+                    &self.w64.uniform_readfirstlanes,
+                    &self.exec_in,
+                );
+                if !after_has_code
+                    && !region_has_active_barrier(self.cfg, region, &self.barriers_left_out)
+                    && let Some(half_meta) = env.check_local_half_suffix_with_exits(
+                        std::slice::from_ref(region),
+                        block_yields,
+                    )
+                {
+                    return self
+                        .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
+                }
+                if let Some((_, half_meta)) = env.find_local_half_prefix(
+                    std::slice::from_ref(region),
+                    block_yields,
+                    cont_live,
+                ) {
+                    return self
+                        .lower_with_local_half_meta(std::slice::from_ref(region), &half_meta);
+                }
+                let body_cont_live = region_entry_block(body).map(|b| {
+                    (
+                        &local_meta.live_in[b],
+                        local_meta.scc_live_in[b],
+                        local_meta.lane_live_in[b].as_slice(),
+                    )
+                });
+                self.lower_loop_with(body, |ctx| {
+                    ctx.lower_region_local_half_rec(
+                        body,
+                        local_meta,
+                        block_yields,
+                        body_cont_live,
+                        true,
+                    )
+                })
             }
             _ => self.lower_region(region),
         }

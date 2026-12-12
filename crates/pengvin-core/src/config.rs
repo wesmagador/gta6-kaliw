@@ -232,6 +232,11 @@ impl<T> Installed<T> {
             .unwrap_or_else(|| panic!("{} is read before it was installed", type_name::<T>()))
     }
 
+    /// The settings when installed; `None` before (unit tests run without them).
+    pub fn try_get(&self) -> Option<&T> {
+        self.0.get()
+    }
+
     pub fn get_or_install(&self, value: impl FnOnce() -> T) -> &T {
         self.0.get_or_init(value)
     }

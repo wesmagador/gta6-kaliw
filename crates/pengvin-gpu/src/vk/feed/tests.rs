@@ -682,14 +682,21 @@ fn a_page_written_through_one_view_is_sent_where_the_card_reads_it_through_anoth
     let mut ram = Ram::default();
     ram.pools.insert(1, bytes(4 * P, 3));
     ram.cpu.push(shown(T, 4 * P, 1, 0));
+    ram.card.push(shown(U - P, P, 1, P));
+    ram.card.push(shown(U, P, 1, P));
     ram.card.push(shown(U + P, 2 * P, 1, P));
+    ram.card.push(shown(U + 3 * P, P, 1, 0));
     let setup = Setup::new(ram);
-    setup.flush(&[Change::Given(U + P, 2 * P)]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(U + P, 2 * P)]);
+    setup.flush(&[Change::Given(U - P, 5 * P)]).unwrap();
+    assert_eq!(setup.sent()[0].regions, [(U - P, 5 * P)]);
+    setup.cpu_writes(T, &[0x77]);
     setup.cpu_writes(T + 2 * P + 9, &[0x55; 3]);
     setup.cpu_writes(T + 3 * P, &[0x66]);
     setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(U + 2 * P + 8, 4)]);
+    assert_eq!(
+        setup.sent()[0].regions,
+        [(U + 2 * P + 8, 4), (U + 3 * P, 4)]
+    );
     assert_eq!(setup.on_card(U + 2 * P + 9, 3), [0x55; 3]);
 }
 

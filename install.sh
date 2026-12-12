@@ -14,6 +14,12 @@ step() {
   printf '\n==> %s\n' "$1"
 }
 
+progress() {
+  if [[ $mode == --update && $report == --progress ]]; then
+    printf '::pengvin::%s\n' "$*"
+  fi
+}
+
 require_build_tools() {
   if ! command -v cc >/dev/null; then
     local id
@@ -32,16 +38,42 @@ require_build_tools() {
 }
 
 fetch_release() {
-  local output retries=0
-  until output=$(timeout --foreground -k 3 35 rad "$@" 2>&1); do
-    [[ $output == *'no candidate seeds'* ]] || stop "${output:-Could not fetch PengVIn from Radicle.}" 20
-    (( retries < 12 )) || stop "No PengVIn seed is reachable. Check your connections with 'rad node status' and try again." 20
-    if (( retries == 0 )); then
-      printf 'Waiting for Radicle to find a PengVIn seed…\n' >&2
+  local seeds=(
+    z6MkmXdBVkNiieUuEAgS6Td4qMzqP969tFfTpe3Lx79iS2Wf@seed.pipapo.org:8776
+    z6MkwfrBy9mKTfcVELcV4wc6zfN379FPMnAqsxnwt4j2TdQ2@radicle.jarg.io:8776
+    z6MkhjKqmc1DUydGfKmGZfbQVNeyzQpaE8FW1NcFwx8WitBz@radicle.jobby.work:8776
+    z6MkuMHNamtDv1RHB4852iq4DZVr9ysWCQyC5zNEaywERwDq@37.156.44.41:8443
+  )
+  local count=${#seeds[@]} retries limit=12 deadline=$((SECONDS + 90))
+  local start=$((RANDOM % count)) peer output status
+  local preferred=()
+  for ((retries = 0; retries <= limit && SECONDS < deadline; retries++)); do
+    if (( retries > 0 )); then
+      progress waiting "$retries" "$limit"
+      if (( retries <= count )); then
+        peer=${seeds[(start + retries - 1) % count]}
+        printf 'Trying PengVIn seed %s…\n' "${peer#*@}" >&2
+        if ! timeout --foreground -k 1 6 rad node connect --timeout 4s "$peer" >/dev/null 2>&1; then
+          continue
+        fi
+        preferred=(--seed "${peer%@*}")
+      else
+        preferred=()
+        timeout --foreground -k 1 5 rad node events 2>/dev/null | grep -Fm1 "rad:$rid" >/dev/null || :
+      fi
     fi
-    ((++retries))
-    timeout -k 1 5 rad node events 2>/dev/null | grep -Fm1 "rad:$rid" >/dev/null || :
+    progress "$1"
+    if output=$(timeout --foreground -k 3 40 rad "$@" "${preferred[@]}" 2>&1); then
+      return 0
+    else
+      status=$?
+    fi
+    case $status:$output in
+      124:* | *'no candidate seeds'* | *'no seeds found'* | *'Target not met'*) ;;
+      *) stop "${output:-Could not fetch PengVIn from Radicle.}" 20 ;;
+    esac
   done
+  stop "No PengVIn seed is reachable. Check your connections with 'rad node status' and try again." 20
 }
 
 sync_release() {
@@ -49,11 +81,11 @@ sync_release() {
   rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
   local fresh=false
   if [[ $mode != --check && ! -e $src ]]; then
-    fetch_release clone --signed-refs-feature-level parent "rad:$rid" "$src"
+    fetch_release clone --timeout 30s --signed-refs-feature-level parent "rad:$rid" "$src"
     fresh=true
   fi
   if [[ $fresh == false || $mode != install || -e $data/current ]]; then
-    fetch_release sync --fetch --signed-refs-feature-level parent "rad:$rid"
+    fetch_release sync --fetch --replicas 1 --timeout 30s --signed-refs-feature-level parent "rad:$rid"
   fi
   local ref
   ref=$(git ls-remote --exit-code "rad://$rid" refs/heads/main) || stop "Radicle has no main branch for PengVIn." 20
@@ -62,6 +94,7 @@ sync_release() {
 }
 
 fetch_source() {
+  progress verify "${release:0:12}"
   if ! git -C "$src" cat-file -e "$release^{commit}" 2>/dev/null; then
     git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
       "rad://$rid" "$release" || stop "Could not read the signed source from Radicle." 20
@@ -77,8 +110,10 @@ build_release() {
   changes=$(git -C "$src" status --porcelain --untracked-files=normal) || stop "Cannot inspect $src" 30
   [[ -z $changes ]] || stop "Save your changes in $src before updating." 30
   git -C "$src" checkout -q --no-overwrite-ignore --detach "$release" || stop "Cannot check out the signed source." 30
+  progress build
   step "Building PengVIn"
   (cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  progress install
   "$src/target/release/pengvin" install || stop "Installation failed." 40
 }
 
@@ -95,7 +130,7 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src pengvin=$data/current/pengvin mode=${1:-install} tool release
+  local src=$data/src pengvin=$data/current/pengvin mode=${1:-install} report=${2:-} tool release
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
   for tool in git timeout flock; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
@@ -115,6 +150,7 @@ main() {
   fetch_source
   if ! installed; then
     build_release
+    progress confirm
     installed || stop "The installed version does not match the signed release." 40
   fi
   [[ $mode == install ]] || return 0

@@ -2,6 +2,7 @@
 pub enum Check {
     Idle,
     Checking,
+    Current,
     Available(String),
     Failed(String),
 }
@@ -16,14 +17,6 @@ impl Notices {
         match &self.check {
             Check::Available(commit) => commit,
             _ => "",
-        }
-    }
-
-    pub fn status(&self) -> &str {
-        match &self.check {
-            Check::Checking => "Checking for updates…",
-            Check::Failed(why) => why,
-            Check::Idle | Check::Available(_) => "",
         }
     }
 }

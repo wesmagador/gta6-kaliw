@@ -4095,7 +4095,7 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
 
     const TABLE: u64 = 0x4200_0000;
     const DATA: u64 = TABLE + 256;
-    const OUT: u64 = TABLE + 1024;
+    const OUT: u64 = TABLE - 1024;
     const TABLE_OFF: u32 = 0x40;
 
     let samples: [u32; 24] = std::array::from_fn(|i| 0x1100_0000 + (i as u32 + 1) * 11);
@@ -4195,18 +4195,29 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
         let expected: Vec<u32> = (0..usize::from(case.dwords)).map(|k| cpu.wave.s[20 + k]).collect();
 
         let configs = [
-            ("sw-base", HostGfx::Gfx10_3, true, false),
-            ("sw-cbv", HostGfx::Gfx10_3, true, true),
-            ("native-base", HostGfx::Gfx12, false, false),
-            ("native-cbv", HostGfx::Gfx12, false, true),
+            ("sw-base", HostGfx::Gfx10_3, true, false, false),
+            ("sw-cbv", HostGfx::Gfx10_3, true, true, false),
+            ("sw-cbv-rebased", HostGfx::Gfx10_3, true, true, true),
+            ("native-base", HostGfx::Gfx12, false, false, false),
+            ("native-cbv", HostGfx::Gfx12, false, true, false),
         ];
-        for (mode, host_gfx, full_buffers, specialize) in configs {
+        for (mode, host_gfx, full_buffers, specialize, rebased) in configs {
+            let target = if rebased {
+                Target {
+                    gfx: host_gfx,
+                    descriptors: super::Descriptors::Indexed,
+                    addresses: super::Addresses::Rebased,
+                    ..Target::default()
+                }
+            } else {
+                Target { gfx: host_gfx, ..Target::default() }
+            };
             let opts = ShaderOptions {
                 stage: ShaderStage::Compute,
                 wave64: false,
                 workgroup_size: [32, 1, 1],
                 user_sgpr_count: 8,
-                target: Target { gfx: host_gfx, ..Target::default() },
+                target,
                 full_buffers,
                 table_cbvs: if specialize { HashedTableCbvs(vec![cbv]) } else { HashedTableCbvs::default() },
                 ..ShaderOptions::default()
@@ -4227,7 +4238,22 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             for k in 0..u64::from(case.dwords) {
                 mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
             }
+            if rebased {
+                let first = DATA + u64::from(case.imm_offset & !3);
+                let bytes = 4 * expected.iter().take_while(|&&w| w != 0).count() as u64;
+                EVAL_SPACE.set(first + bytes);
+                EVAL_LOADS.set(Some(Vec::new()));
+            }
             eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
+            if rebased {
+                let end = EVAL_SPACE.replace(0);
+                let loads = EVAL_LOADS.take().unwrap();
+                let table = TABLE + u64::from(TABLE_OFF);
+                let first = DATA + u64::from(case.imm_offset & !3);
+                assert!(loads.iter().all(|&(at, n)| {
+                    (at >= table && at + n <= table + 16) || (at >= first && at + n <= end)
+                }), "{}: {loads:x?}", case.label);
+            }
             let got: Vec<u32> = (0..u64::from(case.dwords)).map(|k| mem[&(OUT + 4 * k)]).collect();
             assert_eq!(
                 got, expected,

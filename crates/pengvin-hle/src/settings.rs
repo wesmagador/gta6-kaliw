@@ -10,6 +10,7 @@ pub struct Settings {
     pub text_entry: fn(&TextEntry) -> Option<String>,
     pub frame_generation: bool,
     pub mute: bool,
+    pub speakers: Speakers,
     pub keyboard_mouse: bool,
     pub mouse_sensitivity: Sensitivity,
     pub mouse_aim_sensitivity: Sensitivity,
@@ -19,6 +20,27 @@ pub struct Settings {
     pub fsr_sharpness: Option<FsrSharpness>,
     pub keys: Keys,
 }
+
+/// The speakers the title mixes for (`crate::modules::audio::speakers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Speakers {
+    /// The default output's own layout: 7.1 or 5.1 when it has those speakers, else stereo.
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "stereo")]
+    Stereo,
+    #[serde(rename = "5.1")]
+    Surround51,
+    #[serde(rename = "7.1")]
+    Surround71,
+}
+
+pengvin_core::choices!(Speakers {
+    Speakers::Auto => "Auto",
+    Speakers::Stereo => "stereo",
+    Speakers::Surround51 => "5.1",
+    Speakers::Surround71 => "7.1",
+});
 
 #[derive(Debug, Clone)]
 pub struct TextEntry {
@@ -56,4 +78,9 @@ pub fn install(settings: Settings) {
 
 pub fn settings() -> &'static Settings {
     SETTINGS.get()
+}
+
+/// The settings when installed; `None` before (unit tests run without them).
+pub fn try_settings() -> Option<&'static Settings> {
+    SETTINGS.try_get()
 }

@@ -1216,6 +1216,75 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
+    pub(super) fn arena_scalar_words(&mut self, base_va: u32, total: u32, limit: u32, dwords: u8) -> Vec<u32> {
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let bool_ty = self.b.ty_bool();
+        let zero = self.b.const_u32(0);
+        let dword = self.b.const_u64(4);
+        let bytes = self.b.const_u64(4 * u64::from(dwords));
+        let first = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, total]);
+        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[total, bytes]);
+        let whole = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
+        let wide = self.b.alloc_id();
+        let tail = self.b.alloc_id();
+        let done = self.b.alloc_id();
+        let array_ty = self.b.ty_array(u32_ty, u32::from(dwords));
+        let empty = self.b.const_null(array_ty);
+        let results = self.b.local_var(array_ty);
+        self.b.selection_merge(done);
+        self.b.branch_cond(whole, wide, tail);
+
+        self.b.label(wide);
+        self.invalidate_cache();
+        let values = self.load_words(first, usize::from(dwords), true);
+        let values = self.b.composite_construct(array_ty, &values);
+        self.b.store(results, values);
+        self.b.branch(done);
+
+        self.b.label(tail);
+        self.invalidate_cache();
+        self.b.store(results, empty);
+        let index = self.b.temp_var(u32_ty, zero);
+        let header = self.b.alloc_id();
+        let read = self.b.alloc_id();
+        let next = self.b.alloc_id();
+        let tail_done = self.b.alloc_id();
+        self.b.branch(header);
+        self.b.label(header);
+        let k = self.b.load(u32_ty, index);
+        let k64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[k]);
+        let delta = self.b.emit_res(OP_I_MUL, u64_ty, &[k64, dword]);
+        let off = self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta]);
+        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[off, dword]);
+        let in_bounds = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
+        self.b.loop_merge(tail_done, next);
+        self.b.branch_cond(in_bounds, read, tail_done);
+        self.b.label(read);
+        let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, off]);
+        let value = self.scalar_load_u32(addr);
+        let word_ptr = self.b.ty_ptr(SC_FUNCTION, u32_ty);
+        let dest = self.b.access_chain(word_ptr, results, &[k]);
+        self.b.store(dest, value);
+        self.b.branch(next);
+        self.b.label(next);
+        let one = self.b.const_u32(1);
+        let k_next = self.b.emit_res(OP_I_ADD, u32_ty, &[k, one]);
+        self.b.store(index, k_next);
+        self.b.branch(header);
+        self.b.label(tail_done);
+        self.b.branch(done);
+        self.b.label(done);
+        self.invalidate_cache();
+        let mut vals = Vec::with_capacity(usize::from(dwords));
+        for k in 0..dwords {
+            let slot = self.b.const_u32(u32::from(k));
+            let source = self.b.access_chain(word_ptr, results, &[slot]);
+            vals.push(self.b.load(u32_ty, source));
+        }
+        vals
+    }
+
     pub(crate) fn lower_smem(
         &mut self,
         inst: &Instruction,
@@ -1425,68 +1494,7 @@ impl<'a> LoweringCtx<'a> {
 
             let zero = self.b.const_u32(0);
             let full: Vec<u32> = if dwords >= 4 && self.reads_cannot_fault() {
-                let (_, first) = offset_at(self, 0);
-                let (last_off, _) = offset_at(self, dwords - 1);
-                let whole = below(self, last_off);
-                let wide = self.b.alloc_id();
-                let tail = self.b.alloc_id();
-                let done = self.b.alloc_id();
-                let array_ty = self.b.ty_array(u32_ty, u32::from(dwords));
-                let empty = self.b.const_null(array_ty);
-                let results = self.b.local_var(array_ty);
-                self.b.selection_merge(done);
-                self.b.branch_cond(whole, wide, tail);
-
-                self.b.label(wide);
-                self.invalidate_cache();
-                let words = self.load_words(first, usize::from(dwords), true);
-                let values: Vec<_> = words.into_iter().map(|(value, _)| value).collect();
-                let values = self.b.composite_construct(array_ty, &values);
-                self.b.store(results, values);
-                self.b.branch(done);
-
-                self.b.label(tail);
-                self.invalidate_cache();
-                self.b.store(results, empty);
-                let index = self.b.temp_var(u32_ty, zero);
-                let header = self.b.alloc_id();
-                let read = self.b.alloc_id();
-                let next = self.b.alloc_id();
-                let tail_done = self.b.alloc_id();
-                self.b.branch(header);
-                self.b.label(header);
-                let k = self.b.load(u32_ty, index);
-                let k64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[k]);
-                let delta = self.b.emit_res(OP_I_MUL, u64_ty, &[k64, dword]);
-                let off = self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta]);
-                let in_bounds = below(self, off);
-                // The whole-span check failed, so the last index fails this same
-                // monotonic test. Exit before forming either pointer for that index.
-                self.b.loop_merge(tail_done, next);
-                self.b.branch_cond(in_bounds, read, tail_done);
-                self.b.label(read);
-                let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, off]);
-                let value = self.scalar_load_u32(addr);
-                let word_ptr = self.b.ty_ptr(SC_FUNCTION, u32_ty);
-                let dest = self.b.access_chain(word_ptr, results, &[k]);
-                self.b.store(dest, value);
-                self.b.branch(next);
-                self.b.label(next);
-                let one = self.b.const_u32(1);
-                let k_next = self.b.emit_res(OP_I_ADD, u32_ty, &[k, one]);
-                self.b.store(index, k_next);
-                self.b.branch(header);
-                self.b.label(tail_done);
-                self.b.branch(done);
-                self.b.label(done);
-                self.invalidate_cache();
-                let mut vals = Vec::with_capacity(usize::from(dwords));
-                for k in 0..dwords {
-                    let slot = self.b.const_u32(u32::from(k));
-                    let source = self.b.access_chain(word_ptr, results, &[slot]);
-                    vals.push(self.b.load(u32_ty, source));
-                }
-                vals
+                self.arena_scalar_words(base_va, total, limit, dwords)
             } else if self.code_space {
                 let (first_off, first) = offset_at(self, 0);
                 let nowhere = self.b.const_u64(0);
@@ -1511,11 +1519,7 @@ impl<'a> LoweringCtx<'a> {
                     self.b.branch_cond(whole, wide_lbl, parts_lbl);
                     self.b.label(wide_lbl);
                     self.invalidate_cache();
-                    let wide_vals: Vec<u32> = self
-                        .load_words(first, usize::from(dwords), true)
-                        .into_iter()
-                        .map(|(v, _)| v)
-                        .collect();
+                    let wide_vals = self.load_words(first, usize::from(dwords), true);
                     let wide_end = self.b.current_label();
                     self.b.branch(done_lbl);
                     self.b.label(parts_lbl);
@@ -1605,9 +1609,10 @@ impl<'a> LoweringCtx<'a> {
             self.store_words(addr_base, &vals);
         } else {
             let words = self.load_words(addr_base, usize::from(dwords), true);
-            for (k, (val, addr)) in words.iter().copied().enumerate() {
-                self.write_sgpr(dst_code.saturating_add(k as u8), val);
-                self.vertex_sgpr_loaded(dst_code.saturating_add(k as u8), addr);
+            for (k, val) in words.iter().copied().enumerate() {
+                let reg = dst_code.saturating_add(k as u8);
+                self.write_sgpr(reg, val);
+                self.vertex_sgpr_loaded_word(reg, addr_base, k);
             }
             if let Some(&slot) = self.table_cbv.desc_loads.get(&inst.offset) {
                 self.store_table_cbv(slot, &words);

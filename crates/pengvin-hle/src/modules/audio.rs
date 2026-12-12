@@ -15,7 +15,9 @@ use crate::{HleModule, hle_export};
 
 pub mod capture;
 pub mod census;
+pub mod rtkit;
 pub mod sink;
+pub mod speakers;
 pub mod wasapi;
 pub mod xaudio2;
 

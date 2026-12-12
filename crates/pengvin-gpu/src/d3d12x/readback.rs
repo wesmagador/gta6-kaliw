@@ -646,10 +646,14 @@ fn write_to_title_ram(va: u64, layout: ConsoleLinearLayout, src: &[u8]) -> bool 
     let Ok(pinned) = pengvin_linux::mem::pin(va as usize, total, pengvin_linux::mem::Access::ReadWrite) else {
         return false;
     };
+    // Opening padded rows could mark pages that contain only padding as dirty.
+    let opened = (layout.copy_bytes == layout.buffer_bytes)
+        .then(|| pengvin_linux::mem::dirty::open(va as usize, total));
     // SAFETY: the pin holds `[va, va + total)` mapped read-write until it drops, and
     // `copy_linear_rows` writes only the exact console-linear pixel rows within `total` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, total) };
     copy_linear_rows(src, dst, layout);
+    drop(opened);
     drop(pinned);
     true
 }

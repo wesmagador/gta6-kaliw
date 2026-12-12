@@ -1021,6 +1021,14 @@ pub(crate) fn lower_program<'a>(
             CfgPlan::Structured(region) => {
                 let ended = match (mesh, &region) {
                     (Some(plan), Region::Seq(items)) => ctx.lower_ngg_mesh(items, plan)?,
+                    _ if opts.stage == ShaderStage::Compute
+                        && ctx.w64.active()
+                        && !ctx.rq.is_active()
+                        && ctx.harness.is_none()
+                        && ctx.opts.probe.is_none() =>
+                    {
+                        ctx.lower_structured_paired_w64(&region)?
+                    }
                     _ => ctx.lower_region(&region)?,
                 };
                 if !ended {
@@ -1492,8 +1500,9 @@ impl<'a> LoweringCtx<'a> {
         var
     }
 
-    pub(crate) fn vertex_sgpr_loaded(&mut self, code: u8, address: u32) {
+    pub(crate) fn vertex_sgpr_loaded_word(&mut self, code: u8, base: u32, k: usize) {
         if self.tracks_vertex_origin[usize::from(code & 0x7f)] && code != NULL {
+            let address = self.word_address(base, k);
             let var = self.vertex_origin_var(code);
             self.b.store(var, address);
         }
@@ -1613,7 +1622,7 @@ impl<'a> LoweringCtx<'a> {
         Some((sites, r, self.native_typed_vsharp(word, None, false, 3)))
     }
 
-    fn clobber_dead_loop_vgprs(&mut self, body: &Region) {
+    pub(crate) fn clobber_dead_loop_vgprs(&mut self, body: &Region) {
         if !self.can_clobber_dead_vgprs() {
             return;
         }
@@ -2807,22 +2816,22 @@ impl<'a> LoweringCtx<'a> {
         self.card_ptr(addr_u64, elem_ty, tag)
     }
 
-    fn word_addresses(&mut self, addr_u64: u32, count: usize) -> Vec<u32> {
-        let u64_ty = self.b.ty_u64();
-        (0..count)
-            .map(|k| {
-                let off = self.b.const_u64(4 * k as u64);
-                self.b.emit_res(OP_I_ADD, u64_ty, &[addr_u64, off])
-            })
-            .collect()
+    fn word_address(&mut self, addr_u64: u32, k: usize) -> u32 {
+        if k == 0 {
+            addr_u64
+        } else {
+            let u64_ty = self.b.ty_u64();
+            let off = self.b.const_u64(4 * k as u64);
+            self.b.emit_res(OP_I_ADD, u64_ty, &[addr_u64, off])
+        }
     }
 
-    fn span_base(&mut self, addrs: &[u32]) -> u32 {
-        let bytes = 4 * addrs.len() as u64;
+    fn span_base(&mut self, addr_u64: u32, count: usize) -> u32 {
+        let bytes = 4 * count as u64;
         if self.harness.is_some() {
-            return self.harness_span(addrs[0], bytes);
+            return self.harness_span(addr_u64, bytes);
         }
-        self.title_va(addrs[0], bytes)
+        self.title_va(addr_u64, bytes)
     }
 
     pub(super) fn words_ptr(&mut self, base: u32, k: usize, n: usize, tag: u32) -> (u32, u32) {
@@ -2842,14 +2851,14 @@ impl<'a> LoweringCtx<'a> {
         (0..count).step_by(4).map(move |k| (k, (count - k).min(4)))
     }
 
-    pub(crate) fn store_table_cbv(&mut self, slot: usize, words: &[(u32, u32)]) {
+    pub(crate) fn store_table_cbv(&mut self, slot: usize, words: &[u32]) {
         if !self.title_space() || words.len() < 3 {
             return;
         }
         let Some(&cbv_slot) = self.table_cbv_slots.get(slot) else {
             return;
         };
-        let vkey = [words[0].0, words[1].0, words[2].0];
+        let vkey = [words[0], words[1], words[2]];
 
         match cbv_slot {
             TableCbvSlot::Native { desc_var } => {
@@ -2921,6 +2930,11 @@ impl<'a> LoweringCtx<'a> {
                 let zero = self.b.const_u32(0);
                 let base = self.b.load(u64_ty, base_var);
                 let valid_bytes = self.b.load(u32_ty, limit_var);
+                if dwords >= 4 && self.reads_cannot_fault() {
+                    let total = self.b.const_u64(u64::from(imm_aligned));
+                    let limit = self.b.emit_res(OP_U_CONVERT, u64_ty, &[valid_bytes]);
+                    return Some(self.arena_scalar_words(base, total, limit, dwords));
+                }
                 let read_only = self.scalar_cache_only && !self.coherent;
                 let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
                 let first = if imm_aligned == 0 {
@@ -3012,17 +3026,18 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    pub(crate) fn load_words(&mut self, addr_u64: u32, count: usize, scalar: bool) -> Vec<(u32, u32)> {
-        let addrs = self.word_addresses(addr_u64, count);
+    pub(crate) fn load_words(&mut self, addr_u64: u32, count: usize, scalar: bool) -> Vec<u32> {
         if count < 2 || self.space != super::task::Space::Memory || self.code_space {
-            return addrs
-                .into_iter()
-                .map(|at| (if scalar { self.scalar_load_u32(at) } else { self.phys_load_u32(at) }, at))
+            return (0..count)
+                .map(|k| {
+                    let at = self.word_address(addr_u64, k);
+                    if scalar { self.scalar_load_u32(at) } else { self.phys_load_u32(at) }
+                })
                 .collect();
         }
         let read_only = scalar && self.scalar_cache_only && !self.coherent;
         let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
-        let base = self.span_base(&addrs);
+        let base = self.span_base(addr_u64, count);
         let u32_ty = self.b.ty_u32();
         let mut words = Vec::with_capacity(count);
         for (k, n) in Self::word_chunks(count) {
@@ -3030,21 +3045,21 @@ impl<'a> LoweringCtx<'a> {
             let value = if read_only { self.b.load_aligned(ty, ptr, 4) } else { self.memory_load(ty, ptr, 4) };
             for j in 0..n {
                 let word = if n == 1 { value } else { self.b.composite_extract(u32_ty, value, j as u32) };
-                words.push((word, addrs[k + j]));
+                words.push(word);
             }
         }
         words
     }
 
     pub(crate) fn store_words(&mut self, addr_u64: u32, vals: &[u32]) {
-        let addrs = self.word_addresses(addr_u64, vals.len());
         if vals.len() < 2 || self.space != super::task::Space::Memory {
-            for (&at, &val) in addrs.iter().zip(vals) {
+            for (k, &val) in vals.iter().enumerate() {
+                let at = self.word_address(addr_u64, k);
                 self.phys_store_u32(at, val);
             }
             return;
         }
-        let base = self.span_base(&addrs);
+        let base = self.span_base(addr_u64, vals.len());
         for (k, n) in Self::word_chunks(vals.len()) {
             let (ptr, ty) = self.words_ptr(base, k, n, 4);
             let value = if n == 1 { vals[k] } else { self.b.composite_construct(ty, &vals[k..k + n]) };
@@ -4158,7 +4173,7 @@ impl<'a> LoweringCtx<'a> {
         self.cfg.blocks[blk_id].insts.is_empty()
     }
 
-    fn region_is_empty(&self, region: &Region) -> bool {
+    pub(crate) fn region_is_empty(&self, region: &Region) -> bool {
         match region {
             Region::Block(b) => self.block_is_empty(*b),
             Region::Seq(items) => items.iter().all(|r| self.region_is_empty(r)),
@@ -4234,73 +4249,7 @@ impl<'a> LoweringCtx<'a> {
                 }
                 Ok(false)
             }
-            Region::Loop(body) => {
-                let _tally = super::op_tally::structure(super::op_tally::OUTSIDE, "loop");
-                let wf_guard_merge = if self.w64_local_half
-                    && self.w64.active()
-                    && super::wave64::extract_single_block_loop(body)
-                        .is_some_and(|(b, _, _)| self.w64_guarded_waterfalls.contains(&b))
-                {
-                    let my_exec_z = self.is_reg_mask_zero(126);
-                    let wf_body = self.b.alloc_id();
-                    let wf_merge = self.b.alloc_id();
-                    self.b.selection_merge(wf_merge);
-                    self.b.branch_cond(my_exec_z, wf_merge, wf_body);
-                    self.b.label(wf_body);
-                    self.invalidate_cache();
-                    Some(wf_merge)
-                } else {
-                    None
-                };
-                let outer_format = self.loop_format;
-                self.loop_format = self.invariant_format(body);
-                let outer = self.loop_images;
-                self.loop_images = self.invariant_images(body);
-                let header = self.b.alloc_id();
-                let entry = self.b.alloc_id();
-                let cont = self.b.alloc_id();
-                let merge = self.b.alloc_id();
-                self.b.branch(header);
-                self.b.label(header);
-                self.invalidate_cache();
-                if self.harness.is_some() {
-                    let ok = self.harness_tick();
-                    self.b.loop_merge(merge, cont);
-                    self.b.branch_cond(ok, entry, merge);
-                } else {
-                    self.b.loop_merge(merge, cont);
-                    self.b.branch(entry);
-                }
-                self.b.label(entry);
-                self.loops.push((merge, cont, false));
-                self.clobber_dead_loop_vgprs(body);
-                let ended = self.lower_region(body)?;
-                self.loop_images = outer;
-                self.loop_format = outer_format;
-                if !ended {
-                    self.b.branch(cont);
-                }
-                let (_, _, broke) = self.loops.pop().unwrap_or((merge, cont, true));
-                self.b.label(cont);
-                self.invalidate_cache();
-                self.b.branch(header);
-                self.b.label(merge);
-                self.invalidate_cache();
-                if let Some(wf_merge) = wf_guard_merge {
-                    self.b.branch(wf_merge);
-                    self.b.label(wf_merge);
-                    self.invalidate_cache();
-                }
-                if broke {
-                    Ok(false)
-                } else if self.harness.is_some() {
-                    self.emit_epilogue_return();
-                    Ok(true)
-                } else {
-                    self.b.unreachable();
-                    Ok(true)
-                }
-            }
+            Region::Loop(body) => self.lower_loop_with(body, |ctx| ctx.lower_region(body)),
             Region::Break => {
                 let top = self
                     .loops
@@ -4411,124 +4360,177 @@ impl<'a> LoweringCtx<'a> {
                 }
                 let _tally = super::op_tally::structure(cond_op, "if");
                 let cond = self.eval_branch_cond(cond_op);
-                let dom = self.can_propagate_dom_cache();
-                let saved = dom.then(|| self.cache.clone());
-                let merge_lbl = self.b.alloc_id();
-                if then_empty {
-                    let else_r = else_body.as_deref().expect("checked non-empty");
-                    let else_lbl = self.b.alloc_id();
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(cond, merge_lbl, else_lbl);
-
-                    self.b.label(else_lbl);
-                    if let Some(ref s) = saved {
-                        self.cache = s.clone();
-                        self.sbuffer_vsharp_cache.clear();
-                        self.flushed_f32.clear();
-                        self.push_written_track();
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    let else_res = self.lower_region(else_r);
-                    let else_written = saved.is_some().then(|| self.pop_written_track());
-                    let else_ended = else_res?;
-                    if !else_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(merge_lbl);
-                    if let Some(s) = saved {
-                        self.restore_dom_cache(s, &else_written.unwrap_or_default());
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    return Ok(false);
-                }
-                let then_lbl = self.b.alloc_id();
-                if let Some(else_r) = else_body
-                    && !else_empty
-                {
-                    let else_lbl = self.b.alloc_id();
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(cond, then_lbl, else_lbl);
-
-                    self.b.label(then_lbl);
-                    if let Some(ref s) = saved {
-                        self.cache = s.clone();
-                        self.sbuffer_vsharp_cache.clear();
-                        self.flushed_f32.clear();
-                        self.push_written_track();
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    let then_res = self.lower_region(then_body);
-                    let then_written = saved.is_some().then(|| self.pop_written_track());
-                    let then_ended = then_res?;
-                    if !then_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(else_lbl);
-                    if let Some(ref s) = saved {
-                        self.cache = s.clone();
-                        self.sbuffer_vsharp_cache.clear();
-                        self.flushed_f32.clear();
-                        self.push_written_track();
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    let else_res = self.lower_region(else_r);
-                    let else_written = saved.is_some().then(|| self.pop_written_track());
-                    let else_ended = else_res?;
-                    if !else_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(merge_lbl);
-                    if let Some(s) = saved {
-                        let mut w = then_written.unwrap_or_default();
-                        if let Some(ew) = else_written {
-                            w.union_with(&ew);
-                        }
-                        self.restore_dom_cache(s, &w);
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    if then_ended && else_ended {
-                        self.b.unreachable();
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                } else {
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(cond, then_lbl, merge_lbl);
-
-                    self.b.label(then_lbl);
-                    if let Some(ref s) = saved {
-                        self.cache = s.clone();
-                        self.sbuffer_vsharp_cache.clear();
-                        self.flushed_f32.clear();
-                        self.push_written_track();
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    let then_res = self.lower_region(then_body);
-                    let then_written = saved.is_some().then(|| self.pop_written_track());
-                    let then_ended = then_res?;
-                    if !then_ended {
-                        self.b.branch(merge_lbl);
-                    }
-
-                    self.b.label(merge_lbl);
-                    if let Some(s) = saved {
-                        self.restore_dom_cache(s, &then_written.unwrap_or_default());
-                    } else {
-                        self.invalidate_cache();
-                    }
-                    Ok(false)
-                }
+                self.lower_if_arms(
+                    cond,
+                    then_empty,
+                    else_empty,
+                    |ctx| ctx.lower_region(then_body),
+                    |ctx| ctx.lower_region(else_body.as_deref().expect("checked non-empty")),
+                )
             }
+        }
+    }
+
+    pub(crate) fn lower_loop_with(
+        &mut self,
+        body: &Region,
+        lower_body: impl FnOnce(&mut Self) -> Result<bool, SpirvError>,
+    ) -> Result<bool, SpirvError> {
+        let _tally = super::op_tally::structure(super::op_tally::OUTSIDE, "loop");
+        let wf_guard_merge = if self.w64_local_half
+            && self.w64.active()
+            && super::wave64::extract_single_block_loop(body)
+                .is_some_and(|(b, _, _)| self.w64_guarded_waterfalls.contains(&b))
+        {
+            let my_exec_z = self.is_reg_mask_zero(126);
+            let wf_body = self.b.alloc_id();
+            let wf_merge = self.b.alloc_id();
+            self.b.selection_merge(wf_merge);
+            self.b.branch_cond(my_exec_z, wf_merge, wf_body);
+            self.b.label(wf_body);
+            self.invalidate_cache();
+            Some(wf_merge)
+        } else {
+            None
+        };
+        let outer_format = self.loop_format;
+        self.loop_format = self.invariant_format(body);
+        let outer = self.loop_images;
+        self.loop_images = self.invariant_images(body);
+        let header = self.b.alloc_id();
+        let entry = self.b.alloc_id();
+        let cont = self.b.alloc_id();
+        let merge = self.b.alloc_id();
+        self.b.branch(header);
+        self.b.label(header);
+        self.invalidate_cache();
+        if self.harness.is_some() {
+            let ok = self.harness_tick();
+            self.b.loop_merge(merge, cont);
+            self.b.branch_cond(ok, entry, merge);
+        } else {
+            self.b.loop_merge(merge, cont);
+            self.b.branch(entry);
+        }
+        self.b.label(entry);
+        self.loops.push((merge, cont, false));
+        self.clobber_dead_loop_vgprs(body);
+        let body_res = lower_body(self);
+        self.loop_images = outer;
+        self.loop_format = outer_format;
+        let ended = body_res?;
+        if !ended {
+            self.b.branch(cont);
+        }
+        let (_, _, broke) = self.loops.pop().unwrap_or((merge, cont, true));
+        self.b.label(cont);
+        self.invalidate_cache();
+        self.b.branch(header);
+        self.b.label(merge);
+        self.invalidate_cache();
+        if let Some(wf_merge) = wf_guard_merge {
+            self.b.branch(wf_merge);
+            self.b.label(wf_merge);
+            self.invalidate_cache();
+        }
+        if broke {
+            Ok(false)
+        } else if self.harness.is_some() {
+            self.emit_epilogue_return();
+            Ok(true)
+        } else {
+            self.b.unreachable();
+            Ok(true)
+        }
+    }
+
+    fn lower_dom_arm(
+        &mut self,
+        lbl: u32,
+        merge_lbl: u32,
+        saved: Option<&HashMap<RegKey, u32>>,
+        lower_arm: impl FnOnce(&mut Self) -> Result<bool, SpirvError>,
+    ) -> Result<(bool, Option<WrittenRegs>), SpirvError> {
+        self.b.label(lbl);
+        if let Some(s) = saved {
+            self.cache = s.clone();
+            self.sbuffer_vsharp_cache.clear();
+            self.flushed_f32.clear();
+            self.push_written_track();
+        } else {
+            self.invalidate_cache();
+        }
+        let res = lower_arm(self);
+        let written = saved.is_some().then(|| self.pop_written_track());
+        let ended = res?;
+        if !ended {
+            self.b.branch(merge_lbl);
+        }
+        Ok((ended, written))
+    }
+
+    pub(crate) fn lower_if_arms(
+        &mut self,
+        cond: u32,
+        then_empty: bool,
+        else_empty: bool,
+        lower_then: impl FnOnce(&mut Self) -> Result<bool, SpirvError>,
+        lower_else: impl FnOnce(&mut Self) -> Result<bool, SpirvError>,
+    ) -> Result<bool, SpirvError> {
+        let dom = self.can_propagate_dom_cache();
+        let saved = dom.then(|| self.cache.clone());
+        let merge_lbl = self.b.alloc_id();
+        if then_empty {
+            let else_lbl = self.b.alloc_id();
+            self.b.selection_merge(merge_lbl);
+            self.b.branch_cond(cond, merge_lbl, else_lbl);
+            let (_, else_written) =
+                self.lower_dom_arm(else_lbl, merge_lbl, saved.as_ref(), lower_else)?;
+            self.b.label(merge_lbl);
+            if let Some(s) = saved {
+                self.restore_dom_cache(s, &else_written.unwrap_or_default());
+            } else {
+                self.invalidate_cache();
+            }
+            return Ok(false);
+        }
+        let then_lbl = self.b.alloc_id();
+        if !else_empty {
+            let else_lbl = self.b.alloc_id();
+            self.b.selection_merge(merge_lbl);
+            self.b.branch_cond(cond, then_lbl, else_lbl);
+            let (then_ended, then_written) =
+                self.lower_dom_arm(then_lbl, merge_lbl, saved.as_ref(), lower_then)?;
+            let (else_ended, else_written) =
+                self.lower_dom_arm(else_lbl, merge_lbl, saved.as_ref(), lower_else)?;
+            self.b.label(merge_lbl);
+            if then_ended && else_ended {
+                self.b.unreachable();
+                self.invalidate_cache();
+                return Ok(true);
+            }
+            if let Some(s) = saved {
+                let mut w = then_written.unwrap_or_default();
+                if let Some(ew) = else_written {
+                    w.union_with(&ew);
+                }
+                self.restore_dom_cache(s, &w);
+            } else {
+                self.invalidate_cache();
+            }
+            Ok(false)
+        } else {
+            self.b.selection_merge(merge_lbl);
+            self.b.branch_cond(cond, then_lbl, merge_lbl);
+            let (_, then_written) =
+                self.lower_dom_arm(then_lbl, merge_lbl, saved.as_ref(), lower_then)?;
+            self.b.label(merge_lbl);
+            if let Some(s) = saved {
+                self.restore_dom_cache(s, &then_written.unwrap_or_default());
+            } else {
+                self.invalidate_cache();
+            }
+            Ok(false)
         }
     }
 

@@ -104,11 +104,15 @@ impl Output {
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
+        self.filtered(bytes, |_| true);
+    }
+
+    pub fn filtered(&mut self, bytes: &[u8], mut keep: impl FnMut(&str) -> bool) {
         self.partial.extend_from_slice(bytes);
         while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n' || *byte == b'\r') {
             let line: Vec<u8> = self.partial.drain(..=end).collect();
             let text = String::from_utf8_lossy(&line[..end]);
-            if !text.is_empty() {
+            if !text.is_empty() && keep(&text) {
                 self.line(&text);
             }
         }

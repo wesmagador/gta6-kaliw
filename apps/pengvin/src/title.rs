@@ -10,6 +10,7 @@ use pengvin_gpu::hud::{
     Results, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings, ResultsVerdict,
     SystemInfo,
 };
+use pengvin_loader::frame_rate;
 use pengvin_loader::script_hook::{BenchmarkResults, BenchmarkResultsHooks};
 use pengvin_loader::settings::SessionRunState;
 
@@ -569,15 +570,18 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         },
         None => println!("streamed       the mips group is not placed: the hook table of this build holds none (the retail build has it)"),
     }
-    if let Some(ms) = pengvin_loader::frame_rate::asked_interval_ms() {
-        use pengvin_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
-        let rate = title_rate(ms);
-        let done = unsafe { apply(base, size, rate, &SITES) };
-        let patched = done.iter().filter(|d| **d == Patched::Done).count();
+    let interval = frame_rate::asked_interval_ms();
+    let rate = interval.map(frame_rate::title_rate);
+    let done = unsafe { frame_rate::apply(base, size, rate, &frame_rate::SITES) };
+    if let (Some(ms), Some(rate)) = (interval, rate) {
+        let patched = done
+            .iter()
+            .filter(|d| **d == frame_rate::Patched::Done)
+            .count();
         println!(
             "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-            SITES.len(),
-            title_interval_us(rate, false)
+            done.len(),
+            frame_rate::title_interval_us(rate, false)
         );
     }
     if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
