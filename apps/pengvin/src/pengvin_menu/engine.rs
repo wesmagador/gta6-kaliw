@@ -20,13 +20,15 @@ const OFF_GAMMA: usize = 0x490;
 const OFF_TAA: usize = 0x4CC;
 const OFF_MOTION_BLUR: usize = 0x56C;
 const OFF_MOTION_BLUR_SCALE: usize = 0x574;
+/// `advancedGraphics.lodScale`: the block's settings copy at +0x450, its `advancedGraphics` at +0x90, +0x44 in it.
+const OFF_LOD_SCALE: usize = 0x524;
 const OFF_OUT_WIDTH: usize = 0x654;
 const OFF_OUT_HEIGHT: usize = 0x658;
 const OFF_FRAME_RATE: usize = 0x660;
 const OFF_SYNC_INTERVAL: usize = 0x664;
 
 static ORIG_NEEDS_UPDATE: AtomicUsize = AtomicUsize::new(0);
-static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+static PENDING_APPLY: AtomicU32 = AtomicU32::new(0);
 static SEEN_BOOT_BLOCK: AtomicBool = AtomicBool::new(false);
 static BOOT_OUT_W: AtomicU32 = AtomicU32::new(0);
 static BOOT_OUT_H: AtomicU32 = AtomicU32::new(0);
@@ -37,7 +39,7 @@ static BOOT_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(1);
 /// picked, both run as the config asked at boot.
 pub fn sync_gpu_pacing() {
     if config::picked_frame_rate() {
-        let live = match config::frame_rate_interval(config::frame_rate_preset()) {
+        let live = match config::frame_rate_interval() {
             Interval::Ms(ms) => Some(ms),
             // The title's own timing: the boot pacing, which is it when the run booted with it. A run that booted
             // with a cap keeps that cap until the next launch (`shared::rate_waits_for_restart`); the row says so.
@@ -51,9 +53,8 @@ pub fn sync_gpu_pacing() {
 }
 
 /// Never writes `OFF_SCALING_MODE` or `OFF_OUT_WIDTH/HEIGHT` mid-game (unpause crashes / freezes).
-pub fn mark_engine_dirty() {
-    sync_gpu_pacing();
-    PENDING_APPLY.store(true, Ordering::Release);
+pub fn mark_engine_dirty(fields: u32) {
+    PENDING_APPLY.fetch_or(fields, Ordering::Release);
 }
 
 pub fn boot_output_size() -> (u32, u32) {
@@ -83,14 +84,14 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
 
         // Flush SettingsManager::set only once PengVIn Settings has closed (or at boot): avoids hitching while cycling AA
         // and the title's "Save Settings?" modal on exit.
-        if PENDING_APPLY.load(Ordering::Acquire) && !super::page::is_active() {
+        if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
             let busy = unsafe {
                 *((manager + OFF_PENDING_FLAG) as *const u8) != 0
                     || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
             };
             if !busy {
-                PENDING_APPLY.store(false, Ordering::Release);
-                apply_block_now(manager);
+                let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
+                apply_block_now(manager, fields);
             }
         }
     }
@@ -100,7 +101,7 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
     orig(manager)
 }
 
-fn apply_block_now(manager: usize) {
+fn apply_block_now(manager: usize, fields: u32) {
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let blk = copy.as_mut_ptr() as *mut u8;
     unsafe {
@@ -109,7 +110,7 @@ fn apply_block_now(manager: usize) {
         let has_boot = SEEN_BOOT_BLOCK.load(Ordering::Acquire);
 
         if config::picked_frame_rate() {
-            match shared::title_rate(config::frame_rate_interval(config::frame_rate_preset())) {
+            match shared::title_rate(config::frame_rate_interval()) {
                 Some(fps) => (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(fps),
                 None if has_boot => {
                     (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(BOOT_FRAME_RATE.load(Ordering::Relaxed));
@@ -124,15 +125,27 @@ fn apply_block_now(manager: usize) {
         }
 
         let gamma = (config::gamma().round() as i32).clamp(0, 30) as u32;
-        (blk.add(OFF_GAMMA) as *mut u32).write_unaligned(gamma);
+        if fields & config::GAMMA != 0 {
+            (blk.add(OFF_GAMMA) as *mut u32).write_unaligned(gamma);
+        }
 
         let taa = config::taa_mode().clamp(0, 2) as u32;
-        (blk.add(OFF_TAA) as *mut u32).write_unaligned(taa);
+        if fields & config::TAA != 0 {
+            (blk.add(OFF_TAA) as *mut u32).write_unaligned(taa);
+        }
 
         let mb = u8::from(config::motion_blur());
-        blk.add(OFF_MOTION_BLUR).write_unaligned(mb);
+        if fields & config::BLUR != 0 {
+            blk.add(OFF_MOTION_BLUR).write_unaligned(mb);
+        }
         let mb_scale = config::motion_blur_scale().clamp(0.25, 2.0);
-        (blk.add(OFF_MOTION_BLUR_SCALE) as *mut f32).write_unaligned(mb_scale);
+        if fields & config::BLUR_SCALE != 0 {
+            (blk.add(OFF_MOTION_BLUR_SCALE) as *mut f32).write_unaligned(mb_scale);
+        }
+
+        if fields & config::VIEW_DISTANCE != 0 && crate::settings::get().dev.lod_scale.is_none() {
+            (blk.add(OFF_LOD_SCALE) as *mut f32).write_unaligned(config::view_distance());
+        }
 
         // NOTE: Do NOT write OFF_SCALING_MODE (+0x594) or OFF_OUT_WIDTH/HEIGHT (+0x654/+0x658)
         // into SettingsManager mid-game: mutating them corrupts render targets on unpause (crash +0x4dac5bf).
@@ -141,13 +154,8 @@ fn apply_block_now(manager: usize) {
         let set_fn: extern "win64" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + SLOT_SET_OFFSET) as *const usize));
         let changed = set_fn(manager, blk as usize);
-        let vsync_desc = if config::picked_vsync() {
-            if config::vsync_enabled() { "true" } else { "false" }
-        } else {
-            "unchanged"
-        };
         super::log(&format!(
-            "engine: SettingsManager::set -> changed={} (vsync={vsync_desc} gamma={gamma} taa={taa} mb={mb}@{mb_scale:.2})",
+            "engine: SettingsManager::set -> changed={} fields={fields:#x}",
             changed & 1
         ));
     }

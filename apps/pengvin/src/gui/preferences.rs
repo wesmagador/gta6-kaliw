@@ -12,6 +12,8 @@ struct Stored {
     notify_updates: bool,
     #[serde(default)]
     theme: String,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 impl Default for Stored {
@@ -19,6 +21,7 @@ impl Default for Stored {
         Self {
             notify_updates: true,
             theme: String::new(),
+            profile: None,
         }
     }
 }
@@ -53,6 +56,14 @@ impl Preferences {
     fn load_from(file: PathBuf) -> Result<Self, Failure> {
         let stored = read(&file)?;
         Ok(Self { file, stored })
+    }
+
+    pub fn profile(&self) -> Option<String> {
+        self.stored.profile.clone()
+    }
+
+    pub fn set_profile(&mut self, profile: Option<String>) -> Result<(), Failure> {
+        self.update(|stored| stored.profile = profile)
     }
 
     pub fn notify_updates(&self) -> bool {

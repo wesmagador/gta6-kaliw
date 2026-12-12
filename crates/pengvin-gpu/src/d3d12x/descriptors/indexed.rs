@@ -1342,7 +1342,7 @@ fn literal_sampler_desc(
 
 fn literal_record(key: LiteralKey) -> [u8; LITERAL_RECORD_SIZE] {
     let mut record = [0; LITERAL_RECORD_SIZE];
-    for (bytes, word) in record[..16].chunks_exact_mut(4).zip(key.ssharp) {
+    for (bytes, word) in record[..16].as_chunks_mut::<4>().0.iter_mut().zip(key.ssharp) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
     record[16] = u8::from(key.compare);
@@ -1398,7 +1398,9 @@ fn open_literals(
         return (Vec::new(), begun.is_ok().then_some(file));
     };
     let kept: Vec<LiteralKey> = body
-        .chunks_exact(LITERAL_RECORD_SIZE)
+        .as_chunks::<LITERAL_RECORD_SIZE>()
+        .0
+        .iter()
         .map_while(|record| {
             let compare = match record[16] {
                 0 => false,

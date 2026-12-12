@@ -2,6 +2,7 @@
 //! export has no summary field for come from its measured intervals through pengvin_core::bench_stats.
 
 use pengvin_core::bench_stats::{self, Segment};
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -39,6 +40,7 @@ pub struct Band {
     pub mean: f64,
     pub low: f64,
     pub high: f64,
+    pub peak: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +84,10 @@ pub fn read(path: &Path) -> Result<RunDetails, String> {
 /// Reads anything shaped like a benchmark export; missing or malformed parts show as not recorded.
 pub fn parse(export: &Value) -> RunDetails {
     let (verdict, qualifies, reasons) = verdict(export["verdict"].as_object());
+    let route_check = !qualifies && export["verdict"]["reasons"].as_array().is_some_and(|why| why.len() == 1 && why[0] == "uncertified");
+    let (verdict, reasons) = if route_check {
+        ("Route check".into(), vec!["This flight can verify the route for the next run.".into()])
+    } else { (verdict, reasons) };
     let (measurements, graph) = measurements_and_graph(export);
     let diagnostic = measurements.intervals.is_some() && !qualifies;
     RunDetails {
@@ -98,22 +104,26 @@ pub fn parse(export: &Value) -> RunDetails {
 
 fn verdict(verdict: Option<&serde_json::Map<String, Value>>) -> (String, bool, Vec<String>) {
     let Some(verdict) = verdict else {
-        return ("No verdict recorded".into(), false, Vec::new());
+        return ("Invalid run".into(), false, vec!["Missing benchmark result".to_owned()]);
     };
-    let reasons = verdict
+    let mut reasons: Vec<_> = verdict
         .get("reasons")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(|reason| reason.replace('_', " "))
+        .filter_map(|value| {
+            let raw = value.as_str()?;
+            Some(crate::benchmark::Reason::deserialize(value)
+                .map_or_else(|_| raw.replace('_', " "), |reason| reason.label().to_owned()))
+        })
         .collect();
-    match verdict.get("status").and_then(Value::as_str) {
-        Some("yes") => ("Valid run".into(), true, reasons),
-        Some("no") => ("Does not count".into(), false, reasons),
-        Some("not_shown") => ("Does not count".into(), false, reasons),
-        _ => ("No verdict recorded".into(), false, reasons),
+    if verdict.get("status").and_then(Value::as_str) == Some("yes") {
+        return ("Valid run".into(), true, reasons);
     }
+    if reasons.is_empty() {
+        reasons.push("Incomplete benchmark report".to_owned());
+    }
+    ("Invalid run".into(), false, reasons)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -202,7 +212,7 @@ fn measurements_and_graph(export: &Value) -> (Measurements, Graph) {
 }
 
 /// The summary fields an export publishes, for reports whose evidence carries no usable events.
-fn measurements_from_summary(statistics: &Value) -> Measurements {
+pub(super) fn measurements_from_summary(statistics: &Value) -> Measurements {
     let statistics = statistics.as_object();
     let number = |key: &str| statistics.and_then(|stats| stats.get(key)?.as_f64());
     let max = number("max_frame_ms");
@@ -290,6 +300,7 @@ fn graph(
                 mean: scale(mean),
                 low: scale(low),
                 high: scale(high),
+                peak: (values.last().copied().unwrap_or_default() / max_frame_ms).clamp(0.0, 1.0),
             }
         })
         .collect();
@@ -308,6 +319,28 @@ fn system(export: &Value) -> Vec<Fact> {
         fact("Driver", provenance["driver"].as_str()),
         fact("Kernel", provenance["kernel_release"].as_str()),
     ]
+}
+
+pub(super) fn upscaler(value: &str) -> String {
+    let (family, quality) = value.split_once(':').unwrap_or((value, ""));
+    let family = match family {
+        "fsr4" => "FSR 4",
+        "fsr3" => "FSR 3.1",
+        "title" => "Built-in TAAU",
+        "off" => "Native",
+        _ => return value.to_owned(),
+    };
+    let quality = match quality {
+        "native" => "Native AA",
+        "ultra_quality" => "Ultra Quality",
+        "quality" => "Quality",
+        "balanced" => "Balanced",
+        "performance" => "Performance",
+        "ultra_performance" => "Ultra Performance",
+        "" => return family.to_owned(),
+        other => other,
+    };
+    format!("{family} {quality}")
 }
 
 fn settings(export: &Value) -> Vec<Fact> {
@@ -333,7 +366,7 @@ fn settings(export: &Value) -> Vec<Fact> {
             label: "Output",
             value: extent("output_extent_px").unwrap_or_else(not_recorded),
         },
-        fact("Upscaler", provenance["upscaler"].as_str()),
+        fact("Upscaler", provenance["upscaler"].as_str().map(upscaler).as_deref()),
         Fact {
             label: "Frame generation",
             value: frame_generation
@@ -341,6 +374,16 @@ fn settings(export: &Value) -> Vec<Fact> {
                 .unwrap_or_else(not_recorded),
         },
     ];
+    let menu = &export["evidence"]["launch_snapshot"]["menu"]["enabled"];
+    if let Some(fov) = menu["fov_scale"].as_f64() {
+        facts.push(Fact { label: "Field of view", value: format!("{:.0}%", fov * 100.0) });
+    }
+    if let Some(taa) = menu["taa"].as_i64() {
+        facts.push(fact("Anti-aliasing", Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
+    }
+    if let Some(blur) = menu["motion_blur"].as_bool() {
+        facts.push(fact("Motion blur", Some(if blur { "On" } else { "Off" })));
+    }
     if let Some(cache) = shader_object_cache {
         facts.push(Fact {
             label: "Shader objects",
@@ -532,8 +575,8 @@ mod tests {
         let summary = reference(&intervals);
 
         assert!(!details.qualifies);
-        assert_eq!(details.verdict, "Does not count");
-        assert_eq!(details.reasons, ["memory pressure", "focus lost"]);
+        assert_eq!(details.verdict, "Invalid run");
+        assert_eq!(details.reasons, ["High memory pressure", "Window lost focus"]);
         assert!(details.diagnostic);
         assert_eq!(details.measurements.mean_fps, Some(summary.mean_fps));
         assert_eq!(
@@ -595,7 +638,7 @@ mod tests {
     fn a_partial_export_shows_not_recorded_instead_of_failing() {
         for partial in [json!({}), json!({"schema_version": 4, "evidence": {}})] {
             let details = parse(&partial);
-            assert_eq!(details.verdict, "No verdict recorded");
+            assert_eq!(details.verdict, "Invalid run");
             assert_eq!(details.measurements, Measurements::default());
             assert!(details.graph.bands.is_empty());
             assert_eq!(details.system.len(), 4);

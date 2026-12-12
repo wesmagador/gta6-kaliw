@@ -324,7 +324,10 @@ mod tests {
 
     #[test]
     fn report_averages_the_slowest_frame_times() {
-        let statistics = statistics(&complete_run(&golden_intervals_ms()));
+        let evidence = complete_run(&golden_intervals_ms());
+        let (start, end) = super::measured_window(&evidence).unwrap();
+        assert_eq!((start.0, end.0), (1_000_000_000, 18_706_000_000));
+        let statistics = statistics(&evidence);
         assert_eq!(statistics.interval_count, 1_000);
         assert!((statistics.mean_fps - 56.481_219_994_351_875).abs() < 1e-9);
         assert!(
@@ -336,44 +339,6 @@ mod tests {
         assert_eq!(statistics.p99_frame_ms, Some(17.0));
         assert_eq!(statistics.p999_frame_ms, Some(220.0));
         assert_eq!(statistics.max_frame_ms, 300.0);
-    }
-
-    #[test]
-    fn export_statistics_equal_the_measured_segments_frame_statistics_from_the_same_evidence() {
-        let evidence = complete_run(&golden_intervals_ms());
-        let window = super::measured_window(&evidence).expect("measured window");
-        let segment = super::bench_stats::Segment::Measured;
-        let reference_window = super::bench_stats::segment_window(
-            [
-                super::bench_stats::SegmentBoundary {
-                    segment,
-                    at_ns: 1_000_000_000,
-                    started: true,
-                },
-                super::bench_stats::SegmentBoundary {
-                    segment,
-                    at_ns: 18_706_000_000,
-                    started: false,
-                },
-            ],
-            segment,
-        )
-        .expect("reference window");
-        assert_eq!(
-            (window.0.0, window.1.0),
-            (reference_window.start_ns, reference_window.end_ns)
-        );
-        let samples: Vec<_> = super::frames(&evidence, Segment::Measured, window)
-            .map(|(frame, timing)| frame.sample(timing, segment))
-            .collect();
-        let stats = super::bench_stats::segment_stats(&samples, segment).expect("measured samples");
-        let exported = statistics(&evidence);
-        let converted = super::statistics(
-            stats.summary,
-            exported.sampled_peak_ram_bytes,
-            exported.sampled_peak_vram_bytes,
-        );
-        assert_eq!(converted, exported);
     }
 
     #[test]
@@ -465,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_segments_are_not_shown() {
+    fn malformed_segments_invalidate_the_run() {
         type Change = fn(&mut Evidence);
         let cases: [(&str, Change, bool); 3] = [
             ("a missing end", no_measured_end, true),
@@ -480,7 +445,7 @@ mod tests {
             reasons.extend(missing_work.then_some(Reason::MissingUrgentCompiles));
             assert_eq!(
                 evaluate(&evidence).expect("evaluation is infallible"),
-                Verdict::NotShown { reasons },
+                Verdict::No { reasons },
                 "case {name}"
             );
         }

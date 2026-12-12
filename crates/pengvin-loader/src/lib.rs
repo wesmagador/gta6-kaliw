@@ -1,7 +1,10 @@
 pub mod after;
 mod console_insn;
 mod console_insn_decode;
+pub mod counter_polls;
+pub mod fence_polls;
 pub mod detour;
+pub mod first_person;
 pub mod replace;
 pub mod frame_rate;
 pub mod haptics;
@@ -33,6 +36,7 @@ pub mod prepare;
 #[allow(dead_code)]
 pub mod recording_threads;
 pub mod relocate;
+pub mod replay;
 pub mod resolution;
 pub mod ultrawide;
 pub mod resolve;

@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};

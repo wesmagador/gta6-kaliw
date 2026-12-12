@@ -1,18 +1,24 @@
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::pieces::runs;
+use super::pieces::iter_runs;
 use super::staged::Staged;
 use super::{
     COPIES, HostOp, HostTexture, HostTextures, Model, NOT_RECORDED, REGIONS, RETILES, SHOWS, Shown,
     UNSHOWN, UPLOADS,
 };
+use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::Op;
 use crate::vk::ffi::*;
 use crate::vk::image::NativeImage;
-use crate::vk::retile::{GpuRetiler, cmd_transition_image, writes_directly};
+use crate::vk::retile::{
+    GpuRetiler, MultiBatch, cmd_image_barriers, cmd_transition_image, image_transition,
+    writes_directly,
+};
 
 pub trait ShowSeam {
     fn shows(
@@ -45,7 +51,8 @@ impl Shows {
 
     /// The shows `now` takes, then the rest.
     pub fn split(self, now: impl Fn(u64) -> bool) -> (Shows, Shows) {
-        let (taken, rest) = self.shows.into_iter().partition(|s| now(s.handle));
+        let mut taken = self.shows;
+        let rest = taken.extract_if(.., |s| !now(s.handle)).collect();
         let owner = self.owner;
         (
             Shows { shows: taken, owner: owner.clone() },
@@ -80,7 +87,7 @@ pub struct Recorded<'m> {
     ops: Vec<HostOp>,
     shows: Vec<Show>,
     textures: Vec<Arc<HostTexture>>,
-    inited: Vec<Arc<HostTexture>>,
+    inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
     images: Vec<Arc<NativeImage>>,
     tally: Tally,
@@ -119,20 +126,24 @@ pub(crate) fn recorded_held() -> bool {
 impl Recorded<'_> {
     #[cfg(test)]
     pub(crate) fn inited(&self) -> Vec<u64> {
-        self.inited.iter().map(|t| t.id()).collect()
+        self.inited.iter().map(|&i| self.textures[i].id()).collect()
     }
 
     pub fn submitted(mut self) -> (Sent, Shows) {
         let shows = std::mem::take(&mut self.shows);
         let owner = self.owner.clone();
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
-            owner.count(what, n);
+            if n != 0 {
+                owner.count(what, n);
+            }
         }
-        owner.move_shows(
-            shows.iter().map(|s| &*s.texture),
-            Shown::Recorded,
-            Shown::Submitted,
-        );
+        if !shows.is_empty() {
+            owner.move_shows(
+                shows.iter().map(|s| &*s.texture),
+                Shown::Recorded,
+                Shown::Submitted,
+            );
+        }
         self.inited.clear();
         for texture in std::mem::take(&mut self.unwritten) {
             texture.mark_unwritten();
@@ -164,8 +175,8 @@ impl Drop for Recorded<'_> {
                 Shown::No,
             );
         }
-        for texture in &self.inited {
-            texture.forget_init();
+        for &i in &self.inited {
+            self.textures[i].forget_init();
         }
         for texture in &self.unwritten {
             texture.forget_unwritten();
@@ -187,59 +198,68 @@ pub(super) fn plan<T, U>(
     ops: &[Op<T, U>],
     mut fresh: impl FnMut(&Arc<T>) -> bool,
 ) -> (Vec<Step>, Vec<Arc<T>>) {
-    let mut textures: Vec<Arc<T>> = Vec::new();
-    let index = |t: &Arc<T>, textures: &mut Vec<Arc<T>>| match textures
-        .iter()
-        .position(|k| Arc::ptr_eq(k, t))
-    {
-        Some(i) => (i, false),
-        None => {
-            textures.push(t.clone());
-            (textures.len() - 1, true)
-        }
-    };
+    let mut textures = Vec::with_capacity(ops.len());
+    let mut copies = 0;
+    #[derive(Default)]
+    struct Access {
+        read: Cell<usize>,
+        written: Cell<usize>,
+    }
+    let mut access = HashMap::<_, _, BuildHasherDefault<FastHasher<32>>>::with_capacity_and_hasher(
+        ops.len(),
+        Default::default(),
+    );
     let mut init = Vec::new();
-    for op in ops {
-        let named: &[&Arc<T>] = match op {
-            Op::Upload { into, .. } => &[into],
-            Op::Copy { from, into, .. } => &[from, into],
-            Op::Shows { texture, .. } => &[texture],
-        };
-        for &t in named {
-            let (i, new) = index(t, &mut textures);
-            if new && fresh(t) {
-                init.push(i);
+    let mut name = |t: &Arc<T>| {
+        access.entry(Arc::as_ptr(t)).or_insert_with(|| {
+            if fresh(t) {
+                init.push(textures.len());
             }
+            textures.push(t.clone());
+            Access::default()
+        });
+    };
+    for op in ops {
+        match op {
+            Op::Upload { into, .. } => name(into),
+            Op::Copy { from, into, .. } => {
+                copies += 1;
+                name(from);
+                name(into);
+            }
+            Op::Shows { texture, .. } => name(texture),
         }
     }
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(ops.len() + copies + 2);
     if !init.is_empty() {
         steps.push(Step::Init(init));
     }
-    let uploads: Vec<usize> = (0..ops.len())
-        .filter(|&i| matches!(ops[i], Op::Upload { .. }))
-        .collect();
-    let copies: Vec<usize> = (0..ops.len())
-        .filter(|&i| matches!(ops[i], Op::Copy { .. }))
-        .collect();
-    steps.extend(uploads.iter().map(|&i| Step::Upload(i)));
-    let (mut read, mut written) = (HashSet::new(), HashSet::new());
-    for (n, &i) in copies.iter().enumerate() {
-        let Op::Copy { from, into, .. } = &ops[i] else {
-            continue;
-        };
-        let (from, into) = (Arc::as_ptr(from), Arc::as_ptr(into));
-        let after = written.contains(&from) || written.contains(&into) || read.contains(&into);
-        if (n == 0 && !uploads.is_empty()) || after {
-            steps.push(Step::Barrier);
-            read.clear();
-            written.clear();
+    for (i, op) in ops.iter().enumerate() {
+        if matches!(op, Op::Upload { .. }) {
+            steps.push(Step::Upload(i));
         }
-        read.insert(from);
-        written.insert(into);
+    }
+    let mut batch = 1;
+    let copy_ops = ops.iter().enumerate().filter_map(|(i, op)| match op {
+        Op::Copy { from, into, .. } => Some((i, from, into)),
+        _ => None,
+    });
+    for (i, from, into) in copy_ops.take(copies) {
+        let from = &access[&Arc::as_ptr(from)];
+        let into = &access[&Arc::as_ptr(into)];
+        if matches!(steps.last(), Some(Step::Upload(_)))
+            || from.written.get() == batch
+            || into.written.get() == batch
+            || into.read.get() == batch
+        {
+            steps.push(Step::Barrier);
+            batch += 1;
+        }
+        from.read.set(batch);
+        into.written.set(batch);
         steps.push(Step::Copy(i));
     }
-    if !uploads.is_empty() || !copies.is_empty() {
+    if matches!(steps.last(), Some(Step::Upload(_) | Step::Copy(_))) {
         steps.push(Step::Barrier);
     }
     steps.extend(
@@ -263,26 +283,27 @@ impl HostTextures {
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
         let mut images = Vec::new();
+        let mut regions = Vec::new();
         let mut tally = Tally::default();
         let mut last_pipeline = VK_NULL_HANDLE;
-        let mut shows = Vec::new();
+        let first_show = steps.partition_point(|step| !matches!(step, Step::Shows(_)));
+        let mut shows = Vec::with_capacity(steps.len() - first_show);
         let mut leave_out = |t: &Arc<HostTexture>| {
             if t.take_unwritten() {
                 unwritten.push(t.clone());
             }
         };
-        for step in &steps {
+        for step in steps {
             match step {
                 Step::Init(which) => {
-                    for &i in which {
-                        inited.push(textures[i].clone());
+                    let mut barriers = Vec::with_capacity(which.len());
+                    inited = which;
+                    for &i in &inited {
                         let Some(image) = textures[i].image() else {
                             leave_out(&textures[i]);
                             continue;
                         };
-                        cmd_transition_image(
-                            ctx,
-                            cmd,
+                        barriers.push(image_transition(
                             image.image,
                             image.format_info.aspect_mask(),
                             VK_IMAGE_LAYOUT_UNDEFINED,
@@ -291,11 +312,12 @@ impl HostTextures {
                             VK_ACCESS_2_NONE,
                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        );
+                        ));
                     }
+                    cmd_image_barriers(ctx, cmd, &barriers);
                 }
                 Step::Upload(i) => {
-                    if let Op::Upload { into, upload } = &ops[*i] {
+                    if let Op::Upload { into, upload } = &ops[i] {
                         let pipeline = &mut last_pipeline;
                         let whole = self.record_upload(
                             retiler,
@@ -313,8 +335,9 @@ impl HostTextures {
                 }
                 Step::Barrier => memory_barrier(self, cmd),
                 Step::Copy(i) => {
-                    if let Op::Copy { from, into, pieces } = &ops[*i] {
-                        let whole = self.record_copy(cmd, from, into, pieces, &mut tally);
+                    if let Op::Copy { from, into, pieces } = &ops[i] {
+                        let whole =
+                            self.record_copy(cmd, from, into, pieces, &mut regions, &mut tally);
                         if !whole || from.left_out() {
                             leave_out(into);
                         }
@@ -325,7 +348,7 @@ impl HostTextures {
                         handle,
                         first,
                         texture,
-                    } = &ops[*i]
+                    } = &ops[i]
                     {
                         if texture.left_out() {
                             tally.add(UNSHOWN, 1);
@@ -348,11 +371,13 @@ impl HostTextures {
                 }
             }
         }
-        self.move_shows(
-            shows.iter().map(|s| &*s.texture),
-            Shown::No,
-            Shown::Recorded,
-        );
+        if !shows.is_empty() {
+            self.move_shows(
+                shows.iter().map(|s| &*s.texture),
+                Shown::No,
+                Shown::Recorded,
+            );
+        }
         #[cfg(debug_assertions)]
         HELD.with(|n| n.set(n.get() + 1));
         Recorded {
@@ -385,9 +410,51 @@ impl HostTextures {
             return false;
         };
         let direct = writes_directly(image);
+        let mut batched =
+            direct && image.desc.image_type == VK_IMAGE_TYPE_2D && image.desc.array_layers <= 1;
         let mut flips = None;
         let mut whole = true;
-        for run in &upload.runs {
+        let mut at = 0;
+        while at < upload.runs.len() {
+            if batched && at + 1 < upload.runs.len() {
+                let batch = MultiBatch::gather(
+                    &upload.layout,
+                    upload.runs[at..].iter().map(|run| {
+                        let mip = run.level.checked_sub(upload.shift)?;
+                        let dst = run.level.checked_sub(into.first())?;
+                        (run.slice == 0 && run.count == 1).then_some((mip, dst))
+                    }),
+                );
+                let levels = batch.levels();
+                if levels.len() >= 2 {
+                    let done = retiler.record_retile_multi_2d(
+                        cmd,
+                        upload.image_at,
+                        image,
+                        levels,
+                        &upload.layout,
+                        &mut flips,
+                        last_pipeline,
+                    );
+                    match done {
+                        Ok(()) => {
+                            tally.add(RETILES, levels.len() as u64);
+                            at += levels.len();
+                            continue;
+                        }
+                        Err(why) => {
+                            batched = false;
+                            tracing::debug!(
+                                %why,
+                                ?levels,
+                                "streamed textures: retiles recorded one by one, not batched"
+                            );
+                        }
+                    }
+                }
+            }
+            let run = &upload.runs[at];
+            at += 1;
             let (Some(dst), Some(mip)) = (
                 run.level.checked_sub(into.first()),
                 run.level.checked_sub(upload.shift),
@@ -460,6 +527,7 @@ impl HostTextures {
         from: &HostTexture,
         into: &HostTexture,
         pieces: &[(u32, u32)],
+        regions: &mut Vec<VkImageCopy2>,
         tally: &mut Tally,
     ) -> bool {
         let (Some(src), Some(dst)) = (from.image(), into.image()) else {
@@ -468,9 +536,9 @@ impl HostTextures {
         };
         let three_d = dst.desc.image_type == VK_IMAGE_TYPE_3D;
         let aspect = dst.format_info.aspect_mask();
-        let mut regions = Vec::new();
+        regions.clear();
         let mut whole = true;
-        for run in runs(pieces) {
+        for run in iter_runs(pieces) {
             let (Some(src_level), Some(dst_level)) = (
                 run.level.checked_sub(from.first()),
                 run.level.checked_sub(into.first()),

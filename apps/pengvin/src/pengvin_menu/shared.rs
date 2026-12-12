@@ -1,13 +1,17 @@
 //! The settings the pause menu shares with config.toml: window mode, output size, frame rate, VSync, upscaler
-//! and its quality, frame generation, HDR and AMD Anti-Lag 2. The menu starts from the resolved config and writes a change back to it, so the launcher and
-//! the menu show the same values. Each menu row is a list of config values; a config value the list does not
-//! have is added to it as its own row, so the menu never shows a value the config does not hold.
+//! and its quality, frame generation, HDR, what holds the title's frame beginnings, the vignette and depth of field. The menu starts from the resolved config and writes a change back to it, so the launcher and
+//! the menu show the same values. A list row is a list of config values; a config value the list does not have is
+//! added to it as its own row, so the menu never shows a value the config does not hold. The frame rate is a slider
+//! in whole FPS, which keeps a config value off its steps until it is moved.
 
+use pengvin_core::hud::{Corner, Level};
 use pengvin_loader::frame_rate::Interval;
+use pengvin_gpu::settings::FrameStart;
 use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler};
 
 use super::gpu_caps::UpscalerBackend;
 
+pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
 pub const FULLSCREEN: &str = "display.fullscreen";
 pub const OUTPUT: &str = "display.output";
 pub const FRAME_INTERVAL: &str = "display.frame_interval";
@@ -16,11 +20,53 @@ pub const UPSCALER: &str = "display.upscaler";
 pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
 pub const FRAME_GENERATION: &str = "display.frame_generation";
 pub const HDR: &str = "display.hdr";
-pub const ANTI_LAG: &str = "dev.anti_lag";
+pub const FRAME_START: &str = "display.frame_start";
+pub const VIGNETTE: &str = "display.vignette";
+pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
+pub const PERF_HUD: &str = "display.perf_hud";
+pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
+pub const PERF_HUD_SCALE: &str = "display.perf_hud_scale";
+pub const PERF_HUD_ALPHA: &str = "display.perf_hud_alpha";
+pub const PERF_HUD_BACKGROUND: &str = "display.perf_hud_background";
 
 /// Every config key the menu writes.
-pub const KEYS: [&str; 9] =
-    [FULLSCREEN, OUTPUT, FRAME_INTERVAL, VSYNC, UPSCALER, UPSCALER_QUALITY, FRAME_GENERATION, HDR, ANTI_LAG];
+pub const KEYS: &[&str] = &[
+    FULLSCREEN,
+    OUTPUT,
+    PERF_HUD,
+    PERF_HUD_CORNER,
+    PERF_HUD_SCALE,
+    PERF_HUD_ALPHA,
+    PERF_HUD_BACKGROUND,
+    FRAME_INTERVAL,
+    VSYNC,
+    UPSCALER,
+    UPSCALER_QUALITY,
+    FRAME_GENERATION,
+    HDR,
+    ADAPTIVE_TRIGGERS,
+    FRAME_START,
+    VIGNETTE,
+    DEPTH_OF_FIELD,
+];
+
+/// The Performance Overlay row: one step a level, in F3's order.
+pub fn perf_hud_index(level: Level) -> i32 {
+    Level::ALL.iter().position(|&at| at == level).unwrap_or(0) as i32
+}
+
+pub fn perf_hud_of(index: i32) -> Level {
+    Level::ALL[usize::try_from(index).unwrap_or(0).min(Level::ALL.len() - 1)]
+}
+
+/// The Performance Overlay Corner row: top left, top right, bottom left, bottom right.
+pub fn perf_hud_corner_index(corner: Corner) -> i32 {
+    Corner::ALL.iter().position(|&at| at == corner).unwrap_or(0) as i32
+}
+
+pub fn perf_hud_corner_of(index: i32) -> Corner {
+    Corner::ALL[usize::try_from(index).unwrap_or(0).min(Corner::ALL.len() - 1)]
+}
 
 /// The menu's frame generation backends: 0 off, 1 AMD's, 2 ANR, 3 DLSS-G.
 const FG_OFF: i32 = 0;
@@ -57,6 +103,28 @@ pub fn hdr_of(mode: i32) -> Option<bool> {
     }
 }
 
+/// The menu's Low Latency rows: 0 off, 1 present-timed, 2 AMD Anti-Lag 2.
+pub fn frame_start_index(start: FrameStart) -> i32 {
+    match start {
+        FrameStart::Off => 0,
+        FrameStart::PresentTimed => 1,
+        FrameStart::AntiLag => 2,
+    }
+}
+
+pub fn frame_start_of(index: i32) -> FrameStart {
+    match index {
+        0 => FrameStart::Off,
+        2 => FrameStart::AntiLag,
+        _ => FrameStart::PresentTimed,
+    }
+}
+
+/// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
+pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
+    if anti_lag_offered { 2 } else { 1 }
+}
+
 /// The output sizes the menu offers, in its order: the monitor's, then fixed sizes.
 pub const OUTPUTS: [(Output, &str); 9] = [
     (Output::Monitor, "Native"),
@@ -70,9 +138,9 @@ pub const OUTPUTS: [(Output, &str); 9] = [
     (Output::Size(1280, 720), "1280x720"),
 ];
 
-/// The frame rate caps the menu offers: a label and the least milliseconds between frames.
+/// The frame rate caps the launcher offers: a label and the least milliseconds between frames.
 pub const RATES: [(&str, f64); 10] = [
-    ("Unlocked", 0.0),
+    ("Uncapped", 0.0),
     ("240 FPS", 1000.0 / 240.0),
     ("144 FPS", 1000.0 / 144.0),
     ("120 FPS", 1000.0 / 120.0),
@@ -83,6 +151,49 @@ pub const RATES: [(&str, f64); 10] = [
     ("45 FPS", 1000.0 / 45.0),
     ("30 FPS", 1000.0 / 30.0),
 ];
+
+/// The Frame Rate Limit slider's ends and step, in FPS. The slider's last step, one past `FPS_MAX`, is no cap of
+/// ours: Unlocked, or the title's own timing when config.toml gives that.
+pub const FPS_MIN: f32 = 30.0;
+pub const FPS_MAX: f32 = 240.0;
+pub const FPS_STEP: f32 = 5.0;
+pub const FPS_UNCAPPED: f32 = FPS_MAX + FPS_STEP;
+
+/// Where the slider stands for `interval`: its whole FPS kept on the slider, which can sit between steps for a cap
+/// config.toml gives (144), or the step past the top for none of our caps.
+pub fn slider_fps(interval: Interval) -> f32 {
+    match interval {
+        Interval::Ms(ms) if ms > 0.0 => (1000.0 / ms as f32).round().clamp(FPS_MIN, FPS_MAX),
+        _ => FPS_UNCAPPED,
+    }
+}
+
+/// The cap a slider position sets: 1000 / FPS ms at the nearest step, or 0 (Unlocked) past the top.
+pub fn slider_interval(fps: f32) -> Interval {
+    if !fps.is_finite() || fps > FPS_MAX + FPS_STEP / 2.0 {
+        return Interval::Ms(0.0);
+    }
+    let step = ((fps / FPS_STEP).round() * FPS_STEP).clamp(FPS_MIN, FPS_MAX);
+    Interval::Ms(1000.0 / f64::from(step))
+}
+
+/// Whether the slider shows `interval` as it is: config.toml can give a cap off its steps (144 FPS), one past its
+/// ends (50 ms) or the title's own timing, which the slider stands near but would change once moved.
+pub fn slider_holds(interval: Interval) -> bool {
+    same_interval(slider_interval(slider_fps(interval)), interval)
+}
+
+/// The name of a frame rate cap: "Unlocked", "60 FPS", or the config's own value when it is no whole FPS.
+pub fn rate_name(interval: Interval) -> String {
+    match interval {
+        Interval::Title => "Title timing".to_owned(),
+        Interval::Ms(ms) if ms <= 0.0 => "Unlocked".to_owned(),
+        Interval::Ms(ms) => {
+            let fps = (1000.0 / ms).round();
+            if same_interval(Interval::Ms(1000.0 / fps), interval) { format!("{fps} FPS") } else { format!("{ms} ms") }
+        }
+    }
+}
 
 /// Milliseconds as the menu writes them to config.toml: 16.667, not 16.666666666666668.
 pub fn written_ms(ms: f64) -> f64 {
@@ -128,7 +239,7 @@ pub fn output_rows(configs: &[Option<Output>]) -> Rows<Option<Output>> {
     let mut values: Vec<Option<Output>> = OUTPUTS.iter().map(|&(output, _)| Some(output)).collect();
     let mut labels: Vec<String> = OUTPUTS.iter().map(|&(_, label)| label.to_owned()).collect();
     values.push(None);
-    labels.push("Title's modes".to_owned());
+    labels.push("Default".to_owned());
     for &config in configs {
         if let Some(output) = config
             && !values.contains(&config)
@@ -140,20 +251,17 @@ pub fn output_rows(configs: &[Option<Output>]) -> Rows<Option<Output>> {
     Rows { values, labels }
 }
 
-/// The frame rate rows, with each of `configs` as a row of its own when the menu has none for it.
-pub fn rate_rows(configs: &[Interval]) -> Rows<Interval> {
-    let mut values: Vec<Interval> = RATES.iter().map(|&(_, ms)| Interval::Ms(ms)).collect();
-    let mut labels: Vec<String> = RATES.iter().map(|&(label, _)| label.to_owned()).collect();
-    for &config in configs {
-        if !values.iter().any(|&row| same_interval(row, config)) {
-            values.push(config);
-            labels.push(match config {
-                Interval::Title => "Title timing".to_owned(),
-                Interval::Ms(ms) => format!("{ms} ms"),
-            });
-        }
+pub fn fps(ms: f64) -> String {
+    let ms = RATES
+        .into_iter()
+        .map(|(_, preset)| preset)
+        .find(|&preset| same_interval(Interval::Ms(preset), Interval::Ms(ms)))
+        .unwrap_or(ms);
+    let rate = if ms == 0.0 { 0.0 } else { 1000.0 / ms };
+    if rate.round() > 0.0 && same_interval(Interval::Ms(ms), Interval::Ms(1000.0 / rate.round())) {
+        return format!("{rate:.0}");
     }
-    Rows { values, labels }
+    format!("{rate:.3}").trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Whether `picked` waits for the next launch in a run that booted with `booted`. The title's own timing cannot
@@ -165,10 +273,6 @@ pub fn rate_waits_for_restart(picked: Interval, booted: Interval) -> bool {
 
 pub fn output_index(rows: &Rows<Option<Output>>, output: Option<Output>) -> usize {
     rows.index(output, |a, b| a == b)
-}
-
-pub fn rate_index(rows: &Rows<Interval>, interval: Interval) -> usize {
-    rows.index(interval, same_interval)
 }
 
 /// The rate the title's own setting is told for `interval`: 60, 45 or 30 when the cap is one of those, else 0
@@ -205,22 +309,12 @@ pub fn upscaler_of(backend: UpscalerBackend) -> Option<Upscaler> {
     }
 }
 
-/// The menu's quality rows, in their order.
-pub const QUALITIES: [Fsr4Preset; 6] = [
-    Fsr4Preset::NativeAA,
-    Fsr4Preset::UltraQuality,
-    Fsr4Preset::Quality,
-    Fsr4Preset::Balanced,
-    Fsr4Preset::Performance,
-    Fsr4Preset::UltraPerformance,
-];
-
 pub fn quality_index(quality: Fsr4Preset) -> i32 {
-    QUALITIES.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
+    Fsr4Preset::ALL.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
 }
 
 pub fn quality_of(index: i32) -> Fsr4Preset {
-    QUALITIES[usize::try_from(index).unwrap_or(0).min(QUALITIES.len() - 1)]
+    Fsr4Preset::ALL[usize::try_from(index).unwrap_or(0).min(Fsr4Preset::ALL.len() - 1)]
 }
 
 /// What a pause-menu ini from before the menu shared these settings held for them, as config keys and values.
@@ -310,19 +404,52 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_rate_row_of_an_interval_reads_back_as_the_same_interval() {
+    fn the_frame_rate_slider_stands_at_the_cap_it_sets() {
         let cases = [
-            ("the config's default 10 ms", Interval::Ms(10.0), 10, 4),
-            ("60 FPS written to 3 places", Interval::Ms(16.667), 10, 7),
-            ("uncapped", Interval::Ms(0.0), 10, 0),
-            ("a cap the menu lacks", Interval::Ms(12.5), 11, 10),
-            ("the title's own timing", Interval::Title, 11, 10),
+            ("the config's default 10 ms", Interval::Ms(10.0), 100.0, true),
+            ("60 FPS written to 3 places", Interval::Ms(16.667), 60.0, true),
+            ("40 FPS, which the list lacked", Interval::Ms(25.0), 40.0, true),
+            ("144 FPS, between steps", Interval::Ms(6.944), 144.0, false),
+            ("the bottom", Interval::Ms(1000.0 / 30.0), 30.0, true),
+            ("the top", Interval::Ms(4.167), 240.0, true),
+            ("uncapped", Interval::Ms(0.0), FPS_UNCAPPED, true),
+            ("a cap off the steps", Interval::Ms(12.3), 81.0, false),
+            ("a cap under the bottom", Interval::Ms(50.0), 30.0, false),
+            ("a cap over the top", Interval::Ms(2.0), 240.0, false),
+            ("the title's own timing", Interval::Title, FPS_UNCAPPED, false),
         ];
-        for (name, config, rows, at) in cases {
-            let list = rate_rows(&[config]);
-            assert_eq!(list.values.len(), rows, "case {name}: rows");
-            assert_eq!(rate_index(&list, config), at, "case {name}: row");
-            assert!(same_interval(list.value(at as i32), config), "case {name}: the row gives the config's value back");
+        for (name, interval, fps, holds) in cases {
+            assert_eq!(slider_fps(interval), fps, "case {name}: position");
+            assert_eq!(slider_holds(interval), holds, "case {name}: the position sets the same cap");
+        }
+    }
+
+    #[test]
+    fn a_slider_position_sets_the_cap_of_its_whole_fps() {
+        let cases = [
+            ("the bottom", 30.0, Interval::Ms(1000.0 / 30.0)),
+            ("between steps", 58.0, Interval::Ms(1000.0 / 60.0)),
+            ("a step on from 144", 149.0, Interval::Ms(1000.0 / 150.0)),
+            ("the top", 240.0, Interval::Ms(1000.0 / 240.0)),
+            ("past the top", FPS_UNCAPPED, Interval::Ms(0.0)),
+            ("under the bottom", 10.0, Interval::Ms(1000.0 / 30.0)),
+        ];
+        for (name, fps, want) in cases {
+            assert!(same_interval(slider_interval(fps), want), "case {name}: {:?}", slider_interval(fps));
+        }
+    }
+
+    #[test]
+    fn a_cap_is_named_in_fps_only_when_it_is_a_whole_fps() {
+        let cases = [
+            ("written 60", Interval::Ms(16.667), "60 FPS"),
+            ("40", Interval::Ms(25.0), "40 FPS"),
+            ("uncapped", Interval::Ms(0.0), "Unlocked"),
+            ("off the steps", Interval::Ms(12.3), "12.3 ms"),
+            ("title timing", Interval::Title, "Title timing"),
+        ];
+        for (name, interval, want) in cases {
+            assert_eq!(rate_name(interval), want, "case {name}");
         }
     }
 
@@ -333,11 +460,6 @@ mod tests {
         let at = output_index(&outputs, Some(Output::Size(5120, 1440)));
         assert_eq!(outputs.value(at as i32), Some(Output::Size(5120, 1440)), "the top's output has its row");
         assert_eq!(outputs.labels[at], "5120x1440");
-        let rates = rate_rows(&[Interval::Ms(10.0), Interval::Ms(12.5)]);
-        let at = rate_index(&rates, Interval::Ms(12.5));
-        assert!(same_interval(rates.value(at as i32), Interval::Ms(12.5)), "the top's interval has its row");
-        assert_eq!(rates.labels[at], "12.5 ms");
-        assert_eq!(rate_rows(&[Interval::Ms(12.5), Interval::Ms(12.5)]).values.len(), 11, "one row per value");
     }
 
     #[test]
@@ -396,6 +518,43 @@ mod tests {
             assert_eq!(frame_generation_of(backend), want, "case {name}");
         }
         assert_eq!(hdr_of(0), None, "Auto (row 0) takes the key out");
+    }
+
+    #[test]
+    fn the_performance_overlay_rows_step_through_every_level_and_corner_and_read_back_as_the_config_value() {
+        let levels: Vec<Level> = (0..Level::ALL.len() as i32).map(perf_hud_of).collect();
+        assert_eq!(levels, Level::ALL, "the level row steps in F3's order");
+        let corners: Vec<Corner> = (0..Corner::ALL.len() as i32).map(perf_hud_corner_of).collect();
+        assert_eq!(corners, Corner::ALL, "the corner row offers each corner once");
+        for level in Level::ALL {
+            assert_eq!(perf_hud_of(perf_hud_index(level)), level, "{level:?} reads back");
+        }
+        for corner in Corner::ALL {
+            assert_eq!(perf_hud_corner_of(perf_hud_corner_index(corner)), corner, "{corner:?} reads back");
+        }
+        let cases = [
+            ("below the first row", -1, Level::Off, Corner::TopLeft),
+            ("past the last row", 99, Level::Ultra, Corner::BottomRight),
+        ];
+        for (name, index, level, corner) in cases {
+            assert_eq!((perf_hud_of(index), perf_hud_corner_of(index)), (level, corner), "case {name}");
+        }
+    }
+
+    #[test]
+    fn the_low_latency_row_offers_anti_lag_2_only_on_a_card_that_has_it_and_reads_back_as_the_config_value() {
+        // (case, the card offers Anti-Lag 2, the choices the row steps through)
+        let cases = [
+            ("a card with Anti-Lag 2", true, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::AntiLag]),
+            ("a card without", false, vec![FrameStart::Off, FrameStart::PresentTimed]),
+        ];
+        for (name, offered, want) in cases {
+            let rows: Vec<FrameStart> = (0..=frame_start_last(offered)).map(frame_start_of).collect();
+            assert_eq!(rows, want, "case {name}");
+            for start in rows {
+                assert_eq!(frame_start_of(frame_start_index(start)), start, "case {name}: {start:?} reads back");
+            }
+        }
     }
 
     #[test]

@@ -62,6 +62,11 @@ pub fn context(recording: &Recording) -> BTreeMap<String, String> {
     if let Some(settings) = settings {
         flatten("", &settings, &mut out);
     }
+    if let Some(rows) = recording.table_unsorted("profiling lock")
+        && let Some(&held) = recording.column("profiling lock", &rows, "acquired").first()
+    {
+        out.insert("profiling.gpu_lock".to_owned(), (held != 0).to_string());
+    }
     for (key, value) in &recording.meta {
         if key.starts_with("machine.") || ["commit", "driver", "build"].contains(&key.as_str()) {
             out.insert(key.clone(), value.clone());

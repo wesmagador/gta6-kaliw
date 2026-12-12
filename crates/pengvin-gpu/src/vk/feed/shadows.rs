@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::PAGE;
+use super::{PAGE, Segment};
 
 const BLOCK: u64 = 1 << 16;
 const BLOCK_PAGES: usize = (BLOCK / PAGE) as usize;
@@ -34,10 +34,9 @@ pub(super) struct Shadows {
     zeros: usize,
 }
 
-fn zero(bytes: &[u8]) -> bool {
-    bytes
-        .chunks(64)
-        .all(|part| part.iter().fold(0, |any, &byte| any | byte) == 0)
+pub(super) fn zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
 }
 
 fn place(pool: u64, offset: u64) -> ((u64, u64), usize) {
@@ -72,17 +71,63 @@ impl Shadows {
         &mut chunk[at..at + PAGE as usize]
     }
 
-    pub fn insert(&mut self, page: u64, (pool, offset): (u64, u64), bytes: &[u8]) {
-        if zero(bytes) {
-            match self.sent.insert(page, ZERO) {
-                Some(ZERO) => {}
-                was => {
-                    self.zeros += 1;
-                    if let Some(was) = was {
-                        self.let_go(was);
-                    }
+    pub fn insert_zero(&mut self, page: u64) {
+        match self.sent.insert(page, ZERO) {
+            Some(ZERO) => {}
+            was => {
+                self.zeros += 1;
+                if let Some(was) = was {
+                    self.let_go(was);
                 }
             }
+        }
+    }
+
+    fn exclusive(&self, slot: u32, shows: (u64, u64)) -> bool {
+        if slot == ZERO {
+            return false;
+        }
+        let held = self.slots[slot as usize];
+        held.holders == 1 && (held.pool, held.offset) == shows
+    }
+
+    pub fn patch(&mut self, page: u64, shows: (u64, u64), segments: &[Segment], staged: &[u8]) {
+        if let &[(0, PAGE, from)] = segments {
+            self.insert(page, shows, &staged[from..from + PAGE as usize]);
+            return;
+        }
+        let apply = |bytes: &mut [u8]| {
+            for &(start, end, from) in segments {
+                let len = (end - start) as usize;
+                bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
+            }
+        };
+        let was = self.slot(page);
+        let (block, k) = place(shows.0, shows.1);
+        if let Some(slot) = was
+            && self.exclusive(slot, shows)
+            && self.made.get(&block).is_some_and(|made| made[k] == slot)
+        {
+            apply(self.bytes_mut(slot));
+            if zero(self.bytes(slot)) {
+                self.insert_zero(page);
+            }
+            return;
+        }
+
+        // Rebuild split first uploads, shared or ZERO slots and moved views. If another
+        // slot is current at made[k], insert can share it when the two copies converge.
+        let mut bytes = [0; PAGE as usize];
+        if let Some(slot) = was.filter(|&slot| slot != ZERO) {
+            bytes.copy_from_slice(self.bytes(slot));
+        }
+        apply(&mut bytes);
+        self.insert(page, shows, &bytes);
+    }
+
+    pub fn insert(&mut self, page: u64, (pool, offset): (u64, u64), bytes: &[u8]) {
+        if zero(bytes) {
+            self.insert_zero(page);
             return;
         }
         let (block, k) = place(pool, offset);
@@ -94,13 +139,7 @@ impl Shadows {
         {
             self.slots[made as usize].holders += 1;
             made
-        } else if let Some(was) = was.filter(|&was| {
-            if was == ZERO {
-                return false;
-            }
-            let held = self.slots[was as usize];
-            held.holders == 1 && (held.pool, held.offset) == (pool, offset)
-        }) {
+        } else if let Some(was) = was.filter(|&slot| self.exclusive(slot, (pool, offset))) {
             self.bytes_mut(was).copy_from_slice(bytes);
             self.made.entry(block).or_insert([NONE; BLOCK_PAGES])[k] = was;
             return;

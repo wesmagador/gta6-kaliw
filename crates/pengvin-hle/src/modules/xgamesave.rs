@@ -1,6 +1,5 @@
 //! An update writes a complete new `v<N>.new/` (unchanged blobs hard-linked), flushed, and one directory rename commits it to `v<N>`; the newest complete version is the container.
 //! A container's folder is its name made safe plus a hash of the exact name, and its manifest holds the exact names, so no name reaches a file name.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;

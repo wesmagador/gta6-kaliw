@@ -95,6 +95,12 @@ impl Then {
 /// ends, so whoever comes second (the routines or the deadline) waits and never ends it halfway.
 static THEN: Mutex<Option<Then>> = Mutex::new(None);
 
+static AFTER_SUSPEND: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn after_suspend(callback: fn()) {
+    let _ = AFTER_SUSPEND.set(callback);
+}
+
 pub fn end_title(why: &'static str) {
     end_title_then(why, Then::Exit);
 }
@@ -119,6 +125,9 @@ pub fn end_title_then(why: &'static str, then: Then) {
         0,
         move || {
             constrain_then_suspend(&constrain, &suspend);
+            if let Some(callback) = AFTER_SUSPEND.get() {
+                callback();
+            }
             finish("title suspended", true);
         },
     );

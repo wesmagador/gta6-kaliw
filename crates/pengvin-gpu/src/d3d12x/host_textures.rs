@@ -15,6 +15,7 @@ pub use staged::Staged;
 pub use staging::Stats as StagingStats;
 
 use crate::d3d12x::streamed_textures::{Op, Streamed};
+use crate::d3d12x::textures::ImageViewKey;
 use crate::vk::VkError;
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
@@ -98,6 +99,20 @@ pub struct HostTexture {
     inited: AtomicBool,
     shown: AtomicU8,
     unwritten: AtomicU8,
+    ready: Mutex<Ready>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreparedView {
+    pub view: VkImageView,
+    pub words: Option<[u32; 8]>,
+}
+
+#[derive(Default)]
+struct Ready {
+    views: Vec<(ImageViewKey, PreparedView)>,
+    begun: bool,
+    closed: bool,
 }
 
 const WRITTEN: u8 = 0;
@@ -187,7 +202,12 @@ impl HostTextures {
             inited: AtomicBool::new(false),
             shown: AtomicU8::new(Shown::No as u8),
             unwritten: AtomicU8::new(WRITTEN),
+            ready: Mutex::new(Ready::default()),
         }))
+    }
+
+    fn destroy_view(&self, view: VkImageView) {
+        unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
     }
 
     fn place(&self, desc: NativeImageDesc) -> Option<Placed> {
@@ -402,10 +422,63 @@ impl HostTexture {
             .unwritten
             .compare_exchange(RECORDED_UNWRITTEN, WRITTEN, Relaxed, Relaxed);
     }
+
+    fn ready(&self) -> pengvin_probe::MutexGuard<'_, Ready> {
+        self.ready.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn make_ready(
+        &self,
+        keys: &[ImageViewKey],
+        make: impl Fn(&NativeImage, &ImageViewKey) -> Option<PreparedView>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        {
+            let mut ready = self.ready();
+            if ready.begun || ready.closed {
+                return;
+            }
+            ready.begun = true;
+            ready.views.reserve_exact(keys.len());
+        }
+        let Some(image) = self.image() else {
+            return;
+        };
+        for key in keys {
+            let Some(view) = make(image, key) else {
+                continue;
+            };
+            let mut ready = self.ready();
+            if ready.closed {
+                drop(ready);
+                self.owner.destroy_view(view.view);
+                return;
+            }
+            ready.views.push((*key, view));
+        }
+    }
+
+    pub(crate) fn take_ready(&self, key: &ImageViewKey) -> Option<PreparedView> {
+        let mut ready = self.ready();
+        let at = ready.views.iter().position(|(k, _)| k == key)?;
+        Some(ready.views.swap_remove(at).1)
+    }
+
+    pub(crate) fn unused_ready(&self) -> Vec<PreparedView> {
+        let mut ready = self.ready();
+        ready.closed = true;
+        std::mem::take(&mut ready.views).into_iter().map(|(_, view)| view).collect()
+    }
 }
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        let ready = self.ready.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, view) in ready.views.drain(..) {
+            self.owner.destroy_view(view.view);
+        }
         let bytes = self.bytes();
         self.owner.uncount(TEXTURE_BYTES, bytes);
         self.owner.count(RETIRING_BYTES, bytes);

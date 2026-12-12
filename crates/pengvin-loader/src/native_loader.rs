@@ -475,6 +475,9 @@ pub unsafe fn load_late(
             unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
             // SAFETY: bound and still writable; none of its code has run.
             unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
+            unsafe {
+                crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
+            };
             apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
             loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
         }

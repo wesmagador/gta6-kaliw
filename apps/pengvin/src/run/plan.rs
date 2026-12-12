@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::driver::{Driver, Gpu};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
-use crate::settings::Settings;
+use crate::settings::{Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 const SHADERS: &str = "shaders.rpf";
@@ -46,6 +46,12 @@ impl GameDir {
     pub fn exe(&self) -> PathBuf {
         self.0.join(GAME_EXE)
     }
+
+    pub fn build_hash(&self) -> std::io::Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(std::fs::File::open(self.exe())?)?;
+        Ok(hasher.finalize().to_hex().to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +75,24 @@ pub struct Steps {
     pub settings: Settings,
 }
 
+pub enum Note {
+    Mesa(String),
+    Fsr(String),
+    Hud,
+    Memory,
+    Settings(String),
+}
+
+impl Note {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Mesa(text) | Self::Fsr(text) | Self::Settings(text) => text,
+            Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
+            Self::Memory => "memory: no systemd-run here, so the title runs without a memory limit",
+        }
+    }
+}
+
 pub struct Plan {
     pub settings: Settings,
     pub exe: PathBuf,
@@ -78,7 +102,7 @@ pub struct Plan {
     pub scope: bool,
     pub memory_max_mib: u64,
     pub stamp: Stamp,
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
 }
 
 pub fn on_path(tool: &str) -> bool {
@@ -96,14 +120,18 @@ pub fn sudo(args: &[&str]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-fn available_mib() -> u64 {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let available = meminfo
+pub(crate) fn available_ram_mib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .unwrap_or_default()
         .lines()
         .find_map(|line| line.strip_prefix("MemAvailable:"))
         .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
         .unwrap_or(0)
-        / 1024;
+        / 1024
+}
+
+fn available_mib() -> u64 {
+    let available = available_ram_mib();
     let pooled = sudo(&["cat", "/sys/kernel/debug/ttm/page_pool"])
         .and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -145,16 +173,14 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
     env
 }
 
-fn stamp(exe: &Path, game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> Result<Stamp, Failure> {
+fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> Result<Stamp, Failure> {
     let mut hasher = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    let mut ours = blake3::Hasher::new();
-    ours.update_reader(std::fs::File::open(exe).at(exe.display())?)
-        .at(exe.display())?;
-    field(ours.finalize().as_bytes());
+    field(env!("PENGVIN_SHADER_INPUTS").as_bytes());
+    field(pengvin_shader::SOURCE_HASH.as_bytes());
     let shaders = game.path().join(SHADERS);
     let archive = std::fs::metadata(&shaders).at(shaders.display())?;
     let modified = archive
@@ -180,46 +206,60 @@ fn stamp(exe: &Path, game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &S
 }
 
 impl Plan {
-    pub fn new(settings: Settings, file: &Path) -> Result<Self, Vec<Failure>> {
+    pub fn inspect(settings: &Settings, file: &Path, driver: &Driver) -> Result<(GameDir, Vec<Note>), Vec<Failure>> {
         let mut problems = Vec::new();
-        let exe = std::env::current_exe()
-            .at("this program's own file")
-            .map_err(|failure| problems.push(failure))
-            .ok();
-        let game = GameDir::check(&settings, file).map_err(|failure| problems.push(failure)).ok();
-        let gpus = super::driver::gpus();
-        let driver = Driver::choose(&settings, &gpus);
-        if let Some(problem) = driver.problem(&settings) {
+        let game = GameDir::check(settings, file).map_err(|failure| problems.push(failure)).ok();
+        if let Some(problem) = driver.problem(settings) {
             problems.push(Failure::Driver(problem));
         }
-        let (Some(exe), Some(game)) = (exe, game) else {
+        if settings.input.keyboard_mouse && let rico::settings::KeyBinds::File(path) = &settings.input.key_binds
+            && let Err(why) = crate::settings::binding_file(path)
+        {
+            problems.push(Failure::Config(format!("input.key_binds: {why}")));
+        }
+        problems.extend(settings.dev.refusals().into_iter().map(Failure::Config));
+        let Some(game) = game else {
             return Err(problems);
         };
         if !problems.is_empty() {
             return Err(problems);
         }
-        let stamp = stamp(&exe, &game, &driver, &gpus, &settings).map_err(|failure| vec![failure])?;
         let mut notes = Vec::new();
         if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path())
-            && let Some(note) = crate::setup::mesa::stale(&settings)
+            && let Some(note) = crate::setup::mesa::stale(settings)
         {
-            notes.push(note);
+            notes.push(Note::Mesa(note));
         }
         let fsr4 = settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL);
         if settings.display.fidelityfx().preset().is_some() && !fsr4.is_file() {
-            notes.push(format!(
+            notes.push(Note::Fsr(format!(
                 "fsr4: display.upscaler is {} but {} is missing, so the title's own upscaler runs: pengvin setup fsr4 fetches it",
                 pengvin_core::config::name(&settings.display.upscaler),
                 fsr4.display()
-            ));
+            )));
         }
         if settings.display.hud && !super::driver::mangohud_layer() {
-            notes.push("hud: display.hud is on but MangoHud is not installed: the title runs with no overlay".to_owned());
+            notes.push(Note::Hud);
         }
-        let scope = on_path("systemd-run");
-        if !scope {
-            notes.push("memory: no systemd-run here, so the title runs without a memory limit".to_owned());
+        if !on_path("systemd-run") {
+            notes.push(Note::Memory);
         }
+        Ok((game, notes))
+    }
+
+    pub fn new(resolved: &mut Resolved) -> Result<Self, Vec<Failure>> {
+        let gpus = super::driver::gpus();
+        let driver = Driver::for_run(resolved, &gpus);
+        let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver)?;
+        if matches!(resolved.origins.of("dev.lighting_first"), pengvin_core::config::Source::Default) {
+            let dev = &mut resolved.settings.dev;
+            dev.lighting_first = matches!(dev.recording_threads, None | Some(5))
+                && game.build_hash().is_ok_and(|hash| hash == pengvin_game::RETAIL_BLAKE3);
+        }
+        let settings = resolved.settings.clone();
+        let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
+        let stamp = stamp(&game, &driver, &gpus, &settings).map_err(|failure| vec![failure])?;
+        let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let memory_max_mib = available_mib().saturating_sub(settings.run.keep_free.mib()).max(2048);
         Ok(Self {
             settings,

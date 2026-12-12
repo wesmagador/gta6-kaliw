@@ -13,7 +13,6 @@ pub mod discard_zero;
 pub(crate) mod draw_state;
 pub(crate) mod dxgi;
 pub(crate) mod fence;
-pub(crate) mod flips;
 pub(crate) mod first_use;
 pub(crate) mod heap;
 pub(crate) mod card_formats;
@@ -183,6 +182,11 @@ static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
+static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_shadow_batch() {
+    SHADOW_BATCH.store(true, Ordering::Relaxed);
+}
 
 pub(crate) fn on_failure(report: fn(&str) -> !) {
     let _ = FAILURE.set(report);
@@ -360,9 +364,10 @@ pub(crate) fn drawn() -> u64 {
     DRAWS.load(Ordering::Relaxed)
 }
 
-
-pub(crate) fn count_draw() {
-    DRAWS.fetch_add(1, Ordering::Relaxed);
+pub(crate) fn count_draws(draws: u64) {
+    if draws != 0 {
+        DRAWS.fetch_add(draws, Ordering::Relaxed);
+    }
 }
 
 pub(crate) const fn device_methods(mut f: [*const (); 160]) -> [*const (); 160] {

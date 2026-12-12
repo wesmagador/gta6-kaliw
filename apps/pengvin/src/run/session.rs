@@ -51,7 +51,7 @@ pub struct Session {
 impl Session {
     pub fn open(asked: &Asked, command: &str) -> Result<Self, Vec<Failure>> {
         let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
-        let mut plan = Plan::new(resolved.settings.clone(), &resolved.file)?;
+        let mut plan = Plan::new(&mut resolved)?;
         let lock = take_run_lock(
             &pengvin_core::paths::state_home(),
             command,
@@ -73,8 +73,8 @@ impl Session {
                 ),
             };
             resolved = asked.resolve().map_err(|failure| vec![failure])?;
-            plan = Plan::new(resolved.settings.clone(), &resolved.file)?;
-            plan.notes.push(note);
+            plan = Plan::new(&mut resolved)?;
+            plan.notes.push(super::plan::Note::Settings(note));
         }
         rest::stop();
         let paths = &plan.settings.paths;
@@ -201,6 +201,13 @@ impl Certificate {
     }
 
     pub(crate) fn certify(data_home: &Path, run_id: &str, build: &str) -> Result<(), Failure> {
+        let certificate = Self::from_export(data_home, run_id, build, false)?;
+        let path = data_home.join("benchmark-route.json");
+        pengvin_core::policy::ensure_outside_repo(&path).map_err(cli::tool_failure)?;
+        write_atomic_json(&path, &certificate)
+    }
+
+    fn from_export(data_home: &Path, run_id: &str, build: &str, automatic: bool) -> Result<Self, Failure> {
         let invalid = |why: &str| Failure::Config(format!("cannot certify {run_id}: {why}"));
         if !valid_run_id(run_id) {
             return Err(invalid("invalid benchmark run ID"));
@@ -217,6 +224,12 @@ impl Certificate {
         let route_hash = RouteHash(builtin_benchmark_route_hash());
         validity::check_live_flight(&report.evidence, &route_hash, build)
             .map_err(|why| invalid(&why))?;
+        if automatic {
+            let expected = Verdict::No { reasons: vec![Reason::Uncertified] };
+            if report.verdict != expected || validity::evaluate(&report.evidence).map_err(cli::tool_failure)? != expected {
+                return Err(invalid("the route must be the only missing qualification"));
+            }
+        }
         let certificate = Self {
             schema_version: 2,
             route_hash,
@@ -229,9 +242,32 @@ impl Certificate {
             clearance: Clearance::NotProven,
             clipping_timing_impact: ClippingTimingImpact::Unproven,
         };
-        let path = data_home.join("benchmark-route.json");
-        pengvin_core::policy::ensure_outside_repo(&path).map_err(cli::tool_failure)?;
-        write_atomic_json(&path, &certificate)
+        Ok(certificate)
+    }
+
+    fn previous(build: &str, reporter: &Reporter) -> Option<Self> {
+        let home = paths::data_home();
+        let mut reports: Vec<_> = fs::read_dir(home.join("benchmarks")).ok()?.flatten().filter_map(|entry| {
+            let path = entry.path();
+            let id = path.file_stem()?.to_str()?;
+            if path.extension()? != "json" || !valid_run_id(id) || !entry.file_type().ok()?.is_file() { return None; }
+            Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
+        }).collect();
+        reports.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, id) in reports {
+            if super::child::stopped() { return None; }
+            if let Ok(certificate) = Self::from_export(&home, &id, build, true) {
+                let path = home.join("benchmark-route.json");
+                if let Err(error) = pengvin_core::policy::ensure_outside_repo(&path).map_err(cli::tool_failure)
+                    .and_then(|_| write_atomic_json(&path, &certificate))
+                {
+                    reporter.note(error.message());
+                }
+                reporter.note(&format!("Benchmark route verified with run {id}."));
+                return Some(certificate);
+            }
+        }
+        None
     }
 }
 
@@ -305,7 +341,7 @@ struct SessionRun {
     run_id: String,
     state: SaveState,
     path: Option<PathBuf>,
-    provisional_verdict: Verdict,
+    provisional_verdict: Option<Verdict>,
     final_verdict: Option<Verdict>,
     summary: Option<Statistics>,
     shader_object_cache: Option<ShaderObjectCache>,
@@ -375,6 +411,26 @@ impl DisplayReport {
 }
 
 impl HostState {
+    fn qualify_next_flight(&mut self, directory: &Path) {
+        if !self.file.route_path.as_os_str().is_empty() || !self.file.certified_build_id.is_empty() {
+            return;
+        }
+        let Some(run) = self.file.runs.last() else { return };
+        let Some(Verdict::No { reasons }) = &run.final_verdict else { return };
+        if !matches!(run.state, SaveState::Saved) || reasons.as_slice() != [Reason::Uncertified] {
+            return;
+        }
+        let Some(build) = self.title.as_deref() else { return };
+        if self.file.system.title_build_id.as_deref() == Some(build)
+            && let Some(home) = directory.parent()
+            && directory == home.join("benchmarks")
+            && let Ok(cert) = Certificate::from_export(home, &run.run_id, build, true)
+        {
+            self.file.certified_route_hash = cert.route_hash.0;
+            self.file.certified_build_id = cert.title_build_id;
+        }
+    }
+
     fn push(&mut self, message: &Message) {
         self.attempt
             .as_mut()
@@ -653,6 +709,17 @@ impl Session {
     ) -> Result<BenchmarkHost<'a>, Failure> {
         pengvin_core::policy::ensure_outside_repo(&link.path).map_err(cli::tool_failure)?;
         let system = provenance::collect(&self.resolved).map_err(cli::tool_failure)?;
+        let previous;
+        let route = match (route, system.title_build_id.as_deref()) {
+            (RouteSelection::BuiltIn(installed), Some(build)) if !installed.is_some_and(|cert| cert.title_build_id == build) => {
+                previous = Certificate::previous(build, reporter);
+                if previous.is_none() {
+                    reporter.note("The first clean flight verifies the route for subsequent runs.");
+                }
+                RouteSelection::BuiltIn(previous.as_ref())
+            }
+            _ => route,
+        };
         let env = self.plan.title_env();
         let snapshot =
             move |id| provenance::snapshot(id, &self.resolved, &env, spec::driver_variable);
@@ -860,6 +927,10 @@ impl<'a> BenchmarkHost<'a> {
             self.start(&mut state, *epoch, hash.clone(), *launch, shader_object_cache.clone());
             return;
         }
+        if matches!(payload, Message::BenchmarkAbandoned) {
+            self.abandon(&mut state, run_id, transport_errors);
+            return;
+        }
         let is_current = state
             .file
             .runs
@@ -898,21 +969,58 @@ impl<'a> BenchmarkHost<'a> {
             }
             Message::BenchmarkMemory { .. }
             | Message::BenchmarkStartupTimedOut
+            | Message::BenchmarkMenu { .. }
             | Message::BenchmarkDisplayChanged { .. } => {
                 state.push(payload);
             }
             Message::BenchmarkFlush { at_ns, .. } => {
                 state.push(payload);
                 self.complete(&mut state, Exit::Code(0), None, at_ns.0, transport_errors);
-                let saved = state
-                    .file
-                    .runs
-                    .last()
-                    .is_some_and(|run| matches!(run.state, SaveState::Saved));
-                self.reply(&mut state, run_id, if saved { "saved" } else { "failed" });
+                self.reply_saved(&mut state, run_id);
             }
             _ => state.protocol_errors += 1,
         }
+    }
+
+    fn reply_saved(&self, state: &mut HostState, run_id: &str) {
+        let saved = state
+            .file
+            .runs
+            .last()
+            .is_some_and(|run| matches!(run.state, SaveState::Saved));
+        self.reply(state, run_id, if saved { "saved" } else { "failed" });
+    }
+
+    /// Ends a run the title lost before its flush, so the title's next run can start: an attempt in
+    /// progress is published from what arrived, and a run whose start never arrived is kept as failed.
+    fn abandon(&self, state: &mut HostState, run_id: &str, transport_errors: u64) {
+        let current = state.file.runs.last().is_some_and(|run| run.run_id == run_id);
+        if state.attempt.is_some() && current {
+            let at_ns = cli::now_ns().saturating_sub(self.link.origin_ns);
+            self.complete(state, Exit::Code(0), None, at_ns, transport_errors);
+            return self.reply_saved(state, run_id);
+        }
+        if state.attempt.is_none() && run_id == next_id(&state.file) {
+            state.file.runs.push(SessionRun {
+                run_id: run_id.into(),
+                state: SaveState::Failed,
+                path: None,
+                provisional_verdict: None,
+                final_verdict: Some(Verdict::No { reasons: vec![Reason::ExportFailed] }),
+                summary: None,
+                shader_object_cache: None,
+            });
+            // The first run's startup window is still timing: the lost run must not end the title on its card,
+            // so the clock stops before the session file is written.
+            self.clock().disarm();
+            state.exit_code = Some(1);
+            state.protocol_errors = 0;
+            state.transport_baseline = transport_errors;
+            self.update(&state.file);
+            return self.reply(state, run_id, "failed");
+        }
+        state.protocol_errors += 1;
+        self.reply(state, run_id, "refused");
     }
 
     fn reply(&self, state: &mut HostState, key: &str, reply: &str) {
@@ -931,13 +1039,14 @@ impl<'a> BenchmarkHost<'a> {
         launch: bool,
         shader_object_cache: Option<ShaderObjectCache>,
     ) {
+        state.qualify_next_flight(&self.directory);
         let first = state.file.runs.is_empty();
         let run_id = next_id(&state.file);
         state.file.runs.push(SessionRun {
             run_id: run_id.clone(),
             state: SaveState::Saving,
             path: None,
-            provisional_verdict: pending_verdict(),
+            provisional_verdict: None,
             final_verdict: None,
             summary: None,
             shader_object_cache: if launch { state.startup_cache.clone() } else { shader_object_cache },
@@ -1001,6 +1110,14 @@ impl<'a> BenchmarkHost<'a> {
         self.clock().disarm();
         let run_id = last_id(&state.file);
         let mut evidence = (self.evidence)(RunId(run_id));
+        if matches!(evidence.requirements.qualification, RouteQualification::Uncertified)
+            && !state.file.certified_build_id.is_empty()
+            && state.file.certified_route_hash == evidence.requirements.route_hash.0
+        {
+            evidence.requirements.qualification = RouteQualification::OfflineCertified {
+                offline_report_digest: offline_report_digest(),
+            };
+        }
         let mut messages = attempt.messages;
         if let Some(build_id) = &state.title {
             messages.push(Message::BenchmarkTitle {
@@ -1074,7 +1191,7 @@ impl<'a> BenchmarkHost<'a> {
                 .runs
                 .last_mut()
                 .expect("active benchmark metadata");
-            run.provisional_verdict = report.verdict.clone();
+            run.provisional_verdict = Some(report.verdict.clone());
             run.summary.clone_from(&report.statistics);
             self.update(&state.file);
             fs::create_dir_all(&self.directory).at(self.directory.display())?;
@@ -1095,7 +1212,8 @@ impl<'a> BenchmarkHost<'a> {
             .runs
             .last_mut()
             .expect("active benchmark metadata");
-        let (verdict, mut status, mut code) = match result {
+        let failed = || Verdict::No { reasons: vec![Reason::ExportFailed] };
+        let (mut verdict, mut status, mut code) = match result {
             Ok(published) => {
                 run.state = SaveState::Saved;
                 run.path = Some(path);
@@ -1106,13 +1224,7 @@ impl<'a> BenchmarkHost<'a> {
                 self.reporter.refused(&[failure]);
                 run.state = SaveState::Failed;
                 run.summary = None;
-                (
-                    Verdict::NotShown {
-                        reasons: Vec::new(),
-                    },
-                    cli::Status::ExportFailed,
-                    code,
-                )
+                (failed(), cli::Status::ExportFailed, code)
             }
         };
         run.final_verdict = Some(verdict.clone());
@@ -1126,9 +1238,8 @@ impl<'a> BenchmarkHost<'a> {
                 .expect("active benchmark metadata");
             run.state = SaveState::Failed;
             run.path = None;
-            run.final_verdict = Some(Verdict::NotShown {
-                reasons: Vec::new(),
-            });
+            verdict = failed();
+            run.final_verdict = Some(verdict.clone());
             self.reporter.refused(&[failure]);
         }
         let run = state.file.runs.last().expect("active benchmark metadata");
@@ -1159,12 +1270,6 @@ fn last_id(file: &SessionFile) -> String {
         .expect("active benchmark metadata")
         .run_id
         .clone()
-}
-
-fn pending_verdict() -> Verdict {
-    Verdict::NotShown {
-        reasons: vec![Reason::IncompleteFlush],
-    }
 }
 
 fn write_atomic_json(path: &Path, file: &impl Serialize) -> Result<(), Failure> {
@@ -1670,6 +1775,7 @@ ack=${BASH_REMATCH[1]}
             .into(),
             handoff: TitleHandoff {
                 settings: Settings::default(),
+                auto_pager: false,
                 written: Default::default(),
                 exe: PathBuf::from("fixture"),
                 probes: None,
@@ -1697,6 +1803,54 @@ ack=${BASH_REMATCH[1]}
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn an_abandoned_run_lets_the_titles_next_run_start() {
+        for started in [true, false] {
+            // Arrange: a host whose first run the title lost, after or before its start arrived.
+            let root = tempfile::tempdir().unwrap();
+            let reporter = Reporter::recording();
+            let route = RouteSelection::BuiltIn(None);
+            let session_id = cli::new_run_id().unwrap().0;
+            let host = BenchmarkHost::open(
+                session_id.clone(),
+                Arc::new(BenchmarkLink::open(root.path().join("session.json")).unwrap()),
+                root.path().join("exports"),
+                route,
+                None,
+                &reporter,
+                Box::new(|id| {
+                    let mut evidence = complete_run(&[16]);
+                    evidence.run_id = id.clone();
+                    evidence.requirements = route.requirements();
+                    evidence
+                }),
+                None,
+            )
+            .unwrap();
+            let run = |index: usize, payload: Message| Message::BenchmarkRun {
+                run_id: format!("{session_id}-{index}"),
+                payload: Box::new(payload),
+            };
+            let start = || Message::BenchmarkStarted { epoch: 0, hash: None, launch: false, shader_object_cache: None };
+            if started {
+                host.heard(&run(1, start()), 0);
+            }
+
+            // Act
+            host.heard(&run(1, Message::BenchmarkAbandoned), 0);
+            let timed_after_abandon = host.clock().armed;
+            host.heard(&run(2, start()), 0);
+
+            // Assert: the lost run is ended, not left saving, and the next run is the host's current one.
+            let view: SessionView = serde_json::from_reader(File::open(&host.link.path).unwrap()).unwrap();
+            assert_eq!(view.runs.len(), 2, "started={started}");
+            assert!(!matches!(view.runs[0].state, SessionRunState::Saving), "started={started}");
+            assert_eq!(view.runs[1].run_id, format!("{session_id}-2"), "started={started}");
+            assert!(host.state().attempt.is_some(), "started={started}");
+            assert!(!timed_after_abandon, "started={started}: no deadline runs on the lost run's card");
+        }
     }
 
     #[test]
@@ -1816,11 +1970,11 @@ ack=${BASH_REMATCH[1]}
                         Some(if index == 0 { crate::benchmark::CacheState::Cold } else { crate::benchmark::CacheState::Warm })
                     );
                 }
-                match scenario {
-                    "crash" | "cancel" => {
-                        assert!(matches!(report.verdict, Verdict::NotShown { .. }))
-                    }
-                    _ => assert!(matches!(report.verdict, Verdict::No { .. })),
+                let Verdict::No { reasons } = &report.verdict else {
+                    panic!("{scenario} must be invalid");
+                };
+                if matches!(scenario, "crash" | "cancel") {
+                    assert!(reasons.contains(&Reason::IncompleteFlush));
                 }
                 assert!(
                     report
@@ -1865,6 +2019,7 @@ ack=${BASH_REMATCH[1]}
                 env: Default::default(),
                 handoff: TitleHandoff {
                     settings: Settings::default(),
+                    auto_pager: false,
                     written: Default::default(),
                     exe: PathBuf::from("fixture"),
                     probes: None,

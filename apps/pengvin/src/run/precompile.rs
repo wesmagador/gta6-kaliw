@@ -144,7 +144,7 @@ pub fn pass(
     reporter.event(Event::Phase {
         phase: Phase::Shaders,
         state: Stage::Finished,
-        code: None,
+        code: (passed == Passed::Failed).then_some(1),
     });
     Ok(passed)
 }

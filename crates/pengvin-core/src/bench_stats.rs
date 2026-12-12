@@ -287,7 +287,6 @@ mod tests {
 
         // Ten shortest of 1,000: the four repeat presents and six ordinary frames.
         assert!((summary.fastest_1_percent_fps - 60.321_2).abs() < 1e-4);
-        assert!(summary.fastest_1_percent_fps < 100.0, "a repeat present is not a frame rate");
         assert!((summary.min_frame_ms - 1.242_627).abs() < 1e-12);
     }
 

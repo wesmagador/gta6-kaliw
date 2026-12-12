@@ -518,8 +518,8 @@ mod trace {
         }
         let mut cells = Vec::new();
         let mut skipped_entries = 0;
-        for id in packed.chunks_exact(4) {
-            match spatial_cell(&context, u32::from_le_bytes(word(id, 0))) {
+        for &id in packed.as_chunks::<4>().0 {
+            match spatial_cell(&context, u32::from_le_bytes(id)) {
                 Some(cell) if cell.bounds.intersects(queried_bounds) => cells.push(cell),
                 Some(_) => (),
                 None => skipped_entries += 1,

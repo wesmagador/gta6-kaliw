@@ -1,6 +1,7 @@
 mod arena;
 mod benchmark;
 mod census;
+mod frame_trace;
 mod gui;
 mod input;
 mod inspect;
@@ -13,7 +14,10 @@ mod run;
 mod settings;
 mod setup;
 mod shaders;
+mod slot2;
+mod stream_pager;
 mod title;
+mod vignette;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -51,8 +55,7 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     /// Make this build the installed one: a copy under ~/.local/share/PengVIn/versions, the
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
     Install,
-    /// Bring the installed copy to the newest commit: fetch into ~/.local/share/PengVIn/src, build
-    /// there, and switch `current` over once the build has passed.
+    #[command(about = "Update the installed copy from its release or source checkout.")]
     #[command(after_help = "\
 Exit codes: 10 a tool failed, 12 no source to update from, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
     Update,
@@ -312,7 +315,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            title::run(&handoff.exe, title::Mode::Execute)?;
+            title::run(&handoff.exe, title::Mode::Execute { auto_pager: handoff.auto_pager })?;
         }
         Command::Step { handoff_fd, channel_fd } => {
             let handoff: run::precompile::StepHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;

@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -2241,7 +2240,7 @@ unsafe extern "win64" fn mixer_main(engine: *mut c_void) -> u32 {
     0
 }
 
-pub fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT {
+unsafe fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -2284,18 +2283,18 @@ pub fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT {
     title_out(out, at.cast())
 }
 
-pub extern "win64" fn xaudio2_create(out: *mut *mut c_void, flags: u32, processor: u32) -> HRESULT {
+unsafe extern "win64" fn xaudio2_create(out: *mut *mut c_void, flags: u32, processor: u32) -> HRESULT {
     tracing::info!(
         flags = format_args!("{flags:#x}"),
         processor,
         "XAudio2Create: native engine over the audio sink"
     );
     super::census::xaudio2_create(flags);
-    create(None, out)
+    unsafe { create(None, out) }
 }
 
 pub fn register() {
-    pengvin_win32::xaudio2::register_create(xaudio2_create);
+    unsafe { pengvin_win32::xaudio2::register_create(xaudio2_create) };
 }
 
 #[cfg(test)]
@@ -2594,7 +2593,7 @@ mod tests {
     fn a_voice_destroyed_while_the_mixer_runs_gets_no_callback_after() {
         static SAMPLES: [i16; 96_000] = [256; 96_000];
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
+        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         let mut master = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
         let create_master = |out: &mut *mut VoiceObject| {
@@ -2671,7 +2670,7 @@ mod tests {
     /// An engine on the null sink with its mastering voice.
     fn engine_with_master() -> (*mut c_void, *mut VoiceObject) {
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
+        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         let mut master = ptr::null_mut();
         assert_eq!(
             CreateMasteringVoice(xa.cast(), &mut master, 0, 0, 0, ptr::null(), ptr::null(), 6),
@@ -2740,7 +2739,7 @@ mod tests {
     #[test]
     fn a_released_engine_is_refused_and_takes_no_reference() {
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
+        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         assert_eq!(Release(xa.cast()), 0);
         let mut out = ptr::without_provenance_mut::<c_void>(1);
         assert_eq!(QueryInterface(xa.cast(), &IID_IXAUDIO2, &mut out), E_POINTER);
@@ -2760,7 +2759,7 @@ mod tests {
     fn bink_s_calls_play_a_buffer_through_the_null_sink_and_call_back() {
         static SAMPLES: [i16; 960] = [256; 960];
         let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(create(Some(SinkBackend::Null), &mut xa), S_OK);
+        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         let mut master = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
         let create_master = |out: &mut *mut VoiceObject| {

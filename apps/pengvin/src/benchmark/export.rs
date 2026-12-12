@@ -614,7 +614,7 @@ mod tests {
                     },
                 ],
             },
-            verdict: Verdict::NotShown {
+            verdict: Verdict::No {
                 reasons: vec![crate::benchmark::Reason::MissingRunEnd],
             },
             statistics: None,
@@ -652,7 +652,7 @@ mod tests {
     fn nonpassing_exports_label_statistics_only_when_measured_intervals_exist() {
         use crate::benchmark::{cli, stats::test_fixture::complete_run};
 
-        for (faults, status) in [(Some(1), "no"), (None, "not_shown")] {
+        for faults in [Some(1), None] {
             for intervals in [&[16][..], &[]] {
                 let mut evidence = complete_run(intervals);
                 evidence.checks.card_faults = faults;
@@ -660,7 +660,7 @@ mod tests {
                 let (mut report, _) = cli::report(evidence, cli::Status::Completed).unwrap();
                 let json = shareable(&report).unwrap();
 
-                assert_eq!(json["verdict"]["status"], status);
+                assert_eq!(json["verdict"]["status"], "no");
                 if intervals.is_empty() {
                     assert!(report.statistics.is_none());
                     assert_eq!(json["statistics"], Value::Null);

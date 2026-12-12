@@ -862,6 +862,35 @@ struct Inner<C> {
     value: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct FeedState {
+    changes: Vec<Change>,
+    generation: u64,
+    fed_through: u64,
+}
+
+impl FeedState {
+    /// None means a successful scan already covered this submission.
+    pub(crate) fn begin(&self, given: Option<u64>) -> Option<u64> {
+        if given.is_some_and(|n| n != 0 && n <= self.fed_through) {
+            return None;
+        }
+        Some(self.generation)
+    }
+
+    pub(crate) fn ready(&mut self, generation: u64, covered: u64) {
+        // Other lanes can finish out of order or race a mapping change during the scan.
+        if generation == self.generation {
+            self.fed_through = self.fed_through.max(covered);
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.generation += 1;
+        self.fed_through = 0;
+    }
+}
+
 pub struct Arena<C: Card = VkCard> {
     base: u64,
     origin: u64,
@@ -870,9 +899,9 @@ pub struct Arena<C: Card = VkCard> {
     clock: VkSemaphore,
     last: AtomicU64,
     inner: Mutex<Inner<C>>,
-    /// What the binds since the feed last asked did, in order. Taken after `inner`, and never
-    /// with it by the feed.
-    changes: Mutex<Vec<Change>>,
+    /// Pending binds and the last queued issue covered by a scan. A generation change
+    /// invalidates completed and in-flight scans. Taken after inner, never with it by the feed.
+    pub(crate) feed: Mutex<FeedState>,
     pub(super) copies: Option<super::feed::Point>,
 }
 
@@ -898,7 +927,7 @@ impl<C: Card> Arena<C> {
                 card,
                 value: 0,
             }),
-            changes: Mutex::new(Vec::new()),
+            feed: Mutex::new(FeedState::default()),
             copies: None,
         }
     }
@@ -927,8 +956,16 @@ impl<C: Card> Arena<C> {
         at.checked_add(len).is_some_and(|end| end <= self.span)
     }
 
+    fn feed_state(&self) -> pengvin_probe::MutexGuard<'_, FeedState> {
+        self.feed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn invalidate_feed(&self) {
+        self.feed_state().invalidate();
+    }
+
     pub fn changes(&self) -> Vec<Change> {
-        std::mem::take(&mut *self.changes.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut self.feed_state().changes)
     }
 
     /// `table` keeps `plan`, and `shown` publishes the bind's views with the bytes of pieces it
@@ -953,11 +990,12 @@ impl<C: Card> Arena<C> {
             .collect();
         table.done(plan, value);
         shown(table.in_use() as u64 * table.page());
+        let mut feed = self.feed_state();
+        feed.invalidate();
         if let Some(last) = last {
             self.last.store(last, Ordering::Release);
         }
-        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        changes.extend(told);
+        feed.changes.extend(told);
     }
 
     pub fn wait(&self) -> Option<(VkSemaphore, u64)> {
@@ -979,10 +1017,9 @@ impl<C: Card> Arena<C> {
     }
 
     pub(super) fn invalidate(&self, change: Change) {
-        self.changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(change);
+        let mut feed = self.feed_state();
+        feed.invalidate();
+        feed.changes.push(change);
     }
 
     pub fn replaced(&self, at: u64, len: u64) {
@@ -1620,8 +1657,11 @@ impl Arena<VkCard> {
                 VK_ERROR_INITIALIZATION_FAILED,
             ));
         }
-        let base = address_of(buffer).wrapping_sub(origin);
-        if address_of(buffer) == 0 {
+        let address = address_of(buffer);
+        let base = address.wrapping_sub(origin);
+        // Out-of-range ray nodes read a uvec4 at the base with Aligned 16.
+        // Subtracting the page-aligned origin preserves that alignment.
+        if address == 0 || !address.is_multiple_of(16) {
             return give_up(failed(
                 "vkGetBufferDeviceAddress",
                 VK_ERROR_INITIALIZATION_FAILED,
@@ -2119,9 +2159,10 @@ pub(super) mod tests {
         Arena::with(card, CLOCK, 0x7f00_0000_0000, 0, SMALL, PAGE, IDLE)
     }
 
-    pub fn lanes(
-        stops: &std::cell::Cell<u32>,
-    ) -> impl Fn(&mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult> + '_ {
+    /// What runs with the lanes' waits.
+    pub type Then<'a> = dyn FnMut(&[(VkSemaphore, u64)]) + 'a;
+
+    pub fn lanes(stops: &std::cell::Cell<u32>) -> impl Fn(&mut Then<'_>) -> Result<(), VkResult> + '_ {
         move |then| {
             stops.set(stops.get() + 1);
             then(&LANES);
@@ -2320,9 +2361,13 @@ pub(super) mod tests {
             ]
         );
         assert!(arena.changes().is_empty(), "each change is told once");
+        let scan = arena.feed_state().begin(Some(1)).unwrap();
+        arena.feed_state().ready(scan, 2);
         arena.map(PAGE + 4096, 4096);
         arena.flush(&[(PAGE + 4096, 4096)], &lanes(&stops)).unwrap();
         assert_eq!(arena.changes(), [Change::Given(PAGE + 4096, 4096)]);
+        arena.feed_state().ready(scan, 3);
+        assert!(arena.feed_state().begin(Some(2)).is_some(), "a late scan restored stale coverage");
         arena.unmap(0, PAGE);
         arena.map(0, PAGE);
         arena.flush(&[(0, PAGE)], &lanes(&stops)).unwrap();

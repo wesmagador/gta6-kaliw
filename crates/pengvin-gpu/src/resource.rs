@@ -1,4 +1,3 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -756,15 +755,13 @@ impl Drop for Resource {
             crate::um::unkeep(self.residency);
         }
         let va = self.data() as u64;
-        if self.desc.dimension == BUFFER {
-            if self.desc.width != 0 {
-                let held = match self.backing {
-                    Backing::Committed(_) => crate::host_rt::Held::Committed,
-                    Backing::Placed { .. } => crate::host_rt::Held::Placed,
-                    Backing::Address(_) => crate::host_rt::Held::Address,
-                };
-                crate::host_rt::buffer_destroyed(va, self.desc.width, held);
-            }
+        if self.desc.dimension == BUFFER && self.desc.width != 0 {
+            let held = match self.backing {
+                Backing::Committed(_) => crate::host_rt::Held::Committed,
+                Backing::Placed { .. } => crate::host_rt::Held::Placed,
+                Backing::Address(_) => crate::host_rt::Held::Address,
+            };
+            crate::host_rt::buffer_destroyed(va, self.desc.width, held);
         }
         crate::d3d12x::textures::destroyed(va, &self.desc);
     }

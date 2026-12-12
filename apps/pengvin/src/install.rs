@@ -9,7 +9,9 @@ use crate::run::Reporter;
 use crate::run::clock;
 use crate::run::failure::{At, Failure};
 use crate::run::lock::{self, Holder};
-use crate::setup::tool;
+use crate::setup::{mesa, tool};
+
+mod package;
 
 const EXE: &str = "pengvin";
 const ENTRY: &str = "applications/pengvin.desktop";
@@ -28,7 +30,7 @@ pub fn current() -> PathBuf {
 }
 
 pub fn managed() -> bool {
-    source().join(".git").exists()
+    if mesa::bundled() { runs_installed() } else { source().join(".git").exists() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +96,8 @@ pub fn install() -> Result<Installed, Failure> {
     let next = link.with_file_name(".current");
     let _ = std::fs::remove_file(&next);
     std::os::unix::fs::symlink(Path::new("versions").join(&name), &next).at(next.display())?;
-    std::fs::rename(&next, &link).at(link.display())?;
     shortcut(&link.join(EXE))?;
+    std::fs::rename(&next, &link).at(link.display())?;
     prune(&folder);
     Ok(Installed {
         commit: short(revision::COMMIT).to_owned(),
@@ -169,6 +171,9 @@ pub fn available() -> Result<Option<String>, Failure> {
     if !managed() {
         return Ok(None);
     }
+    if mesa::bundled() {
+        return package::available();
+    }
     let mut remote = git(&["ls-remote", "origin", "HEAD"]);
     remote.env("SSH_ASKPASS_REQUIRE", "never");
     let listed = tool::output(remote).map_err(|why| Failure::Fetch(format!("update: {why}")))?;
@@ -206,6 +211,9 @@ pub fn update(reporter: &Reporter) -> Result<Updated, Failure> {
         started: clock::iso(clock::now()),
     };
     let _lock = lock::acquire(&paths::data_home().join("update.lock"), &holder, "update")?;
+    if mesa::bundled() {
+        return package::update(reporter);
+    }
     reporter.note("update: fetching");
     let mut fetch = git(&["fetch", "--no-tags", if reporter.terminal() { "--progress" } else { "-q" }, "origin", "HEAD"]);
     fetch.env("SSH_ASKPASS_REQUIRE", "never");

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -17,20 +18,38 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+pub fn pick_file(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_file()
+}
+
 pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).set_file_name(name).save_file()
 }
 
-struct Platform(Rc<MinimalSoftwareWindow>);
+struct Platform {
+    surface: Rc<MinimalSoftwareWindow>,
+    clipboard: Rc<RefCell<String>>,
+}
 
 impl slint::platform::Platform for Platform {
     fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-        Ok(self.0.clone())
+        Ok(self.surface.clone())
+    }
+
+    fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
+        if clipboard == slint::platform::Clipboard::DefaultClipboard {
+            *self.clipboard.borrow_mut() = text.to_owned();
+        }
+    }
+
+    fn clipboard_text(&self, clipboard: slint::platform::Clipboard) -> Option<String> {
+        (clipboard == slint::platform::Clipboard::DefaultClipboard).then(|| self.clipboard.borrow().clone())
     }
 }
 
 pub struct Offscreen {
     surface: Rc<MinimalSoftwareWindow>,
+    clipboard: Rc<RefCell<String>>,
     width: u32,
     height: u32,
 }
@@ -38,10 +57,16 @@ pub struct Offscreen {
 impl Offscreen {
     pub fn new(width: u32, height: u32) -> Result<Self, slint::PlatformError> {
         let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(Platform(surface.clone())))
+        let clipboard = Rc::new(RefCell::new(String::new()));
+        slint::platform::set_platform(Box::new(Platform { surface: surface.clone(), clipboard: clipboard.clone() }))
             .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
         surface.set_size(slint::PhysicalSize::new(width, height));
-        Ok(Self { surface, width, height })
+        Ok(Self { surface, clipboard, width, height })
+    }
+
+    /// What the window last put on the clipboard: an offscreen window keeps its own.
+    pub fn clipboard(&self) -> String {
+        self.clipboard.borrow().clone()
     }
 
     /// The window as it shows now, row by row, after running due timers and animations.

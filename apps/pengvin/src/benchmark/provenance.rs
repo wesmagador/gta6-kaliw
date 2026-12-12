@@ -22,8 +22,50 @@ const NVIDIA: u32 = 0x10de;
 const TITLE_4K: (u32, u32) = (3840, 2160);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub(crate) enum MenuGraphics {
+    Disabled,
+    Enabled {
+        aspect: i32,
+        fov_scale: f32,
+        hud_scale: f32,
+        gamma: Option<f32>,
+        taa: Option<i32>,
+        motion_blur: Option<bool>,
+        blur_scale: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_distance: Option<f32>,
+        vignette: bool,
+        depth_of_field: bool,
+    },
+}
+
+impl MenuGraphics {
+    pub fn current() -> Self {
+        use crate::pengvin_menu::{self, config};
+        if !pengvin_menu::enabled() { return Self::Disabled; }
+        let boot = pengvin_menu::boot_state();
+        let fields = config::overrides();
+        Self::Enabled {
+            aspect: boot.map_or_else(config::aspect_ratio, |b| b.aspect),
+            fov_scale: config::fov_scale(),
+            hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
+            gamma: (fields & config::GAMMA != 0).then(config::gamma),
+            taa: (fields & config::TAA != 0).then(config::taa_mode),
+            motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
+            view_distance: (config::view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::view_distance),
+            blur_scale: (fields & config::BLUR_SCALE != 0).then(config::motion_blur_scale),
+            vignette: config::vignette(),
+            depth_of_field: crate::title::depth_of_field_active(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) menu: Option<MenuGraphics>,
     run_id: RunId,
     env: BTreeMap<String, Value>,
     dropped_env: usize,
@@ -99,6 +141,12 @@ impl LaunchSnapshot {
                 setting_rule(key).is_some_and(|rule| rule.accepts(&setting.value))
             })
     }
+
+    pub(crate) fn without_depth_of_field(&self) -> bool {
+        self.settings
+            .get("display.depth_of_field")
+            .is_some_and(|setting| setting.value == Value::Bool(false))
+    }
 }
 
 /// Pass the same inherited-variable filter used to remove driver overrides at child spawn.
@@ -135,6 +183,7 @@ pub(crate) fn sanitize_snapshot(
     settings: impl IntoIterator<Item = Entry>,
 ) -> LaunchSnapshot {
     let mut result = LaunchSnapshot {
+        menu: None,
         run_id,
         env: BTreeMap::new(),
         dropped_env: 0,
@@ -312,31 +361,44 @@ fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
         | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "dev.mod_menu"
-        | "dev.script.route" => Rule::Path,
+        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
         "title.splash"
         | "title.menu"
         | "display.fullscreen"
         | "display.vsync"
         | "display.frame_generation"
+        | "display.vignette"
+        | "display.depth_of_field"
         | "display.hud"
         | "display.hdr"
         | "audio.mute"
         | "run.rest"
         | "profiling.ops"
         | "dev.arena"
-        | "dev.hold_watchdog"
-        | "dev.anti_lag" => Rule::Bool,
+        | "dev.lighting_first"
+        | "dev.shadow_batch"
+        | "dev.pager_vram"
+        | "dev.recording_async_compute"
+        | "dev.hold_watchdog" => Rule::Bool,
         "profiling.sample_hz"
         | "profiling.deep_every"
         | "profiling.deep_slow_ms"
         | "profiling.bare_every" => Rule::Unsigned,
-        "display.hdr_peak" | "display.hdr_paper_white" | "display.perf_hud_scale" => Rule::Number,
-        "display.render_scale" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" => {
+        "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
+        "dev.mip_bias"
+        | "display.hdr_peak"
+        | "display.hdr_paper_white"
+        | "display.perf_hud_scale"
+        | "display.perf_hud_background" => Rule::Number,
+        "display.render_scale" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "off"]),
+        "display.frame_start" => Rule::Choice(&["off", "present_timed", "anti_lag"]),
+        // Exports from before display.frame_start carry this key; they stay readable.
+        "dev.anti_lag" => Rule::Bool,
         "display.upscaler_quality" => Rule::Choice(&QUALITIES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
@@ -348,7 +410,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
             "performance",
             "ultra_performance",
         ]),
-        "display.perf_hud" => Rule::Choice(&["off", "fps", "frame", "full", "ultra"]),
+        "display.perf_hud" => Rule::Choice(&["off", "mini", "fps", "frame", "full", "ultra"]),
+        "display.perf_hud_corner" => Rule::Choice(&["top_left", "top_right", "bottom_left", "bottom_right"]),
         "driver.vulkan" => Rule::Vulkan,
         "run.precompile" => Rule::Choice(&["first", "all", "off"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
@@ -377,7 +440,7 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
         shader_object_cache: None,
         render_extent_px: render_extent(settings, output),
         output_extent_px: output,
-        upscaler: fact(Some(upscaler_name(settings.display.upscaler, settings.display.fidelityfx().preset()))),
+        upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(settings.display.upscaler, None)),
         frame_generation: Some(frame_generation(settings)),
     })
 }
@@ -713,6 +776,25 @@ mod tests {
     }
 
     #[test]
+    fn every_hud_level_and_corner_the_config_offers_is_a_valid_benchmark_value() {
+        use pengvin_core::config::Setting;
+        let cases = [
+            ("display.perf_hud", pengvin_core::hud::Level::shape()),
+            ("display.perf_hud_corner", pengvin_core::hud::Corner::shape()),
+        ];
+        for (key, shape) in cases {
+            let Shape::Choice { options, .. } = shape else {
+                panic!("{key} is not a choice");
+            };
+            let rule = setting_rule(key).unwrap();
+            for choice in options {
+                let value = serde_json::to_value(&choice.value).unwrap();
+                assert!(rule.accepts(&value), "a benchmark refuses {key} = {value}");
+            }
+        }
+    }
+
+    #[test]
     fn cpu_name_takes_the_first_model_name() {
         let cases = [
             (
@@ -889,6 +971,17 @@ mod tests {
             let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);
             let mut json = serde_json::to_value(snapshot).unwrap();
             json["settings"]["display.fsr4"] = serde_json::json!({"value": value, "origin": "file"});
+            let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
+            assert_eq!(read.is_shareable(), shareable, "case {value}");
+        }
+    }
+
+    #[test]
+    fn an_older_snapshot_with_dev_anti_lag_stays_shareable() {
+        for (value, shareable) in [(serde_json::json!(true), true), (serde_json::json!(false), true), (serde_json::json!("on"), false)] {
+            let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);
+            let mut json = serde_json::to_value(snapshot).unwrap();
+            json["settings"]["dev.anti_lag"] = serde_json::json!({"value": value, "origin": "default"});
             let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
             assert_eq!(read.is_shareable(), shareable, "case {value}");
         }

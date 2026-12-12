@@ -13,13 +13,14 @@ pub(crate) struct Runs {
     pub note: String,
 }
 
-static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
+static RUNS: Mutex<Option<(Option<u32>, Runs)>> = Mutex::new(None);
 
 /// An upscaler context was made on AMD's DLL: `provider` is its version ("4.1.2"), `model` the network it runs
 /// ("fp8", "int8", "none").
 pub fn created(provider: &str, model: &str) {
     let runs = describe(provider, model, Fsr4Preset::asked());
-    *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
+    let major = provider.split('.').next().and_then(|n| n.parse().ok());
+    *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some((major, runs));
 }
 
 /// The last upscaler context on AMD's DLL was destroyed: the title upscales on nothing of AMD's until the next.
@@ -28,7 +29,11 @@ pub fn destroyed() {
 }
 
 pub(crate) fn runs() -> Option<Runs> {
-    RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, runs)| runs.clone())
+}
+
+pub fn provider_major() -> Option<u32> {
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(major, _)| *major)
 }
 
 /// The frame generation AMD's DLL runs, as the HUD names it: "FSR 4.0.1" and "ML" for the

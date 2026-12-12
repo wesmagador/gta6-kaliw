@@ -145,6 +145,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
     layer.display.frame_generation = Some(false);
+    layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
         Some(Some(manual.clone().unwrap_or_else(|| {
             pengvin_core::paths::Place::new("embedded-benchmark-route")
@@ -177,7 +178,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         log: log_path.clone(),
     });
     for note in &session.plan.notes {
-        reporter.note(note);
+        reporter.note(note.message());
     }
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let passed = precompile::pass(
@@ -195,8 +196,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     });
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
-            let written = session.resolved.written(&crate::pengvin_menu::shared::KEYS);
-            let mut title = run::title_spec(&session.plan, written, &[], None);
+            let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
             host.wire(&mut title);
             reporter.event(Lifecycle::Phase {
                 phase: LifecyclePhase::Title,
@@ -411,6 +411,11 @@ pub(crate) fn collect(
             }
             Message::DeviceLost { .. } => device_lost = true,
             Message::BenchmarkStartupTimedOut => startup_timed_out = true,
+            Message::BenchmarkMenu { graphics } => {
+                if let Some(snapshot) = evidence.launch_snapshot.as_mut() {
+                    malformed |= snapshot.menu.replace(graphics).is_some();
+                }
+            }
             Message::BenchmarkDisplayChanged { changed } => evidence.checks.display_changed = Some(changed),
             Message::BenchmarkDisplay {
                 output,
@@ -570,35 +575,19 @@ pub(crate) fn exit_code(status: Status, verdict: &Verdict) -> u8 {
     }
 }
 
-/// Whether the last terminal flush drained all evidence: only a run that did not may go unshown.
-fn terminal_flush_completed(events: &[Event]) -> bool {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::Flush { outcome, .. } => Some(*outcome == FlushOutcome::Complete),
-            _ => None,
-        })
-        .unwrap_or(false)
-}
-
 pub(crate) fn report(evidence: Evidence, status: Status) -> Result<(Report, Status), Failure> {
-    let mut verdict = validity::evaluate(&evidence).map_err(tool_failure)?;
-    if matches!(
-        status,
-        Status::Cancelled | Status::TitleFailed | Status::DeviceLost
-    ) && !terminal_flush_completed(&evidence.events)
-        && let Verdict::No { reasons } = verdict
-    {
-        verdict = Verdict::NotShown { reasons };
-    }
+    let verdict = validity::evaluate(&evidence).map_err(tool_failure)?;
     let status = match (status, &verdict) {
-        (Status::Completed, Verdict::NotShown { .. }) => Status::IncompleteEvidence,
+        (Status::Completed, Verdict::No { reasons })
+            if reasons.iter().all(|reason| reason.missing_evidence()) =>
+        {
+            Status::IncompleteEvidence
+        }
         _ => status,
     };
     let statistics = match verdict {
         Verdict::Yes => stats::summarize(&evidence).map_err(tool_failure)?,
-        Verdict::No { .. } | Verdict::NotShown { .. } => stats::per_segment(&evidence)
+        Verdict::No { .. } => stats::per_segment(&evidence)
             .into_iter()
             .find(|segment| segment.segment == Segment::Measured)
             .and_then(|segment| segment.statistics),
@@ -612,6 +601,18 @@ pub(crate) fn report(evidence: Evidence, status: Status) -> Result<(Report, Stat
         },
         status,
     ))
+}
+
+pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
+    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
+        Some("Benchmarks require a build without instrumentation.")
+    } else if settings.display.hud {
+        Some("Turn off MangoHud to run a benchmark.")
+    } else if !instruments_off(settings) {
+        Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn instruments_off(settings: &Settings) -> bool {
@@ -910,10 +911,10 @@ mod tests {
     #[test]
     fn the_display_the_title_reported_replaces_the_requested_extents_in_its_evidence() {
         let cases = [
-            ("fsr4 applied", "fsr4:quality"),
-            ("the title's own upscaler", "title"),
+            ("fsr4 applied", "fsr4:quality", true),
+            ("the title's own upscaler", "title", false),
         ];
-        for (case, want) in cases {
+        for (case, want, boot_fg) in cases {
             let mut evidence = complete_run(&[16]);
             evidence.provenance.output_extent_px = Some([1920, 1080]);
             evidence.provenance.render_extent_px = Some([1280, 720]);
@@ -924,10 +925,11 @@ mod tests {
                 output: [2560, 1440],
                 render: [1706, 960],
                 upscaler: want.to_owned(),
-                frame_generation: true,
+                frame_generation: boot_fg,
             });
-            // The swapchain can still turn frame generation off after the boot estimate.
-            messages.push(Message::BenchmarkFrameGeneration { active: false });
+            if boot_fg {
+                messages.push(Message::BenchmarkFrameGeneration { active: false });
+            }
 
             let status = collect(
                 &mut evidence,
@@ -958,7 +960,7 @@ mod tests {
             assert_eq!(
                 evidence.provenance.frame_generation,
                 Some(false),
-                "the runtime frame-generation report beats the boot estimate, case {case}"
+                "case {case}"
             );
         }
     }
@@ -1114,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_incomplete_terminal_flush_leaves_a_stopped_run_not_shown() {
+    fn a_stopped_run_records_whether_the_terminal_flush_completed() {
         let cases = [
             (
                 "the title failed after a complete flush",
@@ -1126,7 +1128,7 @@ mod tests {
             (
                 "the title stopped before the terminal flush",
                 false,
-                Verdict::NotShown {
+                Verdict::No {
                     reasons: vec![Reason::TitleFailed, Reason::IncompleteFlush],
                 },
             ),
@@ -1137,7 +1139,6 @@ mod tests {
             if !flushed {
                 messages.retain(|message| !matches!(message, Message::BenchmarkFlush { .. }));
             }
-            // A nonzero exit is what a crashed title looks like to the host; the flush decides.
             let status = collect(
                 &mut evidence,
                 Some(Ran {

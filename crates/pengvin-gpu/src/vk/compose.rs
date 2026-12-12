@@ -4,19 +4,85 @@ use super::ffi::*;
 use super::image::NativeImage;
 use pengvin_probe::Mutex;
 
-pub(crate) const SDR_COLOR_SPACE: u32 = 0;
-
 mod hdr;
 
-pub(crate) const HDR10_PQ_COLOR_SPACE: u32 = 12;
+/// What a plane's values are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// sRGB-encoded BT.709 (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).
+    Srgb,
+    /// PQ-encoded BT.2020 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).
+    Pq,
+}
+
+impl Space {
+    /// A PresentX plane's DXGI color space; none for one that is not shown.
+    pub(crate) fn from_dxgi(color_space: u32) -> Option<Self> {
+        match color_space {
+            0 => Some(Self::Srgb),
+            12 => Some(Self::Pq),
+            _ => None,
+        }
+    }
+}
+
+/// What a composer writes: sRGB-encoded BT.709, or HDR10 (PQ-encoded BT.2020) composed in linear light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    Sdr,
+    Hdr10,
+}
+
+impl Output {
+    /// The output a present's planes are shown on: HDR10 when any of them is PQ.
+    pub(crate) fn for_planes(planes: &[Plane]) -> Self {
+        if planes.iter().any(|p| p.space == Space::Pq) { Self::Hdr10 } else { Self::Sdr }
+    }
+}
+
+/// How a plane's values become what is written: chosen by the plane's space and the composer's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transfer {
+    Sdr,
+    /// A PQ plane on an SDR output, as an SDR plane beside it in HDR10 would show it: the scene at `scene_scale`,
+    /// SDR white at `ui_white`, brighter clipped.
+    PqToSdr,
+    DecodePq,
+    LinearizeSdr,
+    EncodePq,
+}
+
+impl Transfer {
+    fn of(space: Space, output: Output) -> Self {
+        match (space, output) {
+            (Space::Srgb, Output::Sdr) => Self::Sdr,
+            (Space::Pq, Output::Sdr) => Self::PqToSdr,
+            (Space::Srgb, Output::Hdr10) => Self::LinearizeSdr,
+            (Space::Pq, Output::Hdr10) => Self::DecodePq,
+        }
+    }
+
+    /// Whether what this writes is sRGB-encoded (so keyed and resampled as such).
+    fn writes_srgb(self) -> bool {
+        matches!(self, Self::Sdr | Self::PqToSdr)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Plane<'a> {
     pub image: &'a NativeImage,
-    pub color_space: u32,
+    pub space: Space,
     pub source: Option<[i32; 4]>,
     pub placement: Option<[f32; 4]>,
     pub key: Option<[f32; 4]>,
+}
+
+/// Normalize the title's PresentX list before taking the UI plane or a capture. Do not
+/// reorder the splash's own planes: its keyed PQ prompt belongs above the background.
+pub(crate) fn scene_first(planes: &mut [Plane]) {
+    if let Some(scene) = planes.iter().position(|p| p.space == Space::Pq) {
+        planes[..=scene].rotate_right(1);
+    }
 }
 
 impl Plane<'_> {
@@ -400,14 +466,19 @@ pub(crate) fn copy_shown(
     barrier(&[transition(frame.0, source, held), transition(image, target, to)]);
 }
 
+/// Indexed by onto (0 the target, 1 the grid), over (drawn over the planes beneath), the plane's space (`Space as
+/// usize`), whether its view is sRGB, and the filter.
+type Pipelines = [[[[[VkPipeline; FILTERS.len()]; 2]; 2]; 2]; 2];
+
 pub struct Composer {
     ctx: &'static VkContext,
     format: VkFormat,
+    output: Output,
     grid_format: VkFormat,
     sampler: VkSampler,
     set_layout: VkDescriptorSetLayout,
     layout: VkPipelineLayout,
-    pipelines: [[[[VkPipeline; FILTERS.len()]; 2]; 2]; 2],
+    pipelines: Pipelines,
     unchanged: VkPipeline,
     limit: u32,
     grids: Mutex<Grids>,
@@ -435,19 +506,7 @@ enum Composition {
 }
 
 impl Composer {
-    pub fn new(ctx: &'static VkContext, format: VkFormat) -> Result<Self, VkError> {
-        Self::with_format(ctx, format, false)
-    }
-
-    pub(crate) fn new_hdr10(ctx: &'static VkContext, format: VkFormat) -> Result<Self, VkError> {
-        Self::with_format(ctx, format, true)
-    }
-
-    fn with_format(
-        ctx: &'static VkContext,
-        format: VkFormat,
-        hdr10: bool,
-    ) -> Result<Self, VkError> {
+    pub fn new(ctx: &'static VkContext, format: VkFormat, output: Output) -> Result<Self, VkError> {
         let push = ctx
             .dev
             .cmd_push_descriptor_set_khr
@@ -460,15 +519,15 @@ impl Composer {
         let mut this = Self {
             ctx,
             format,
-            grid_format: if hdr10 {
-                VK_FORMAT_R16G16B16A16_SFLOAT
-            } else {
-                GRID_FORMAT
+            output,
+            grid_format: match output {
+                Output::Sdr => GRID_FORMAT,
+                Output::Hdr10 => VK_FORMAT_R16G16B16A16_SFLOAT,
             },
             sampler: VK_NULL_HANDLE,
             set_layout: VK_NULL_HANDLE,
             layout: VK_NULL_HANDLE,
-            pipelines: [[[[VK_NULL_HANDLE; FILTERS.len()]; 2]; 2]; 2],
+            pipelines: [[[[[VK_NULL_HANDLE; FILTERS.len()]; 2]; 2]; 2]; 2],
             unchanged: VK_NULL_HANDLE,
             limit: (properties.limitsAndSparse[0] >> 32) as u32,
             grids: Mutex::new(Grids::default()),
@@ -546,81 +605,65 @@ impl Composer {
             )
         })?;
         let vertex = this.module(&vertex_spirv())?;
-        let built = if hdr10 {
-            this.build_hdr10(vertex)
-        } else {
-            this.build_sdr(vertex)
+        let built = match output {
+            Output::Sdr => this.build_sdr(vertex),
+            Output::Hdr10 => this.build_hdr10(vertex),
         };
         unsafe { (ctx.dev.destroy_shader_module)(ctx.device, vertex, std::ptr::null()) };
         built?;
         Ok(this)
     }
 
-    fn build_sdr(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
-        (0..4 * FILTERS.len()).try_for_each(|variant| {
-            let (over, srgb_view) = (
-                variant / FILTERS.len() >= 2,
-                variant / FILTERS.len() % 2 == 1,
-            );
-            let filter = variant % FILTERS.len();
-            let fragment = self.module(&fragment_spirv(srgb_view, over, FILTERS[filter]))?;
-            let made = [self.format, self.grid_format]
-                .into_iter()
-                .enumerate()
-                .try_for_each(|(onto, f)| {
-                    let made = self.pipeline(vertex, fragment, over, f)?;
-                    self.pipelines[onto][usize::from(over)][usize::from(srgb_view)][filter] = made;
-                    Ok(())
-                });
-            unsafe {
-                (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null())
-            };
-            made
-        })
+    /// A pipeline for a plane of `space` with the transfer this composer's output gives it, drawn over what is beneath
+    /// or not: an SDR plane drawn over is premultiplied, a PQ one is not.
+    fn plane_pipeline(
+        &self,
+        vertex: VkShaderModule,
+        (space, over, srgb, filter): (Space, bool, bool, Filter),
+        format: VkFormat,
+    ) -> Result<VkPipeline, VkError> {
+        let transfer = Transfer::of(space, self.output);
+        let fragment = self.module(&fragment_spirv(srgb, over, filter, transfer))?;
+        let pipeline = self.pipeline(vertex, fragment, over, format);
+        unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
+        pipeline
     }
 
+    /// The planes' pipelines onto the grid (`onto` 1), and for SDR onto the target too.
+    fn build_planes(&mut self, vertex: VkShaderModule, onto: &[(usize, VkFormat)]) -> Result<(), VkError> {
+        for &(at, format) in onto {
+            for over in [false, true] {
+                for space in [Space::Srgb, Space::Pq] {
+                    // A PQ plane's values are codes: never read through an sRGB view.
+                    let views: &[bool] = if space == Space::Srgb { &[false, true] } else { &[false] };
+                    for &srgb in views {
+                        for (i, &filter) in FILTERS.iter().enumerate() {
+                            let filter = if i == 0 && self.output == Output::Hdr10 { Filter::Area(2) } else { filter };
+                            self.pipelines[at][usize::from(over)][space as usize][usize::from(srgb)][i] =
+                                self.plane_pipeline(vertex, (space, over, srgb, filter), format)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_sdr(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
+        self.build_planes(vertex, &[(0, self.format), (1, self.grid_format)])
+    }
+
+    /// The planes are drawn onto the linear grid with area filters only; the grid is encoded onto the target.
     fn build_hdr10(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
-        let make = |this: &Self, srgb, over, sampling, transfer, format| {
-            let words = fragment_spirv_with_transfer(srgb, over, sampling, transfer);
-            let fragment = this.module(&words)?;
-            let pipeline = this.pipeline(vertex, fragment, over, format);
-            unsafe {
-                (this.ctx.dev.destroy_shader_module)(this.ctx.device, fragment, std::ptr::null())
-            };
-            pipeline
-        };
-        self.pipelines[0][0][0][0] = make(
-            self,
-            false,
-            false,
-            Filter::Bilinear,
-            Transfer::EncodePq,
-            self.format,
-        )?;
+        self.build_planes(vertex, &[(1, self.grid_format)])?;
+        let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq))?;
+        let encode = self.pipeline(vertex, fragment, false, self.format);
+        unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
+        self.pipelines[0][0][0][0][0] = encode?;
         let fragment = self.module(&unchanged_spirv())?;
         let unchanged = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.unchanged = unchanged?;
-        for (i, &sampling) in FILTERS.iter().enumerate().skip(1) {
-            self.pipelines[1][0][0][i] = make(
-                self,
-                false,
-                false,
-                sampling,
-                Transfer::DecodePq,
-                self.grid_format,
-            )?;
-            for srgb in [false, true] {
-                self.pipelines[1][1][usize::from(srgb)][i] = make(
-                    self,
-                    srgb,
-                    true,
-                    sampling,
-                    Transfer::LinearizeSdr,
-                    self.grid_format,
-                )?;
-            }
-        }
         Ok(())
     }
 
@@ -962,13 +1005,14 @@ impl Composer {
         }
     }
 
+    /// `over`: drawn over the planes beneath (every plane but the first): blended, and an SDR one premultiplied. How
+    /// its values are read is its space's, whatever its place.
     fn draw_plane(&self, cmd: VkCommandBuffer, onto: usize, over: bool, plane: &Plane, placed: &Placed) {
-        let hdr10 = self.grid_format == VK_FORMAT_R16G16B16A16_SFLOAT;
-        let srgb = (!hdr10 || over) && plane.image.format_info.is_srgb;
-        let sampling = filter(placed.footprint).max(usize::from(hdr10));
+        let srgb = plane.space == Space::Srgb && plane.image.format_info.is_srgb;
+        let sampling = plane_filter(self.output == Output::Hdr10, plane.image, placed);
         self.draw(
             cmd,
-            self.pipelines[onto][usize::from(over)][usize::from(srgb)][sampling],
+            self.pipelines[onto][usize::from(over)][plane.space as usize][usize::from(srgb)][sampling],
             plane.image.default_view,
             VK_IMAGE_LAYOUT_GENERAL,
             (plane.image.desc.width, plane.image.desc.height),
@@ -992,6 +1036,19 @@ impl Composer {
         self.record_composition(cmd, planes, target, view, extent, final_layout, mode);
     }
 
+    /// The planes alone, as the title shows them, without PengVIn's menu: what a capture of the title reads.
+    pub(crate) fn record_alone(
+        &self,
+        cmd: VkCommandBuffer,
+        planes: &[Plane],
+        target: (VkImage, VkImageView),
+        extent: VkExtent2D,
+        final_layout: VkImageLayout,
+    ) {
+        let (image, view) = target;
+        self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None, None, false);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_composition(
         &self,
@@ -1006,27 +1063,14 @@ impl Composer {
         self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None, true);
     }
 
+    /// An HDR10 composition of `planes`, whatever their spaces, in their order.
     pub(crate) fn prepare_hdr10<'a>(
         &self,
         planes: &[Plane<'a>],
         extent: VkExtent2D,
     ) -> Result<HdrComposition<'a>, VkError> {
-        let mut scene = None;
-        for (i, plane) in planes.iter().enumerate() {
-            match plane.color_space {
-                0 => (),
-                HDR10_PQ_COLOR_SPACE if scene.is_none() => scene = Some(i),
-                other => {
-                    return Err(VkError::Unsupported(format!(
-                        "HDR10 composition plane color space {other}"
-                    )));
-                }
-            }
-        }
-        let scene = scene.ok_or_else(|| {
-            VkError::Unsupported("HDR10 composition requires a PQ scene plane".into())
-        })?;
         if let [plane] = planes
+            && plane.space == Space::Pq
             && pq_unchanged(
                 &plane.shape(),
                 plane.image.format_info.vk_format,
@@ -1045,10 +1089,8 @@ impl Composer {
         let grid = self.grid(extent).ok_or_else(|| {
             VkError::Unsupported("HDR10 linear composition image is unavailable".into())
         })?;
-        let mut ordered = planes.to_vec();
-        ordered[..=scene].rotate_right(1);
         Ok(HdrComposition {
-            planes: ordered,
+            planes: planes.to_vec(),
             extent,
             hdr: Hdr::Grid(grid),
         })
@@ -1080,7 +1122,7 @@ impl Composer {
     fn draws_directly(&self, planes: &[Plane], shapes: &[Shape], placed: &[Option<Placed>]) -> bool {
         matches!(self.format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_R8G8B8A8_UNORM)
             && planes.len() == 2
-            && planes.iter().all(|p| p.color_space == SDR_COLOR_SPACE && p.image.desc.dxgi_format == 28)
+            && planes.iter().all(|p| p.space == Space::Srgb && p.image.desc.dxgi_format == 28)
             && shapes[0].rect() == [0, 0, shapes[0].width as i32, shapes[0].height as i32]
             && shapes[0].spot() == [0.0, 0.0, 1.0, 1.0]
             && placed[0].is_some_and(|p| p.footprint == [1.0, 1.0])
@@ -1189,9 +1231,9 @@ impl Composer {
                 unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, pool, index) };
             }
         };
-        let sampling = filter(placed.footprint).max(onto * usize::from(self.grid_format == VK_FORMAT_R16G16B16A16_SFLOAT));
+        let sampling = plane_filter(onto == 1 && self.output == Output::Hdr10, image, &placed);
         stamp(2);
-        self.draw(cmd, self.pipelines[onto][1][0][sampling], image.default_view,
+        self.draw(cmd, self.pipelines[onto][1][Space::Srgb as usize][0][sampling], image.default_view,
             VK_IMAGE_LAYOUT_GENERAL, size, &placed, None);
         stamp(3);
         cpu.elapsed().as_nanos() as u64
@@ -1318,7 +1360,7 @@ impl Composer {
                 self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw(
                     cmd,
-                    self.pipelines[0][0][0][filter(whole.footprint)],
+                    self.pipelines[0][0][0][0][filter(whole.footprint)],
                     grid_view,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     (held.width, held.height),
@@ -1371,7 +1413,7 @@ impl Drop for Composer {
     fn drop(&mut self) {
         let (dev, device) = (&self.ctx.dev, self.ctx.device);
         unsafe {
-            let pipelines = self.pipelines.into_iter().flatten().flatten().flatten();
+            let pipelines = self.pipelines.into_iter().flatten().flatten().flatten().flatten();
             for p in pipelines.chain([self.unchanged]) {
                 if p != VK_NULL_HANDLE {
                     (dev.destroy_pipeline)(device, p, std::ptr::null());
@@ -1742,6 +1784,20 @@ pub(crate) const FILTERS: [Filter; 5] = [
     Filter::AreaLoop,
 ];
 
+fn plane_filter(hdr: bool, image: &NativeImage, placed: &Placed) -> usize {
+    let sampling = filter(placed.footprint);
+    if !hdr || sampling != 0 {
+        return sampling;
+    }
+    let unit = matches!(
+        image.format_info.vk_format,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SRGB
+    ) && image.desc.width.max(image.desc.height) <= 1 << 23
+        && placed.footprint.iter().all(|&f| f > 0.0 && f <= 1.0)
+        && placed.uv.iter().all(|v| (0.0..=1.0).contains(v));
+    usize::from(!unit)
+}
+
 pub(crate) fn filter(footprint: [f32; 2]) -> usize {
     let widest = footprint[0].max(footprint[1]);
     if widest <= 1.0 {
@@ -1763,24 +1819,14 @@ struct Totals {
     excess: Option<u32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Transfer {
-    Sdr,
-    DecodePq,
-    LinearizeSdr,
-    EncodePq,
-}
-
-pub(crate) fn fragment_spirv(srgb_view: bool, premultiplied: bool, filter: Filter) -> Vec<u32> {
-    fragment_spirv_with_transfer(srgb_view, premultiplied, filter, Transfer::Sdr)
-}
-
-fn fragment_spirv_with_transfer(
+pub(crate) fn fragment_spirv(
     srgb_view: bool,
-    premultiplied: bool,
+    over: bool,
     filter: Filter,
     transfer: Transfer,
 ) -> Vec<u32> {
+    let straight_pq = over && matches!(transfer, Transfer::PqToSdr | Transfer::DecodePq);
+    let premultiplied = over && !straight_pq;
     let (mut s, glsl, main, vars) = Spirv::new(spv::FRAGMENT, 4);
     let [plane, uv, color, push] = [vars[0], vars[1], vars[2], vars[3]];
     s.op(op::EXECUTION_MODE, &[main, spv::ORIGIN_UPPER_LEFT]);
@@ -1871,8 +1917,16 @@ fn fragment_spirv_with_transfer(
     let texture = s.val(op::LOAD, sampled, &[plane]);
     let key_at = s.val(op::ACCESS_CHAIN, vec4_push, &[push, steps[3]]);
     let key = s.val(op::LOAD, vec4, &[key_at]);
+    // The key is an sRGB colour: a plane in linear light is keyed by what it shows as SDR.
     let keyed = |s: &mut Spirv, out: u32| {
-        let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[out, out, 0, 1, 2]);
+        let shown = s.val(op::VECTOR_SHUFFLE, vec3, &[out, out, 0, 1, 2]);
+        let rgb = match &hdr {
+            Some(hdr) if !transfer.writes_srgb() => {
+                let sdr = hdr.linear_to_sdr(s, shown);
+                srgb.encode(s, sdr)
+            }
+            _ => shown,
+        };
         let key_rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[key, key, 0, 1, 2]);
         let tolerance = s.val(op::COMPOSITE_EXTRACT, float, &[key, 3]);
         let apart = s.val(op::F_SUB, vec3, &[rgb, key_rgb]);
@@ -1886,6 +1940,15 @@ fn fragment_spirv_with_transfer(
         let ratio = s.val(op::F_DIV, float, &[past, scale]);
         let kept = s.val(op::EXT_INST, float, &[glsl, spv::FCLAMP, ratio, f0, f1]);
         let keep = s.val(op::SELECT, float, &[on, kept, f1]);
+        // The key compares straight colour. The blend equation, however, expects
+        // premultiplied RGB; apply the source alpha before scaling all channels by keep.
+        let out = if straight_pq {
+            let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[out, 3]);
+            let scaled = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[shown, alpha]);
+            s.val(op::COMPOSITE_CONSTRUCT, vec4, &[scaled, alpha])
+        } else {
+            out
+        };
         s.val(op::VECTOR_TIMES_SCALAR, vec4, &[out, keep])
     };
     if filter == Filter::Bilinear {
@@ -1895,10 +1958,17 @@ fn fragment_spirv_with_transfer(
             &[texture, at, spv::LOD, f0],
         );
         let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
-        let (shown, alpha) = if let Some(hdr) = &hdr {
-            debug_assert!(transfer == Transfer::EncodePq);
+        let (shown, alpha) = if transfer == Transfer::EncodePq {
+            let hdr = hdr.as_ref().expect("made for every transfer but Sdr");
             (hdr.encode_pq(&mut s, rgb), f1)
+        } else if transfer == Transfer::PqToSdr {
+            let hdr = hdr.as_ref().expect("made for every transfer but Sdr");
+            let decoded = hdr.decode_pq(&mut s, rgb);
+            let sdr = hdr.linear_to_sdr(&mut s, decoded);
+            let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[texel, 3]);
+            (srgb.encode(&mut s, sdr), alpha)
         } else {
+            debug_assert!(transfer == Transfer::Sdr, "drawn onto the HDR grid with area filters only");
             let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[texel, 3]);
             let shown = if srgb_view {
                 srgb.encode(&mut s, rgb)
@@ -1987,8 +2057,22 @@ fn fragment_spirv_with_transfer(
             let excess = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[excess, weight]);
             (linear, alpha_weight, Some(excess))
         } else if let Some(hdr) = &hdr {
-            debug_assert!(transfer == Transfer::DecodePq);
-            (hdr.decode_pq(s, rgb), weight, None)
+            let linear = match transfer {
+                Transfer::DecodePq => hdr.decode_pq(s, rgb),
+                Transfer::PqToSdr => {
+                    let decoded = hdr.decode_pq(s, rgb);
+                    hdr.linear_to_sdr(s, decoded)
+                }
+                _ => {
+                    debug_assert!(transfer == Transfer::LinearizeSdr);
+                    let sdr = if srgb_view { clamped(s, rgb) } else {
+                        let encoded = clamped(s, rgb);
+                        srgb.decode(s, encoded)
+                    };
+                    hdr.sdr_to_linear(s, sdr)
+                }
+            };
+            (linear, weight, None)
         } else if srgb_view {
             (clamped(s, rgb), weight, None)
         } else {
@@ -2120,7 +2204,7 @@ fn fragment_spirv_with_transfer(
     let per_weight = reciprocal(&mut s, totals.weight);
     let mean_linear = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[totals.linear, per_cover]);
     let mean_alpha = s.val(op::F_MUL, float, &[totals.alpha, per_weight]);
-    let mean = if transfer == Transfer::Sdr {
+    let mean = if transfer.writes_srgb() {
         srgb.encode(&mut s, mean_linear)
     } else {
         mean_linear
@@ -2170,19 +2254,19 @@ mod results_tests {
             composer.barrier(cmd, None, &[transition(overlay.image, source, sampled), transition(image, cleared, drawn)]);
             composer.begin(cmd, attachment, extent, ATTACHMENT_LOAD_OP_LOAD);
             composer.draw_perf_hud(cmd, 0, extent, PerfHud {
-                plane: Plane { image: &overlay, color_space: 0, source: None, placement: Some([0.25, 0.25, 0.75, 0.75]), key: None },
+                plane: Plane { image: &overlay, space: Space::Srgb, source: None, placement: Some([0.25, 0.25, 0.75, 0.75]), key: None },
                 query: Some(query.pool),
             });
             unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
             composer.barrier(cmd, None, &[transition(image, drawn,
                 (general, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT))]);
         });
-        for (i, pixel) in actual.chunks_exact(4).enumerate() {
+        for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
             if [5, 6, 9, 10].contains(&i) {
                 let expected = [120u8, 102, 105, 255];
                 assert!(pixel.iter().zip(expected).all(|(&seen, want)| seen.abs_diff(want) <= 1), "{pixel:?}");
             } else {
-                assert_eq!(pixel, [200, 125, 50, 255]);
+                assert_eq!(*pixel, [200, 125, 50, 255]);
             }
         }
         let mut stamps = [0u64; 2];
@@ -2197,7 +2281,7 @@ mod results_tests {
         draw: impl FnOnce(&Composer, VkCommandBuffer, VkImage, VkImageView, VkExtent2D, VkImageLayout),
     ) -> Vec<u8> {
         let ctx = VkContext::global().unwrap();
-        let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM).unwrap();
+        let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
         let extent = VkExtent2D {
             width: 4,
             height: 4,

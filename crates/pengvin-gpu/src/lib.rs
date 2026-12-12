@@ -10,6 +10,7 @@ pub(crate) mod host_thread;
 pub mod hud;
 pub(crate) mod menu_overlay;
 pub mod object;
+pub mod pacing;
 pub mod topology;
 pub mod upscaler;
 pub mod vk;
@@ -21,12 +22,14 @@ pub use d3d12x::textures::{
     pages_mapped as texture_pages_mapped,
     pages_mapped_later as texture_pages_mapped_later, read as texture_read,
     rewritten as texture_rewritten, write as texture_write,
+    notify_unmapped as texture_unmapped,
 };
 pub use um::rewritten_all_views;
 pub use d3d12x::streamed;
 pub(crate) mod query;
 pub mod resource;
 pub mod settings;
+mod shot;
 pub mod splash;
 pub(crate) mod splash_font;
 pub(crate) mod splash_layout;
@@ -37,6 +40,7 @@ pub(crate) mod title_memory;
 mod cpu_only;
 pub mod gpu_only;
 pub mod um;
+pub mod pager_vram;
 
 mod clock;
 
@@ -96,7 +100,10 @@ pub fn set_table_drain(drain: fn(), issued: fn() -> u64) {
     d3d12x::slot_map::set_table_drain(drain, issued);
 }
 
-pub fn set_pool_table_scan(scan: fn(u64, u64, fn(u64), fn())) {
+/// A table scan over a pool: its start and end, what marks a write and what ends the scan.
+pub type PoolTableScan = fn(u64, u64, fn(u64), fn());
+
+pub fn set_pool_table_scan(scan: PoolTableScan) {
     d3d12x::bindless_split::set_pool_table_scan(scan);
 }
 
@@ -124,17 +131,13 @@ pub extern "win64" fn title_freed(slot: u64) {
     d3d12x::slot_map::title_freed(slot);
 }
 
+pub extern "win64" fn title_fence_polled(address: u64, target: u64) -> bool {
+    d3d12x::fence::wait_polled(address, target)
+}
+
 /// It takes no lock of the queue order and spawns nothing.
 pub extern "win64" fn title_stored(at: u64, value: u64, init: bool) {
     d3d12x::queue::title_stored(at, value, init);
-}
-
-pub fn memory_wait_stalls() -> u64 {
-    d3d12x::queue::memory_stalls()
-}
-
-pub fn memory_wait_counts() -> (u64, u64, u64, u64, u64) {
-    d3d12x::queue::memory_wait_counts()
 }
 
 pub fn begin_table_drain() -> u64 {
@@ -183,6 +186,11 @@ pub fn switch_frame_generation(on: bool) {
 
 pub fn frame_generation_can_run() -> bool {
     vk::framegen::can_stand()
+}
+
+/// Whether the card offers AMD Anti-Lag 2 (`VK_AMD_anti_lag`): it is enabled then, and the menu switches to it live.
+pub fn anti_lag_offered() -> bool {
+    vk::anti_lag::offered()
 }
 
 pub fn title_read_guarded(at: u64, out: &mut [u8]) -> Option<bool> {

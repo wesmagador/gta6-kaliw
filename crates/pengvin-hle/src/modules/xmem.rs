@@ -2,7 +2,6 @@
 //! what constrains addresses (alignment, 2 MiB pages, address-bit limits) is honoured.
 #![allow(non_snake_case)]
 // Title code passes pointers the real API would trust.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -85,6 +84,19 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc(base, size, kind, flags, protect, false)
+}
+
+/// `XMemVirtualAlloc`; with `on_demand`, committed graphics memory is only reserved, at the
+/// address and alignment it would have had, for `crate::slot2` to back chunk by chunk.
+pub(crate) fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    on_demand: bool,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -134,6 +146,11 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(
         && size.is_multiple_of(4096);
     let reserved = kind & MEM_RESERVE_PLACEHOLDER != 0;
     let spanned = base.is_null() && (backed || reserved);
+    // Spanned and aligned as the committed memory would be, but nothing is committed or backed.
+    let backed = backed && !on_demand;
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     let asked_size = size;
     let size = if spanned {
         size.next_multiple_of(pengvin_gpu::um::CELL)
@@ -328,9 +345,12 @@ fn unback(at: usize) {
 }
 
 /// The protection bits say how each processor reaches the memory (0x200 uncached, 0x400 write-combined, 0x800 and up the GPU's);
-/// logged for the 1st, 2nd, 4th.. time of each, with how much so far.
+/// logged with diagnostics for the 1st, 2nd, 4th.. time of each, with how much so far.
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
     pengvin_probe::emit!(Asked { address: at as u64, bytes: size as u64, protection: protect, kind, flags });
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: pengvin_probe::Mutex<Option<Seen>> = pengvin_probe::Mutex::new(None);
     let (n, bytes) = {
@@ -1252,8 +1272,12 @@ pub(crate) extern "win64" fn XMemGetWorkingSetStatistics(
         gpu_optimal_limit: pengvin_gpu::console::current().title_memory().0,
         ..Default::default()
     };
-    // Logged at the first asking and every 1,024th: a title that budgets its streaming from these figures acts on them.
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    // Logged at the first asking, and with diagnostics every 1,024th: a title that budgets its streaming from these figures acts on them.
+    let asked = if ASKED.load(Ordering::Relaxed) == 0 || cfg!(feature = "diagnostics") {
+        ASKED.fetch_add(1, Ordering::Relaxed)
+    } else {
+        1
+    };
     if asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,

@@ -540,7 +540,10 @@ pub(crate) fn key_cap_number(token: &str) -> i32 {
 /// direction as the title picks it (tables 0x14619d170 / 0x14619d150, Series 1.0.2.1).
 pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
     let number = icon_number_inner(code, a, b);
-    log_prompt_picture(code, a, b, number);
+    note_asked_action(code, a, b, number);
+    if cfg!(feature = "diagnostics") {
+        log_prompt_picture(code, a, b, number);
+    }
     number
 }
 
@@ -548,7 +551,9 @@ pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
 /// with the keyboard in use, so the cap shows that action's button on a controller.
 fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
     let asked = action::asking();
-    action::log_asked(code, a, b, number, asked);
+    if cfg!(feature = "diagnostics") {
+        action::log_asked(code, a, b, number, asked);
+    }
     if let Some((id, object)) = asked
         && code >> 16 != 0
         && code & 0xffff == 0x30ff
@@ -567,7 +572,6 @@ fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
 }
 
 fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
-    note_asked_action(code, a, b, number);
     static SEEN: pengvin_probe::Mutex<Vec<(u32, u8, u8, i32)>> = pengvin_probe::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     if seen.len() >= 256 || seen.contains(&(code, a, b, number)) {

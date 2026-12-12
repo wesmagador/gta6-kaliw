@@ -13,7 +13,7 @@ impl Default for Interval {
 }
 
 pengvin_core::choices!(open Interval {
-    Interval::Title => "Title timing",
+    Interval::Title => "Title default",
     Interval::Ms(0.0) => "Uncapped",
     Interval::Ms(10.0) => "10 ms",
 });

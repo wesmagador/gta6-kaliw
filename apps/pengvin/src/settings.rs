@@ -4,15 +4,16 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use pengvin_core::config::{Entry, Installed, Origins, Section, Source};
-use pengvin_core::hud::Level;
+use pengvin_core::hud::{Corner, Level};
 use pengvin_core::paths::{self, Place};
 use pengvin_gpu::console::Console;
 use pengvin_gpu::frame::DrawRange;
-use pengvin_gpu::settings::{CardDetail, DiscardPoison, DiscardZero, KeptMb, TargetsOnCard};
+use pengvin_gpu::settings::{CardDetail, DiscardPoison, DiscardZero, FrameStart, KeptMb, MipBias, TargetsOnCard};
 use pengvin_gpu::topology::Affinity;
 use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
-use pengvin_hle::settings::{Fly, KeyScript, Sensitivity, SkipBink};
+use pengvin_hle::modules::title_set::TitleSet;
+use pengvin_hle::settings::{Fly, FsrSharpness, KeyScript, Sensitivity, SkipBink};
 use pengvin_loader::frame_rate::Interval;
 use pengvin_loader::resolution::{Fsr4, Fsr4Preset, Output, RenderScale, Upscaler};
 use pengvin_loader::route::{Aim, Clock, Route, SPIN_TURN_MS, SpinStick, Wheel};
@@ -24,7 +25,8 @@ use crate::run::failure::Failure;
 
 pengvin_core::section! {
     pub struct Settings / SettingsLayer as "General" {
-        #[help = "The folder with the title's files: it holds game_scarlett_master.exe and shaders.rpf."]
+        #[title = "Title folder"]
+        #[help = "Requires game_scarlett_master.exe and shaders.rpf."]
         pub game: Option<Place> = None,
     }
     sections {
@@ -43,13 +45,15 @@ pengvin_core::section! {
 
 pengvin_core::section! {
     pub struct Paths / PathsLayer {
-        #[help = "Where the title keeps its saves and the in-game menu its settings."]
+        #[title = "Saves"]
+        #[help = "Includes in-game menu settings."]
         pub saves: Place = Place::new(paths::data_home().join("saves")),
-        #[help = "Compiled shaders: ours and the driver's."]
+        #[title = "Shader cache"]
         pub cache: Place = Place::new(paths::cache_home()),
-        #[help = "Each run's log and record."]
+        #[title = "Run logs"]
         pub logs: Place = Place::new(paths::state_home().join("runs")),
-        #[help = "What Setup fetches and builds: the patched Mesa and the FSR 4 files."]
+        #[title = "Components"]
+        #[help = "Patched RADV and AMD FSR files."]
         pub deps: Place = Place::new(paths::data_home().join("deps")),
     }
 }
@@ -78,59 +82,79 @@ impl Paths {
 
 pengvin_core::section! {
     pub struct Title / TitleLayer {
-        #[help = "The console the title is told it runs on."]
         pub console: Console = Console::SeriesX,
         #[title = "Skip videos"]
-        #[help = "Which of the title's videos are skipped."]
         pub skip_bink: SkipBink = SkipBink::Intro,
-        #[help = "PengVIn's own picture while the title starts."]
+        #[title = "Splash screen"]
         pub splash: bool = true,
-        #[help = "The PengVIn page in the title's pause menu. Its window mode, output size, frame rate, VSync and upscaler are this file's settings: a change made there is written here."]
+        #[title = "PengVIn pause menu"]
+        #[help = "Display settings are shared with the launcher."]
         pub menu: bool = true,
-        #[help = "Which CPUs the title's threads may run on."]
-        pub affinity: Affinity = Affinity::Ccd,
+        #[title = "CPU affinity"]
+        pub affinity: Affinity = Affinity::Split,
+        #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
+        pub first_person: bool = true,
     }
 }
 
 pengvin_core::section! {
     pub struct Display / DisplayLayer {
-        #[help = "The size the title renders its picture for: the monitor's, or WIDTHxHEIGHT like 2560x1440."]
+        #[title = "Output resolution"]
         pub output: Option<Output> = None,
         pub fullscreen: bool = false,
-        #[help = "The monitor the window opens on, by its name, like DP-1."]
+        #[help = "Display name, e.g. DP-1."]
         pub monitor: Option<Monitor> = None,
         #[title = "VSync"]
+        #[help = "Reduces screen tearing."]
         pub vsync: bool = false,
-        #[help = "The least time between frames, in milliseconds: 10 caps the title at 100 a second, 0 does not cap it."]
+        #[title = "Frame rate limit"]
         pub frame_interval: Interval = Interval::Ms(10.0),
-        #[help = "The share of the output size the title's own upscaler renders at, from 0.5 to 1.0."]
+        #[title = "Low latency"]
+        #[help = "Reduces input latency."]
+        pub frame_start: FrameStart = FrameStart::PresentTimed,
+        #[title = "Render scale"]
+        #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
-        #[help = "The upscaler: the title's own, AMD FSR 4 or FSR 3.1 (they need AMD's files: Setup fetches them), or off to render at the output size (off wins over display.render_scale). The in-game menu changes it too; a change applies on the next launch."]
+        #[title = "Upscaling"]
+        #[help = "Restart required."]
         pub upscaler: Upscaler = Upscaler::Title,
-        #[help = "The share of the output size the upscaler renders at. With the title's upscaler, PengVIn's page in the pause menu has to be on (title.menu), and display.render_scale wins over it."]
+        #[title = "Quality preset"]
+        #[help = "Lower settings improve performance at the cost of image quality."]
         pub upscaler_quality: Fsr4Preset = Fsr4Preset::Quality,
-        #[help = "AMD's frame generation, with FSR 4. The in-game menu switches it too, at once. A benchmark runs without it."]
+        #[title = "Frame generation"]
+        #[help = "Disabled during benchmarks."]
         pub frame_generation: bool = false,
+        #[help = "Also controls the screen colour gradient."]
+        pub vignette: bool = true,
+        #[title = "Depth of field"]
+        #[help = "Restart required."]
+        pub depth_of_field: bool = true,
         #[title = "MangoHud"]
-        #[help = "Runs the title under MangoHud, when it is installed."]
         pub hud: bool = false,
         #[title = "MangoHud config"]
         pub hud_config: Option<Place> = None,
-        #[title = "Performance HUD"]
-        #[help = "PengVIn's own frame-time overlay. F3 steps through its levels in game."]
+        #[title = "Performance overlay"]
+        #[help = "F3 cycles through HUD modes."]
         pub perf_hud: Level = Level::Off,
+        #[title = "Performance overlay corner"]
+        pub perf_hud_corner: Corner = Corner::TopLeft,
+        #[title = "Performance overlay opacity"]
         pub perf_hud_alpha: Option<f32> = None,
+        #[title = "Performance overlay background opacity"]
+        #[help = "0 to 1. The figures stay as opaque as the overlay."]
+        pub perf_hud_background: f32 = 1.0,
+        #[title = "Performance overlay size"]
         pub perf_hud_scale: f32 = 1.0,
         #[title = "HDR"]
         pub hdr: bool = false,
-        #[title = "HDR peak"]
-        #[help = "The display's peak brightness in nits, from 100 to 10000."]
+        #[title = "Peak brightness"]
+        #[help = "100 to 10,000 nits."]
         pub hdr_peak: PeakNits = PeakNits::default(),
-        #[title = "HDR paper white"]
-        #[help = "How bright the scene's white is, in nits, from 80 to 1000."]
+        #[title = "Paper white"]
+        #[help = "80 to 1,000 nits."]
         pub hdr_paper_white: WhiteNits = WhiteNits::default(),
-        #[title = "HDR UI white"]
-        #[help = "How bright the menus and the HUD are, in nits. Unset, they follow paper white."]
+        #[title = "Menu and HUD brightness"]
+        #[help = "In nits. Defaults to paper white."]
         pub hdr_ui_white: Option<WhiteNits> = None,
     }
 }
@@ -139,6 +163,16 @@ impl Display {
     /// FidelityFX's preset when the upscaler is FSR 4 or FSR 3.1.
     pub fn fidelityfx(&self) -> Fsr4 {
         self.upscaler.fidelityfx(self.upscaler_quality)
+    }
+
+    /// How the performance HUD looks: its opacity, background opacity, size and corner.
+    pub fn perf_hud_look(&self) -> pengvin_gpu::hud::Look {
+        pengvin_gpu::hud::Look {
+            alpha: self.perf_hud_alpha,
+            background: self.perf_hud_background,
+            scale: self.perf_hud_scale,
+            corner: self.perf_hud_corner,
+        }
     }
 
     /// The title's own upscaler's scale: 1.0 when the upscaler is off, whatever display.render_scale says,
@@ -154,31 +188,35 @@ impl Display {
 pengvin_core::section! {
     pub struct Audio / AudioLayer {
         pub mute: bool = false,
+        #[title = "DualSense speaker"]
+        #[help = "Wired controllers only. When off, sounds play through the main audio output."]
+        pub controller_speaker: bool = true,
     }
 }
 
 pengvin_core::section! {
     pub struct Input / InputLayer {
         #[title = "Keyboard and mouse"]
-        #[help = "Play with keyboard and mouse: off, only pads reach the title."]
         pub keyboard_mouse: bool = true,
-        #[help = "The layout the built-in key binds follow."]
+        #[title = "Control layout"]
         pub style: Style = Style::Rdr2,
-        #[help = "The built-in binds, or a key binds file."]
+        #[title = "Key bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
-        #[help = "A file that replaces the built-in mouse tuning."]
+        #[title = "Mouse tuning file"]
         pub mouse_tune: Option<Place> = None,
-        #[help = "How far the camera turns for the same mouse movement: 1 is the built-in."]
+        #[title = "Mouse sensitivity"]
         pub mouse_sensitivity: Sensitivity = Sensitivity::default(),
-        #[help = "The same, while aiming."]
+        #[title = "Aim sensitivity"]
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
+        #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free. The in-game menu switches it too, at once."]
+        pub adaptive_triggers: bool = true,
     }
 }
 
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
         #[title = "Vulkan driver"]
-        #[help = "Auto takes the patched RADV on an AMD card and the system's driver on an NVIDIA one."]
+        #[help = "Auto uses patched RADV on AMD and the system driver on NVIDIA."]
         pub vulkan: Vulkan = Vulkan::Auto,
     }
     maps {
@@ -279,14 +317,15 @@ impl<'de> Deserialize<'de> for EnvName {
 
 pengvin_core::section! {
     pub struct Run / RunLayer {
-        #[help = "Which shaders compile before the title starts."]
+        #[title = "Precompile shaders"]
         pub precompile: Precompile = Precompile::First,
-        #[title = "Compile the rest after"]
-        #[help = "Once the title closes, the shaders left compile in the background."]
-        pub rest: bool = true,
-        #[help = "Memory left to the rest of the system: the title's limit is what is available less this, like 8G."]
+        #[title = "Compile remaining shaders on exit"]
+        pub rest: bool = false,
+        #[title = "Reserved RAM"]
+        #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
-        #[help = "The most swap the title may use, like 2G."]
+        #[title = "Swap limit"]
+        #[help = "Maximum swap usage, e.g. 2G."]
         pub swap_max: Memory = Memory::from_mib(2048),
     }
 }
@@ -362,6 +401,7 @@ impl<'de> Deserialize<'de> for Memory {
 pengvin_core::section! {
     pub struct Profiling / ProfilingLayer for diagnostics {
         pub sample_hz: SampleHz = SampleHz::default(),
+        pub stack_bytes: StackBytes = StackBytes::default(),
         pub expand: Vec<String> = Vec::new(),
         pub gpu: CardDetail = CardDetail::Passes,
         pub ops: bool = false,
@@ -372,26 +412,78 @@ pengvin_core::section! {
 }
 
 pengvin_core::bounded!(
+    pub struct StackBytes(u32) = 16384,
+    bytes if (512..=61440).contains(&bytes) && bytes.is_multiple_of(8),
+    "stack bytes per sample, a multiple of 8 from 512 to 61440"
+);
+
+pengvin_core::bounded!(
     pub struct SampleHz(u32) = 2000,
     hz if hz <= 20_000,
     "samples a second of each thread, from 0 (none) to 20000"
 );
 
+pengvin_core::bounded!(
+    pub struct LodScale(f32),
+    scale if (1.0..=3.0).contains(&scale),
+    "a scale from 1 to 3"
+);
+
 pengvin_core::section! {
     pub struct Dev / DevLayer for diagnostics {
+        #[title = "Diagnostics tab in the pause menu"]
+        #[help = "The tab holds verbose logging, a diagnostics log and About."]
+        pub menu_diagnostics: bool = false,
+        #[help = "A file that gets a line each time one of our threads starts or ends: time, thread id, class and name."]
         pub threads_log: Option<Place> = None,
+        #[help = "Ends the run after this many presented frames. Empty runs until you quit."]
         pub present_limit: Option<NonZeroU64> = None,
+        #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
         pub kept_mb: KeptMb = KeptMb::default(),
+        #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always. Structures: ray structures by slot too."]
         pub portable: Portable = Portable::Off,
+        #[help = "Uses sparse GPU memory instead of direct mapping on patched RADV. Pages unmapped for 2 seconds can be reclaimed."]
         pub arena: bool = false,
+        #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
+        #[help = "Threads that record the title's frames: 5 (empty) is the title's own, 6 to 8 add threads (the retail build only)."]
+        pub recording_threads: Option<u32> = None,
+        #[help = "Off turns off the title's async compute switch. Needs recording_threads 6 to 8."]
+        pub recording_async_compute: bool = true,
+        #[help = "A folder for the mod menu: F11 opens it in the title, and cmd-*.txt files put there run commands. Not with a route."]
         pub mod_menu: Option<Place> = None,
+        #[help = "Logs where the player and the camera are and face every 2 s, to find spots for routes."]
         pub fly_where: bool = false,
-        pub anti_lag: bool = false,
+        #[help = "The title's lighting job moved to the front of its queue. Needs 5 recording threads (the retail build only)."]
+        pub lighting_first: bool = false,
+        #[help = "Combines up to seven compatible shadow draws into one on RDNA 4 with RADV."]
+        pub shadow_batch: bool = false,
+        #[help = "Mip levels added to the title's texture LOD bias, -3 to 1. Below 0 is sharper, with more shimmer."]
+        pub mip_bias: MipBias = MipBias::default(),
+        #[help = "AMD FSR's sharpening in place of the title's: 0 (none) to 1 (most). Empty keeps the title's."]
+        pub fsr_sharpness: Option<FsrSharpness> = None,
+        #[help = "The title's view distance, 1 to 3, over the pause menu's View Distance. Empty keeps the menu's."]
+        pub lod_scale: Option<LodScale> = None,
+        #[help = "All: RDNA 4 can compress eligible color and depth targets in VRAM. An RX 9070 XT used about 3 GB more at 4K."]
         pub targets_on_card: TargetsOnCard = TargetsOnCard::All,
+        #[help = "Where needed skips redundant clears. Fill batches clears. Each range uses a separate barrier for each clear."]
         pub discard_zero: DiscardZero = DiscardZero::Need,
+        #[help = "Fills selected textures with 4096 instead of zero to expose reads before writes. Requires Fill or Where needed."]
         pub discard_poison: DiscardPoison = DiscardPoison::None,
+        #[help = "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames, and by texture class every 4096."]
         pub discard_tally: bool = false,
+        #[help = "NV05: the title's streaming pager replaced by ours (the retail build only)."]
+        pub nv05: bool = true,
+        #[help = "The title's pool-2 GPU heap only reserved, and backed by the card chunk by chunk (the retail build only)."]
+        pub slot2_demand: bool = false,
+        #[help = "NV05's placed chunks copied into card memory at window B, the title's later writes into them sent after. Needs nv05."]
+        pub pager_vram: bool = false,
+        #[help = "Whether pager_vram's card copies stay the title's bytes, checked at each release. Needs pager_vram."]
+        pub pager_drift: PagerDrift = PagerDrift::Off,
+        #[help = "Values set in a copy of the title's settings.xml for this run, as name=value;name=value. The file itself is untouched."]
+        pub title_set: Option<TitleSet> = None,
+        #[help = "Records the title's sound to this WAV file (48 kHz, stereo, 16-bit), silences included."]
+        pub audio_capture: Option<Place> = None,
     }
     sections {
         pub keys: Keys,
@@ -400,10 +492,51 @@ pengvin_core::section! {
     }
 }
 
+pengvin_core::choices!(PagerDrift {
+    PagerDrift::Off => "Off",
+    PagerDrift::All => "All",
+    PagerDrift::MapData => "map_data only",
+});
+
+/// `dev.pager_drift`: off; `all`, every placed chunk hashed when final and at release and its
+/// card copy compared with the title's bytes at release; `map_data`, only `map_data` chunks' card
+/// copies compared, nothing hashed (a small part of the full check's cost).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PagerDrift {
+    #[default]
+    Off,
+    All,
+    MapData,
+}
+
+impl Dev {
+    /// What the `[dev]` keys ask that cannot run together: each names the key it needs.
+    pub fn refusals(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self.recording_threads.unwrap_or(5) {
+            5 if !self.recording_async_compute => out.push("dev.recording_async_compute = false needs dev.recording_threads = 6 to 8".into()),
+            6..=8 if self.lighting_first => out.push("dev.lighting_first needs the title's five recording threads".into()),
+            5..=8 => {}
+            _ => out.push("dev.recording_threads must be between 5 and 8".into()),
+        }
+        if self.pager_vram && !self.nv05 {
+            out.push("dev.pager_vram copies NV05's placed chunks into card memory: it needs dev.nv05 = true".to_owned());
+        }
+        if self.pager_drift != PagerDrift::Off && !self.pager_vram {
+            out.push("dev.pager_drift compares card copies: it needs dev.pager_vram = true".to_owned());
+        }
+        out
+    }
+}
+
 pengvin_core::section! {
     pub struct Keys / KeysLayer {
+        #[help = "Keys pressed at set times after launch, as SECONDS[-SECONDS]:KEY, e.g. 3:Enter,4-5:!Down (! is keyboard only)."]
         pub always: Option<KeyScript> = None,
+        #[help = "Keys pressed at set times after the title's menu first opens, written as in always. Not with benchmark_flight."]
         pub menu: Option<KeyScript> = None,
+        #[help = "Keys timed from when a frame's draws fall in [low, high]: { keys = \"…\", draws = [low, high] }. They replace always."]
         pub world: Option<WorldKeys> = None,
     }
 }
@@ -417,18 +550,32 @@ pub struct WorldKeys {
 
 pengvin_core::section! {
     pub struct Script / ScriptLayer {
+        #[help = "What the player does after loading: here, downtown, or a teleport, tour, flight or scene (a file or built-in:NAME)."]
         pub route: Option<Route<Fly>> = None,
+        #[help = "Set by pengvin benchmark: starts the benchmark flight at launch. Needs benchmark_session."]
         pub benchmark_flight: Option<Place> = None,
+        #[help = "The benchmark session file the launcher writes; it turns on the in-game benchmark."]
         pub benchmark_session: Option<Place> = None,
+        #[help = "A geometry probe manifest (JSON); its ledgers are written beside it, at paths no earlier run used."]
         pub geometry_probe: Option<Place> = None,
+        #[help = "Makes real collision calls for the probe's volumes. Needs geometry_probe and the flight route its manifest names."]
         pub geometry_probe_verify_candidates: bool = false,
+        #[help = "Milliseconds the camera turns at each tour stop; 11300 is one full turn at the default spin_stick. 0 for none."]
         pub spin: u32 = SPIN_TURN_MS,
+        #[help = "Milliseconds the camera looks at the ground at each tour stop, before the spin. 0 for none."]
         pub look_down: u32 = 0,
+        #[help = "The right stick's value, -1 to 1, that a tour stop spins at; the sign sets the direction."]
         pub spin_stick: SpinStick = SpinStick::default(),
+        #[help = "Aims and fires during each tour stop's spin: Steady holds the aim, Random aims on and off."]
         pub aim: Aim = Aim::Off,
+        #[help = "A weapon wheel pick at each tour stop, before the spin: x,y from -1 to 1, or cycle for its eight directions."]
         pub weapon_wheel: Option<Wheel> = None,
+        #[help = "The title's clock, set once at the first tour stop: an hour or h:m, 24-hour, e.g. 12 or 18:30."]
         pub clock: Option<Clock> = None,
+        #[help = "Closes the title when the route ends, finished or lost."]
         pub exit_at_end: bool = false,
+        #[help = "The folder a scene route writes its named shots to, as PNG. Empty: shots in the logs folder."]
+        pub shots: Option<Place> = None,
     }
 }
 
@@ -469,6 +616,14 @@ pub fn parsed(key: &str, raw: &str) -> Result<toml::Value, String> {
         .find(|entry| entry.key == key)
         .and_then(|entry| entry.value)
         .ok_or_else(|| format!("{key}: nothing to write for {raw}"))
+}
+
+pub fn binding_file(path: &Path) -> Result<String, String> {
+    let meta = path.metadata().map_err(|err| format!("Couldn’t open key bindings: {err}"))?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return Err("Choose a key bindings file up to 1 MB.".to_owned());
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("Couldn’t read key bindings: {e}"))
 }
 
 pub fn valid_profile(name: &str) -> bool {
@@ -547,6 +702,50 @@ fn each_display(table: &mut toml::Table, mut fold: impl FnMut(&mut toml::Table) 
     folded
 }
 
+/// The `display.frame_start` an old `dev.anti_lag` of `on` asks for, in a part under one whose `frame_start` is
+/// `above`: AMD Anti-Lag 2 for true. False turned Anti-Lag 2 off: the default where `above` is Anti-Lag 2, else
+/// nothing, so that the default or the part above applies.
+fn old_anti_lag(on: bool, above: Option<&str>) -> Option<&'static str> {
+    match (on, above) {
+        (true, _) => Some("anti_lag"),
+        (false, Some("anti_lag")) => Some("present_timed"),
+        (false, _) => None,
+    }
+}
+
+/// `dev.anti_lag`, which `display.frame_start` replaced, in one part of a config (the top, or a profile under a top
+/// whose `frame_start` is `above`), as [`old_anti_lag`] reads it. A `frame_start` the part already sets is kept. A
+/// value that is not a bool stays, so that reading the file fails on it. Whether it folded.
+fn fold_anti_lag(part: &mut toml::Table, above: Option<&str>) -> bool {
+    let Some(toml::Value::Table(dev)) = part.get_mut("dev") else {
+        return false;
+    };
+    let Some(&toml::Value::Boolean(on)) = dev.get("anti_lag") else {
+        return false;
+    };
+    dev.remove("anti_lag");
+    if let Some(start) = old_anti_lag(on, above)
+        && let toml::Value::Table(display) = part.entry("display").or_insert_with(|| toml::Table::new().into())
+    {
+        display.entry("frame_start").or_insert_with(|| start.into());
+    }
+    true
+}
+
+/// `fold_anti_lag` on the top part of a config, then on each profile under it.
+fn each_anti_lag(table: &mut toml::Table) -> bool {
+    let mut folded = fold_anti_lag(table, None);
+    let above = table.get("display").and_then(|display| display.get("frame_start")).and_then(toml::Value::as_str).map(str::to_owned);
+    if let Some(toml::Value::Table(profiles)) = table.get_mut("profile") {
+        for (_, part) in profiles.iter_mut() {
+            if let toml::Value::Table(part) = part {
+                folded |= fold_anti_lag(part, above.as_deref());
+            }
+        }
+    }
+    folded
+}
+
 /// A config file's layer. A file that still has a key a later one replaced is read as that one.
 fn layer_of(text: &str) -> Result<SettingsLayer, String> {
     toml::from_str(text).or_else(|error: toml::de::Error| {
@@ -554,7 +753,8 @@ fn layer_of(text: &str) -> Result<SettingsLayer, String> {
         let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
             return Err(error.to_string());
         };
-        if !each_display(&mut table, fold_fsr4) {
+        // Every old key folds: `|`, not `||`.
+        if !(each_display(&mut table, fold_fsr4) | each_anti_lag(&mut table)) {
             return Err(error.to_string());
         }
         toml::Value::Table(table).try_into().map_err(|error: toml::de::Error| error.to_string())
@@ -581,10 +781,38 @@ fn fold_fsr4_kept(display: &mut dyn toml_edit::TableLike) {
     }
 }
 
+/// `fold_anti_lag` on a part of an edited file.
+fn fold_anti_lag_kept(part: &mut dyn toml_edit::TableLike, above: Option<&str>) {
+    let Some(dev) = part.get_mut("dev").and_then(toml_edit::Item::as_table_like_mut) else {
+        return;
+    };
+    let Some(on) = dev.get("anti_lag").and_then(toml_edit::Item::as_bool) else {
+        return;
+    };
+    dev.remove("anti_lag");
+    let Some(start) = old_anti_lag(on, above) else {
+        return;
+    };
+    if !part.contains_key("display") {
+        part.insert("display", implicit());
+    }
+    if let Some(display) = part.get_mut("display").and_then(toml_edit::Item::as_table_like_mut)
+        && !display.contains_key("frame_start")
+    {
+        display.insert("frame_start", toml_edit::value(start));
+    }
+}
+
 fn fold_kept(document: &mut toml_edit::DocumentMut) {
     if let Some(display) = document.get_mut("display").and_then(toml_edit::Item::as_table_like_mut) {
         fold_fsr4_kept(display);
     }
+    fold_anti_lag_kept(document.as_table_mut(), None);
+    let above = document
+        .get("display")
+        .and_then(|display| display.get("frame_start"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned);
     if let Some(profiles) = document.get_mut("profile").and_then(toml_edit::Item::as_table_like_mut) {
         for (_, layer) in profiles.iter_mut() {
             if let Some(display) = layer
@@ -593,6 +821,9 @@ fn fold_kept(document: &mut toml_edit::DocumentMut) {
                 .and_then(toml_edit::Item::as_table_like_mut)
             {
                 fold_fsr4_kept(display);
+            }
+            if let Some(layer) = layer.as_table_like_mut() {
+                fold_anti_lag_kept(layer, above.as_deref());
             }
         }
     }
@@ -634,12 +865,27 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
     fold_kept(&mut document);
     for (key, value) in changes {
-        set_in(&mut document, profile, key, *value)?;
+        let redundant = profile.is_none()
+            && matches!(*key, "display.vignette" | "display.depth_of_field")
+            && value.and_then(toml::Value::as_bool) == Some(true);
+        set_in(&mut document, profile, key, if redundant { None } else { *value })?;
     }
     Ok(document.to_string())
 }
 
 fn rewrite(file: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), Failure> {
+    rewrite_with(file, std::fs::File::lock, change)
+}
+
+pub fn try_write(file: &Path, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), Failure> {
+    rewrite_with(file, |lock| lock.try_lock().map_err(Into::into), |text| edited(text, profile, &[(key, value)]))
+}
+
+fn rewrite_with(
+    file: &Path,
+    acquire: fn(&std::fs::File) -> std::io::Result<()>,
+    change: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), Failure> {
     let failed = |why: &dyn fmt::Display| Failure::Config(format!("{}: {why}", file.display()));
     let folder = file.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder).map_err(|error| failed(&error))?;
@@ -648,7 +894,7 @@ fn rewrite(file: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> 
     let mut lock_name = file.file_name().unwrap_or_default().to_os_string();
     lock_name.push(".lock");
     let lock = std::fs::File::create(folder.join(lock_name)).map_err(|error| failed(&error))?;
-    match lock.lock() {
+    match acquire(&lock) {
         Ok(()) => {}
         // A filesystem without locks still takes the write, unlocked, as before the lock.
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
@@ -666,6 +912,71 @@ fn rewrite(file: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> 
     std::io::Write::write_all(&mut temporary, new.as_bytes()).map_err(|error| failed(&error))?;
     temporary.persist(file).map_err(|error| failed(&error))?;
     Ok(())
+}
+
+pub fn repair_line(text: &str) -> Option<(String, String)> {
+    if layer_of(text).is_ok() {
+        return None;
+    }
+    let at = toml::from_str::<SettingsLayer>(text).err()?.span()?.start;
+    let start = text.get(..at)?.rfind('\n').map_or(0, |i| i + 1);
+    let end = text.get(at..)?.find('\n').map_or(text.len(), |i| at + i + 1);
+    let line = &text[start..end];
+    let key = line.split_once('=')?.0.trim();
+    let document = toml_edit::Document::parse(text).ok()?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+        return None;
+    }
+    fn setting_at(table: &toml_edit::Table, at: usize, start: usize, end: usize) -> Option<Vec<&str>> {
+        for (name, item) in table {
+            if let Some(nested) = item.as_table() {
+                if let Some(mut path) = setting_at(nested, at, start, end) {
+                    path.insert(0, name);
+                    return Some(path);
+                }
+            } else if let Some(span) = item.span()
+                && span.start >= start && span.end <= end
+                && (span.contains(&at) || table.key(name).and_then(|key| key.span()).is_some_and(|range| range.contains(&at)))
+            {
+                return Some(vec![name]);
+            }
+        }
+        None
+    }
+    let path = setting_at(document.as_table(), at, start, end)?;
+    let (profile, parts) = match path.as_slice() {
+        ["profile", name, parts @ ..] => (Some(*name), parts),
+        parts => (None, parts),
+    };
+    let key = parts.join(".");
+    let mut entries = Vec::new();
+    Settings::default().entries("", &Origins::default(), &mut entries);
+    let entry = entries.into_iter().find(|entry| entry.key == key)?;
+    let label = match profile {
+        Some(profile) => format!("{} for profile {profile}", entry.title),
+        None => entry.title,
+    };
+    let mut fixed = text.to_owned();
+    fixed.replace_range(start..end, "");
+    layer_of(&fixed).ok()?;
+    Some((label, fixed))
+}
+
+pub fn repair(file: &Path, original: &str) -> Result<PathBuf, Failure> {
+    let mut backup = PathBuf::new();
+    rewrite(file, |text| {
+        if text != original || !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err("Configuration changed. Reload before trying again.".into());
+        }
+        let (_, fixed) = repair_line(text).ok_or("Could not isolate a single setting.")?;
+        let saved = tempfile::Builder::new().prefix("config-").suffix(".toml.bak")
+            .tempfile_in(file.parent().ok_or("Missing configuration folder")?).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut saved.as_file(), text.as_bytes()).map_err(|e| e.to_string())?;
+        saved.as_file().sync_all().map_err(|e| e.to_string())?;
+        backup = saved.keep().map_err(|e| e.to_string())?.1;
+        Ok(fixed)
+    })?;
+    Ok(backup)
 }
 
 pub fn write(file: &Path, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), Failure> {
@@ -782,6 +1093,10 @@ impl Flag {
                     Settings::set(&mut layer, "display.upscaler", "fsr4").map_err(failed)?;
                 }
             }
+        } else if key.trim() == "dev.anti_lag" {
+            // Over whatever the file asks for: false turns Anti-Lag 2 off, to the default.
+            let on = raw.trim().parse::<bool>().map_err(|_| failed("expected true or false".to_owned()))?;
+            Settings::set(&mut layer, "display.frame_start", if on { "anti_lag" } else { "present_timed" }).map_err(failed)?;
         } else {
             Settings::set(&mut layer, key.trim(), raw).map_err(failed)?;
         }
@@ -882,7 +1197,15 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         fsr4: s.display.fidelityfx(),
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
+        recording_threads: s.dev.recording_threads,
+        recording_async_compute: if s.dev.recording_async_compute {
+            pengvin_loader::recording_threads::AsyncCompute::Keep
+        } else {
+            pengvin_loader::recording_threads::AsyncCompute::Off
+        },
+        pad_speaker_off: !s.audio.controller_speaker,
         frame_generation: s.display.frame_generation,
+        first_person: s.title.first_person,
         mod_menu: s.dev.mod_menu.clone(),
         benchmark_session: script.benchmark_session.clone(),
         script: drive.map(|route| pengvin_loader::script_hook::Script {
@@ -894,6 +1217,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             aim: script.aim,
             weapon_wheel: script.weapon_wheel,
             clock: script.clock,
+            shots: script.shots.clone().map_or_else(|| s.paths.logs.join("shots"), PathBuf::from),
         }),
         geometry_probe: script.geometry_probe.clone(),
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
@@ -919,6 +1243,7 @@ pub fn install(settings: &Settings) {
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
+    crate::mips::set_lod_scale(s.dev.lod_scale.map(|scale| scale.get()));
     pengvin_gpu::settings::install(pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         splash: s.title.splash,
@@ -936,9 +1261,10 @@ pub fn install(settings: &Settings) {
         affinity: s.title.affinity,
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
-        deep: pengvin_gpu::settings::Deep { every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
-        anti_lag: s.dev.anti_lag,
+        deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
+        frame_start: s.display.frame_start,
         targets_on_card: s.dev.targets_on_card,
+        mip_bias: s.dev.mip_bias,
         discard: pengvin_gpu::settings::Discard {
             zero: s.dev.discard_zero,
             poison: s.dev.discard_poison.clone(),
@@ -950,10 +1276,12 @@ pub fn install(settings: &Settings) {
         text_entry: crate::gui::ask::from_the_title,
         frame_generation: s.display.frame_generation,
         mute: s.audio.mute,
+        keyboard_mouse: s.input.keyboard_mouse,
         mouse_sensitivity: s.input.mouse_sensitivity,
         mouse_aim_sensitivity: s.input.mouse_aim_sensitivity,
         fly,
         fly_where: s.dev.fly_where,
+        fsr_sharpness: s.dev.fsr_sharpness,
         keys: pengvin_hle::settings::Keys {
             always: s.dev.keys.always.clone(),
             menu: if s.dev.script.benchmark_flight.is_none() {
@@ -964,11 +1292,12 @@ pub fn install(settings: &Settings) {
             world: s.dev.keys.world.as_ref().map(|world| world.keys.clone()),
         },
     });
+    pengvin_loader::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
     pengvin_gpu::console::set(s.title.console);
     pengvin_core::hud::start(s.display.perf_hud);
+    pengvin_core::hud::on_press(crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_gpu::hud::configure(
-        s.display.perf_hud_alpha,
-        s.display.perf_hud_scale,
+        s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
     );
     pengvin_gpu::switch_frame_generation(s.display.frame_generation);
@@ -978,6 +1307,25 @@ pub fn install(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pager_keys_are_refused_without_the_key_they_build_on() {
+        let dev = |nv05, pager_vram, pager_drift| Dev { nv05, pager_vram, pager_drift, ..Dev::default() };
+        let cases = [
+            ("all off", dev(false, false, PagerDrift::Off), 0),
+            ("nv05 alone", dev(true, false, PagerDrift::Off), 0),
+            ("card memory on nv05", dev(true, true, PagerDrift::Off), 0),
+            ("full drift", dev(true, true, PagerDrift::All), 0),
+            ("map_data drift", dev(true, true, PagerDrift::MapData), 0),
+            ("card memory without nv05", dev(false, true, PagerDrift::Off), 1),
+            ("drift without card memory", dev(true, false, PagerDrift::MapData), 1),
+            ("drift with neither", dev(false, false, PagerDrift::All), 1),
+            ("drift and card memory without nv05", dev(false, true, PagerDrift::All), 1),
+        ];
+        for (name, dev, refused) in cases {
+            assert_eq!(dev.refusals().len(), refused, "{name}");
+        }
+    }
 
     #[test]
     fn geometry_probe_settings_survive_the_title_handoff_without_selecting_a_tour() {
@@ -1026,6 +1374,15 @@ mod tests {
         let file = dir.path().join("config.toml");
         std::fs::write(&file, text).expect("config.toml written");
         (dir, file)
+    }
+
+    #[test]
+    fn every_dev_key_has_a_help_line() {
+        let entries = resolved("", None, &[]).entries();
+        let dev: Vec<_> = entries.iter().filter(|entry| entry.key.starts_with("dev.")).collect();
+        assert!(dev.iter().any(|entry| entry.key.starts_with("dev.rico.")), "the [dev] keys include its subsections");
+        let missing: Vec<_> = dev.iter().filter(|entry| entry.help.is_empty()).map(|entry| &entry.key).collect();
+        assert!(missing.is_empty(), "[dev] keys with no #[help], which the launcher shows under their row: {missing:?}");
     }
 
     fn resolve_text(text: &str, profile: Option<&str>) -> Display {
@@ -1082,6 +1439,32 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_the_old_anti_lag_key_reads_as_frame_start() {
+        let cases = [
+            ("true is Anti-Lag 2", "[dev]\nanti_lag = true\n", None, FrameStart::AntiLag),
+            ("false goes: the default", "[dev]\nanti_lag = false\n", None, FrameStart::PresentTimed),
+            ("a frame_start the file sets wins", "[display]\nframe_start = \"off\"\n\n[dev]\nanti_lag = true\n", None, FrameStart::Off),
+            ("in a profile", "[profile.p.dev]\nanti_lag = true\n", Some("p"), FrameStart::AntiLag),
+            ("the top's reaches a profile", "[dev]\nanti_lag = true\n\n[profile.p.display]\nvsync = true\n", Some("p"), FrameStart::AntiLag),
+            (
+                "a profile's false turns the top's Anti-Lag 2 off",
+                "[dev]\nanti_lag = true\n\n[profile.p.dev]\nanti_lag = false\n",
+                Some("p"),
+                FrameStart::PresentTimed,
+            ),
+            (
+                "a profile's false keeps the top's off",
+                "[display]\nframe_start = \"off\"\n\n[profile.p.dev]\nanti_lag = false\n",
+                Some("p"),
+                FrameStart::Off,
+            ),
+        ];
+        for (name, text, profile, want) in cases {
+            assert_eq!(resolve_text(text, profile).frame_start, want, "case {name}");
+        }
+    }
+
+    #[test]
     fn a_file_with_a_key_nothing_replaced_or_an_old_key_of_the_wrong_kind_still_fails_to_read() {
         let cases = [
             ("an unknown key beside the old one", "[display]\nfsr4 = \"quality\"\nnot_a_key = 1\n", None, "not_a_key = 1"),
@@ -1089,6 +1472,9 @@ mod tests {
             ("a number", "[display]\nfsr4 = 123\n", None, "fsr4 = 123"),
             ("a preset there never was", "[display]\nfsr4 = \"nonsense\"\n", None, "fsr4 = \"nonsense\""),
             ("a bool in a profile", "[display]\nfsr4 = \"quality\"\n\n[profile.p.display]\nfsr4 = true\n", Some("p"), "fsr4 = true"),
+            ("an unknown key beside the old anti_lag", "[dev]\nanti_lag = true\nnot_a_key = 1\n", None, "not_a_key = 1"),
+            ("anti_lag as a string", "[dev]\nanti_lag = \"on\"\n", None, "anti_lag = \"on\""),
+            ("anti_lag as a number in a profile", "[dev]\nanti_lag = true\n\n[profile.p.dev]\nanti_lag = 1\n", Some("p"), "anti_lag = 1"),
         ];
         for (name, text, profile, kept) in cases {
             let (_dir, file) = config(text);
@@ -1188,6 +1574,19 @@ mod tests {
     }
 
     #[test]
+    fn an_old_set_of_dev_anti_lag_asks_for_frame_start_over_the_file() {
+        let cases = [
+            ("dev.anti_lag=true", "[display]\nframe_start = \"off\"\n", Some(FrameStart::AntiLag)),
+            ("dev.anti_lag=false", "[display]\nframe_start = \"anti_lag\"\n", Some(FrameStart::PresentTimed)),
+            ("dev.anti_lag=on", "", None),
+        ];
+        for (pair, text, want) in cases {
+            let start = Flag::set(pair).ok().map(|flag| resolved(text, None, &[flag]).settings.display.frame_start);
+            assert_eq!(start, want, "case {pair}");
+        }
+    }
+
+    #[test]
     fn writing_any_key_moves_the_old_fsr4_key_and_keeps_the_other_lines() {
         let text = "# mine\n[display]\nfsr4 = \"balanced\" # FSR\nhdr = true\n\n[profile.p.display]\nfsr4 = \"off\"\n";
         let new = edited(text, None, &[("display.vsync", Some(&toml::Value::Boolean(true)))]).expect("edited");
@@ -1205,6 +1604,25 @@ mod tests {
         assert_eq!(profile.get("upscaler_quality"), None, "{new}");
         assert_eq!(resolve_text(&new, Some("p")).upscaler, Upscaler::Title, "reads as the fold does: {new}");
         assert!(layer_of(&new).is_ok(), "the file reads without the fold: {new}");
+    }
+
+    #[test]
+    fn writing_any_key_moves_the_old_anti_lag_key_and_keeps_the_other_lines() {
+        let text = "# mine\n[dev]\nanti_lag = true # AL2\narena = true\n\n[profile.p.dev]\nanti_lag = false\n";
+        let new = edited(text, None, &[("display.vsync", Some(&toml::Value::Boolean(true)))]).expect("edited");
+        assert!(new.starts_with("# mine\n"), "the comment stays: {new}");
+        let table: toml::Table = toml::from_str(&new).expect("still TOML");
+        assert_eq!(table["dev"].get("anti_lag"), None, "{new}");
+        assert_eq!(table["dev"]["arena"].as_bool(), Some(true), "{new}");
+        assert_eq!(table["display"]["frame_start"].as_str(), Some("anti_lag"), "{new}");
+        assert_eq!(table["display"]["vsync"].as_bool(), Some(true), "{new}");
+        assert_eq!(table["profile"]["p"]["dev"].get("anti_lag"), None, "{new}");
+        assert_eq!(
+            table["profile"]["p"]["display"]["frame_start"].as_str(),
+            Some("present_timed"),
+            "a profile's false still turns the top's Anti-Lag 2 off: {new}"
+        );
+        assert!(toml::from_str::<SettingsLayer>(&new).is_ok(), "the file reads without the fold: {new}");
     }
 
     #[test]
@@ -1228,7 +1646,7 @@ mod tests {
             Some("p"),
             &flags,
         );
-        let written = resolved.written(&crate::pengvin_menu::shared::KEYS);
+        let written = resolved.written(crate::pengvin_menu::shared::KEYS);
         assert_eq!(written.profile.as_deref(), Some("p"));
         assert_eq!(written.file, resolved.file);
         assert_eq!(written.pinned, ["display.vsync"]);

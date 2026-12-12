@@ -1,4 +1,9 @@
-<p align="center"><img src="assets/logo.jpg" alt="PengVIn" width="460"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/splash.svg">
+    <img src="assets/logo-light.svg" alt="PengVIn" width="460">
+  </picture>
+</p>
 
 <h1 align="center">PengVIn</h1>
 

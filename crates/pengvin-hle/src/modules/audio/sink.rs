@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -96,49 +96,6 @@ impl fmt::Display for SinkError {
 
 impl std::error::Error for SinkError {}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PacingStats {
-    pub wakes: u64,
-    pub last_wake_us: u64,
-    pub wake_interval_samples: u64,
-    pub wake_interval_us_min: u64,
-    pub wake_interval_us_max: u64,
-    pub wake_interval_us_sum: u64,
-    pub get_buffer_calls: u64,
-    pub last_get_buffer_us: u64,
-    pub wake_to_get_buffer_samples: u64,
-    pub wake_to_get_buffer_us_min: u64,
-    pub wake_to_get_buffer_us_max: u64,
-    pub wake_to_get_buffer_us_sum: u64,
-    pub last_wake_padding_frames: u32,
-    pub wake_padding_frames_min: u32,
-    pub wake_padding_frames_max: u32,
-    pub wake_padding_frames_sum: u64,
-    pub wake_write_samples: u64,
-    pub current_wake_frames_written: u64,
-    pub wake_frames_written_min: u64,
-    pub wake_frames_written_max: u64,
-    pub wake_frames_written_sum: u64,
-}
-
-impl PacingStats {
-    pub fn avg_wake_interval_us(&self) -> u64 {
-        self.wake_interval_us_sum.checked_div(self.wake_interval_samples).unwrap_or(0)
-    }
-
-    pub fn avg_wake_to_get_buffer_us(&self) -> u64 {
-        self.wake_to_get_buffer_us_sum.checked_div(self.wake_to_get_buffer_samples).unwrap_or(0)
-    }
-
-    pub fn avg_wake_padding_frames(&self) -> u32 {
-        self.wake_padding_frames_sum.checked_div(self.wakes).unwrap_or(0) as u32
-    }
-
-    pub fn avg_wake_frames_written(&self) -> u64 {
-        self.wake_frames_written_sum.checked_div(self.wake_write_samples).unwrap_or(0)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkStats {
     pub backend: SinkBackend,
@@ -147,151 +104,6 @@ pub struct SinkStats {
     pub underruns: u64,
     pub padding_frames: u32,
     pub buffer_frames: u32,
-    pub pacing: PacingStats,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct PacingTracker {
-    stats: PacingStats,
-    wake_pending: bool,
-    wake_gap_open: bool,
-}
-
-impl PacingTracker {
-    fn flush_write_sample(&mut self) {
-        let written = self.stats.current_wake_frames_written;
-        if self.stats.wake_write_samples == 0 {
-            self.stats.wake_frames_written_min = written;
-            self.stats.wake_frames_written_max = written;
-        } else {
-            self.stats.wake_frames_written_min = self.stats.wake_frames_written_min.min(written);
-            self.stats.wake_frames_written_max = self.stats.wake_frames_written_max.max(written);
-        }
-        self.stats.wake_write_samples += 1;
-        self.stats.wake_frames_written_sum =
-            self.stats.wake_frames_written_sum.saturating_add(written);
-        self.stats.current_wake_frames_written = 0;
-    }
-
-    fn record_wake(&mut self, now_us: u64, padding_frames: u32) {
-        if self.wake_gap_open {
-            let interval = now_us.saturating_sub(self.stats.last_wake_us);
-            if self.stats.wake_interval_samples == 0 {
-                self.stats.wake_interval_us_min = interval;
-                self.stats.wake_interval_us_max = interval;
-            } else {
-                self.stats.wake_interval_us_min = self.stats.wake_interval_us_min.min(interval);
-                self.stats.wake_interval_us_max = self.stats.wake_interval_us_max.max(interval);
-            }
-            self.stats.wake_interval_samples += 1;
-            self.stats.wake_interval_us_sum =
-                self.stats.wake_interval_us_sum.saturating_add(interval);
-            self.flush_write_sample();
-        }
-
-        self.stats.wakes += 1;
-        self.stats.last_wake_us = now_us;
-        self.stats.last_wake_padding_frames = padding_frames;
-        if self.stats.wakes == 1 {
-            self.stats.wake_padding_frames_min = padding_frames;
-            self.stats.wake_padding_frames_max = padding_frames;
-        } else {
-            self.stats.wake_padding_frames_min =
-                self.stats.wake_padding_frames_min.min(padding_frames);
-            self.stats.wake_padding_frames_max =
-                self.stats.wake_padding_frames_max.max(padding_frames);
-        }
-        self.stats.wake_padding_frames_sum = self
-            .stats
-            .wake_padding_frames_sum
-            .saturating_add(u64::from(padding_frames));
-        self.wake_pending = true;
-        self.wake_gap_open = true;
-    }
-
-    fn record_get_buffer(&mut self, now_us: u64) {
-        self.stats.get_buffer_calls += 1;
-        self.stats.last_get_buffer_us = now_us;
-        if self.wake_pending {
-            self.wake_pending = false;
-            let delay = now_us.saturating_sub(self.stats.last_wake_us);
-            if self.stats.wake_to_get_buffer_samples == 0 {
-                self.stats.wake_to_get_buffer_us_min = delay;
-                self.stats.wake_to_get_buffer_us_max = delay;
-            } else {
-                self.stats.wake_to_get_buffer_us_min =
-                    self.stats.wake_to_get_buffer_us_min.min(delay);
-                self.stats.wake_to_get_buffer_us_max =
-                    self.stats.wake_to_get_buffer_us_max.max(delay);
-            }
-            self.stats.wake_to_get_buffer_samples += 1;
-            self.stats.wake_to_get_buffer_us_sum =
-                self.stats.wake_to_get_buffer_us_sum.saturating_add(delay);
-        }
-    }
-
-    fn record_write(&mut self, frames: u64) {
-        if self.wake_gap_open {
-            self.stats.current_wake_frames_written =
-                self.stats.current_wake_frames_written.saturating_add(frames);
-        }
-    }
-
-    fn on_stop(&mut self) {
-        if self.wake_gap_open {
-            self.flush_write_sample();
-        }
-        self.wake_pending = false;
-        self.wake_gap_open = false;
-    }
-
-    fn snapshot(&self) -> PacingStats {
-        self.stats
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct PacingState {
-    lifetime: PacingTracker,
-    window: PacingTracker,
-}
-
-impl PacingState {
-    fn record_wake(&mut self, now_us: u64, padding_frames: u32) {
-        self.lifetime.record_wake(now_us, padding_frames);
-        self.window.record_wake(now_us, padding_frames);
-    }
-
-    fn record_get_buffer(&mut self, now_us: u64) {
-        self.lifetime.record_get_buffer(now_us);
-        self.window.record_get_buffer(now_us);
-    }
-
-    fn record_write(&mut self, frames: u64) {
-        self.lifetime.record_write(frames);
-        self.window.record_write(frames);
-    }
-
-    fn on_stop(&mut self) {
-        self.lifetime.on_stop();
-        self.window.on_stop();
-    }
-
-    fn snapshot(&self) -> PacingStats {
-        self.lifetime.snapshot()
-    }
-
-    fn take_window(&mut self) -> PacingStats {
-        let out = self.window.snapshot();
-        self.window.stats = PacingStats {
-            last_wake_us: out.last_wake_us,
-            last_get_buffer_us: out.last_get_buffer_us,
-            last_wake_padding_frames: out.last_wake_padding_frames,
-            current_wake_frames_written: out.current_wake_frames_written,
-            ..PacingStats::default()
-        };
-        out
-    }
 }
 
 /// NaN maps to `0`.
@@ -1013,8 +825,7 @@ pub(super) struct SharedState {
     ring: Mutex<PcmRing>,
     ctrl_lock: Mutex<CtrlState>,
     ctrl_cv: Condvar,
-    /// Mirrors `ctrl_lock.running` so `record_wake` can serialize against `stop()`
-    /// inside `pacing.lock()` without nesting `ctrl_lock` and `pacing`.
+    /// Mirrors `ctrl_lock.running` for the period wakes, which do not take `ctrl_lock`.
     running: AtomicBool,
     volume_bits: AtomicU32,
     muted: AtomicBool,
@@ -1033,44 +844,11 @@ pub(super) struct SharedState {
     pub(super) pw_write_epoch: AtomicU64,
     /// `pw_write_epoch` observed when `notify_loop` last woke this sink.
     pub(super) pw_woken_write_epoch: AtomicU64,
-    pacing: Mutex<PacingState>,
 }
 
 impl SharedState {
-    fn elapsed_us(&self) -> u64 {
-        let us = self.opened_at.elapsed().as_micros();
-        u64::try_from(us).unwrap_or(u64::MAX)
-    }
-
-    pub(super) fn record_wake(&self, padding_frames: u32) -> bool {
-        let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.running.load(Ordering::SeqCst) {
-            return false;
-        }
-        pacing.record_wake(self.elapsed_us(), padding_frames);
-        true
-    }
-
-    fn record_get_buffer(&self) {
-        let now_us = self.elapsed_us();
-        self.pacing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_get_buffer(now_us);
-    }
-
-    fn record_write(&self, frames: u64) {
-        self.pacing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_write(frames);
-    }
-
-    fn on_stop(&self) {
-        self.pacing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_stop();
+    pub(super) fn wakes(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 
     fn read_ring_counters(&self) -> (u64, u64, u32, u32) {
@@ -1085,11 +863,6 @@ impl SharedState {
 
     fn stats_snapshot(&self) -> SinkStats {
         let (frames_written, underruns, padding_frames, buffer_frames) = self.read_ring_counters();
-        let pacing = self
-            .pacing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot();
         let backend = *self
             .backend_kind
             .lock()
@@ -1101,140 +874,8 @@ impl SharedState {
             underruns,
             padding_frames,
             buffer_frames,
-            pacing,
         }
     }
-
-    fn take_window_snapshot(&self) -> SinkStats {
-        let (frames_written, underruns, padding_frames, buffer_frames) = self.read_ring_counters();
-        let pacing = self
-            .pacing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_window();
-        let backend = *self
-            .backend_kind
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        SinkStats {
-            backend,
-            frames_written,
-            frames_played: self.frames_played.load(Ordering::Relaxed),
-            underruns,
-            padding_frames,
-            buffer_frames,
-            pacing,
-        }
-    }
-}
-
-const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
-
-struct StatsEntry {
-    sink: Weak<SharedState>,
-    last_frames_written: u64,
-    last_frames_played: u64,
-    last_underruns: u64,
-}
-
-struct StatsLogRow {
-    id: u64,
-    source: &'static str,
-    backend: SinkBackend,
-    frames_written: u64,
-    frames_played: u64,
-    underruns: u64,
-    padding_frames: u32,
-    buffer_frames: u32,
-    pacing: PacingStats,
-}
-
-static STATS_SINKS: Mutex<Vec<StatsEntry>> = Mutex::new(Vec::new());
-static STATS_THREAD: OnceLock<()> = OnceLock::new();
-
-fn poll_stats_entries(entries: &mut Vec<StatsEntry>) -> Vec<StatsLogRow> {
-    let mut rows = Vec::new();
-    entries.retain_mut(|entry| {
-        let Some(shared) = entry.sink.upgrade() else {
-            return false;
-        };
-        let win = shared.take_window_snapshot();
-        let delta_written = win.frames_written.saturating_sub(entry.last_frames_written);
-        let delta_played = win.frames_played.saturating_sub(entry.last_frames_played);
-        let delta_underruns = win.underruns.saturating_sub(entry.last_underruns);
-        entry.last_frames_written = win.frames_written;
-        entry.last_frames_played = win.frames_played;
-        entry.last_underruns = win.underruns;
-
-        if win.pacing.wakes > 0 || delta_written > 0 || delta_underruns > 0 {
-            rows.push(StatsLogRow {
-                id: shared.id,
-                source: shared.source,
-                backend: win.backend,
-                frames_written: delta_written,
-                frames_played: delta_played,
-                underruns: delta_underruns,
-                padding_frames: win.padding_frames,
-                buffer_frames: win.buffer_frames,
-                pacing: win.pacing,
-            });
-        }
-        true
-    });
-    rows
-}
-
-fn register_stats_sink(shared: &Arc<SharedState>) {
-    STATS_SINKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(StatsEntry {
-            sink: Arc::downgrade(shared),
-            last_frames_written: 0,
-            last_frames_played: 0,
-            last_underruns: 0,
-        });
-    STATS_THREAD.get_or_init(|| {
-        if let Err(err) = pengvin_linux::thread::spawn(
-            pengvin_linux::thread::Class::Background,
-            "pengvin-audio-stats",
-            0,
-            || loop {
-                thread::sleep(STATS_LOG_INTERVAL);
-                let rows = {
-                    let mut entries = STATS_SINKS.lock().unwrap_or_else(|e| e.into_inner());
-                    poll_stats_entries(&mut entries)
-                };
-                for row in rows {
-                    tracing::info!(
-                        id = row.id,
-                        source = %row.source,
-                        backend = ?row.backend,
-                        frames_written = row.frames_written,
-                        frames_played = row.frames_played,
-                        underruns = row.underruns,
-                        padding_frames = row.padding_frames,
-                        buffer_frames = row.buffer_frames,
-                        wakes = row.pacing.wakes,
-                        wake_interval_avg_us = row.pacing.avg_wake_interval_us(),
-                        wake_interval_max_us = row.pacing.wake_interval_us_max,
-                        get_buffer_calls = row.pacing.get_buffer_calls,
-                        wake_to_get_buffer_avg_us = row.pacing.avg_wake_to_get_buffer_us(),
-                        wake_to_get_buffer_max_us = row.pacing.wake_to_get_buffer_us_max,
-                        wake_frames_min = row.pacing.wake_frames_written_min,
-                        wake_frames_avg = row.pacing.avg_wake_frames_written(),
-                        wake_frames_max = row.pacing.wake_frames_written_max,
-                        wake_padding_min = row.pacing.wake_padding_frames_min,
-                        wake_padding_avg = row.pacing.avg_wake_padding_frames(),
-                        wake_padding_max = row.pacing.wake_padding_frames_max,
-                        "audio sink: stats"
-                    );
-                }
-            },
-        ) {
-            tracing::warn!("audio sink: failed to spawn stats logger thread: {err}");
-        }
-    });
 }
 
 struct CtrlState {
@@ -1280,25 +921,24 @@ impl AudioSink {
 
     pub fn open_for(spec: AudioSpec, source: &'static str) -> Result<Self, SinkError> {
         spec.validate()?;
-        let backend = open_backend(spec, None)?;
-        let reopen: Option<BackendFactory> = if muted() {
-            None
-        } else {
+        let native = !muted();
+        let reopen: Option<BackendFactory> = if native {
             Some(Box::new(move || {
                 open_backend(spec, None)
                     .ok()
                     .filter(|b| b.kind() != SinkBackend::Null)
             }))
+        } else {
+            None
         };
-        let native = backend.kind() == SinkBackend::PipeWirePulse;
-        Ok(Self::from_backend(
+        Self::from_backend(
             spec,
-            backend,
+            || open_backend(spec, None),
             reopen,
             INITIAL_REOPEN_BACKOFF,
             native,
             source,
-        ))
+        )
     }
 
     pub fn open_with_backend(spec: AudioSpec, backend_kind: SinkBackend) -> Result<Self, SinkError> {
@@ -1311,45 +951,34 @@ impl AudioSink {
         source: &'static str,
     ) -> Result<Self, SinkError> {
         spec.validate()?;
-        let backend = open_backend(spec, Some(backend_kind))?;
         let reopen: Option<BackendFactory> = if backend_kind == SinkBackend::Null {
             None
         } else {
             Some(Box::new(move || open_backend(spec, Some(backend_kind)).ok()))
         };
         let native = backend_kind == SinkBackend::PipeWirePulse;
-        Ok(Self::from_backend(
+        Self::from_backend(
             spec,
-            backend,
+            || open_backend(spec, Some(backend_kind)),
             reopen,
             INITIAL_REOPEN_BACKOFF,
             native,
             source,
-        ))
+        )
     }
 
+    /// `open` connects the worker backend. A sink on the native stream connects nothing else
+    /// while that stream plays; its worker backend is opened through `reopen` if the stream fails.
     fn from_backend(
         spec: AudioSpec,
-        mut backend: Box<dyn AudioBackend>,
+        open: impl FnOnce() -> Result<Box<dyn AudioBackend>, SinkError>,
         mut reopen: Option<BackendFactory>,
         initial_backoff: Duration,
         want_native: bool,
         source: &'static str,
-    ) -> Self {
+    ) -> Result<Self, SinkError> {
         let id = NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed);
         let opened_at = Instant::now();
-        let since_prev_ms: i64 = {
-            let mut last = LAST_OPEN.lock().unwrap_or_else(|e| e.into_inner());
-            let delta = last
-                .map(|prev| opened_at.saturating_duration_since(prev).as_millis() as i64)
-                .unwrap_or(-1);
-            *last = Some(opened_at);
-            delta
-        };
-        let live = LIVE_SINKS.fetch_add(1, Ordering::Relaxed) + 1;
-        let callers = sink_callers();
-        let tid = current_tid();
-        let initial_kind = backend.kind();
         let shared = Arc::new(SharedState {
             id,
             source,
@@ -1367,7 +996,7 @@ impl AudioSink {
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             muted: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
-            backend_kind: Mutex::new(initial_kind),
+            backend_kind: Mutex::new(SinkBackend::PipeWirePulse),
             period_callback: Mutex::new(None),
             period_frames: spec.period_frames,
             pw_drained_frames: AtomicU64::new(0),
@@ -1375,20 +1004,17 @@ impl AudioSink {
             pw_last_cycle_frames: AtomicU32::new(0),
             pw_write_epoch: AtomicU64::new(0),
             pw_woken_write_epoch: AtomicU64::new(0),
-            pacing: Mutex::new(PacingState::default()),
         });
-        register_stats_sink(&shared);
 
         // PipeWire's realtime thread drives the consumer when the native stream opens; the worker
-        // then has nothing to do and exits.
+        // then only watches for the stream failing.
         let native = if want_native {
             match pw_native::open(spec, Arc::clone(&shared)) {
                 Ok(handle) => Some(handle),
                 Err(reason) => {
                     tracing::warn!(
                         %reason,
-                        backend = ?backend.kind(),
-                        "audio pw-native: not opened; the sink plays through its existing backend"
+                        "audio pw-native: not opened; the sink plays through its worker backend"
                     );
                     None
                 }
@@ -1397,6 +1023,26 @@ impl AudioSink {
             None
         };
         let native_on = native.is_some();
+        let backend = if native_on { None } else { Some(open()?) };
+        let initial_kind = backend
+            .as_ref()
+            .map_or(SinkBackend::PipeWirePulse, |b| b.kind());
+        *shared
+            .backend_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = initial_kind;
+
+        let since_prev_ms: i64 = {
+            let mut last = LAST_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            let delta = last
+                .map(|prev| opened_at.saturating_duration_since(prev).as_millis() as i64)
+                .unwrap_or(-1);
+            *last = Some(opened_at);
+            delta
+        };
+        let live = LIVE_SINKS.fetch_add(1, Ordering::Relaxed) + 1;
+        let callers = sink_callers();
+        let tid = current_tid();
 
         tracing::info!(
             id,
@@ -1420,29 +1066,38 @@ impl AudioSink {
             "pengvin audio sink",
             0,
             move || {
-                if native_on {
-                    loop {
-                        if thread_shared
-                            .ctrl_lock
+                let mut backoff = initial_backoff;
+                let mut next_reopen: Option<Instant> = None;
+                let mut backend = match backend {
+                    Some(backend) => backend,
+                    None => {
+                        loop {
+                            if thread_shared
+                                .ctrl_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .shutdown
+                            {
+                                return;
+                            }
+                            if pw_native::native_failed() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        tracing::warn!("audio pw-native: stream failed; continuing on the worker backend");
+                        next_reopen = Some(Instant::now());
+                        *thread_shared
+                            .backend_kind
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .shutdown
-                        {
-                            return;
-                        }
-                        if pw_native::native_failed() {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(20));
+                            .unwrap_or_else(|e| e.into_inner()) = SinkBackend::Null;
+                        Box::new(NullBackend::new(spec))
                     }
-                    tracing::warn!("audio pw-native: stream failed; continuing on the worker backend");
-                }
+                };
                 let period_frames = spec.period_frames as usize;
                 let channels = spec.channels as usize;
                 let mut period_buf = vec![0.0_f32; period_frames * channels];
                 let mut was_running = false;
-                let mut backoff = initial_backoff;
-                let mut next_reopen: Option<Instant> = None;
 
                 loop {
                     {
@@ -1490,14 +1145,11 @@ impl AudioSink {
                         }
                     }
 
-                    let padding_after_read = {
-                        let mut ring = thread_shared
-                            .ring
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        ring.read_frames(&mut period_buf);
-                        ring.available_read_frames() as u32
-                    };
+                    thread_shared
+                        .ring
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .read_frames(&mut period_buf);
 
                     let cb = thread_shared
                         .period_callback
@@ -1505,7 +1157,7 @@ impl AudioSink {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(cb) = cb
-                        && thread_shared.record_wake(padding_after_read)
+                        && thread_shared.wakes()
                     {
                         cb();
                     }
@@ -1546,12 +1198,12 @@ impl AudioSink {
             }
         };
 
-        Self {
+        Ok(Self {
             spec,
             shared,
             worker,
             native,
-        }
+        })
     }
 
     pub fn id(&self) -> u64 {
@@ -1600,7 +1252,6 @@ impl AudioSink {
             self.shared.running.store(false, Ordering::SeqCst);
             self.shared.ctrl_cv.notify_all();
         }
-        self.shared.on_stop();
     }
 
     pub fn reset(&self) {
@@ -1637,18 +1288,13 @@ impl AudioSink {
             .unwrap_or_else(|e| e.into_inner())
             .write_frames(interleaved);
         if written > 0 {
-            self.shared.record_write(written as u64);
             self.shared.pw_write_epoch.fetch_add(1, Ordering::AcqRel);
             if self.native.is_some() {
                 pw_native::notify_after_write();
             }
+            super::capture::played(self, self.spec, &interleaved[..written * usize::from(self.spec.channels)]);
         }
         written
-    }
-
-    /// Zero-frame `GetBuffer(0)` calls and `AUDCLNT_E_BUFFER_TOO_LARGE` rejections are omitted.
-    pub fn record_get_buffer(&self) {
-        self.shared.record_get_buffer();
     }
 
     pub fn write_i16(&self, interleaved: &[i16]) -> usize {
@@ -1734,18 +1380,6 @@ impl Drop for AudioSink {
             frames_written = stats.frames_written,
             frames_played = stats.frames_played,
             underruns = stats.underruns,
-            wakes = stats.pacing.wakes,
-            wake_interval_avg_us = stats.pacing.avg_wake_interval_us(),
-            wake_interval_max_us = stats.pacing.wake_interval_us_max,
-            get_buffer_calls = stats.pacing.get_buffer_calls,
-            wake_to_get_buffer_avg_us = stats.pacing.avg_wake_to_get_buffer_us(),
-            wake_to_get_buffer_max_us = stats.pacing.wake_to_get_buffer_us_max,
-            wake_frames_min = stats.pacing.wake_frames_written_min,
-            wake_frames_avg = stats.pacing.avg_wake_frames_written(),
-            wake_frames_max = stats.pacing.wake_frames_written_max,
-            wake_padding_min = stats.pacing.wake_padding_frames_min,
-            wake_padding_avg = stats.pacing.avg_wake_padding_frames(),
-            wake_padding_max = stats.pacing.wake_padding_frames_max,
             callers = %callers,
             "audio sink: closed"
         );

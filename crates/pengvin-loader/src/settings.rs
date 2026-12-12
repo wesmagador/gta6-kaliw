@@ -14,8 +14,13 @@ pub struct Settings {
     pub fsr4: Fsr4,
     pub frame_interval: Interval,
     pub hold_watchdog: bool,
+    pub recording_threads: Option<u32>,
+    pub recording_async_compute: crate::recording_threads::AsyncCompute,
+    /// audio.controller_speaker off: the title's controller sounds stay in the main mix.
+    pub pad_speaker_off: bool,
     /// Frame generation is on: the script hook reads the title's camera for it.
     pub frame_generation: bool,
+    pub first_person: bool,
     pub mod_menu: Option<Place>,
     pub script: Option<Script>,
     pub benchmark_session: Option<Place>,

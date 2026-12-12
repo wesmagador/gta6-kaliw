@@ -20,18 +20,37 @@ pub(crate) enum Align {
     Right,
 }
 
+#[derive(Clone)]
 pub(crate) struct Canvas {
     pub width: usize,
     pub height: usize,
     /// Rows top down, sRGB.
     pub pixels: Vec<[u8; 3]>,
     pub atlas: &'static Atlas,
+    /// For a panel: how much of each pixel is still its background (the ground and the wells `fill` paints)
+    /// and not a figure, line or graph drawn over it, 255 all of it. The background can be made more
+    /// see-through than what is drawn on it (`display.perf_hud_background`).
+    pub surface: Option<Vec<u8>>,
 }
 
 impl Canvas {
     pub(crate) fn new(width: usize, height: usize, ground: Colour, atlas: &'static Atlas) -> Canvas {
         let pixels = vec![[ground.0, ground.1, ground.2]; width * height];
-        Canvas { width, height, pixels, atlas }
+        Canvas { width, height, pixels, atlas, surface: None }
+    }
+
+    /// A canvas whose `ground` is a background, with what is drawn over it told apart (`surface`).
+    pub(crate) fn panel(width: usize, height: usize, ground: Colour, atlas: &'static Atlas) -> Canvas {
+        Canvas { surface: Some(vec![255; width * height]), ..Canvas::new(width, height, ground, atlas) }
+    }
+
+    /// Keeps the top `height` rows.
+    pub(crate) fn cut(&mut self, height: usize) {
+        self.height = height.min(self.height);
+        self.pixels.truncate(self.width * self.height);
+        if let Some(surface) = &mut self.surface {
+            surface.truncate(self.width * self.height);
+        }
     }
 
     fn blend(&mut self, at: usize, c: Colour, coverage: u32) {
@@ -40,12 +59,29 @@ impl Canvas {
         for (under, over) in under.iter_mut().zip([c.0, c.1, c.2]) {
             *under = ((u32::from(over) * a + u32::from(*under) * (255 - a) + 127) / 255) as u8;
         }
+        // What is drawn covers that much of the background under it.
+        if let Some(surface) = &mut self.surface {
+            surface[at] = ((u32::from(surface[at]) * (255 - a) + 127) / 255) as u8;
+        }
     }
 
     pub(crate) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Colour) {
         for row in y.max(0)..(y + h).min(self.height as i32) {
             for col in x.max(0)..(x + w).min(self.width as i32) {
                 self.blend(row as usize * self.width + col as usize, c, 255);
+            }
+        }
+    }
+
+    /// An opaque rectangle of background, such as a graph's well: what was drawn there is painted over.
+    pub(crate) fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: Colour) {
+        for row in y.max(0)..(y + h).min(self.height as i32) {
+            for col in x.max(0)..(x + w).min(self.width as i32) {
+                let at = row as usize * self.width + col as usize;
+                self.pixels[at] = [c.0, c.1, c.2];
+                if let Some(surface) = &mut self.surface {
+                    surface[at] = 255;
+                }
             }
         }
     }
@@ -198,13 +234,19 @@ impl Canvas {
 /// A PNG of the canvas, for the goldens and the review pictures.
 #[cfg(test)]
 pub(crate) fn png(image: &Canvas) -> Vec<u8> {
+    png_with_alpha(image, None)
+}
+
+/// A PNG of the canvas with each pixel's alpha (straight, not premultiplied) when it has one.
+#[cfg(test)]
+pub(crate) fn png_with_alpha(image: &Canvas, alpha: Option<&[u8]>) -> Vec<u8> {
     use libdeflater::{CompressionLvl, Compressor, crc32};
 
     fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
         output.extend((bytes.len() as u32).to_be_bytes());
         let start = output.len();
-        output.extend(kind);
-        output.extend(bytes);
+        output.extend_from_slice(kind);
+        output.extend_from_slice(bytes);
         output.extend(crc32(&output[start..]).to_be_bytes());
     }
 
@@ -212,12 +254,21 @@ pub(crate) fn png(image: &Canvas) -> Vec<u8> {
     let mut header = Vec::new();
     header.extend((image.width as u32).to_be_bytes());
     header.extend((image.height as u32).to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]);
+    // Truecolour, or truecolour with alpha.
+    header.extend([8, if alpha.is_some() { 6 } else { 2 }, 0, 0, 0]);
     chunk(&mut output, b"IHDR", &header);
-    let mut raw = Vec::with_capacity((image.width * 3 + 1) * image.height);
-    for row in image.pixels.chunks_exact(image.width) {
+    let mut raw = Vec::with_capacity((image.width * 4 + 1) * image.height);
+    for (y, row) in image.pixels.chunks_exact(image.width).enumerate() {
         raw.push(0);
-        raw.extend(row.as_flattened());
+        match alpha {
+            None => raw.extend_from_slice(row.as_flattened()),
+            Some(alpha) => {
+                for (pixel, &a) in row.iter().zip(&alpha[y * image.width..]) {
+                    raw.extend(pixel);
+                    raw.push(a);
+                }
+            }
+        }
     }
     let mut compressor = Compressor::new(CompressionLvl::default());
     let mut compressed = vec![0; compressor.zlib_compress_bound(raw.len())];

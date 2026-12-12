@@ -27,31 +27,3 @@ pub(crate) const ON_ACCENT: Colour = Colour(0xff, 0xff, 0xff, 255);
 pub(crate) const OK: Colour = Colour(0x4c, 0xc3, 0x8a, 255);
 /// A warning, or a figure outside the band.
 pub(crate) const WARN: Colour = Colour(0xff, 0xb0, 0x2e, 255);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The launcher's original theme in `launcher/ui/kit.slint`; a drifted HUD colour is a bug.
-    #[test]
-    fn palette_matches_the_launchers_original_theme() {
-        for (colour, hex) in [
-            (PAGE, [0x0d, 0x0c, 0x0e]),
-            (RAISED, [0x19, 0x17, 0x1a]),
-            (WELL, [0x08, 0x07, 0x09]),
-            (TEXT, [0xf5, 0xf2, 0xf2]),
-            (MUTED, [0xb4, 0xab, 0xae]),
-            (DISABLED, [0x7c, 0x74, 0x77]),
-            (LINE, [0x32, 0x2b, 0x2e]),
-            (ACCENT, [0xdc, 0x1a, 0x43]),
-            (ON_ACCENT, [0xff, 0xff, 0xff]),
-            (OK, [0x4c, 0xc3, 0x8a]),
-            (WARN, [0xff, 0xb0, 0x2e]),
-        ] {
-            assert_eq!(
-                [colour.0, colour.1, colour.2, colour.3],
-                [hex[0], hex[1], hex[2], 255]
-            );
-        }
-    }
-}

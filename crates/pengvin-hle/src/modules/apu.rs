@@ -1,6 +1,5 @@
 //! The console's audio decoder (`xapu.dll`): each command is decoded when queued, and results dequeue in command order.
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;

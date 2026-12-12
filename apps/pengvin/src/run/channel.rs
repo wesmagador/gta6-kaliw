@@ -1,8 +1,10 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
@@ -17,7 +19,8 @@ use pengvin_loader::script_hook::{
     BenchmarkExportAck, BenchmarkFlightEvent, BenchmarkFlightHooks, BenchmarkOrigin, BenchmarkResults,
     BenchmarkRunOutcome, BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart,
     install_benchmark_flight_hooks, install_benchmark_present_id_reader,
-    install_benchmark_session_hooks, show_benchmark_results, update_benchmark_results_export,
+    install_benchmark_session_hooks, restore_after_benchmark, show_benchmark_results,
+    update_benchmark_results_export,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -54,8 +57,11 @@ pub enum Message {
     },
     BenchmarkCacheOpened { cache: ShaderObjectCache },
     BenchmarkStartupTimedOut,
+    /// The title lost a run before its flush was written: the host ends that attempt with what it has.
+    BenchmarkAbandoned,
     /// Sent at a run's start: whether the display or pacing the PengVIn page applied differs from boot.
     BenchmarkDisplayChanged { changed: bool },
+    BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
     Started,
     Progress(Progress),
     Checkpoint,
@@ -113,11 +119,42 @@ impl Channel {
     }
 
     pub fn write(&self, message: &Message) -> std::io::Result<()> {
-        let mut line = serde_json::to_string(message)?;
+        self.deliver(message).1
+    }
+
+    /// Writes one message line and says how much of it reached the channel.
+    pub(crate) fn deliver(&self, message: &Message) -> (Delivery, std::io::Result<()>) {
+        let mut line = match serde_json::to_string(message) {
+            Ok(line) => line,
+            Err(error) => return (Delivery::Nothing, Err(error.into())),
+        };
         line.push('\n');
         let mut file = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        file.write_all(line.as_bytes())
+        write_line(&mut *file, line.as_bytes())
     }
+}
+
+/// How much of one message line reached the channel: a partial line breaks the framing after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    #[default]
+    Nothing,
+    Whole,
+    Partial,
+}
+
+fn write_line(out: &mut impl Write, line: &[u8]) -> (Delivery, std::io::Result<()>) {
+    let mut written = 0;
+    let failed = |written: usize, error| (if written == 0 { Delivery::Nothing } else { Delivery::Partial }, Err(error));
+    while written < line.len() {
+        match out.write(&line[written..]) {
+            Ok(0) => return failed(written, io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return failed(written, error),
+        }
+    }
+    (Delivery::Whole, Ok(()))
 }
 
 pub fn listen(from: impl Read, mut heard: impl FnMut(Message, u64)) -> u64 {
@@ -159,11 +196,14 @@ struct BenchmarkSink {
     pump_started: Once,
     /// Whether the threads that send every run message and finish every interactive run are running.
     pump_alive: AtomicBool,
+    /// A run was lost before its flush and the host did not confirm its end, so it refuses new runs.
+    stranded: AtomicBool,
     /// Run messages the pump could not write; the run's flush counts them, after the pump's last write.
     sent_lost: AtomicU64,
     wake: Condvar,
     finish_wake: Condvar,
     /// Taken under `state` and held while writing without it, so a flush never overtakes samples.
+    /// Lock order: `writing` before `ack`, and a terminal message releases it before awaiting its reply.
     writing: Mutex<()>,
     state: Mutex<SinkState>,
 }
@@ -171,10 +211,10 @@ struct BenchmarkSink {
 #[derive(Default)]
 struct SinkState {
     next_route: Option<RouteHash>,
+    fidelityfx: Option<([u32; 2], [u32; 2], String)>,
     run: Option<Producer>,
     /// Ended interactive runs the finisher still has to flush, oldest first.
     finishing: VecDeque<FinishJob>,
-    flushing: Option<String>,
 }
 
 struct Producer {
@@ -189,6 +229,8 @@ struct Producer {
     measured: bool,
     next_memory: Instant,
     sampling: bool,
+    /// Whether frame generation served the title when sampling stopped: it may resume after.
+    generated: Option<bool>,
     no_present_progress: bool,
     /// The run's messages in order, not sent yet: only the pump and the run's flush send them.
     unsent: Vec<Message>,
@@ -217,6 +259,7 @@ pub(crate) fn install_benchmark(
         prepared: AtomicBool::new(!interactive),
         pump_started: Once::new(),
         pump_alive: AtomicBool::new(false),
+        stranded: AtomicBool::new(false),
         sent_lost: AtomicU64::new(0),
         wake: Condvar::new(),
         finish_wake: Condvar::new(),
@@ -300,6 +343,12 @@ pub(crate) fn benchmark_display(
     let Some(sink) = SINK.get() else {
         return;
     };
+    let upscaler = if let Some(("fsr3" | "fsr4", quality)) = upscaler.split_once(':') {
+        sink.state().fidelityfx = Some((output, render, quality.to_owned()));
+        String::new()
+    } else {
+        upscaler
+    };
     sink.channel.send(&Message::BenchmarkDisplay {
         output,
         render,
@@ -319,7 +368,13 @@ pub(crate) fn benchmark_frame_generation(active: bool) {
 }
 
 fn prepare_benchmark() -> Result<(), String> {
-    let sink = sink();
+    prepare_on(sink())
+}
+
+fn prepare_on(sink: &'static BenchmarkSink) -> Result<(), String> {
+    if sink.stranded.load(Ordering::Acquire) {
+        return Err("an earlier benchmark run could not be ended with the host; restart the title to benchmark".into());
+    }
     // Every shown run (a card) is finished by the pump; only a silent run flushes inline.
     if !sink.silent && !sink.pump_alive() {
         return Err("the benchmark evidence worker could not start; restart the title to benchmark".into());
@@ -352,7 +407,7 @@ fn next_seq() -> u64 {
 /// An outbox entry as the channel carries it: the session-wide frame generation sample goes unwrapped.
 fn outbound(run_id: &str, message: Message) -> Message {
     match message {
-        Message::BenchmarkFrameGeneration { .. } => message,
+        Message::BenchmarkFrameGeneration { .. } | Message::BenchmarkDisplay { .. } => message,
         payload => Message::BenchmarkRun { run_id: run_id.into(), payload: Box::new(payload) },
     }
 }
@@ -375,6 +430,7 @@ impl Producer {
             id: id.into(),
             origin,
             sampling,
+            generated: None,
             lost: u64::from(!sampling),
             presents: Vec::new(),
             hud_samples: Vec::new(),
@@ -429,6 +485,14 @@ impl BenchmarkSink {
         }
     }
 
+    /// The write turn, waiting for it after `contended` when another writer holds it.
+    fn write_turn(&self, contended: impl FnOnce()) -> std::sync::MutexGuard<'_, ()> {
+        self.try_writing().unwrap_or_else(|| {
+            contended();
+            self.writing.lock().unwrap_or_else(|error| error.into_inner())
+        })
+    }
+
     /// The write turn, unless the finish worker is flushing an earlier run; then the pump waits a tick.
     fn try_writing(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         match self.writing.try_lock() {
@@ -438,8 +502,14 @@ impl BenchmarkSink {
         }
     }
 
-    fn flush_writes(&self, run: &mut Producer, samples: Option<PresentSamples>) -> std::sync::MutexGuard<'_, ()> {
-        let writing = self.writing.lock().unwrap_or_else(|error| error.into_inner());
+    /// The write turn for a flush, after the pump's batch; `contended` runs before it waits for the pump.
+    fn flush_writes(
+        &self,
+        run: &mut Producer,
+        samples: Option<PresentSamples>,
+        contended: impl FnOnce(),
+    ) -> std::sync::MutexGuard<'_, ()> {
+        let writing = self.write_turn(contended);
         run.lost += self.sent_lost.swap(0, Ordering::Relaxed);
         self.presents(run, samples);
         writing
@@ -456,18 +526,17 @@ impl BenchmarkSink {
     /// Starts the pump and the finisher once; false when either could not start, or one stopped.
     fn pump_alive(&'static self) -> bool {
         self.pump_started.call_once(|| {
-            let spawn = |name: &str, work: fn(&'static Self)| {
+            // Alive before either starts, so a worker that stops at once is not marked alive after.
+            self.pump_alive.store(true, Ordering::Release);
+            let spawn = |name: &'static str, work: fn(&'static Self)| {
                 std::thread::Builder::new().name(name.into()).spawn(move || {
-                    let _gone = WorkerGone(self);
-                    work(self)
+                    let _ = catch_unwind(AssertUnwindSafe(|| work(self)));
+                    self.worker_stopped(name);
                 })
             };
-            match spawn(EVIDENCE_WORKER, Self::pump).and_then(|_| spawn(FINISH_WORKER, Self::finisher)) {
-                Ok(_) => self.pump_alive.store(true, Ordering::Release),
-                Err(error) => {
-                    self.pump_alive.store(false, Ordering::Release);
-                    tracing::error!(%error, "could not start the benchmark evidence worker");
-                }
+            if let Err(error) = spawn(EVIDENCE_WORKER, Self::pump).and_then(|_| spawn(FINISH_WORKER, Self::finisher)) {
+                self.pump_alive.store(false, Ordering::Release);
+                tracing::error!(%error, "could not start the benchmark evidence worker");
             }
         });
         self.pump_alive.load(Ordering::Acquire)
@@ -480,12 +549,10 @@ impl BenchmarkSink {
                 state = self.finish_wake.wait(state).unwrap_or_else(|error| error.into_inner());
                 continue;
             };
-            state.flushing = Some(job.run.id.clone());
             drop(state);
-            flush_run(job);
-            state = self.state();
-            state.flushing = None;
+            flush_shown(job, CARD, flush_run);
             finished_one();
+            state = self.state();
         }
     }
 
@@ -501,10 +568,10 @@ impl BenchmarkSink {
             };
             if run.sampling {
                 absorb(run, drain_present_samples(&run.id));
-                if let Some(batch) = try_stop_present_sampling(&run.id, false) {
-                    run.sampling = false;
-                    absorb(run, Some(batch));
-                }
+                let batch = stop_sampling(run, pengvin_gpu::frame_generation_running, |id| {
+                    try_stop_present_sampling(id, false)
+                });
+                absorb(run, batch);
             }
             if !run.unsent.is_empty()
                 && let Some(writing) = self.try_writing()
@@ -581,20 +648,45 @@ fn start_run(start: &BenchmarkStart<'_>) {
         launch,
         shader_object_cache: shader_object_cache.cloned(),
     });
-    let changed = crate::pengvin_menu::enabled() && crate::pengvin_menu::config::display_changed();
+    let changed = display_changed(
+        pengvin_win32::window::fullscreen_changed(),
+        crate::pengvin_menu::enabled(),
+        crate::pengvin_menu::config::display_changed,
+    );
     run.unsent.push(Message::BenchmarkDisplayChanged { changed });
+    run.unsent.push(Message::BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics::current() });
     // Sent with the outbox, so the script thread does not write the channel at the run's start.
     run.unsent.push(Message::BenchmarkFrameGeneration { active: pengvin_gpu::frame_generation_running() });
     state.run = Some(run);
     sink.wake.notify_one();
 }
 
+/// Alt+Enter changes the window with the page off too; the page's own picks count only with it on.
+fn display_changed(window_changed: bool, page_on: bool, page_changed: impl FnOnce() -> bool) -> bool {
+    window_changed || (page_on && page_changed())
+}
+
 fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
     let sink = sink();
     let mut state = sink.state();
-    let Some(run) = state.run.as_mut().filter(|run| run.id == run_id) else {
+    let SinkState { run, fidelityfx, .. } = &mut *state;
+    let Some(run) = run.as_mut().filter(|run| run.id == run_id) else {
         return;
     };
+    if matches!(event, BenchmarkSessionEvent::MeasureOpened)
+        && let Some((output, render, quality)) = fidelityfx
+    {
+        let upscaler = match pengvin_gpu::upscaler::provider_major() {
+            Some(major @ (3 | 4)) => format!("fsr{major}:{quality}"),
+            _ => String::new(),
+        };
+        run.unsent.push(Message::BenchmarkDisplay {
+            output: *output,
+            render: *render,
+            upscaler,
+            frame_generation: pengvin_gpu::frame_generation_running(),
+        });
+    }
     if take_session_event(run, at_ns, event) {
         sink.wake.notify_one();
     }
@@ -666,6 +758,33 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
             true
         }
     }
+}
+
+/// Stops the run's sampling through `stop`, reading frame generation first: it resumes once sampling stops.
+fn stop_sampling(
+    run: &mut Producer,
+    generation: impl FnOnce() -> bool,
+    stop: impl FnOnce(&str) -> Option<PresentSamples>,
+) -> Option<PresentSamples> {
+    if !run.sampling {
+        return None;
+    }
+    let generated = generation();
+    let batch = stop(&run.id)?;
+    run.sampling = false;
+    run.generated = Some(generated);
+    Some(batch)
+}
+
+/// The run's last samples and whether frame generation served it, as read when sampling stopped.
+fn finish_sampling(
+    run: &mut Producer,
+    generation: impl Fn() -> bool,
+    stop: impl FnOnce(&str) -> Option<PresentSamples>,
+) -> (Option<PresentSamples>, bool) {
+    let samples = stop_sampling(run, &generation, stop);
+    // Sampling that never started never held frame generation back.
+    (samples, run.generated.unwrap_or_else(generation))
 }
 
 fn segment_of(segment: BenchmarkSegment) -> Segment {
@@ -798,17 +917,15 @@ fn finish_run(run_id: &str) {
     if !state.run.as_ref().is_some_and(|run| run.id == run_id) {
         return;
     }
-    let run = state.run.take().expect("matching benchmark run");
-    // Read while presents are still sampled: frame generation resumes once sampling stops.
-    let generated = pengvin_gpu::frame_generation_running();
-    let samples = stop_present_sampling(run_id);
+    let mut run = state.run.take().expect("matching benchmark run");
+    let (samples, generated) = finish_sampling(&mut run, pengvin_gpu::frame_generation_running, stop_present_sampling);
     let hud_changes = pengvin_core::hud::flight_changes();
     pengvin_core::hud::finish_flight();
     let job = FinishJob { run, silent, samples, hud_changes, generated };
     // A silent run ends the title right after, so it flushes before that; the card waits for nobody.
     if silent {
         drop(state);
-        return flush_run(job);
+        return flush_run(job, &FlushProgress::default());
     }
     if sink.pump_alive() {
         *FINISHING.lock().unwrap_or_else(|error| error.into_inner()) += 1;
@@ -819,47 +936,126 @@ fn finish_run(run_id: &str) {
     // No worker: preparation refuses every later in-game run, and this one flushes here.
     drop(state);
     tracing::error!(run_id, "the benchmark evidence worker is not running; flushing the run here");
-    flush_run(job);
+    flush_shown(job, CARD, flush_run);
 }
 
 const EVIDENCE_WORKER: &str = "benchmark-evidence";
 const FINISH_WORKER: &str = "benchmark-finish";
 
-struct WorkerGone(&'static BenchmarkSink);
-
-impl Drop for WorkerGone {
-    fn drop(&mut self) {
-        let sink = self.0;
-        let finisher = std::thread::current().name() == Some(FINISH_WORKER);
-        let (queued, flushing) = {
-            let mut state = sink.state();
-            sink.pump_alive.store(false, Ordering::Release);
-            if !finisher {
-                drop(state);
-                tracing::error!("the benchmark evidence pump stopped; later runs flush on their own");
-                return;
-            }
-            (std::mem::take(&mut state.finishing), state.flushing.take())
+impl BenchmarkSink {
+    /// After a worker unwound, never during: later runs flush on their own, and the finisher's queue gets cards.
+    fn worker_stopped(&self, worker: &str) {
+        let queued = {
+            let mut state = self.state();
+            self.pump_alive.store(false, Ordering::Release);
+            if worker == FINISH_WORKER { std::mem::take(&mut state.finishing) } else { VecDeque::new() }
         };
-        tracing::error!("the benchmark finisher stopped; its pending exports failed");
-        if let Some(run_id) = flushing {
-            update_benchmark_results_export(&run_id, BenchmarkExportAck::Failed);
-            finished_one();
-        }
+        tracing::error!(worker, "a benchmark worker stopped; later runs flush on their own");
         for job in queued {
-            let run_id = job.run.id.clone();
-            show_unsent(job);
-            update_benchmark_results_export(&run_id, BenchmarkExportAck::Failed);
+            recover(CARD, &job.run.id, job.run.origin, &FlushProgress::default());
             finished_one();
         }
     }
 }
 
-fn show_unsent(job: FinishJob) {
-    let FinishJob { mut run, silent, samples, hud_changes, .. } = job;
-    absorb(&mut run, samples);
-    let results = frozen_results(&run.id, run.origin, &mut run.presents, &run.boundaries, hud_changes);
-    show_results_unless_silent(silent, results, show_benchmark_results);
+/// Where a shown run's card goes, and how the host's attempt for it ends.
+#[derive(Clone, Copy)]
+struct Card {
+    show: fn(BenchmarkResults),
+    update: fn(&str, BenchmarkExportAck),
+    leave: fn() -> Result<(), String>,
+    end_lost: fn(&str, Delivery) -> BenchmarkExportAck,
+}
+
+const CARD: Card = Card {
+    show: show_benchmark_results,
+    update: update_benchmark_results_export,
+    leave: restore_after_benchmark,
+    end_lost: end_lost_run,
+};
+
+/// How far a run's flush got: whether its card is up and how much of its flush reached the host.
+#[derive(Default)]
+struct FlushProgress {
+    shown: Cell<bool>,
+    flush: Cell<Delivery>,
+}
+
+/// Flushes a shown run; a panic is recovered after unwinding, so the flight always gets a card or leaves.
+fn flush_shown(job: FinishJob, card: Card, flush: impl FnOnce(FinishJob, &FlushProgress)) {
+    let (run_id, origin) = (job.run.id.clone(), job.run.origin);
+    let progress = FlushProgress::default();
+    if catch_unwind(AssertUnwindSafe(|| flush(job, &progress))).is_ok() {
+        return;
+    }
+    tracing::error!(%run_id, "the benchmark export panicked");
+    recover(card, &run_id, origin, &progress);
+}
+
+/// Ends the host's attempt when it did not get the whole flush, then a card that says how the export
+/// ended, or, when none can be shown, the flight left.
+fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushProgress) {
+    let export = match progress.flush.get() {
+        Delivery::Whole => BenchmarkExportAck::Failed,
+        delivery => catch_unwind(AssertUnwindSafe(|| (card.end_lost)(run_id, delivery)))
+            .unwrap_or(BenchmarkExportAck::Failed),
+    };
+    let empty = || BenchmarkResults {
+        run_id: run_id.into(),
+        origin,
+        samples: Vec::new(),
+        windows: Vec::new(),
+        hud_changes: Vec::new(),
+    };
+    if !progress.shown.get() && catch_unwind(AssertUnwindSafe(|| (card.show)(empty()))).is_err() {
+        if let Err(why) = (card.leave)() {
+            tracing::error!(%run_id, %why, "no benchmark card, and the flight could not be left");
+        }
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(|| (card.update)(run_id, export))).is_err() {
+        tracing::error!(%run_id, "the benchmark export's end could not be shown");
+    }
+}
+
+fn end_lost_run(run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
+    end_lost(sink(), run_id, delivery)
+}
+
+/// Ends a run whose flush did not reach the host whole: a partial line broke the channel's framing,
+/// so only an unwritten one can still be abandoned.
+fn end_lost(sink: &BenchmarkSink, run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
+    match delivery {
+        Delivery::Whole => BenchmarkExportAck::Failed,
+        Delivery::Nothing => abandon_on(sink, run_id, || {}),
+        Delivery::Partial => {
+            strand(sink, run_id, "a partial flush broke the channel");
+            BenchmarkExportAck::Failed
+        }
+    }
+}
+
+/// Asks the host to end a run lost before its flush; without its answer, later runs are refused.
+fn abandon_on(sink: &BenchmarkSink, run_id: &str, contended: impl FnOnce()) -> BenchmarkExportAck {
+    let writing = sink.write_turn(contended);
+    let send = move || {
+        let (_, sent) = sink.channel.deliver(&outbound(run_id, Message::BenchmarkAbandoned));
+        drop(writing);
+        sent
+    };
+    match sink.acknowledgement(run_id, send).as_deref() {
+        Ok("saved") => BenchmarkExportAck::Saved,
+        Ok("failed") => BenchmarkExportAck::Failed,
+        reply => {
+            strand(sink, run_id, &format!("the host did not end it: {reply:?}"));
+            BenchmarkExportAck::Failed
+        }
+    }
+}
+
+fn strand(sink: &BenchmarkSink, run_id: &str, why: &str) {
+    tracing::error!(run_id, why, "a lost benchmark run is still open on the host; later runs are refused");
+    sink.stranded.store(true, Ordering::Release);
 }
 
 struct FinishJob {
@@ -884,11 +1080,14 @@ pub(crate) fn await_benchmark_exports() {
     let _ = FINISHED.wait_timeout_while(pending, ACK_TIMEOUT, |pending| *pending > 0);
 }
 
-fn flush_run(job: FinishJob) {
-    let sink = sink();
+fn flush_run(job: FinishJob, progress: &FlushProgress) {
+    flush_run_on(sink(), job, progress);
+}
+
+fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) {
     let FinishJob { mut run, silent, samples, hud_changes, generated } = job;
     let run_id = run.id.clone();
-    let writing = sink.flush_writes(&mut run, samples);
+    let writing = sink.flush_writes(&mut run, samples, || {});
     if !run.focus_losses.is_empty() {
         let losses = std::mem::take(&mut run.focus_losses);
         sink.event(&mut run, sink.elapsed(), EventKind::FocusRun { losses });
@@ -912,6 +1111,7 @@ fn flush_run(job: FinishJob) {
         "benchmark stats frozen"
     );
     show_results_unless_silent(silent, results, show_benchmark_results);
+    progress.shown.set(!silent);
     benchmark_frame_generation(generated);
     let payload = Message::BenchmarkFlush {
         seq: next_seq(),
@@ -920,17 +1120,20 @@ fn flush_run(job: FinishJob) {
         no_present_progress: run.no_present_progress,
     };
     let flush = || {
-        let sent = sink.write(&mut run, payload);
+        let (delivery, sent) = sink.channel.deliver(&outbound(&run_id, payload));
+        progress.flush.set(delivery);
         drop(writing);
         sent
     };
-    let acknowledgement = match sink.acknowledgement(&run_id, flush) {
-        Ok(reply) if reply == "saved" => BenchmarkExportAck::Saved,
-        Ok(reply) if reply == "failed" => BenchmarkExportAck::Failed,
-        reply => {
+    let reply = sink.acknowledgement(&run_id, flush);
+    let acknowledgement = match (progress.flush.get(), reply) {
+        (Delivery::Whole, Ok(reply)) if reply == "saved" => BenchmarkExportAck::Saved,
+        (Delivery::Whole, Ok(reply)) if reply == "failed" => BenchmarkExportAck::Failed,
+        (Delivery::Whole, reply) => {
             tracing::warn!(run_id = %run_id, ?reply, "benchmark export not confirmed");
             BenchmarkExportAck::Unconfirmed
         }
+        (delivery, _) => end_lost(sink, &run_id, delivery),
     };
     if !silent {
         update_benchmark_results_export(&run_id, acknowledgement);
@@ -1125,28 +1328,34 @@ mod tests {
     use crate::benchmark::{PresentOutcome, Verdict, stats};
     use pengvin_gpu::frame::PresentOutcome as GpuOutcome;
 
+    /// A prepared sink writing to `path`, its acknowledgements read from `ack`; it never starts the pump.
+    fn file_sink(path: &Path, ack: UnixStream) -> BenchmarkSink {
+        BenchmarkSink {
+            channel: Box::leak(Box::new(Channel(Mutex::new(File::create(path).expect("channel file"))))),
+            ack: Mutex::new(BufReader::new(ack)),
+            origin_ns: 0,
+            silent: true,
+            interactive: true,
+            preparations: AtomicU64::new(0),
+            prepared: AtomicBool::new(true),
+            pump_started: Once::new(),
+            pump_alive: AtomicBool::new(false),
+            stranded: AtomicBool::new(false),
+            sent_lost: AtomicU64::new(0),
+            wake: Condvar::new(),
+            finish_wake: Condvar::new(),
+            writing: Mutex::new(()),
+            state: Mutex::default(),
+        }
+    }
+
     #[test]
     fn a_flush_waits_for_the_messages_the_pump_is_still_writing() {
         // Arrange: the pump has taken the run's start messages and holds the write turn.
         let dir = tempfile::tempdir().expect("a temporary folder");
         let path = dir.path().join("channel");
         let (ack, _host) = UnixStream::pair().expect("a socket pair");
-        let sink = BenchmarkSink {
-            channel: Box::leak(Box::new(Channel(Mutex::new(File::create(&path).expect("channel file"))))),
-            ack: Mutex::new(BufReader::new(ack)),
-            origin_ns: 0,
-            silent: false,
-            interactive: true,
-            preparations: AtomicU64::new(0),
-            prepared: AtomicBool::new(true),
-            pump_started: Once::new(),
-            pump_alive: AtomicBool::new(false),
-            sent_lost: AtomicU64::new(0),
-            wake: Condvar::new(),
-            finish_wake: Condvar::new(),
-            writing: Mutex::new(()),
-            state: Mutex::default(),
-        };
+        let sink = file_sink(&path, ack);
         let mut run = Producer::new("run-1", BenchmarkOrigin::InGame, false);
         run.unsent.push(Message::BenchmarkStartupTimedOut);
         run.unsent.push(Message::BenchmarkFrameGeneration { active: false });
@@ -1159,43 +1368,297 @@ mod tests {
         let woke = take_session_event(&mut run, 10, BenchmarkSessionEvent::Flight(cooldown))
             & take_session_event(&mut run, 11, BenchmarkSessionEvent::Flight(ended));
         let queued = run.unsent.len();
-        let (flushed, flush_done) = std::sync::mpsc::channel();
-        let (flushed_early, run) = std::thread::scope(|scope| {
+        let (step, steps) = std::sync::mpsc::channel();
+        let (first, run) = std::thread::scope(|scope| {
             let flush = scope.spawn(|| {
                 let mut run = run;
-                drop(sink.flush_writes(&mut run, None));
-                flushed.send(()).expect("the test waits");
+                let contended = step.clone();
+                drop(sink.flush_writes(&mut run, None, move || {
+                    contended.send("contended").expect("the test waits");
+                }));
+                step.send("flushed").expect("the test waits");
                 run
             });
-            let flushed_early = flush_done.recv_timeout(Duration::from_millis(50)).is_ok();
+            let first = steps.recv().expect("the flush reports a step");
             sink.send_unlocked(writing, "run-1", taken);
-            (flushed_early, flush.join().expect("the flush"))
+            (first, flush.join().expect("the flush"))
         });
 
         // Assert: the run's end waited in the outbox, and the flush wrote it after the pump's messages.
         assert!(woke, "the pump is woken for the queued events");
         assert_eq!(queued, 2, "the script thread queues the run's end instead of writing it");
-        assert!(!flushed_early, "the flush wrote while the pump held the write turn");
-        let kinds: Vec<String> = std::fs::read_to_string(&path)
-            .expect("channel")
+        assert_eq!(first, "contended", "the flush waits for the pump's write turn");
+        let messages: Vec<Message> = std::fs::read_to_string(&path)
+            .unwrap()
             .lines()
-            .map(|line| match serde_json::from_str::<Message>(line).expect("a message") {
-                Message::BenchmarkRun { payload, .. } => match *payload {
-                    Message::BenchmarkStartupTimedOut => "timed_out".into(),
-                    Message::BenchmarkEvent { event } => format!("{:?}", event.kind),
-                    other => panic!("unexpected {other:?}"),
-                },
-                Message::BenchmarkFrameGeneration { .. } => "frame_generation".into(),
-                other => panic!("unexpected {other:?}"),
-            })
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(kinds.len(), 4, "{kinds:?}");
-        assert_eq!(kinds[0], "timed_out");
-        assert_eq!(kinds[1], "frame_generation", "the session-wide sample goes unwrapped, in order");
-        assert!(kinds[2].starts_with("SegmentEnded"), "{kinds:?}");
-        assert!(kinds[3].starts_with("RunEnded"), "{kinds:?}");
+        let payload = |k: usize| match &messages[k] {
+            Message::BenchmarkRun { run_id, payload } if run_id == "run-1" => payload.as_ref(),
+            other => panic!("unexpected message {k}: {other:?}"),
+        };
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(payload(0), &Message::BenchmarkStartupTimedOut);
+        assert_eq!(messages[1], Message::BenchmarkFrameGeneration { active: false });
+        for (index, at, kind) in [
+            (2, 10, EventKind::SegmentEnded { segment: Segment::Cooldown }),
+            (3, 11, EventKind::RunEnded { outcome: RunOutcome::Completed }),
+        ] {
+            let Message::BenchmarkEvent { event } = payload(index) else { panic!("{messages:?}") };
+            assert_eq!(event.at_ns, MonotonicNs(at));
+            assert_eq!(event.kind, kind);
+        }
         assert_eq!(run.boundaries.len(), 1, "the cooldown end is a boundary");
         assert!(run.unsent.is_empty());
+    }
+
+    fn no_samples() -> PresentSamples {
+        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, newly_lost_events: 0 }
+    }
+
+    #[test]
+    fn frame_generation_is_read_where_sampling_stopped_not_when_the_run_finishes() {
+        // Arrange: frame generation was held back when the pump's drain stopped sampling.
+        let mut run = Producer::new("run-fg", BenchmarkOrigin::InGame, true);
+        let stopped = stop_sampling(&mut run, || false, |_| Some(no_samples()));
+
+        // Act: by the run's finish, cooldown let frame generation resume.
+        let (samples, generated) = finish_sampling(&mut run, || true, |_| panic!("sampling already stopped"));
+
+        // Assert
+        assert!(stopped.is_some() && samples.is_none());
+        assert!(!generated, "the reading from the stop covers the measured run");
+    }
+
+    fn finish_job(run_id: &str) -> FinishJob {
+        FinishJob {
+            run: Producer::new(run_id, BenchmarkOrigin::InGame, false),
+            silent: false,
+            samples: None,
+            hud_changes: Vec::new(),
+            generated: false,
+        }
+    }
+
+    #[test]
+    fn a_flush_that_panics_before_its_card_shows_one_that_says_the_export_failed() {
+        // Arrange: a card that records what it is given.
+        static CARDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static EXPORTS: Mutex<Vec<(String, BenchmarkExportAck)>> = Mutex::new(Vec::new());
+        let card = Card {
+            show: |results| CARDS.lock().unwrap().push(results.run_id),
+            update: |run_id, ack| EXPORTS.lock().unwrap().push((run_id.into(), ack)),
+            leave: || panic!("a card was shown, so the flight stays"),
+            end_lost: |_, _| BenchmarkExportAck::Failed,
+        };
+
+        // Act
+        flush_shown(finish_job("run-panicked"), card, |_, _| panic!("the flush failed before its card"));
+
+        // Assert: the flight gets a card, and it says the export failed.
+        assert_eq!(*CARDS.lock().unwrap(), ["run-panicked"]);
+        assert_eq!(*EXPORTS.lock().unwrap(), [("run-panicked".to_owned(), BenchmarkExportAck::Failed)]);
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_shown_leaves_the_flight_instead_of_aborting() {
+        // Arrange: every card panics, as with a poisoned card lock.
+        static LEFT: AtomicU64 = AtomicU64::new(0);
+        let card = Card {
+            show: |_| panic!("the card cannot be shown"),
+            update: |_, _| panic!("no card, so no export to update"),
+            leave: || {
+                LEFT.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            end_lost: |_, _| BenchmarkExportAck::Failed,
+        };
+
+        // Act: the flush panics inside its own card.
+        flush_shown(finish_job("run-no-card"), card, |job, _| {
+            (card.show)(BenchmarkResults {
+                run_id: job.run.id,
+                origin: BenchmarkOrigin::InGame,
+                samples: Vec::new(),
+                windows: Vec::new(),
+                hud_changes: Vec::new(),
+            });
+        });
+
+        // Assert: the process is still here, and the flight was left once.
+        assert_eq!(LEFT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_run_lost_before_its_whole_flush_reached_the_host_is_ended_and_one_after_it_is_not() {
+        static ENDED: Mutex<Vec<Delivery>> = Mutex::new(Vec::new());
+        static EXPORTS: Mutex<Vec<BenchmarkExportAck>> = Mutex::new(Vec::new());
+        let card = Card {
+            show: |_| {},
+            update: |_, ack| EXPORTS.lock().unwrap().push(ack),
+            leave: || panic!("a card was shown, so the flight stays"),
+            end_lost: |_, delivery| {
+                ENDED.lock().unwrap().push(delivery);
+                BenchmarkExportAck::Saved
+            },
+        };
+        let cases: [(Delivery, &[Delivery], BenchmarkExportAck); 3] = [
+            (Delivery::Nothing, &[Delivery::Nothing], BenchmarkExportAck::Saved),
+            (Delivery::Partial, &[Delivery::Partial], BenchmarkExportAck::Saved),
+            (Delivery::Whole, &[], BenchmarkExportAck::Failed),
+        ];
+        for (flush, ended, export) in cases {
+            ENDED.lock().unwrap().clear();
+            EXPORTS.lock().unwrap().clear();
+
+            flush_shown(finish_job("run-lost"), card, |_, progress| {
+                progress.flush.set(flush);
+                panic!("the flush failed with {flush:?} of it written");
+            });
+
+            // How the lost run ended is what the card shows; a whole flush gets the host's own answer.
+            assert_eq!(*ENDED.lock().unwrap(), ended, "{flush:?}");
+            assert_eq!(*EXPORTS.lock().unwrap(), [export], "{flush:?}");
+        }
+    }
+
+    /// A writer that takes `accepts` bytes, then fails.
+    struct Breaks {
+        accepts: usize,
+    }
+
+    impl Write for Breaks {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.accepts == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let count = buf.len().min(self.accepts).min(2);
+            self.accepts -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_is_delivered_whole_only_when_every_byte_was_written() {
+        let line = b"{\"message\":\"benchmark_flush\"}\n";
+        let cases = [
+            ("refused at once", 0, Delivery::Nothing),
+            ("cut after three bytes", 3, Delivery::Partial),
+            ("all but the newline", line.len() - 1, Delivery::Partial),
+            ("whole", line.len(), Delivery::Whole),
+        ];
+        for (case, accepts, want) in cases {
+            let (delivery, written) = write_line(&mut Breaks { accepts }, line);
+            assert_eq!(delivery, want, "{case}");
+            assert_eq!(written.is_ok(), want == Delivery::Whole, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_flush_records_how_much_of_it_reached_the_host() {
+        for writable in [true, false] {
+            // Arrange: a channel the flush can or cannot write, and the host's answer to a written one.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let path = dir.path().join("channel");
+            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
+            host.write_all(b"run-sent saved\n").expect("the host answers");
+            let mut sink = file_sink(&path, ack);
+            if !writable {
+                sink.channel = Box::leak(Box::new(Channel(Mutex::new(File::open(&path).expect("read only")))));
+            }
+            let progress = FlushProgress::default();
+
+            // Act
+            flush_run_on(&sink, finish_job("run-sent"), &progress);
+
+            // Assert: an unwritten flush leaves the host's attempt open, and the abandon cannot go either.
+            let want = if writable { Delivery::Whole } else { Delivery::Nothing };
+            assert_eq!(progress.flush.get(), want, "writable={writable}");
+            assert_eq!(sink.stranded.load(Ordering::Acquire), !writable, "writable={writable}");
+        }
+    }
+
+    #[test]
+    fn a_partial_flush_refuses_later_runs_without_writing_after_it() {
+        // Arrange: a host that would end the run if asked.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
+        host.write_all(b"run-cut failed\n").expect("the host answers");
+        let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
+
+        // Act
+        let export = end_lost(sink, "run-cut", Delivery::Partial);
+
+        // Assert: nothing is framed after a cut line, and the title asks for a restart.
+        assert_eq!(export, BenchmarkExportAck::Failed);
+        assert!(prepare_on(sink).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("channel")).expect("channel"), "");
+    }
+
+    #[test]
+    fn an_abandon_takes_the_write_turn_before_the_acknowledgement() {
+        // Arrange: a flush holds the write turn on its way to its acknowledgement.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
+        host.write_all(b"run-lost failed\n").expect("the host answers");
+        let sink = file_sink(&dir.path().join("channel"), ack);
+        let writing = sink.try_writing().expect("the write turn");
+        let (waiting, waits) = std::sync::mpsc::channel();
+
+        // Act: the abandon starts and waits for the write turn.
+        let (ack_free, export) = std::thread::scope(|scope| {
+            let abandon = scope.spawn(|| {
+                abandon_on(&sink, "run-lost", move || waiting.send(()).expect("the test waits"))
+            });
+            waits.recv().expect("the abandon waits for the write turn");
+            let ack_free = sink.ack.try_lock().is_ok();
+            drop(writing);
+            (ack_free, abandon.join().expect("the abandon"))
+        });
+
+        // Assert: the flush can still take the acknowledgement, so the two cannot wait on each other.
+        assert!(ack_free, "the abandon held the acknowledgement while it waited for the write turn");
+        assert_eq!(export, BenchmarkExportAck::Failed);
+    }
+
+    #[test]
+    fn a_host_that_does_not_end_a_lost_run_has_later_runs_refused() {
+        let cases = [("failed", BenchmarkExportAck::Failed, false), ("refused", BenchmarkExportAck::Failed, true)];
+        for (reply, export, refused) in cases {
+            // Arrange: the host's answer is already on the acknowledgement socket.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
+            host.write_all(format!("run-lost {reply}\n").as_bytes()).expect("the host answers");
+            let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
+
+            // Act
+            let answered = abandon_on(sink, "run-lost", || {});
+            let prepared = prepare_on(sink);
+
+            // Assert
+            assert_eq!(answered, export, "{reply}");
+            assert_eq!(prepared.is_err(), refused, "{reply}");
+            let sent = std::fs::read_to_string(dir.path().join("channel")).expect("channel");
+            assert!(sent.contains("benchmark_abandoned"), "{reply}: {sent}");
+        }
+    }
+
+    #[test]
+    fn the_display_check_counts_alt_enter_with_the_page_off() {
+        let cases = [
+            ("alt+enter, page off", true, false, false, true),
+            ("alt+enter, page on", true, true, false, true),
+            ("page pick", false, true, true, true),
+            ("page pick ignored with the page off", false, false, true, false),
+            ("nothing", false, true, false, false),
+        ];
+        for (case, window, page_on, page, want) in cases {
+            assert_eq!(display_changed(window, page_on, || page), want, "{case}");
+        }
     }
 
     #[test]

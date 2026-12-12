@@ -24,6 +24,11 @@ impl Sampler {
         hdr: bool,
         level: Level,
     ) -> Stats {
+        if level == Level::Mini {
+            // Its line is the frame times alone: nothing is read.
+            *self = Self::default();
+            return Stats::default();
+        }
         let mut stats = Stats {
             output,
             title: if title == output { (0, 0) } else { title },

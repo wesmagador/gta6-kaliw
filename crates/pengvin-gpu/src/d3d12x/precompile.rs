@@ -64,6 +64,8 @@ const REFUSED_BY_DRIVER: u8 = 2;
 const REFUSED_FILE: &str = "precompile-refused.txt";
 const WORDS: u8 = 9;
 const WORDS_RECORD: usize = 1 + 32 + 4 + 1;
+const WORDS_SPIRV: u8 = 12;
+const WORDS_SPIRV_RECORD: usize = WORDS_RECORD + 32;
 const WORDS_BARRIER: u8 = 1;
 const WORDS_REFUSED: u8 = 2;
 /// A job's stages are being translated to size it: a death then names it as a build's would.
@@ -236,15 +238,24 @@ impl Ready {
 type Sizes = HashMap<[u8; 32], Option<StageSize>>;
 
 /// A stored binary the driver refuses still compiles, gated by its own words. With `sizes`, a
-/// missing stage's words are the sizing pass's and nothing is translated.
+/// missing stage's words are the sizing pass's and nothing is translated, and a stage whose
+/// SPIR-V key is already in the object store compiles nothing (delta binary load only).
 fn compiled_words(prepared: &Result<Ready, Skip>, sizes: Option<&Sizes>) -> Option<usize> {
     let (Ok(ready), Some(vk)) = (prepared, super::backend::get()) else {
         return None;
     };
     let sized = |key: &[u8; 32]| sized_words(sizes?, key);
+    let stored = |key: &[u8; 32]| {
+        vk.object_is_stored(key)
+            || sizes
+                .and_then(|s| s.get(key))
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.spirv_key)
+                .is_some_and(|sk| vk.object_is_stored_by_spirv(&sk))
+    };
     largest_missing(
         &mut |visit| ready.objects(vk, visit),
-        &|key| vk.object_is_stored(key),
+        &stored,
         sizes.is_some().then_some(&sized as &dyn Fn(&[u8; 32]) -> Option<usize>),
     )
 }
@@ -257,12 +268,15 @@ fn sized_words(sizes: &Sizes, key: &[u8; 32]) -> Option<usize> {
     }
 }
 
+/// A stored stage's words by its key.
+type Words<'a> = dyn Fn(&[u8; 32]) -> Option<usize> + 'a;
+
 /// None where every stage is stored or refused by the translator: nothing compiles. Without
 /// `words`, a missing stage counts 0 words.
 fn largest_missing(
     objects: &mut dyn FnMut(&mut pipeline::EachObject<'_>),
     stored: &dyn Fn(&[u8; 32]) -> bool,
-    words: Option<&dyn Fn(&[u8; 32]) -> Option<usize>>,
+    words: Option<&Words<'_>>,
 ) -> Option<usize> {
     let mut largest = None;
     let mut looked = HashSet::new();
@@ -357,16 +371,20 @@ struct Refused {
     line: String,
 }
 
-fn words_record(key: &[u8; 32], size: Option<StageSize>) -> [u8; WORDS_RECORD] {
-    let mut r = [0u8; WORDS_RECORD];
-    r[0] = WORDS;
-    r[1..33].copy_from_slice(key);
+fn words_record(key: &[u8; 32], size: Option<StageSize>) -> Vec<u8> {
+    let spirv_key = size.and_then(|s| s.spirv_key);
+    let mut r = Vec::with_capacity(if spirv_key.is_some() { WORDS_SPIRV_RECORD } else { WORDS_RECORD });
+    r.push(if spirv_key.is_some() { WORDS_SPIRV } else { WORDS });
+    r.extend_from_slice(key);
     let (words, flags) = match size {
         Some(s) => (s.words, if s.barrier { WORDS_BARRIER } else { 0 }),
         None => (0, WORDS_REFUSED),
     };
-    r[33..37].copy_from_slice(&u32::try_from(words).unwrap_or(u32::MAX).to_le_bytes());
-    r[37] = flags;
+    r.extend_from_slice(&u32::try_from(words).unwrap_or(u32::MAX).to_le_bytes());
+    r.push(flags);
+    if let Some(sk) = spirv_key {
+        r.extend_from_slice(&sk);
+    }
     r
 }
 
@@ -483,18 +501,19 @@ fn past(data: &[u8], stamp: &[u8; 32]) -> Past {
                 }
                 at += 36 + len;
             }
-            WORDS => {
-                let Some(r) = data.get(at..at + WORDS_RECORD) else {
+            tag @ (WORDS | WORDS_SPIRV) => {
+                let len = if tag == WORDS { WORDS_RECORD } else { WORDS_SPIRV_RECORD };
+                let Some(r) = data.get(at..at + len) else {
                     break;
                 };
                 let key: [u8; 32] = r[1..33].try_into().unwrap();
-                let words = u32::from_le_bytes(r[33..37].try_into().unwrap()) as usize;
                 let size = (r[37] & WORDS_REFUSED == 0).then_some(StageSize {
-                    words,
+                    words: u32::from_le_bytes(r[33..37].try_into().unwrap()) as usize,
                     barrier: r[37] & WORDS_BARRIER != 0,
+                    spirv_key: (tag == WORDS_SPIRV).then(|| r[WORDS_RECORD..].try_into().unwrap()),
                 });
                 p.words.insert(key, size);
-                at += WORDS_RECORD;
+                at += len;
             }
             FINISHED => {
                 p.finished = true;
@@ -1054,12 +1073,13 @@ enum StageKey {
     Pixel(usize, usize, [u8; 8]),
     Compute(usize, usize, bool),
     Origin([u8; 32], [u8; 8]),
+    Spirv([u8; 32]),
 }
 
 struct JobMeta {
     weight: usize,
     bucket: u8,
-    stages: [Option<StageKey>; 2],
+    stages: [Option<StageKey>; 3],
 }
 
 fn graphics_info(
@@ -1072,7 +1092,7 @@ fn graphics_info(
         return JobMeta {
             weight: 0,
             bucket: 0,
-            stages: [None, None],
+            stages: [None, None, None],
         };
     };
     let primitive = g.primitive.is_some();
@@ -1102,6 +1122,7 @@ fn graphics_info(
     let stages = [
         geom.map(|(p, l)| StageKey::Geom(p, l)),
         px.map(|(p, l)| StageKey::Pixel(p, l, output_kinds)),
+        None,
     ];
     let bucket = buckets.bucket(true, primitive || ps_wave64, weight);
     JobMeta {
@@ -1125,13 +1146,14 @@ fn compute_info(db: &Shipped, k: usize, counted: bool, buckets: PrecompileBucket
                 stages: [
                     Some(StageKey::Compute(c.code.as_ptr() as usize, c.code.len(), counted)),
                     None,
+                    None,
                 ],
             }
         }
         _ => JobMeta {
             weight: 0,
             bucket: 0,
-            stages: [None, None],
+            stages: [None, None, None],
         },
     }
 }
@@ -1181,7 +1203,7 @@ fn origin_info(
             Some(JobMeta {
                 weight,
                 bucket: ctx.buckets.bucket(is_gfx, false, weight),
-                stages: [Some(StageKey::Origin(*id, tag)), None],
+                stages: [Some(StageKey::Origin(*id, tag)), None, None],
             })
         }
     }
@@ -1207,7 +1229,7 @@ fn job_schedule_info(ctx: &ScheduleCtx<'_>, job: Job) -> JobMeta {
             .unwrap_or(JobMeta {
                 weight: 0,
                 bucket: 0,
-                stages: [None, None],
+                stages: [None, None, None],
             }),
     }
 }
@@ -1218,7 +1240,7 @@ struct ScheduledItem<T: Copy> {
     weight: usize,
     bucket: u8,
     kind: Kind,
-    stages: [Option<StageKey>; 2],
+    stages: [Option<StageKey>; 3],
     seq: usize,
     job: T,
 }
@@ -1343,7 +1365,7 @@ struct Scheduler<T: Copy> {
 
 struct Dispatched<T: Copy> {
     item: ScheduledItem<T>,
-    locked_stages: [Option<StageKey>; 2],
+    locked_stages: [Option<StageKey>; 3],
     charged_mb: usize,
     heavy: Option<u64>,
 }
@@ -1506,7 +1528,7 @@ impl<T: Copy> Scheduler<T> {
             }
             let was_warm = item.all_warm(&state.warm_stages);
             let charged_mb = if was_warm { 0 } else { state.bucket_mb[b] };
-            let mut locked_stages = [None, None];
+            let mut locked_stages = [None, None, None];
             for (slot, st) in locked_stages.iter_mut().zip(item.stages) {
                 if let Some(st) = st
                     && !state.warm_stages.contains(&st)
@@ -1570,7 +1592,7 @@ impl<T: Copy> Scheduler<T> {
 
     fn finish(
         &self,
-        locked_stages: [Option<StageKey>; 2],
+        locked_stages: [Option<StageKey>; 3],
         charged_mb: usize,
         heavy: Option<u64>,
         warmed: bool,
@@ -1582,7 +1604,7 @@ impl<T: Copy> Scheduler<T> {
     fn release(
         &self,
         state: &mut SchedulerState<T>,
-        locked_stages: [Option<StageKey>; 2],
+        locked_stages: [Option<StageKey>; 3],
         charged_mb: usize,
         heavy: Option<u64>,
         warmed: bool,
@@ -1592,16 +1614,19 @@ impl<T: Copy> Scheduler<T> {
             state.uncount_heavy(charge);
         }
         state.mem_used_mb = state.mem_used_mb.saturating_sub(charged_mb);
+        if warmed {
+            state.warm_stages.extend(locked_stages.into_iter().flatten());
+        }
         let mut unlocked = 0usize;
         for st in locked_stages.into_iter().flatten() {
             state.active_stages.remove(&st);
-            if warmed {
-                state.warm_stages.insert(st);
-            }
             if let Some(waiters) = state.waiting_on.remove(&st) {
                 unlocked += waiters.len();
-                for w in waiters {
+                for mut w in waiters {
                     let bucket = if w.all_warm(&state.warm_stages) {
+                        if matches!(w.kind, Kind::Heavy(_)) {
+                            w.kind = Kind::Unprobed;
+                        }
                         0
                     } else {
                         usize::from(w.bucket)
@@ -2262,7 +2287,10 @@ pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<
     first_use::merge_journals(inputs, &graphics, &compute, out)
 }
 
-fn sources(db: &Shipped) -> (Vec<Result<[u8; 32], String>>, Vec<Result<[u8; 32], String>>) {
+/// Each shipped program's source hash, or why it has none.
+type Sources = Vec<Result<[u8; 32], String>>;
+
+fn sources(db: &Shipped) -> (Sources, Sources) {
     let threads = super::compiler::host_threads();
     let split = |n: usize, f: &(dyn Fn(usize) -> Result<[u8; 32], String> + Sync)| {
         let per = n.div_ceil(threads).max(1);
@@ -2343,7 +2371,7 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
 fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::SpirvShape> {
     let ready = prepare(programs, job).ok()?;
     let mut total = pengvin_shader::SpirvShape::default();
-    let mut stage = |_key: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| {
+    let mut stage = |_stage: &'static str, _key: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| {
         total.add(&pengvin_shader::spirv_shape(&translate().1));
     };
     match &ready {
@@ -2575,11 +2603,9 @@ fn build_prepared(
                 let start_unix_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
-                super::backend::take_job_times();
                 let started = Instant::now();
-                let (built, refusal) = ready.build();
+                let ((built, refusal), inside) = super::backend::time_job(|| ready.build());
                 let took = started.elapsed();
-                let inside = super::backend::take_job_times();
                 if built == Built::Failed {
                     let whose = match refusal.as_ref().map(|r| &r.why) {
                         Some(pipeline::Why::Translation(_)) => Some(&c.failed_translation),
@@ -2692,7 +2718,7 @@ fn describe(uses: &[Use], origins: &HashMap<[u8; 32], (u8, Vec<u8>)>, job: Job) 
                 Some((first_use::PLAIN_COMPUTE, _)) => "a plain compute pipeline",
                 _ => "a pipeline of shaders.rpf",
             };
-            let file = if uses.get(i).is_some_and(|u| u.targets.quad_mask) { "first-use-masked.bin" } else { "first-use.bin" };
+            let file = if uses.get(i).is_some_and(|u| u.targets.masked) { "first-use-masked.bin" } else { "first-use.bin" };
             format!("first use {i} of the journal, in {file}, {made}")
         }
     }
@@ -2744,11 +2770,14 @@ fn plan_jobs(
     (jobs, use_jobs, ordered_by_first_use)
 }
 
-/// A job's largest missing stage in real SPIR-V words, and whether any missing stage is heavy.
+/// A job's largest missing stage in real SPIR-V words, whether any missing stage is heavy, and
+/// (when every dominant heavy stage has a deterministic unpatched SPIR-V key) its distinct SPIR-V
+/// stage keys for cross-key deduplication in [`Scheduler`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JobSize {
     words: usize,
     heavy: bool,
+    spirv_stages: [Option<[u8; 32]>; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2904,14 +2933,13 @@ struct SizingCounts {
 }
 
 fn job_size(stages: &[[u8; 32]], slots: &HashMap<[u8; 32], Slot>) -> Sizing {
-    let mut size: Option<JobSize> = None;
+    let mut size: Option<(usize, bool)> = None;
     for stage in stages {
         match slots.get(stage) {
             Some(Slot::Sized(Some(s))) => {
                 let heavy = s.weight() == JobWeight::Heavy;
-                size = Some(size.map_or(JobSize { words: s.words, heavy }, |j| JobSize {
-                    words: j.words.max(s.words),
-                    heavy: j.heavy || heavy,
+                size = Some(size.map_or((s.words, heavy), |(words, was_heavy)| {
+                    (words.max(s.words), was_heavy || heavy)
                 }));
             }
             Some(Slot::Sized(None)) => {}
@@ -2923,7 +2951,36 @@ fn job_size(stages: &[[u8; 32]], slots: &HashMap<[u8; 32], Slot>) -> Sizing {
             }
         }
     }
-    Sizing::Size(size)
+    // Only lock heavy stages that dominate the pipeline's compile time (>= half of the largest
+    // stage): locking a small shared vertex stage for the entire duration of a 30s pixel shader
+    // would serialize unrelated heavy pixel shaders behind a 1ms vertex compile.
+    let mut spirv_stages = [None; 3];
+    if let Some((max_words, true)) = size {
+        let mut count = 0;
+        for stage in stages {
+            let Some(Slot::Sized(Some(s))) = slots.get(stage) else { continue };
+            if s.words < max_words.div_ceil(2) || s.weight() != JobWeight::Heavy {
+                continue;
+            }
+            if s.spirv_key.is_none() {
+                spirv_stages.fill(None);
+                break;
+            }
+            if !spirv_stages.contains(&s.spirv_key) {
+                let Some(slot) = spirv_stages.get_mut(count) else {
+                    spirv_stages.fill(None);
+                    break;
+                };
+                *slot = s.spirv_key;
+                count += 1;
+            }
+        }
+    }
+    Sizing::Size(size.map(|(words, heavy)| JobSize {
+        words,
+        heavy,
+        spirv_stages,
+    }))
 }
 
 /// Translates every distinct missing stage of `jobs` once, on `workers` threads, keeping only
@@ -3033,10 +3090,15 @@ fn size_jobs<S: SizeSource>(
 }
 
 /// Where real words are known, they alone give a job's weight, bucket and whether it is looked at
-/// as heavy; its stage locks stay the estimate's.
-fn sized_meta(size: Option<JobSize>, stages: [Option<StageKey>; 2], buckets: PrecompileBuckets, bytes_per_word: u64) -> (JobMeta, Kind) {
+/// as heavy; when every dominant heavy stage has a SPIR-V key, lock on those so distinct
+/// translation keys sharing identical SPIR-V serialize and warm together.
+fn sized_meta(size: Option<JobSize>, stages: [Option<StageKey>; 3], buckets: PrecompileBuckets, bytes_per_word: u64) -> (JobMeta, Kind) {
     let words = size.map_or(0, |s| s.words);
     let kind = if size.is_some_and(|s| s.heavy) { Kind::Unprobed } else { Kind::Light };
+    let stages = match size {
+        Some(s) if s.heavy && s.spirv_stages[0].is_some() => s.spirv_stages.map(|sk| sk.map(StageKey::Spirv)),
+        _ => stages,
+    };
     let meta = JobMeta {
         weight: words,
         bucket: buckets.bucket_for_words(words, bytes_per_word),
@@ -3322,7 +3384,7 @@ pub fn run(
             total,
             cached: c.cached.load(Ordering::Relaxed),
             compiled: c.compiled.load(Ordering::Relaxed),
-            failed: c.failed.load(Ordering::Relaxed),
+            failed: c.failed.load(Ordering::Relaxed) + c.poisoned.load(Ordering::Relaxed),
             elapsed: t0.elapsed(),
         }
     };
@@ -3367,6 +3429,7 @@ pub fn run(
         let _ = shared.tick.1.wait_timeout(guard, Duration::from_millis(250));
     }
     super::compiler::drain_pool();
+    pipeline::flush_outputs();
     for line in take_failures(&shared) {
         note(&line);
     }
@@ -3652,6 +3715,15 @@ pub fn export_corpus(game: &Path, out: &Path) -> Result<(usize, usize, usize), S
     super::shipped::export(game, out)
 }
 
+pub fn export_containers(
+    game: &Path,
+    out: &Path,
+    compute: &[usize],
+    graphics: &[usize],
+) -> Result<Vec<(String, Option<String>)>, String> {
+    super::shipped::export_containers(game, out, compute, graphics)
+}
+
 pub fn translation_requests(
     game: &Path,
     first_uses_only: bool,
@@ -3660,8 +3732,53 @@ pub fn translation_requests(
     translation_requests_named(game, first_uses_only, |place, _, key, translate| visit(place, key, translate))
 }
 
+fn stable_job_id(uses: &[Use], job: Job) -> String {
+    match job {
+        Job::Graphics(k) => format!("shipped:graphics:{k}"),
+        Job::Compute(k, false) => format!("shipped:compute:{k}"),
+        Job::Compute(k, true) => format!("shipped:compute:{k}:counted"),
+        Job::ComputeGuess(k, g) => format!(
+            "shipped:compute:{k}:guess={:#x}",
+            GUESSED_ROOTS.get(usize::from(g)).copied().unwrap_or(0)
+        ),
+        Job::Use(i) => match uses.get(i) {
+            Some(u) => {
+                let kind = match u.kind {
+                    first_use::COMPUTE => "compute",
+                    first_use::COUNTED => "counted",
+                    _ => "graphics",
+                };
+                let origin = u.origin.unwrap_or([0; 32]);
+                let mut h = blake3::Hasher::new();
+                for c in u.targets.colors {
+                    h.update(&c.to_le_bytes());
+                }
+                h.update(&[
+                    u.targets.count,
+                    u8::from(u.targets.masked),
+                    u8::from(u.targets.rect),
+                    u8::from(u.targets.mesh_statistics),
+                ]);
+                for v in [
+                    u.targets.depth,
+                    u.targets.stencil,
+                    u.targets.samples,
+                    u.targets.topology_type,
+                ] {
+                    h.update(&v.to_le_bytes());
+                }
+                let th = h.finalize();
+                format!("use:{kind}:{}:{}", hex(&origin), &th.to_hex()[..16])
+            }
+            None => format!("use:missing:{i}"),
+        },
+    }
+}
+
 pub struct Named<'a> {
     pub what: &'a str,
+    pub stable_id: &'a str,
+    pub stage: &'static str,
     pub native: Option<(usize, bool, [u8; 32])>,
 }
 
@@ -3699,15 +3816,16 @@ pub fn translation_requests_named(
             continue;
         }
         let what = describe(&programs.uses, &programs.origins, job);
-        let named = Named {
-            what: &what,
-            native: match &ready {
-                Ready::Compute(cs, _) => Some((cs.code.len(), cs.wave64, *blake3::hash(&cs.code).as_bytes())),
-                _ => None,
-            },
+        let stable_id = stable_job_id(&programs.uses, job);
+        let native = match &ready {
+            Ready::Compute(cs, _) => Some((cs.code.len(), cs.wave64, *blake3::hash(&cs.code).as_bytes())),
+            _ => None,
         };
         let mut stage =
-            |key: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| visit(place, &named, key, translate);
+            |stage_tag: &'static str, key: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| {
+                let named = Named { what: &what, stable_id: &stable_id, stage: stage_tag, native };
+                visit(place, &named, key, translate);
+            };
         match &ready {
             Ready::Shipped(s) => s.translations(&mut stage),
             Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
@@ -3715,6 +3833,60 @@ pub fn translation_requests_named(
         }
     }
     Ok(jobs.len())
+}
+
+/// The stages of the graphics and compute pipelines of `shaders.rpf` asked for by index, each under its own
+/// name: none of [`translation_requests_named`]'s merging of pipelines that share a source or a key, which
+/// would hand a pipeline to the journal's first use of it or to a lower index. A compute pipeline needs its
+/// root flags from the journal, as the catalogue walk does. What could not be prepared, by name and why.
+pub fn translation_requests_asked(
+    game: &Path,
+    graphics: &[usize],
+    compute: &[usize],
+    mut visit: impl FnMut(&Named, [u8; 32], &dyn Fn() -> (Duration, Vec<u32>)),
+) -> Result<Vec<(String, &'static str)>, String> {
+    let db = Shipped::open(game)?;
+    let roots = first_use::roots();
+    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new() };
+    let jobs = graphics.iter().map(|&k| Job::Graphics(k)).chain(compute.iter().map(|&k| Job::Compute(k, false)));
+    let mut unprepared = Vec::new();
+    for job in jobs {
+        let what = describe(&programs.uses, &programs.origins, job);
+        if let Job::Compute(k, _) = job
+            && !programs.db.compute(k).is_ok_and(|e| programs.roots.contains_key(&e.source()))
+        {
+            unprepared.push((what, "not in shaders.rpf, or no root flags for it in the journal"));
+            continue;
+        }
+        let ready = match prepare(&programs, job) {
+            Ok(ready) => ready,
+            Err(skip) => {
+                unprepared.push((what, match skip {
+                    Skip::Refused => "refused, or not in shaders.rpf",
+                    Skip::UnknownTargets => "its render targets are not declared",
+                    Skip::OtherStages => "it has stages that are not translated",
+                    Skip::WrongGuess | Skip::Unreplayable => "not prepared",
+                }));
+                continue;
+            }
+        };
+        let stable_id = stable_job_id(&programs.uses, job);
+        let native = match &ready {
+            Ready::Compute(cs, _) => Some((cs.code.len(), cs.wave64, *blake3::hash(&cs.code).as_bytes())),
+            _ => None,
+        };
+        let mut stage =
+            |stage_tag: &'static str, key: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| {
+                let named = Named { what: &what, stable_id: &stable_id, stage: stage_tag, native };
+                visit(&named, key, translate);
+            };
+        match &ready {
+            Ready::Shipped(s) => s.translations(&mut stage),
+            Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
+            Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
+        }
+    }
+    Ok(unprepared)
 }
 
 pub fn translation_target() -> pengvin_shader::Target {
@@ -4245,4 +4417,113 @@ pub fn container_census(game: &Path, journals: &[&Path]) -> Result<ContainerCens
         out.journals.push((readable, naming.len(), used));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod stable_id_tests {
+    use super::*;
+
+    #[test]
+    fn stable_job_id_ignores_journal_position_and_distinguishes_targets() {
+        let origin = [0x42; 32];
+        let other_origin = [0x99; 32];
+        let mk_a = || Use {
+            kind: first_use::GRAPHICS,
+            key: [0x11; 32],
+            origin: Some(origin),
+            targets: Targets { count: 1, ..Targets::default() },
+        };
+        let u_other = Use {
+            kind: first_use::GRAPHICS,
+            key: [0x22; 32],
+            origin: Some(other_origin),
+            targets: Targets::default(),
+        };
+        let u_a_masked = Use {
+            targets: Targets { masked: true, ..mk_a().targets },
+            ..mk_a()
+        };
+        // Inserting an earlier local journal entry shifts index 0 -> 1, yet stable_job_id stays identical.
+        assert_eq!(
+            stable_job_id(&[mk_a()], Job::Use(0)),
+            stable_job_id(&[u_other, mk_a()], Job::Use(1))
+        );
+        // Different targets produce distinct stable IDs.
+        assert_ne!(
+            stable_job_id(&[mk_a()], Job::Use(0)),
+            stable_job_id(&[u_a_masked], Job::Use(0))
+        );
+    }
+
+    #[test]
+    fn words_record_round_trips_with_and_without_spirv_key() {
+        let stamp = [0x11; 32];
+        let k1 = [0x22; 32];
+        let k2 = [0x33; 32];
+        let sk = [0x44; 32];
+        let mut data = Vec::new();
+        data.extend_from_slice(STATE_MAGIC);
+        data.extend_from_slice(&stamp);
+        data.extend_from_slice(&words_record(&k1, Some(StageSize { words: 12_345, barrier: true, spirv_key: Some(sk) })));
+        data.extend_from_slice(&words_record(&k2, Some(StageSize { words: 678, barrier: false, spirv_key: None })));
+        let parsed = past(&data, &stamp);
+        assert_eq!(
+            parsed.words.get(&k1),
+            Some(&Some(StageSize { words: 12_345, barrier: true, spirv_key: Some(sk) }))
+        );
+        assert_eq!(
+            parsed.words.get(&k2),
+            Some(&Some(StageSize { words: 678, barrier: false, spirv_key: None }))
+        );
+    }
+
+    #[test]
+    fn scheduler_serializes_shared_spirv_stages_and_downgrades_warm_heavy_waiters() {
+        let sk = [0xaa; 32];
+        let sem = HeavySemaphore::new(1);
+        let items = vec![(0u8, 1usize), (0u8, 2usize)];
+        let sched = Scheduler::new(
+            &items,
+            [64, 800, 1600],
+            3200,
+            |_| JobMeta {
+                weight: 500_000,
+                bucket: 2,
+                stages: [Some(StageKey::Spirv(sk)), Some(StageKey::Spirv([0xbb; 32])), None],
+            },
+            |id| if id == 1 { Kind::Unprobed } else { Kind::Heavy(1 << 30) },
+        );
+        // First job locks the shared SPIR-V stage.
+        let first = sched.pop(&sem).expect("first job dispatches");
+        assert_eq!(first.item.job, 1);
+        // Second job shares the same SPIR-V stage: it must park in waiting_on instead of running concurrently.
+        let mut state = sched.state.lock().unwrap();
+        assert!(matches!(sched.next(&mut state, &sem), Next::Wait));
+        assert_eq!(state.waiting_on.get(&StageKey::Spirv(sk)).map(Vec::len), Some(1));
+        drop(state);
+        // Finishing first job warms sk and wakes the heavy waiter into bucket 0 as Unprobed so it re-checks compiled_words.
+        sched.finish(first.locked_stages, first.charged_mb, first.heavy, true);
+        let second = sched.pop(&sem).expect("second job wakes after first warms sk");
+        assert_eq!(second.item.job, 2);
+        assert_eq!(second.charged_mb, 0, "warmed shared SPIR-V stage must charge 0 bucket MB");
+        assert_eq!(second.item.kind, Kind::Unprobed, "warmed heavy waiter must re-probe as Unprobed");
+        sched.finish(second.locked_stages, second.charged_mb, second.heavy, true);
+    }
+
+    #[test]
+    fn job_size_only_locks_dominant_heavy_spirv_stages() {
+        let vs = [0x01; 32];
+        let ps = [0x02; 32];
+        let vs_sk = [0x11; 32];
+        let ps_sk = [0x22; 32];
+        let mut slots = HashMap::new();
+        slots.insert(vs, Slot::Sized(Some(StageSize { words: 25_000, barrier: false, spirv_key: Some(vs_sk) })));
+        slots.insert(ps, Slot::Sized(Some(StageSize { words: 900_000, barrier: false, spirv_key: Some(ps_sk) })));
+        let Sizing::Size(Some(size)) = job_size(&[vs, ps], &slots) else {
+            panic!("expected sized job");
+        };
+        assert_eq!(size.words, 900_000);
+        assert!(size.heavy);
+        assert_eq!(size.spirv_stages, [Some(ps_sk), None, None], "small vertex stage must not lock unrelated heavy pixel jobs");
+    }
 }

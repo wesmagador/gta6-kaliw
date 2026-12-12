@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
+use serde::Deserialize;
 
-use super::view;
+use super::details;
 
 /// A shareable benchmark export in the data folder, named by its run ID.
 pub(super) struct Export {
     pub run_id: String,
     pub modified: SystemTime,
-    pub size: u64,
 }
 
 /// The folder the checkout writes its exports to: `benchmarks/` under the data home.
@@ -61,11 +61,10 @@ pub(super) fn exports(dir: &Path) -> Vec<Export> {
             Some(Export {
                 run_id: run_id.to_owned(),
                 modified: metadata.modified().ok()?,
-                size: metadata.len(),
             })
         })
         .collect();
-    exports.sort_by_key(|export| std::cmp::Reverse(export.modified));
+    exports.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.run_id.cmp(&a.run_id)));
     exports
 }
 
@@ -132,12 +131,129 @@ fn same_file(source: &Path, destination: &Path) -> bool {
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
 pub(super) fn run(profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
     let cli = crate::benchmark::cli::from_gui(profile)?;
+    let resolved = crate::settings::resolve(None, profile, &[]).map_err(|e| e.to_string())?;
+    if let Some(why) = crate::benchmark::cli::blocker(&resolved.settings) { return Err(why.into()); }
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
-/// "just now · 12 KB": the row under a run's ID.
-pub(super) fn when(export: &Export) -> String {
-    format!("{} \u{b7} {}", view::ago(export.modified), view::bytes(export.size))
+pub(super) fn when(modified: SystemTime) -> String {
+    let seconds = modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    crate::run::clock::journal(seconds as libc::time_t)
+}
+
+#[derive(Default)]
+pub(super) struct Row {
+    pub id: String,
+    pub when: String,
+    pub preset: String,
+    pub output: String,
+    pub fps: Option<f64>,
+    pub low: Option<f64>,
+    pub delta: Option<f64>,
+    pub baseline: String,
+    pub problem: String,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    evidence: Evidence,
+    verdict: serde_json::Value,
+    statistics: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Evidence {
+    run_id: String,
+    route_hash: Option<String>,
+    provenance: Display,
+    launch_snapshot: Option<Snapshot>,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    menu: Option<crate::benchmark::provenance::MenuGraphics>,
+    settings: std::collections::BTreeMap<String, Setting>,
+}
+
+#[derive(Deserialize)]
+struct Setting {
+    value: serde_json::Value,
+}
+
+impl Snapshot {
+    fn graphics(self) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        let menu = self.menu?;
+        // The public snapshot records presence, never the settings XML or a local path.
+        if ["dev.title_set", "dev.audio_capture"].iter().any(|key| self.settings.get(*key).is_some_and(|s| s.value == "set")) {
+            return None;
+        }
+        let mut graphics: std::collections::BTreeMap<_, _> = self.settings.into_iter()
+            .filter(|(key, setting)| {
+                key.starts_with("display.") || key == "title.console" || key == "title.menu"
+                    || (key == "dev.mip_bias" && setting.value.as_f64().is_some_and(|v| v != 0.0))
+                    || (matches!(key.as_str(), "dev.lod_scale" | "dev.fsr_sharpness") && !setting.value.is_null())
+                    || (matches!(key.as_str(), "dev.lighting_first" | "dev.shadow_batch" | "dev.pager_vram") && setting.value == true)
+                    || (key == "dev.recording_threads" && setting.value.as_u64().is_some_and(|n| n > 5))
+                    || (key == "dev.recording_async_compute" && setting.value == false)
+            })
+            .map(|(key, setting)| (key, setting.value))
+            .collect();
+        if !graphics.contains_key("display.frame_interval") || !graphics.contains_key("title.console") { return None; }
+        graphics.insert("menu".into(), serde_json::to_value(menu).ok()?);
+        Some(graphics)
+    }
+}
+
+#[derive(Deserialize, Hash, PartialEq, Eq)]
+struct Display {
+    gpu: Option<String>,
+    title_build_id: Option<String>,
+    cpu: Option<String>,
+    output_extent_px: Option<[u32; 2]>,
+    render_extent_px: Option<[u32; 2]>,
+    upscaler: Option<String>,
+    frame_generation: Option<bool>,
+}
+
+pub(super) fn history(dir: &Path) -> Vec<Row> {
+    let mut previous = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    for export in exports(dir).into_iter().rev() {
+        let path = export_path(dir, &export.run_id);
+        let mut row = Row { id: export.run_id, when: when(export.modified), ..Row::default() };
+        let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
+        if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
+            let p = header.evidence.provenance;
+            let valid = header.verdict["status"] == "yes";
+            if !valid {
+                row.problem = if header.verdict["reasons"].as_array().is_some_and(|reasons| reasons.len() == 1 && reasons[0] == "uncertified") {
+                    "Route check"
+                } else { "Invalid run" }.into();
+            }
+            if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
+            if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
+            let measured = header.statistics.as_ref().map(details::measurements_from_summary)
+                .or_else(|| details::read(&path).ok().map(|report| report.measurements));
+            if let Some(measured) = measured {
+                row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
+                row.low = measured.low_1_percent_fps;
+            }
+            if valid && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+                && p.upscaler.is_some() && p.frame_generation.is_some()
+                && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
+                && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)
+                && let Some((base, when)) = previous.insert((route, p, graphics), (fps, row.when.clone()))
+            {
+                row.delta = Some((fps / base - 1.0) * 100.0);
+                row.baseline = format!("{when}: {base:.1} FPS");
+            }
+        } else {
+            row.problem = "Unreadable report".into();
+        }
+        rows.push(row);
+    }
+    rows.reverse();
+    rows
 }
 
 #[cfg(test)]

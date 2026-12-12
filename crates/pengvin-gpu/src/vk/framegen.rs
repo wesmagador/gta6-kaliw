@@ -440,6 +440,9 @@ unsafe extern "system" fn acquire(device: VkDevice, swapchain: VkSwapchainKHR, t
 }
 
 fn count_shown() {
+    if !pengvin_probe::ON {
+        return;
+    }
     static WINDOW: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None);
     static TITLE: AtomicU64 = AtomicU64::new(0);
     let title = TITLE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -628,11 +631,11 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
             super::compose::copy_shown(ctx, cmd, source, (image, shown), extent);
         }
     }
-    if let Some(hud) = shown.and_then(|s| s.hud.as_ref())
-        && hud.margin + hud.size.width <= output.description[2]
-        && hud.margin + hud.size.height <= output.description[3]
-    {
-        crate::hud::copy(ctx, cmd, hud.buffer, image, layout, (hud.margin, hud.margin), hud.size);
+    if let Some(hud) = shown.and_then(|s| s.hud.as_ref()) {
+        let shown_size = (output.description[2], output.description[3]);
+        if let Some(at) = hud.place.at(hud.size, shown_size) {
+            crate::hud::copy(ctx, cmd, hud.buffer, image, layout, at, hud.size, shown_size, hud.regions.as_deref());
+        }
     }
     OK
 }
@@ -731,7 +734,6 @@ static UPSCALER: Mutex<Option<([u32; 2], u32)>> = Mutex::new(None);
 /// alone, never `EFFECT`, and nothing waits for an interpolation while holding `DISPATCH`.
 static DISPATCH: Mutex<()> = Mutex::new(());
 static REFUSED: Mutex<Option<Display>> = Mutex::new(None);
-static SWAPCHAIN_CONTEXT: AtomicU64 = AtomicU64::new(0);
 /// The frame the last configuration gave.
 static CONFIGURED: AtomicU64 = AtomicU64::new(0);
 /// The last configuration was taken with `show_frame` as its present callback.
@@ -770,19 +772,15 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
         return;
     };
     let mut effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-    if SWAPCHAIN_CONTEXT.load(Ordering::Acquire) == 0 {
+    let swapchain = SWAPCHAIN.load(Ordering::Acquire);
+    if swapchain == 0 {
         return;
     }
-    let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = effect.as_ref()
-        && Some(e.display) != screen
-    {
-        tracing::info!(made_for = ?e.display, now = ?screen, "frame generation: the swapchain changed size or format; the effect's context is made again");
-        wait_for_presents(fns);
-        retire_effect(effect.take());
-    }
-    if effect.is_none() && screen.is_some() && *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) != screen {
-        *effect = make_effect(fns);
+    if effect.is_none() {
+        let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(screen) = screen.filter(|&s| *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) != Some(s)) {
+            *effect = make_effect(fns, screen);
+        }
     }
     let Some(e) = effect.as_mut() else {
         return;
@@ -790,10 +788,6 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
     let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
     // AMD's order: the frame is configured, then prepared. Not while a present of the frame before is under way,
     // which takes the frame configured at its start.
-    let swapchain = SWAPCHAIN.load(Ordering::Acquire);
-    if swapchain == 0 {
-        return;
-    }
     let configured = {
         let _presenting = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
         configure_effect(fns, e, swapchain as VkSwapchainKHR, true, frame)
@@ -865,8 +859,7 @@ fn configure_effect(fns: &Fns, e: &mut Effect, swapchain: VkSwapchainKHR, enable
     true
 }
 
-fn make_effect(fns: &Fns) -> Option<Effect> {
-    let screen = (*DISPLAY.lock().unwrap_or_else(|e| e.into_inner()))?;
+fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
     let (max_render, upscaler_flags) = (*UPSCALER.lock().unwrap_or_else(|e| e.into_inner()))?;
     let ctx = CTX.get()?;
     let mut version = Box::new(Version { header: Header { kind: FRAMEGENERATION_VERSION, next: null_mut() }, version: FRAMEGENERATION_API });
@@ -912,11 +905,7 @@ fn make_effect(fns: &Fns) -> Option<Effect> {
     Some(Effect { context, display: screen, born, _chain: (backend, version) })
 }
 
-fn wait_for_presents(fns: &Fns) {
-    let mut context = SWAPCHAIN_CONTEXT.load(Ordering::Acquire) as *mut c_void;
-    if context.is_null() {
-        return;
-    }
+fn wait_for_presents(fns: &Fns, mut context: *mut c_void) {
     let mut wait = Header { kind: WAIT_FOR_PRESENTS_VK, next: null_mut() };
     // SAFETY: the swapchain's context, made and not destroyed yet.
     unsafe { (fns.dispatch)(&mut context, &mut wait) };
@@ -962,6 +951,7 @@ unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
 pub(crate) struct Swapchain {
     context: *mut c_void,
     functions: Functions,
+    extent: VkExtent2D,
     configured: u64,
     shows_over: bool,
     /// The last present's configuration, carrying `show_frame`, was taken.
@@ -1034,7 +1024,8 @@ impl Swapchain {
             return Err(format!("AMD's DLL gave no swapchain functions (code {code}); its swapchain is {left}"));
         }
         log_memory(fns, &mut context, SWAPCHAIN_MEMORY_VK, "the swapchain's context");
-        SWAPCHAIN_CONTEXT.store(context as u64, Ordering::Release);
+        CONFIGURED.store(0, Ordering::Relaxed);
+        CALLED_BACK.store(false, Ordering::Relaxed);
         let screen = Display { size: [ci.imageExtent.width, ci.imageExtent.height], format, hdr: ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT };
         *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(screen);
         let acquire = acquire_queue(ctx);
@@ -1045,7 +1036,14 @@ impl Swapchain {
         for (slot, f) in REPLACED.iter().zip([f.get_images.map(|f| f as usize), f.acquire.map(|f| f as usize), f.present.map(|f| f as usize)]) {
             slot.store(f.unwrap_or(0), Ordering::Release);
         }
-        Ok(Self { context, functions: f, configured: 0, shows_over, called_back: false })
+        Ok(Self {
+            context,
+            functions: f,
+            extent: ci.imageExtent,
+            configured: COUNTS.prepared.load(Ordering::Relaxed),
+            shows_over,
+            called_back: false,
+        })
     }
 
     pub(crate) fn get_images(&self) -> PFN_vkGetSwapchainImagesKHR {
@@ -1067,6 +1065,10 @@ impl Swapchain {
         self.shows_over && self.called_back && !SHOWN_ELSEWHERE.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn extent(&self) -> VkExtent2D {
+        self.extent
+    }
+
     pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> VkResult {
         if surface_format(ci.imageFormat).is_none() {
             tracing::warn!(format = ci.imageFormat, "frame generation: AMD's swapchain does not take the new format");
@@ -1086,12 +1088,6 @@ impl Swapchain {
         // The present after it configures again, whatever a preparation configured before it.
         CONFIGURED.store(0, Ordering::Relaxed);
         tracing::info!(res, size = ?[ci.imageExtent.width, ci.imageExtent.height], format = ci.imageFormat, "frame generation: AMD's swapchain is made again in place");
-        if res == VK_SUCCESS
-            && let Some(format) = surface_format(ci.imageFormat)
-        {
-            let display = Display { size: [ci.imageExtent.width, ci.imageExtent.height], format, hdr: ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT };
-            *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(display);
-        }
         res
     }
 
@@ -1140,15 +1136,16 @@ impl Swapchain {
         };
         // Unpublished first: a preparation that read it holds EFFECT, so it is done before the effect retires.
         SWAPCHAIN.store(0, Ordering::Release);
-        wait_for_presents(fns);
-        SWAPCHAIN_CONTEXT.store(0, Ordering::Release);
-        retire_effect(EFFECT.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let effect = EFFECT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        wait_for_presents(fns, self.context);
         let mut context = self.context;
         // SAFETY: the swapchain's context, then the swapchain it made, whose own handle is the destroy's context.
         unsafe {
             (fns.destroy)(&mut context, null());
             (self.functions.destroy.expect("checked when made"))(ctx.device, swapchain, null(), swapchain as *mut c_void);
         }
+        retire_effect(effect);
         drop_views(ctx);
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");
     }

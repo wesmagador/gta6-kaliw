@@ -56,8 +56,8 @@ of `runs` has the following fields.
 | `run_id` | ID of the matching flight and export. |
 | `state` | `saving` after the run opens, then `saved` or `failed`. |
 | `path` | Local export path for `saved`, otherwise null. |
-| `provisional_verdict` | `not_shown` while evidence is pending, then the evaluated verdict before writing. |
-| `final_verdict` | Null during `saving`, the exported verdict for `saved`, or `not_shown` for `failed`. |
+| `provisional_verdict` | Null while evidence is pending, then the evaluated verdict before writing. |
+| `final_verdict` | Null during `saving`, the exported verdict for `saved`, or `no` with `export_failed` for `failed`. |
 | `summary` | Export statistics when available, otherwise null. |
 
 ## Results presentation
@@ -84,7 +84,7 @@ nullable path, then acknowledges the run with `saved` only when both the
 export and the local session file were written, and `failed` otherwise.
 The child waits up to 30 seconds for the acknowledgement before the
 results screen can close or the title ends. If confirmation is unavailable,
-the results screen shows “Export not confirmed”. A failed export or session write publishes
+the results screen shows “Save not confirmed”. A failed export or session write publishes
 `failed` with a null path before the acknowledgement. On `failed` or a
 broken channel the title ends and the `pengvin` process exits non-zero;
 the title process's own status is not the signal. The menu can use the
@@ -93,5 +93,5 @@ local run entry to display the result.
 If the title crashes or is cancelled before a terminal flush, the host
 finalizes the active attempt once after the child channel closes. If no
 attempt opened, an explicit benchmark gets one synthetic attempt. Both
-paths record an incomplete flush and a `not_shown` verdict. Interactive
+paths record an incomplete flush and a `no` verdict. Interactive
 play without an active benchmark creates no report on exit.

@@ -170,7 +170,10 @@ INPUT_INTERACT_LOCKON_POS = R
 INPUT_INTERACT_POS = R
 INPUT_EMOTE_GREET = R
 INPUT_RELOAD = R
-INPUT_MELEE_GRAPPLE = E!
+# Grapple shares E's one source with the triangle's other actions (as on the pad, where it is the
+# triangle too), so the title picks one by context: through an input of its own ('E!'), E closing an
+# open trunk also kicked it.
+INPUT_MELEE_GRAPPLE = E
 INPUT_INTERACT_LOCKON_ROB = E
 # E is the controller's triangle in play (the prompts show E for it): rob, open a trunk, and the
 # triangle's other actions, named or not.
@@ -339,8 +342,10 @@ INPUT_QUICK_USE_ITEM = I
 INPUT_QUICK_USE_ITEM_ALT = I
 INPUT_OPEN_EMOTE_WHEEL = N
 # The character switch takes a press of its own while the panel is up (the pad holds d-pad right, then
-# presses RB): Alt held shows the panel, T switches to the character shown.
-INPUT_SHOW_SWITCH_CHARACTER = Alt
+# presses RB): Alt held shows the panel, T switches to the character shown. Alt is the panel's native
+# line (native-keys: it holds the pad's d-pad right), not a binding here: any binding of RICO's on
+# INPUT_SHOW_SWITCH_CHARACTER (this Alt, or Home as d-pad right's home key) let the panel the pad's
+# d-pad right holds drop about 0.1 s after it opened in a vehicle.
 INPUT_SWITCH_CHARACTER = T
 INPUT_OPEN_PHOTO_MODE = Home
 INPUT_PHOTO_MODE = Home

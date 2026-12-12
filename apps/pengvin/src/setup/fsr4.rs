@@ -52,7 +52,20 @@ impl Fsr4 {
     }
 
     pub fn installed(&self) -> bool {
-        self.lacking().is_empty()
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Mutex;
+        type PieceIdentity = (u64, u64, i64, i64, u64);
+        static VERIFIED: Mutex<Option<Vec<PieceIdentity>>> = Mutex::new(None);
+        let identity = PIECES.iter().map(|piece| {
+            let m = self.dir.join(piece.name).metadata().ok()?;
+            m.is_file().then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
+        }).collect::<Option<Vec<_>>>();
+        let Some(identity) = identity else { return false };
+        let mut verified = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+        if verified.as_ref() == Some(&identity) { return true; }
+        if !self.lacking().is_empty() { return false; }
+        *verified = Some(identity);
+        true
     }
 
     pub fn place(&self) -> &std::path::Path {

@@ -131,19 +131,21 @@ unsafe extern "win64" fn lookup(
         // SAFETY: the name's characters, as the title's lookup is about to read them.
         let name = unsafe { std::slice::from_raw_parts(text, len) };
         if let Some(answer) = live_answer(name) {
-            static SEEN: Mutex<Vec<(Vec<u8>, &'static [u8])>> = Mutex::new(Vec::new());
-            static SAID: AtomicUsize = AtomicUsize::new(0);
-            let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-            let known = seen.iter().position(|(n, _)| n.as_slice() == name);
-            let changed = known.is_none_or(|i| !std::ptr::eq(seen[i].1, answer));
-            match known {
-                Some(i) => seen[i].1 = answer,
-                None if seen.len() < 4000 => seen.push((name.to_vec(), answer)),
-                None => {}
-            }
-            drop(seen);
-            if changed && (listening() || SAID.fetch_add(1, Ordering::Relaxed) < 40) {
-                tracing::info!(asked = %String::from_utf8_lossy(name), shown = %String::from_utf8_lossy(&answer[..answer.len() - 1]), pad = crate::keyboard_events::pad_first(), "prompts: live icon");
+            if cfg!(feature = "diagnostics") || listening() {
+                static SEEN: Mutex<Vec<(Vec<u8>, &'static [u8])>> = Mutex::new(Vec::new());
+                static SAID: AtomicUsize = AtomicUsize::new(0);
+                let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                let known = seen.iter().position(|(n, _)| n.as_slice() == name);
+                let changed = known.is_none_or(|i| !std::ptr::eq(seen[i].1, answer));
+                match known {
+                    Some(i) => seen[i].1 = answer,
+                    None if seen.len() < 4000 => seen.push((name.to_vec(), answer)),
+                    None => {}
+                }
+                drop(seen);
+                if changed && (listening() || SAID.fetch_add(1, Ordering::Relaxed) < 40) {
+                    tracing::info!(asked = %String::from_utf8_lossy(name), shown = %String::from_utf8_lossy(&answer[..answer.len() - 1]), pad = crate::keyboard_events::pad_first(), "prompts: live icon");
+                }
             }
             (text, len) = (answer.as_ptr(), answer.len() - 1);
         } else if let Some((at, number)) = icon_number(name)

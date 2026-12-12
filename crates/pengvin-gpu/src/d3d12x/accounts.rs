@@ -9,6 +9,10 @@ use crate::um::{ORIGINS, Origin};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+const SMALL_GTT_THRESHOLD: u64 = 16 * 1024 * MIB;
+const GTT_MIN_FREE_BYTES: u64 = 3072 * MIB;
+const GTT_MIN_FREE_SMALL_GTT_BYTES: u64 = 4096 * MIB;
+const GTT_HIGH_WATER_BYTES: u64 = 12288 * MIB;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 /// Physical VRAM headroom kept before pool expansion: `max(2048 MiB, vram_total / 8)` on >= 15 GiB cards, `max(1280 MiB, vram_total / 8)` below.
 pub(crate) fn vram_reserve_bytes(vram_total: u64) -> u64 {
@@ -26,6 +30,19 @@ pub(crate) struct BudgetSample {
     pub gtt_used: u64,
     pub gtt_total: u64,
     pub evicted_vram: u64,
+}
+
+impl BudgetSample {
+    pub(crate) fn gtt_deficit(self) -> u64 {
+        if self.gtt_total == 0 {
+            return 0;
+        }
+        let small = self.gtt_total <= SMALL_GTT_THRESHOLD;
+        let reserve = if small { GTT_MIN_FREE_SMALL_GTT_BYTES } else { GTT_MIN_FREE_BYTES };
+        let high = if small { self.gtt_total.saturating_sub(reserve) } else { GTT_HIGH_WATER_BYTES };
+        reserve.saturating_sub(self.gtt_total.saturating_sub(self.gtt_used))
+            .max(self.gtt_used.saturating_sub(high))
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -410,7 +427,12 @@ pub(crate) fn start() -> std::io::Result<impl Drop> {
 fn sample(when: &str) {
     // memory snapshots release their locks before querying the physical device.
     // the accounts take no compile permits, pipeline cache locks or submission locks.
-    tell(when);
+    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
+        tell(when);
+    } else {
+        let (_, _, _, card, _) = kernel_now();
+        told_apart(when, card);
+    }
     crate::d3d12x::textures::liveness::tell(when);
     crate::vk::feed::tell(when);
 }
@@ -614,15 +636,30 @@ impl CpuSampler {
     }
 }
 
-pub(crate) fn tell(when: &str) {
+fn kernel_now() -> (Process, bool, usize, Device, f64) {
     let read_start = std::time::Instant::now();
     let (kernel, fds_rescanned, fds_read) = process_timed();
-    let rss = process_rss();
     let card = kernel.pdev.as_deref().and_then(device).unwrap_or_default();
     if card.vram_total > 0 {
         publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), kernel.pdev.as_deref());
     }
-    let kernel_read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
+    (kernel, fds_rescanned, fds_read, card, read_start.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn told_apart(when: &str, card: Device) {
+    crate::vk::memory::tell(when);
+    if let Some(line) = crate::um::virtual_alloc_changed() {
+        tracing::info!("{line}");
+    }
+    if let Some(tell) = XMEM_TELLER.get() {
+        tell(when);
+    }
+    near_cap(card);
+}
+
+pub(crate) fn tell(when: &str) {
+    let (kernel, fds_rescanned, fds_read, card, kernel_read_ms) = kernel_now();
+    let rss = process_rss();
     let accounts = crate::um::accounts();
     let of = |o: Origin| accounts[ORIGINS.iter().position(|&x| x == o).unwrap_or(0)];
     let (title, pages, resources, images, ours) =
@@ -656,7 +693,9 @@ pub(crate) fn tell(when: &str) {
             (Owner::TitleResources, resources.card, resources.ram),
             (Owner::Images, images.card, images.ram),
             (Owner::Ours, ours.card, ours.ram),
-            (Owner::Driver, driver.as_ref().map_or(0, |d| d.card_other), driver.as_ref().map_or(0, |d| d.ram_other)),
+            (Owner::Driver, driver.as_ref().map_or(0, |d| d.card_other), driver.as_ref().map_or(0, |d| d.ram_own)),
+            (Owner::ImageAllocations, blocks.card_used, blocks.host_used),
+            (Owner::ImageReserve, blocks.card_bytes.saturating_sub(blocks.card_used), blocks.host_bytes.saturating_sub(blocks.host_used)),
         ];
         for (owner, card, ram) in held {
             pengvin_probe::emit!(Held { place: Place::Vram, owner, bytes: card });
@@ -665,8 +704,6 @@ pub(crate) fn tell(when: &str) {
     }
     let unowned = crate::d3d12x::textures::unowned();
     let by_level = crate::vk::image::paged_counts();
-    let zero = crate::vk::image::zero_counts();
-    let small = crate::vk::image::small_image_sums();
     let hidden = crate::d3d12x::textures::hidden_under_images();
     tracing::info!(
         when,
@@ -699,18 +736,12 @@ pub(crate) fn tell(when: &str) {
         image_pages_mb = mb(blocks.pages_bytes),
         images_in_pages_mb = mb(blocks.pages_used),
         image_page_addresses_mb = mb(blocks.space_used),
-        images_held_by_level = by_level[0],
         images_held_whole_for_writes = crate::d3d12x::textures::made_whole(),
         image_layouts_unknown = by_level[1],
         images_with_pages_hidden_under_them = hidden[0],
         images_asked_to_let_levels_go = hidden[1],
-        image_levels_let_go = by_level[2],
-        image_levels_without_memory = by_level[3],
         image_page_mappings_failed = by_level[4],
         image_pages_kept_after_failed_mappings_mb = mb(by_level[5]),
-        image_levels_shown_mb = mb(zero[0]),
-        image_levels_zeroed_when_shown_mb = mb(zero[1]),
-        image_levels_zeroed_when_let_go_mb = mb(zero[2]),
         image_pools_zeroed_when_new_mb = mb(crate::vk::memory::grown_zeroed()),
         images_unowned = unowned.images,
         images_unowned_mb = mb(unowned.bytes),
@@ -731,31 +762,38 @@ pub(crate) fn tell(when: &str) {
         command_pools = pools,
         command_buffers = buffers,
         command_buffers_freed = freed,
-        small_images_whole = small.whole[0],
-        small_images_whole_layout_kib = small.whole[1] >> 10,
-        small_images_whole_driver_kib = small.whole[2] >> 10,
-        small_images_whole_taken_kib = small.whole[3] >> 10,
-        small_images_whole_in_4k_steps_kib = small.whole[4] >> 10,
-        small_images_whole_layout_fell_back_to_driver = small.whole[5],
-        small_images_paged = small.paged[0],
-        small_images_paged_layout_kib = small.paged[1] >> 10,
-        small_images_paged_driver_kib = small.paged[2] >> 10,
-        small_images_paged_reserved_kib = small.paged[3] >> 10,
-        small_images_paged_in_4k_steps_kib = small.paged[4] >> 10,
-        small_images_paged_layout_fell_back_to_driver = small.paged[5],
-        small_images_paged_held_kib = small.paged_held >> 10,
-        twin_images_taken_kib = small.twins_taken >> 10,
         outside_reaches = crate::um::outside_reaches(),
         "card memory: the kernel's numbers for this process and the card, then ours by kind (card as we placed it)"
     );
-    crate::vk::memory::tell(when);
-    if let Some(line) = crate::um::virtual_alloc_changed() {
-        tracing::info!("{line}");
+    if pengvin_probe::ON {
+        let zero = crate::vk::image::zero_counts();
+        let small = crate::vk::image::small_image_sums();
+        tracing::info!(
+            when,
+            images_held_by_level = by_level[0],
+            image_levels_let_go = by_level[2],
+            image_levels_without_memory = by_level[3],
+            image_levels_shown_mb = mb(zero[0]),
+            image_levels_zeroed_when_shown_mb = mb(zero[1]),
+            image_levels_zeroed_when_let_go_mb = mb(zero[2]),
+            small_images_whole = small.whole[0],
+            small_images_whole_layout_kib = small.whole[1] >> 10,
+            small_images_whole_driver_kib = small.whole[2] >> 10,
+            small_images_whole_taken_kib = small.whole[3] >> 10,
+            small_images_whole_in_4k_steps_kib = small.whole[4] >> 10,
+            small_images_whole_layout_fell_back_to_driver = small.whole[5],
+            small_images_paged = small.paged[0],
+            small_images_paged_layout_kib = small.paged[1] >> 10,
+            small_images_paged_driver_kib = small.paged[2] >> 10,
+            small_images_paged_reserved_kib = small.paged[3] >> 10,
+            small_images_paged_in_4k_steps_kib = small.paged[4] >> 10,
+            small_images_paged_layout_fell_back_to_driver = small.paged[5],
+            small_images_paged_held_kib = small.paged_held >> 10,
+            twin_images_taken_kib = small.twins_taken >> 10,
+            "card memory: image levels and small images, as the profiling build counts them"
+        );
     }
-    if let Some(tell) = XMEM_TELLER.get() {
-        tell(when);
-    }
-    near_cap(card);
+    told_apart(when, card);
 }
 
 fn near_cap(card: Device) {

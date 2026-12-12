@@ -378,7 +378,10 @@ fn touches_memory(inst: &Instruction) -> bool {
 
 impl Cfg {
     pub fn build(code: &[u8], wave64: bool, hint_vgprs: u16) -> Result<Self, ShaderError> {
-        let list = gfx10::decode(code)?;
+        Self::from_decoded(gfx10::decode(code)?, code.len(), wave64, hint_vgprs)
+    }
+
+    pub(super) fn from_decoded(list: Vec<Instruction>, len: usize, wave64: bool, hint_vgprs: u16) -> Result<Self, ShaderError> {
         if list.is_empty() {
             return Ok(Self {
                 blocks: vec![BasicBlock {
@@ -403,7 +406,7 @@ impl Cfg {
         let mut flows = Vec::with_capacity(list.len());
         let mut leaders = vec![0usize];
         for (i, inst) in list.iter().enumerate() {
-            let flow = gfx10::control(inst, code.len(), |at| {
+            let flow = gfx10::control(inst, len, |at| {
                 list[..list.partition_point(|x| x.offset < at)].last()
             })?;
             if let Flow::Jump(t) | Flow::Branch(t) = flow {
@@ -778,6 +781,18 @@ impl Cfg {
             Ok(region) => CfgPlan::Structured(region),
             Err(_) => CfgPlan::StateMachine,
         }
+    }
+
+    pub(crate) fn plan_with_returns(&self) -> CfgPlan {
+        if self.blocks.len() > 1
+            && let Ok(mut builder) = Structurizer::new(self)
+        {
+            builder.direct_returns = true;
+            if let Ok(region) = builder.top() {
+                return CfgPlan::Structured(region);
+            }
+        }
+        self.plan()
     }
 
     pub(crate) fn successors(&self, b: usize) -> Vec<usize> {
@@ -1351,6 +1366,7 @@ fn scan_inst_metadata(
     }
     if name.starts_with("v_cmpx_")
         || name.contains("_saveexec_")
+        || name.contains("_wrexec_")
         || name == "s_wqm_b32"
         || name == "s_wqm_b64"
     {
@@ -1610,6 +1626,9 @@ pub(crate) fn inst_reads_scc(fields: &Fields, name: &str) -> bool {
     match fields {
         Fields::Sop { src, .. } => src.iter().any(|o| matches!(o, Operand::Const(253))),
         Fields::Valu(v) => v.src.iter().any(|o| matches!(o, Operand::Const(253))),
+        Fields::Buffer { soffset, .. } | Fields::Smem { soffset, .. } => {
+            matches!(soffset, Operand::Const(253))
+        }
         _ => false,
     }
 }
@@ -1678,6 +1697,47 @@ pub(crate) fn inst_writes_scc(name: &str) -> bool {
         || name.starts_with("s_bitcmp1_")
 }
 
+pub(crate) fn collect_sgpr_rw_with_implicit(
+    fields: &Fields,
+    name: &str,
+    wave64: bool,
+    read: &mut [bool; 128],
+    write: &mut [bool; 128],
+) {
+    collect_sgpr_rw(fields, name, read, write);
+    let mark_pair = |arr: &mut [bool; 128], base: usize| {
+        arr[base] = true;
+        if wave64 {
+            arr[base + 1] = true;
+        }
+    };
+    if let Fields::Valu(v) = fields {
+        if v.carry.is_none() && name.contains("_co_") {
+            mark_pair(write, 106);
+        }
+        if name.starts_with("v_div_fmas_") {
+            mark_pair(read, 106);
+        }
+    }
+    let scan_consts = |ops: &[Operand], r: &mut [bool; 128]| {
+        for o in ops {
+            match *o {
+                Operand::Const(251) => mark_pair(r, 106),
+                Operand::Const(252) => mark_pair(r, 126),
+                _ => {}
+            }
+        }
+    };
+    match fields {
+        Fields::Sop { src, .. } => scan_consts(src, read),
+        Fields::Valu(v) => scan_consts(&v.src, read),
+        Fields::Buffer { soffset, .. } | Fields::Smem { soffset, .. } => {
+            scan_consts(std::slice::from_ref(soffset), read);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn collect_liveness_rw(
     inst: &Instruction,
     fields: &Fields,
@@ -1686,17 +1746,7 @@ pub(crate) fn collect_liveness_rw(
     read: &mut [bool; 128],
     write: &mut [bool; 128],
 ) -> (bool, bool) {
-    collect_sgpr_rw(fields, name, read, write);
-    if let Fields::Valu(v) = fields {
-        if v.carry.is_none() && name.contains("_co_") {
-            write[106] = true;
-            write[107] = true;
-        }
-        if name.starts_with("v_div_fmas_") {
-            read[106] = true;
-            read[107] = true;
-        }
-    }
+    collect_sgpr_rw_with_implicit(fields, name, wave64, read, write);
     let mark_pair = |arr: &mut [bool; 128], base: usize| {
         arr[base] = true;
         if wave64 {
@@ -1744,20 +1794,6 @@ pub(crate) fn collect_liveness_rw(
         for slot in &mut write[..106] {
             *slot = false;
         }
-    }
-    let scan_consts = |ops: &[Operand], r: &mut [bool; 128]| {
-        for o in ops {
-            match *o {
-                Operand::Const(251) => mark_pair(r, 106),
-                Operand::Const(252) => mark_pair(r, 126),
-                _ => {}
-            }
-        }
-    };
-    match fields {
-        Fields::Sop { src, .. } => scan_consts(src, read),
-        Fields::Valu(v) => scan_consts(&v.src, read),
-        _ => {}
     }
     (inst_reads_scc(fields, name), inst_writes_scc(name))
 }
@@ -2106,8 +2142,8 @@ impl Cfg {
                 let mut v_use = [false; 256];
                 let mut scc_ignored = false;
                 rq.collect_block_reads(b, wave64, &mut s_ignored, &mut v_use, &mut scc_ignored);
-                for v in 0..256 {
-                    if v_use[v] {
+                for (v, &used) in v_use.iter().enumerate() {
+                    if used {
                         let w = v >> 6;
                         let bit = 1u64 << (v & 63);
                         obs_gen[w] |= bit;
@@ -2169,7 +2205,7 @@ impl Cfg {
     }
 }
 
-fn mem_vgpr_span_conserv(name: &str, dwords: u8) -> usize {
+pub(crate) fn mem_vgpr_span_conserv(name: &str, dwords: u8) -> usize {
     let by_name: usize = if name.contains("cmpswap_x2")
         || name.contains("_b128")
         || name.contains("_dwordx4")
@@ -2418,6 +2454,7 @@ struct Structurizer<'a> {
     loops: HashMap<usize, LoopInfo>,
     innermost: Vec<Option<usize>>,
     budget: std::cell::Cell<usize>,
+    direct_returns: bool,
 }
 
 impl<'a> Structurizer<'a> {
@@ -2576,6 +2613,7 @@ impl<'a> Structurizer<'a> {
             loops,
             innermost,
             budget: std::cell::Cell::new(4 * n + 64),
+            direct_returns: false,
         })
     }
 
@@ -2592,6 +2630,12 @@ impl<'a> Structurizer<'a> {
                     Tgt::ExitTo(i as u32)
                 });
             }
+        }
+        if self.direct_returns
+            && matches!(self.cfg.blocks[t].term, Terminator::End)
+            && self.cfg.blocks[t].insts.is_empty()
+        {
+            return Ok(Tgt::Return);
         }
         match self.innermost[t] {
             r if r == region => Ok(Tgt::Node(t)),
@@ -3001,7 +3045,8 @@ mod tests {
         assert!(s_in_extra[2][10] && s_out_extra[1][10] && s_out_extra[0][10] && s_in_extra[0][10]);
         assert!(scc_out_extra[0] && scc_out_extra[1]);
 
-        let exec_in = super::super::execflow::analyze(&cfg, false, false, false);
+        let exec_in =
+            super::super::execflow::analyze(&cfg, false, false, false, &super::super::rayquery::Plan::default());
         let (v_in, v_out) = cfg.compute_vgpr_liveness(false, false, &exec_in, |b, u| {
             if b == 2 {
                 u[12] = true;

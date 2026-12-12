@@ -11,6 +11,7 @@ use super::host::{ArenaFacts, ProviderChoice, QueueFacts, Refusal};
 use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
+use pengvin_linux::mem::dirty::Faults;
 
 fn missing_feature(
     vk13: &VkPhysicalDeviceVulkan13Features,
@@ -63,11 +64,13 @@ pub struct VkExtensions {
     pub mesh_shader: bool,
     pub push_descriptor: bool,
     pub maintenance5: bool,
-    pub device_generated_commands: bool,
     pub swapchain: bool,
     pub present_wait: bool,
     pub present_timing: bool,
+    /// VK_EXT_present_timing's presents at an absolute time: frames carry the refresh they are aimed at.
+    pub present_at_time: bool,
     pub calibrated_timestamps: bool,
+    /// VK_AMD_anti_lag is enabled: whenever the card offers it, so the menu can switch Anti-Lag 2 while the title runs.
     pub anti_lag: bool,
     pub surface_capabilities2: bool,
     pub surface: bool,
@@ -174,6 +177,8 @@ pub struct UmFeatures {
     pub rect_list: u32,
     pub memory_wait: bool,
     pub gfx_version: u32,
+    /// The driver answers `vkCmdSetQuadMaskPENGVIN`.
+    pub quad_mask: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +218,7 @@ impl UmCaps {
                     rect_list: f.rectList,
                     memory_wait: f.memoryWait != 0,
                     gfx_version: f.gfxVersion,
+                    quad_mask: false,
                 }),
                 native_mix_f16: f.nativeMixF16 != 0,
                 timestamp: f.timestamp != 0,
@@ -281,6 +287,7 @@ pub struct VkContext {
     pub f32_denormals: super::host::F32Denormals,
     pub max_compute_lds: u32,
     pub max_mesh_lds: u32,
+    pub(crate) mesh_grid_limits: bool,
     pub max_task_lds: u32,
     pub descriptor_buffer_props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
     pub descriptor_indexing: DescriptorIndexing,
@@ -289,6 +296,7 @@ pub struct VkContext {
     pub timestamp_period_ns: f32,
     pub compute_timestamp_valid_bits: u32,
     pub max_sampler_lod_bias: f32,
+    pub storage_int16: bool,
     pub geometry_shader: bool,
     pub tessellation_shader: bool,
     pub task_shader: bool,
@@ -553,9 +561,6 @@ impl VkContext {
         q_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         let mut q_maint5: VkPhysicalDeviceMaintenance5FeaturesKHR = unsafe { std::mem::zeroed() };
         q_maint5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
-        let mut q_dgc: VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT =
-            unsafe { std::mem::zeroed() };
-        q_dgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT;
 
         let mut q_cond = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
@@ -690,9 +695,6 @@ impl VkContext {
         if avail_dev_exts.contains("VK_EXT_memory_priority") {
             chain!(q_mem_priority);
         }
-        if avail_dev_exts.contains("VK_EXT_device_generated_commands") {
-            chain!(q_dgc);
-        }
         if avail_dev_exts.contains("VK_KHR_device_address_commands") {
             chain!(q_addr_cmds);
         }
@@ -769,8 +771,7 @@ impl VkContext {
             chain!(q_present_id2);
             chain!(q_present_timing);
         }
-        let anti_lag_exts =
-            crate::vk::anti_lag::asked() && avail_dev_exts.contains("VK_AMD_anti_lag");
+        let anti_lag_exts = avail_dev_exts.contains("VK_AMD_anti_lag");
         if anti_lag_exts {
             chain!(q_anti_lag);
         }
@@ -965,6 +966,9 @@ impl VkContext {
         en_vk13.shaderIntegerDotProduct = q_vk13.shaderIntegerDotProduct;
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
+        if pengvin_probe::attached() && avail_dev_exts.contains("VK_KHR_performance_query") {
+            enabled_dev_exts.push(c"VK_KHR_performance_query".as_ptr());
+        }
         let mut exts = VkExtensions {
             surface: has_surface,
             surface_capabilities2,
@@ -1011,7 +1015,6 @@ impl VkContext {
         en_present_id2.second = VK_FALSE;
         let mut en_present_timing = q_present_timing;
         en_present_timing.pNext = std::ptr::null_mut();
-        en_present_timing.presentAtAbsoluteTime = VK_FALSE;
         en_present_timing.presentAtRelativeTime = VK_FALSE;
         let mut en_anti_lag = q_anti_lag;
         en_anti_lag.pNext = std::ptr::null_mut();
@@ -1037,8 +1040,6 @@ impl VkContext {
         en_align.second = VK_FALSE;
         let mut en_maint5 = q_maint5;
         en_maint5.pNext = std::ptr::null_mut();
-        let mut en_dgc = q_dgc;
-        en_dgc.pNext = std::ptr::null_mut();
         let mut en_as: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
             unsafe { std::mem::zeroed() };
         en_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
@@ -1097,14 +1098,6 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_maintenance5".as_ptr());
             exts.maintenance5 = true;
             chain_en!(en_maint5);
-        }
-        if avail_dev_exts.contains("VK_EXT_device_generated_commands")
-            && q_dgc.deviceGeneratedCommands != 0
-            && exts.maintenance5
-        {
-            enabled_dev_exts.push(c"VK_EXT_device_generated_commands".as_ptr());
-            exts.device_generated_commands = true;
-            chain_en!(en_dgc);
         }
         if avail_dev_exts.contains("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_device_address_commands".as_ptr());
@@ -1238,6 +1231,7 @@ impl VkContext {
                 enabled_dev_exts.push(c"VK_KHR_present_id2".as_ptr());
                 enabled_dev_exts.push(c"VK_EXT_present_timing".as_ptr());
                 exts.present_timing = true;
+                exts.present_at_time = q_present_timing.presentAtAbsoluteTime != 0;
                 chain_en!(en_present_id2);
                 chain_en!(en_present_timing);
             }
@@ -1245,6 +1239,7 @@ impl VkContext {
         tracing::info!(
             exposed = ?device_extension_revision(physical_device, &inst, "VK_EXT_present_timing"),
             present_timing_feature = q_present_timing.presentTiming != 0,
+            present_at_time = q_present_timing.presentAtAbsoluteTime != 0,
             enabled = exts.present_timing,
             depends = ?(
                 surface_capabilities2,
@@ -1383,7 +1378,10 @@ impl VkContext {
         );
         let sparse_images = sparse_images_missing.is_none();
 
-        let um_caps = um_caps_for(unified_memory_facts(inst.get_device_proc_addr, device), arena_asked)?;
+        let mut um_caps = um_caps_for(unified_memory_facts(inst.get_device_proc_addr, device), arena_asked)?;
+        if let Some(features) = &mut um_caps.features {
+            features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
+        }
         if exts.device_fault
             && let Some(f) = unsafe { (inst.get_device_proc_addr)(device, c"vkGetDeviceFaultInfoEXT".as_ptr()) }
         {
@@ -1463,7 +1461,10 @@ impl VkContext {
                 };
                 match VkCopies::new(on) {
                     Ok((copies, clock)) => {
-                        Ok(ArenaMemory::new(arena, Feed::new(copies, Dirty::default(), clock)))
+                        Ok(ArenaMemory::new(
+                            arena,
+                            Feed::new(copies, Dirty::new(Faults::Every), clock),
+                        ))
                     }
                     Err(missing) => {
                         unsafe { arena.destroy() };
@@ -1501,7 +1502,6 @@ impl VkContext {
             mesh_shader = exts.mesh_shader,
             push_descriptor = exts.push_descriptor,
             maint5 = exts.maintenance5,
-            dgc = exts.device_generated_commands,
             address_commands = exts.device_address_commands,
             unified_layouts = exts.unified_image_layouts,
             d16_s8 = format_support.d16_unorm_s8_uint,
@@ -1540,6 +1540,9 @@ impl VkContext {
             },
             max_compute_lds,
             max_mesh_lds: mesh_shader_props.maxMeshSharedMemorySize,
+            mesh_grid_limits: mesh_shader_props.maxMeshWorkGroupCount[0] >= crate::d3d12x::kernels::MESH_GROUPS
+                && mesh_shader_props.maxMeshWorkGroupCount[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
+                && mesh_shader_props.maxMeshWorkGroupTotalCount >= crate::d3d12x::kernels::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
             max_task_lds: mesh_shader_props.maxTaskSharedMemorySize,
             descriptor_buffer_props: desc_buf_props,
             top_levels_update_after_bind: en_as.descriptorBindingAccelerationStructureUpdateAfterBind != 0,
@@ -1576,6 +1579,7 @@ impl VkContext {
             timestamp_period_ns,
             compute_timestamp_valid_bits: queue_plan.compute_timestamp_valid_bits,
             max_sampler_lod_bias,
+            storage_int16: en_features.shaderInt16 != 0 && en_vk11.storageBuffer16BitAccess != 0,
             geometry_shader: en_features.geometryShader != 0,
             tessellation_shader: en_features.tessellationShader != 0,
             task_shader: exts.mesh_shader && en_mesh.taskShader != 0,
@@ -2384,6 +2388,9 @@ impl Drop for VkContext {
             };
         }
         if self.device != 0 {
+            if pengvin_probe::ON {
+                super::probe::release(self.device);
+            }
             unsafe { (self.dev.destroy_device)(self.device, std::ptr::null()) };
         }
         if self.instance != 0 {

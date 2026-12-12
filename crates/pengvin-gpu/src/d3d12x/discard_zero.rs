@@ -306,9 +306,12 @@ pub(crate) fn sizes() -> ((u32, u32), (u32, u32)) {
     unpack(SIZES.load(Ordering::Relaxed))
 }
 
-static RESOLVED: Mutex<Option<(u64, Arc<HashMap<Class, (u32, bool)>>)>> = Mutex::new(None);
+/// Each class's id and whether it needs the clear.
+type Resolved = HashMap<Class, (u32, bool)>;
 
-fn resolved() -> Arc<HashMap<Class, (u32, bool)>> {
+static RESOLVED: Mutex<Option<(u64, Arc<Resolved>)>> = Mutex::new(None);
+
+fn resolved() -> Arc<Resolved> {
     let key = SIZES.load(Ordering::Relaxed);
     let mut held = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, map)) = held.as_ref()
@@ -690,7 +693,9 @@ mod tests {
     fn merged_joins_spans_that_touch_or_overlap() {
         let any = |_: u64, _: u64| true;
         let small = |start: u64, end: u64| end - start <= 15;
-        let cases: [(&str, Vec<(u64, u64)>, &dyn Fn(u64, u64) -> bool, Vec<(u64, u64)>); 5] = [
+        type Spans = Vec<(u64, u64)>;
+        type SpanCase<'a> = (&'a str, Spans, &'a dyn Fn(u64, u64) -> bool, Spans);
+        let cases: [SpanCase<'_>; 5] = [
             ("touching, out of order", vec![(30, 40), (10, 20), (20, 30)], &any, vec![(10, 40)]),
             ("a gap of one byte", vec![(10, 20), (21, 30)], &any, vec![(10, 20), (21, 30)]),
             ("the same span twice", vec![(10, 20), (10, 20)], &any, vec![(10, 20)]),

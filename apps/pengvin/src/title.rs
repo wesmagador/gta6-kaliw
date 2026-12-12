@@ -13,6 +13,7 @@ use pengvin_gpu::hud::{
 use pengvin_loader::script_hook::{BenchmarkResults, BenchmarkResultsHooks};
 use pengvin_loader::settings::SessionRunState;
 
+use crate::benchmark::provenance::MenuGraphics;
 use crate::benchmark::{CacheState, Provenance, Verdict, measured_hud_levels, shader_object_cache_label};
 
 #[derive(serde::Deserialize)]
@@ -26,7 +27,7 @@ struct ResultsRun {
     run_id: String,
     state: SessionRunState,
     path: Option<PathBuf>,
-    provisional_verdict: Verdict,
+    provisional_verdict: Option<Verdict>,
     final_verdict: Option<Verdict>,
     shader_object_cache: Option<ShaderObjectCache>,
 }
@@ -50,12 +51,13 @@ struct ShownBenchmark {
     handle: ResultsHandle,
     summary: Option<Summary>,
     hud_level: Option<Level>,
+    graphics: MenuGraphics,
     next_read: Instant,
 }
 
 struct BenchmarkReports {
     shown: Option<ShownBenchmark>,
-    previous: BTreeMap<Level, Summary>,
+    previous: BTreeMap<Level, (MenuGraphics, Summary)>,
 }
 
 static BENCHMARK_REPORTS: Mutex<BenchmarkReports> = Mutex::new(BenchmarkReports {
@@ -64,8 +66,9 @@ static BENCHMARK_REPORTS: Mutex<BenchmarkReports> = Mutex::new(BenchmarkReports 
 });
 
 impl BenchmarkReports {
-    fn comparable(&self, hud_level: Option<Level>) -> Option<Summary> {
-        self.previous.get(&hud_level?).cloned()
+    fn comparable(&self, hud_level: Option<Level>, graphics: &MenuGraphics) -> Option<Summary> {
+        let (prior, summary) = self.previous.get(&hud_level?)?;
+        (graphics == prior).then(|| summary.clone())
     }
 }
 
@@ -88,27 +91,17 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 fn hud_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
     let (verdict, reasons) = match verdict {
         Verdict::Yes => (ResultsVerdict::Yes, Vec::new()),
+        Verdict::No { reasons } if reasons.as_slice() == [crate::benchmark::Reason::Uncertified] => {
+            return (ResultsVerdict::No, vec!["Route check only. Run again for a score.".into()]);
+        }
         Verdict::No { reasons } => (ResultsVerdict::No, reasons),
-        Verdict::NotShown { reasons } => (ResultsVerdict::NotShown, reasons),
     };
-    let reasons = reasons
-        .into_iter()
-        .filter_map(|reason| {
-            let serde_json::Value::String(reason) = serde_json::to_value(reason).ok()? else {
-                return None;
-            };
-            Some(reason.replace('_', " "))
-        })
-        .collect();
+    let reasons = reasons.into_iter().map(|reason| reason.label().to_owned()).collect();
     (verdict, reasons)
 }
 
-fn provisional_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
-    if matches!(&verdict, Verdict::NotShown { reasons } if reasons == &[crate::benchmark::Reason::IncompleteFlush])
-    {
-        return (ResultsVerdict::Pending, Vec::new());
-    }
-    hud_verdict(verdict)
+fn provisional_verdict(verdict: Option<Verdict>) -> (ResultsVerdict, Vec<String>) {
+    verdict.map_or_else(|| (ResultsVerdict::Pending, Vec::new()), hud_verdict)
 }
 
 fn show_benchmark_results(results: BenchmarkResults) {
@@ -143,12 +136,13 @@ fn show_benchmark_results(results: BenchmarkResults) {
     let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
     let summary = segment_stats(&results.samples, Segment::Measured).map(|stats| stats.summary);
     let hud_level = results_hud_level(&results);
+    let graphics = MenuGraphics::current();
     let handle = pengvin_gpu::hud::show_benchmark_results(
         Results {
             origin: results.origin,
             samples: results.samples,
             windows: results.windows,
-            previous: reports.comparable(hud_level),
+            previous: reports.comparable(hud_level, &graphics),
             verdict,
             reasons,
             system,
@@ -163,6 +157,7 @@ fn show_benchmark_results(results: BenchmarkResults) {
         handle,
         summary,
         hud_level,
+        graphics,
         next_read: Instant::now() + EXPORT_POLL_INTERVAL,
     });
 }
@@ -211,8 +206,8 @@ fn completed_export(run: Option<ResultsRun>) -> ResultsExport {
         ResultsExport {
             state: ResultsExportState::Failed,
             path: None,
-            verdict: ResultsVerdict::NotShown,
-            reasons: vec!["The export could not be saved.".into()],
+            verdict: ResultsVerdict::No,
+            reasons: Vec::new(),
         }
     }
 }
@@ -232,7 +227,7 @@ fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader
         ResultsExport {
             state: ResultsExportState::Unconfirmed,
             path: None,
-            verdict: ResultsVerdict::NotShown,
+            verdict: ResultsVerdict::No,
             reasons: Vec::new(),
         }
     } else {
@@ -241,14 +236,14 @@ fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader
     if export.verdict == ResultsVerdict::Yes
         && let (Some(level), Some(summary)) = (shown.hud_level, shown.summary)
     {
-        reports.previous.insert(level, summary);
+        reports.previous.insert(level, (shown.graphics, summary));
     }
     pengvin_gpu::hud::update_benchmark_results_export(shown.handle, export);
 }
 
 pub enum Mode {
     Bind { imports: bool },
-    Execute,
+    Execute { auto_pager: bool },
 }
 
 fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
@@ -309,12 +304,18 @@ fn display_report(
     }
 }
 
+static DEPTH_OF_FIELD_DISABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub fn depth_of_field_active() -> bool {
+    DEPTH_OF_FIELD_DISABLED.get().is_none()
+}
+
 pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     use pengvin_hle::{HleResolver, HostPolicy};
 
     let (execute, imports) = match mode {
         Mode::Bind { imports } => (false, imports),
-        Mode::Execute => (true, false),
+        Mode::Execute { .. } => (true, false),
     };
 
     if execute {
@@ -355,9 +356,19 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::hold_instance(&temp.with_file_name("instance.lock"))
             .map_err(anyhow::Error::msg)?;
+        pengvin_win32::psm::after_suspend(|| {
+            crate::pengvin_menu::config::flush_hud_press();
+        });
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
     }
+    if execute && let Some(set) = &crate::settings::get().dev.title_set {
+        let shadow = crate::settings::get().paths.cache.join(format!("{:08X}/title-set", title.id));
+        pengvin_hle::modules::title_set::setup(set, &storage, &shadow);
+    }
     pengvin_hle::runtime::set_title(pengvin_hle::runtime::Title { storage, ..title });
+    if execute && let Some(path) = &crate::settings::get().dev.audio_capture {
+        pengvin_hle::modules::audio::capture::start(path.to_path_buf());
+    }
     println!("console        {}", pengvin_hle::console::current().name());
 
     if execute && crate::pengvin_menu::enabled() {
@@ -475,11 +486,19 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     let size = title.main.info.size_of_image as usize;
     let mut mips_hooks = None;
+    let mut vignette = None;
+    let mut depth_of_field = None;
+    let mut slot2_hooks = None;
+    let mut frame_trace = None;
     let gate_hooks = if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
         let mapped = Mapped { base, size };
         let hooks = pengvin_game::hooks::for_build(&hash, &mapped)
             .map_err(|refused| anyhow::anyhow!("the hook table does not fit the mapped image: {refused}"))?;
         mips_hooks = hooks.mips.as_ref();
+        vignette = hooks.vignette;
+        depth_of_field = hooks.depth_of_field;
+        slot2_hooks = hooks.slot2.as_ref();
+        frame_trace = hooks.frame_trace;
         Some((
             hooks
                 .gate_store
@@ -491,6 +510,30 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     } else {
         None
     };
+    // Recording threads 5-8 (#1630 N23g): relocate static per-thread tables and place
+    // setter replay detours after TLS is remembered and hook tables are checked, before
+    // any other title-code patch or detour.
+    // SAFETY: the title image is mapped, TLS is set up, and no title thread runs yet.
+    unsafe { pengvin_loader::recording_threads::apply_asked(&hash, base) }.map_err(anyhow::Error::msg)?;
+    let dev = &crate::settings::get().dev;
+    if dev.shadow_batch {
+        pengvin_gpu::d3d12x::enable_shadow_batch();
+    }
+    if dev.lighting_first {
+        unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
+    }
+    let auto_pager = matches!(mode, Mode::Execute { auto_pager: true });
+    let pager_vram = dev.pager_vram && (!auto_pager || gate_hooks.is_some());
+    if pager_vram {
+        crate::stream_pager::ledger::set_switches(crate::stream_pager::ledger::Switches::of(dev));
+        println!("pager vram     placed chunks in card memory, the title's writes into them told (dev.pager_vram)");
+    }
+    if dev.nv05 && (gate_hooks.is_some() || pager_vram) {
+        let mapped = Mapped { base, size };
+        // SAFETY: the retail image is mapped and no title thread has started.
+        // Any refusal exits this launch before title code can see the image.
+        unsafe { crate::stream_pager::startup::install(&hash, &mapped, base) }?;
+    }
     if crate::settings::get().dev.rico.key_prompts {
         if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
             // SAFETY: the original executable is the retail build these offsets were checked
@@ -539,6 +582,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         // SAFETY: the supported image is mapped and its entry point has not run.
         unsafe { pengvin_loader::pad_effects::install_asked(base, size) };
         unsafe { pengvin_loader::haptics::install_asked(base, size) };
+        // SAFETY: as above.
+        if let Err(left) = unsafe { pengvin_loader::first_person::apply_asked(base, size) } {
+            anyhow::bail!("first person: a failed write left the title's code patched or writable: {left}");
+        }
     }
     let output = crate::pengvin_menu::boot_state()
         .filter(|state| state.sized)
@@ -588,7 +635,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             visible: pengvin_gpu::hud::benchmark_results_visible,
             before_exit: crate::run::channel::await_benchmark_exports,
         })
-        .map_err(|_| anyhow::anyhow!("benchmark results hooks already installed"))?;
+        .map_err(|_installed| anyhow::anyhow!("benchmark results hooks already installed"))?;
     }
     unsafe {
         pengvin_loader::script_hook::install_asked(base, &title.main.info, pengvin_gpu::presents)
@@ -599,7 +646,13 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         crate::settings::get(),
     );
     let output = (display.output[0], display.output[1]);
-    let render = fsr4.map(|preset| pengvin_loader::pool_sizes::render_size(output, preset.scale()));
+    let menu_scale = crate::pengvin_menu::enabled()
+        .then(crate::pengvin_menu::boot_render_scale)
+        .flatten();
+    let asked_scale = crate::settings::get().display.render_scale.map(|s| s.get());
+    // A preset that did not apply leaves the title's own upscaler in charge of the render size.
+    let active_fsr4 = fsr4.filter(|_| fsr4_applied);
+    let render = boot_render_size(output, active_fsr4, menu_scale, asked_scale);
     // Frame generation rides on the FSR 4 patch: a requested preset that did not apply never
     // generates frames, whatever the settings and the DLL say.
     let frame_generation =
@@ -628,6 +681,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         )
     };
     let frees_seen = unsafe { pengvin_loader::title_frees::watch(base, size, pengvin_gpu::title_freed) };
+    unsafe { pengvin_loader::fence_polls::install(base, size, pengvin_gpu::title_fence_polled) };
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);
     match gate_hooks {
         Some((gates, arena)) => {
@@ -661,6 +715,46 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             %hash,
             "this build is not the retail one: the title's own stores to its memory-gate word are not hooked and nothing else watches them, so a wait on memory that only the title's CPU releases can stand forever"
         ),
+    }
+    // SAFETY: `for_build` found the table's bytes in the mapped image, and no title thread runs yet.
+    match frame_trace.map(|trace| unsafe { crate::frame_trace::place(base, &trace) }) {
+        Some(Ok(())) => println!("frames         the title's frame beginnings are paced at its pace wait"),
+        Some(Err(refused)) => println!("frames         the title's pace wait is not hooked, its presents are paced: {refused}"),
+        None => println!("frames         its presents are paced: pacing the title's frame beginnings needs the retail build"),
+    }
+    let display = &crate::settings::get().display;
+    crate::vignette::set(display.vignette);
+    match vignette.map(|hook| unsafe { crate::vignette::place(base, hook) }) {
+        Some(Ok(())) if !display.vignette => println!("vignette       off"),
+        Some(Ok(())) => {}
+        Some(Err(refused)) => println!("vignette       stays on: {refused}"),
+        None => println!("vignette       stays on: turning it off needs the retail build"),
+    }
+    if !display.depth_of_field {
+        const NO_STORE: [u8; 6] = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00];
+        let left_out = depth_of_field.map(|hook| unsafe {
+            pengvin_loader::detour::patch(base + hook.mode_store, hook.mode_store_code, &NO_STORE)
+        });
+        match left_out {
+            Some(Ok(())) => {
+                let _ = DEPTH_OF_FIELD_DISABLED.set(());
+                println!("depth of field off");
+            }
+            Some(Err(refused)) => println!("depth of field stays on: {refused}"),
+            None => println!("depth of field stays on: turning it off needs the retail build"),
+        }
+    }
+    if dev.slot2_demand {
+        match slot2_hooks {
+            Some(s) => {
+                // SAFETY: `for_build` found the table's bytes in the mapped image, which no write
+                // above touches, and no title thread runs yet.
+                unsafe { crate::slot2::place(base, s) }
+                    .map_err(|refused| anyhow::anyhow!("slot 2 on demand could not be hooked: {refused}"))?;
+                println!("slot2          on demand: the heap's 5 allocator functions and 2 calls placed (dev.slot2_demand)");
+            }
+            None => println!("slot2          dev.slot2_demand needs the retail build: left as it is"),
+        }
     }
     stop_at_a_lost_wake();
     let mut line = format!("\"{}\"", exe.file_name().unwrap_or_default().to_string_lossy());
@@ -744,6 +838,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             }
         }
     };
+    crate::pengvin_menu::config::flush_hud_press();
+    crate::stream_pager::startup::seal_for_exit();
     drop(accounts);
     drop(title);
     println!("title exited with {code}");
@@ -820,6 +916,24 @@ fn stack_bounds() -> (usize, usize) {
     }
 }
 
+/// Effective boot render size: FSR 4 drives renderer 7 when active; otherwise renderer 6 uses
+/// `OWN_SCALE` (as patched by `pengvin_menu` or `display.render_scale`). Only without the menu does
+/// `+0x94` stay at `max(2/3, scale)`; the menu's size hooks take the largest size from the render
+/// size, so a scale it wrote is used as-is.
+fn boot_render_size(
+    output: (u32, u32),
+    fsr4: Option<pengvin_loader::resolution::Fsr4Preset>,
+    menu_scale: Option<f32>,
+    asked_scale: Option<f32>,
+) -> Option<(u32, u32)> {
+    const TITLE_SCALE: f32 = 2.0 / 3.0;
+    let scale = fsr4
+        .map(pengvin_loader::resolution::Fsr4Preset::scale)
+        .or_else(|| asked_scale.map(|asked| menu_scale.unwrap_or_else(|| asked.max(TITLE_SCALE))))
+        .or(menu_scale)?;
+    Some(pengvin_loader::pool_sizes::render_size(output, scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,7 +975,10 @@ mod tests {
         let ultra = pengvin_core::bench_stats::summarize_intervals([25_000_000]).unwrap();
         let reports = BenchmarkReports {
             shown: None,
-            previous: BTreeMap::from([(Level::Full, full), (Level::Ultra, ultra)]),
+            previous: BTreeMap::from([
+                (Level::Full, (MenuGraphics::Disabled, full)),
+                (Level::Ultra, (MenuGraphics::Disabled, ultra)),
+            ]),
         };
         // The payload carries the history: the global flight is already over when the card is built.
         pengvin_core::hud::finish_flight();
@@ -872,10 +989,10 @@ mod tests {
             windows: vec![pengvin_core::bench_stats::SegmentWindow { segment: Segment::Measured, start_ns: 10, end_ns: 20 }],
             hud_changes: vec![(0, Level::Ultra), (9, Level::Full)],
         };
-        let prior = reports.comparable(results_hud_level(&results)).unwrap();
+        let prior = reports.comparable(results_hud_level(&results), &MenuGraphics::Disabled).unwrap();
         assert_eq!(prior.mean_fps, 50.0);
         results.hud_changes.extend([(11, Level::Ultra), (12, Level::Full)]);
-        assert!(reports.comparable(results_hud_level(&results)).is_none());
+        assert!(reports.comparable(results_hud_level(&results), &MenuGraphics::Disabled).is_none());
     }
 
     #[test]
@@ -897,7 +1014,7 @@ mod tests {
         let saved = completed_export(session.take_run("session-1"));
 
         assert_eq!(failed.state, ResultsExportState::Failed);
-        assert_eq!(failed.verdict, ResultsVerdict::NotShown);
+        assert_eq!(failed.verdict, ResultsVerdict::No);
         assert!(failed.path.is_none());
         assert_eq!(saved.state, ResultsExportState::Saved);
         assert_eq!(saved.verdict, ResultsVerdict::Yes);
@@ -905,5 +1022,31 @@ mod tests {
             saved.path.as_deref(),
             Some(Path::new("/local/session-1.json"))
         );
+    }
+
+    #[test]
+    fn boot_render_size_follows_active_upscaler_and_scale_precedence() {
+        use pengvin_loader::resolution::Fsr4Preset;
+
+        let cases = [
+            ("4k_stock_no_overrides", (3840, 2160), None, None, None, None),
+            // #2072: menu disabling built-in upscaler raises OWN_SCALE to 1.0 even when fsr4 is off.
+            ("4k_menu_native_fsr4_off", (3840, 2160), None, Some(1.0), None, Some((3840, 2160))),
+            ("4k_menu_ultra_quality_fsr4_off", (3840, 2160), None, Some(1.0 / 1.3), None, Some((2952, 1660))),
+            ("4k_menu_quality_fsr4_off", (3840, 2160), None, Some(2.0 / 3.0), None, Some((2560, 1440))),
+            ("4k_menu_perf_copies_largest_scale", (3840, 2160), None, Some(0.5), None, Some((1920, 1080))),
+            ("4k_asked_render_scale_without_menu", (3840, 2160), None, None, Some(1.0), Some((3840, 2160))),
+            ("4k_asked_below_two_thirds_keeps_largest_at_two_thirds", (3840, 2160), None, None, Some(0.5), Some((2560, 1440))),
+            ("8k_wide_asked_below_two_thirds_keeps_largest_at_two_thirds", (7680, 2160), None, None, Some(0.5), Some((5120, 1440))),
+            // The menu's size hooks take the largest size from the render size, so its scale is not raised.
+            ("8k_wide_menu_scale_below_two_thirds_is_used_as_is", (7680, 2160), None, Some(0.5), None, Some((3840, 1080))),
+            ("8k_wide_menu_scale_beats_a_different_asked_scale", (7680, 2160), None, Some(0.75), Some(0.5), Some((5760, 1620))),
+            ("4k_fsr4_quality_overrides_menu_native", (3840, 2160), Some(Fsr4Preset::Quality), Some(1.0), None, Some((2560, 1440))),
+            ("4k_fsr4_quality_overrides_asked_scale", (3840, 2160), Some(Fsr4Preset::Quality), None, Some(1.0), Some((2560, 1440))),
+            ("4k_fsr4_native_overrides_menu_perf", (3840, 2160), Some(Fsr4Preset::NativeAA), Some(0.5), None, Some((3840, 2160))),
+        ];
+        for (name, output, fsr4, menu_scale, asked_scale, want) in cases {
+            assert_eq!(boot_render_size(output, fsr4, menu_scale, asked_scale), want, "case {name}");
+        }
     }
 }

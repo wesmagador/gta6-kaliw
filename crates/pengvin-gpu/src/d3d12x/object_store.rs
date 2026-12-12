@@ -93,6 +93,8 @@ static KEEPING_STOPPED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectStoreIdentity {
+    // A single RADV build can report the same shader binary UUID on incompatible GPUs.
+    pub device: (u32, u32),
     pub shader_binary_uuid: [u8; 16],
     pub shader_binary_version: u32,
     pub translator: [u8; 32],
@@ -100,8 +102,14 @@ pub(crate) struct ObjectStoreIdentity {
 }
 
 impl ObjectStoreIdentity {
-    pub(crate) fn of(shader_binary_uuid: [u8; 16], shader_binary_version: u32, layout: &[u8]) -> Self {
+    pub(crate) fn of(
+        device: (u32, u32),
+        shader_binary_uuid: [u8; 16],
+        shader_binary_version: u32,
+        layout: &[u8],
+    ) -> Self {
         Self {
+            device,
             shader_binary_uuid,
             shader_binary_version,
             translator: *blake3::hash(pengvin_shader::SOURCE_HASH.as_bytes()).as_bytes(),
@@ -109,11 +117,18 @@ impl ObjectStoreIdentity {
         }
     }
 
+    fn hash_device(&self, h: &mut blake3::Hasher) {
+        let (vendor, device) = self.device;
+        h.update(&vendor.to_le_bytes());
+        h.update(&device.to_le_bytes());
+        h.update(&self.shader_binary_uuid);
+        h.update(&self.shader_binary_version.to_le_bytes());
+    }
+
     pub(crate) fn dir_name(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-v2");
-        h.update(&self.shader_binary_uuid);
-        h.update(&self.shader_binary_version.to_le_bytes());
+        self.hash_device(&mut h);
         h.update(&self.translator);
         h.update(&self.layout);
         let digest = h.finalize();
@@ -127,8 +142,7 @@ impl ObjectStoreIdentity {
     pub(crate) fn spirv_dir_name(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-spirv-v1");
-        h.update(&self.shader_binary_uuid);
-        h.update(&self.shader_binary_version.to_le_bytes());
+        self.hash_device(&mut h);
         h.update(&self.layout);
         let digest = h.finalize();
         let hex: String = digest.as_bytes()[..8]
@@ -259,7 +273,7 @@ impl ObjectStore {
             return None;
         }
         let path = Self::entry_path_in(&self.spirv_root, spirv_key);
-        let start = std::time::Instant::now();
+        let start = pengvin_probe::ON.then(std::time::Instant::now);
         let mut raw = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -270,7 +284,9 @@ impl ObjectStore {
             }
         };
         let checked = check_entry(&raw);
-        OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
+        if let Some(start) = start {
+            OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
+        }
         if let Err(why) = checked {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(path = %path.display(), %why, "ignoring corrupt spirv-keyed shader object entry");
@@ -302,14 +318,16 @@ impl ObjectStore {
             preload::start(&self.root);
             preload::used(key);
             if let Some(binary) = preload::take(key) {
-                OBJECT_IO.note_preload_hit();
+                if pengvin_probe::ON {
+                    OBJECT_IO.note_preload_hit();
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.bytes_loaded.fetch_add(binary.len() as u64, Ordering::Relaxed);
                 return Some(binary);
             }
         }
         let path = self.entry_path(key);
-        let start = std::time::Instant::now();
+        let start = pengvin_probe::ON.then(std::time::Instant::now);
         let mut raw = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -324,7 +342,9 @@ impl ObjectStore {
             }
         };
         let checked = check_entry(&raw);
-        OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
+        if let Some(start) = start {
+            OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
+        }
         if let Err(why) = checked {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -505,7 +525,7 @@ mod preload {
     use std::collections::{HashMap, HashSet};
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::OnceLock;
     use pengvin_probe::Mutex;
 
@@ -535,8 +555,6 @@ mod preload {
     static KEPT: Mutex<Option<HashMap<[u8; 32], Vec<u8>>>> = Mutex::new(None);
     static USED: OnceLock<Mutex<UsedKeys>> = OnceLock::new();
     static STARTED: OnceLock<()> = OnceLock::new();
-    static TAKEN: AtomicU64 = AtomicU64::new(0);
-    static MISSED: AtomicU64 = AtomicU64::new(0);
 
     fn used_keys() -> &'static Mutex<UsedKeys> {
         USED.get_or_init(|| Mutex::new(UsedKeys::default()))
@@ -558,13 +576,7 @@ mod preload {
     }
 
     pub(super) fn take(key: &[u8; 32]) -> Option<Vec<u8>> {
-        let got = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|k| k.remove(key));
-        if got.is_some() {
-            TAKEN.fetch_add(1, Ordering::Relaxed);
-        } else {
-            MISSED.fetch_add(1, Ordering::Relaxed);
-        }
-        got
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|k| k.remove(key))
     }
 
     pub(super) fn start(root: &Path) {
@@ -579,7 +591,7 @@ mod preload {
     }
 
     fn keys_of(bytes: &[u8]) -> Vec<[u8; 32]> {
-        bytes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect()
+        bytes.as_chunks::<32>().0.to_vec()
     }
 
     fn dedup_and_cap_slice(raw: &[[u8; 32]], max_keys: usize) -> Vec<[u8; 32]> {
@@ -730,8 +742,6 @@ mod preload {
             if !batch.is_empty() {
                 key_log.record(&batch);
             }
-            let left = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
-            tracing::debug!(taken = TAKEN.load(Ordering::Relaxed), missed = MISSED.load(Ordering::Relaxed), left, "shader objects: preload");
         }
     }
 }
@@ -742,6 +752,7 @@ mod tests {
 
     fn test_identity() -> ObjectStoreIdentity {
         ObjectStoreIdentity {
+            device: (0x1002, 0x7550),
             shader_binary_uuid: [0x11; 16],
             shader_binary_version: 3,
             translator: [0x22; 32],
@@ -840,7 +851,8 @@ mod tests {
 
     #[test]
     fn a_damaged_entry_file_is_one_corrupt_miss() {
-        let cases: [(&str, fn(&mut Vec<u8>)); 7] = [
+        type Damage = fn(&mut Vec<u8>);
+        let cases: [(&str, Damage); 7] = [
             ("truncated", |raw| raw.truncate(raw.len() - 5)),
             ("truncated-header", |raw| raw.truncate(HEADER_LEN - 1)),
             ("flipped", |raw| raw[HEADER_LEN + 4] ^= 0x01),
@@ -881,6 +893,7 @@ mod tests {
     fn spirv_delta_store_reuses_binary_across_translator_builds_and_isolates_driver_or_layout() {
         let scratch = Scratch::new("spirv-delta");
         let id_a = ObjectStoreIdentity {
+            device: (0x1002, 0x7550),
             shader_binary_uuid: [0x22; 16],
             shader_binary_version: 1,
             translator: [0xAA; 32],
@@ -901,6 +914,11 @@ mod tests {
         let binary = b"compiled-driver-binary".to_vec();
         store_a.save(&key, &binary).unwrap();
         store_a.save_spirv(&spirv_key, &binary).unwrap();
+
+        let other_gpu = ObjectStoreIdentity { device: (0x1002, 0x73df), ..id_a };
+        let other = ObjectStore::open(scratch.0.clone(), other_gpu);
+        assert_eq!(other.load(&key), None);
+        assert_eq!(other.load_spirv(&spirv_key), None);
 
         let store_b = ObjectStore::open(scratch.0.clone(), id_b);
         assert_eq!(store_b.load(&key), None);

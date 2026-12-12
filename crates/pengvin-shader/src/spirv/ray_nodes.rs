@@ -38,7 +38,7 @@ impl LoweringCtx<'_> {
                 let params = [u64_ty, u32_ty, f32_ty, vec3_ty, vec3_ty, vec3_ty];
                 let (interrupted, params) =
                     self.b
-                        .begin_helper_function(uvec4_ty, &params, FUNC_CONTROL_NONE);
+                        .begin_helper_function("ray node", uvec4_ty, &params, FUNC_CONTROL_NONE);
                 let found = self.lowered_node(params.try_into().expect("six parameters"));
                 self.b.ret_val(found);
                 let function = self.b.end_helper_function(interrupted);
@@ -124,10 +124,43 @@ impl LoweringCtx<'_> {
         self.b.load_aligned(u32_ty, ptr, 4)
     }
 
-    fn node_float(&mut self, at: u32, word: u64) -> u32 {
-        let f32_ty = self.b.ty_f32();
-        let bits = self.node_word(at, word);
-        self.b.bitcast(f32_ty, bits)
+    /// Loads `count` contiguous dwords starting at `at + 4 * first_word`.
+    /// BVH node addresses from [`Self::node_address`] are 64-byte aligned, so a 16-word or
+    /// 12-word node slice checks the arena bound once and loads in `uvec4` chunks.
+    fn node_words(&mut self, at: u32, first_word: u64, count: usize) -> Vec<u32> {
+        if self.harness.is_some() || count < 4 {
+            return (0..count)
+                .map(|k| self.node_word(at, first_word + k as u64))
+                .collect();
+        }
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let start = if first_word == 0 {
+            at
+        } else {
+            let offset = self.b.const_u64(4 * first_word);
+            self.b.emit_res(OP_I_ADD, u64_ty, &[at, offset])
+        };
+        let base = self.title_va(start, 4 * count as u64);
+        let mut out = Vec::with_capacity(count);
+        for (k, n) in Self::word_chunks(count) {
+            let align = if n == 4 && first_word.is_multiple_of(4) {
+                16
+            } else {
+                4
+            };
+            let (ptr, ty) = self.words_ptr(base, k, n, 4);
+            let value = self.b.load_aligned(ty, ptr, align);
+            for j in 0..n {
+                let word = if n == 1 {
+                    value
+                } else {
+                    self.b.composite_extract(u32_ty, value, j as u32)
+                };
+                out.push(word);
+            }
+        }
+        out
     }
 
     fn lowered_box(&mut self, at: u32, wide: u32, ray: &Ray) -> u32 {
@@ -144,23 +177,21 @@ impl LoweringCtx<'_> {
         let none = self.b.const_null(words_ty);
         let words = self.b.temp_var(words_ty, none);
         let word = |ctx: &mut Self, k: u32| ctx.b.access_chain(u32_ptr, words, &[k]);
-        let store_word = |ctx: &mut Self, k: u64| {
-            let w = ctx.node_word(at, k);
-            let k = ctx.b.const_u32(k as u32);
-            let ptr = word(ctx, k);
-            ctx.b.store(ptr, w);
+        let store_words = |ctx: &mut Self, first: u64, count: usize| {
+            let loaded = ctx.node_words(at, first, count);
+            for (j, w) in loaded.into_iter().enumerate() {
+                let k = ctx.b.const_u32(first as u32 + j as u32);
+                let ptr = word(ctx, k);
+                ctx.b.store(ptr, w);
+            }
         };
-        for k in 0..16 {
-            store_word(self, k);
-        }
+        store_words(self, 0, 16);
         let wide_lbl = self.b.alloc_id();
         let wide_merge = self.b.alloc_id();
         self.b.selection_merge(wide_merge);
         self.b.branch_cond(wide, wide_lbl, wide_merge);
         self.b.label(wide_lbl);
-        for k in 16..28 {
-            store_word(self, k);
-        }
+        store_words(self, 16, 12);
         self.b.branch(wide_merge);
         self.b.label(wide_merge);
         self.invalidate_cache();
@@ -169,6 +200,13 @@ impl LoweringCtx<'_> {
         let zero_f = self.b.const_f32(0.0);
         let inf = self.b.const_f32_bits(0x7F80_0000);
         let backs: [u32; 3] = std::array::from_fn(|c| self.ray_sign_negative(ray.inv[c]));
+        let neg_origin: [u32; 3] =
+            std::array::from_fn(|c| self.b.emit_res(OP_F_NEGATE, f32_ty, &[ray.origin[c]]));
+        let origin_inf: [u32; 3] =
+            std::array::from_fn(|c| self.b.emit_res(OP_IS_INF, bool_ty, &[neg_origin[c]]));
+        let inv_exp0: [u32; 3] = std::array::from_fn(|c| self.ray_exponent_zero(ray.inv[c]));
+        let inv_inf: [u32; 3] =
+            std::array::from_fn(|c| self.b.emit_res(OP_IS_INF, bool_ty, &[ray.inv[c]]));
         let near_ty = self.b.ty_array(f32_ty, 4);
         let found_ty = self.b.ty_array(u32_ty, 4);
         let near_var = self.b.local_var(near_ty);
@@ -191,21 +229,29 @@ impl LoweringCtx<'_> {
         self.b.label(body);
         let child_ptr = word(self, i);
         let child = self.b.load(u32_ty, child_ptr);
-        let strided = |ctx: &mut Self, step: u32, k: u32| -> u32 {
-            let step = ctx.b.const_u32(step);
-            let k = ctx.b.const_u32(k);
-            let at = ctx.b.emit_res(OP_I_MUL, u32_ty, &[i, step]);
-            let at = ctx.b.emit_res(OP_I_ADD, u32_ty, &[at, k]);
-            let ptr = word(ctx, at);
-            ctx.b.load(u32_ty, ptr)
-        };
+        let three_u = self.b.const_u32(3);
+        let six_u = self.b.const_u32(6);
+        let half_base = self.b.emit_res(OP_I_MUL, u32_ty, &[i, three_u]);
+        let wide_base = self.b.emit_res(OP_I_MUL, u32_ty, &[i, six_u]);
+        let half_pairs: [u32; 3] = std::array::from_fn(|h| {
+            let off = self.b.const_u32(4 + h as u32);
+            let at = self.b.emit_res(OP_I_ADD, u32_ty, &[half_base, off]);
+            let ptr = word(self, at);
+            let hw = self.b.load(u32_ty, ptr);
+            self.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[hw])
+        });
         let corner = |ctx: &mut Self, high: u32, c: u32| -> u32 {
-            let wide_word = strided(ctx, 6, 4 + 3 * high + c);
+            let off = ctx.b.const_u32(4 + 3 * high + c);
+            let at = ctx.b.emit_res(OP_I_ADD, u32_ty, &[wide_base, off]);
+            let ptr = word(ctx, at);
+            let wide_word = ctx.b.load(u32_ty, ptr);
             let wide_value = ctx.b.bitcast(f32_ty, wide_word);
             let half_at = 6 * high + 2 * c;
-            let half_word = strided(ctx, 3, 4 + half_at / 4);
-            let pair = ctx.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[half_word]);
-            let half_value = ctx.b.composite_extract(f32_ty, pair, (half_at % 4) / 2);
+            let half_value = ctx.b.composite_extract(
+                f32_ty,
+                half_pairs[(half_at / 4) as usize],
+                (half_at % 4) / 2,
+            );
             ctx.b.select(f32_ty, wide, wide_value, half_value)
         };
         let mut enter = 0;
@@ -215,8 +261,22 @@ impl LoweringCtx<'_> {
             let high = corner(self, 1, c as u32);
             let front_plane = self.b.select(f32_ty, backs[c], high, low);
             let back_plane = self.b.select(f32_ty, backs[c], low, high);
-            let from = self.ray_slab(front_plane, ray.origin[c], ray.inv[c]);
-            let to = self.ray_slab(back_plane, ray.origin[c], ray.inv[c]);
+            let from = self.ray_slab(
+                front_plane,
+                neg_origin[c],
+                origin_inf[c],
+                ray.inv[c],
+                inv_exp0[c],
+                inv_inf[c],
+            );
+            let to = self.ray_slab(
+                back_plane,
+                neg_origin[c],
+                origin_inf[c],
+                ray.inv[c],
+                inv_exp0[c],
+                inv_inf[c],
+            );
             enter = if c == 0 {
                 from
             } else {
@@ -290,24 +350,35 @@ impl LoweringCtx<'_> {
         self.b.composite_construct(uvec4_ty, &found)
     }
 
-    fn ray_slab(&mut self, plane: u32, origin: u32, inv: u32) -> u32 {
+    fn ray_slab(
+        &mut self,
+        plane: u32,
+        neg_origin: u32,
+        origin_inf: u32,
+        inv: u32,
+        inv_exp0: u32,
+        inv_inf: u32,
+    ) -> u32 {
         let f32_ty = self.b.ty_f32();
-        let from = self.b.emit_res(OP_F_NEGATE, f32_ty, &[origin]);
-        let sum = self.b.emit_res(OP_F_ADD, f32_ty, &[plane, from]);
+        let bool_ty = self.b.ty_bool();
+        let sum = self.b.emit_res(OP_F_ADD, f32_ty, &[plane, neg_origin]);
         let part = self.b.emit_res(OP_F_SUB, f32_ty, &[sum, plane]);
         let kept = self.b.emit_res(OP_F_SUB, f32_ty, &[sum, part]);
         let lost_a = self.b.emit_res(OP_F_SUB, f32_ty, &[plane, kept]);
-        let lost_b = self.b.emit_res(OP_F_SUB, f32_ty, &[from, part]);
+        let lost_b = self.b.emit_res(OP_F_SUB, f32_ty, &[neg_origin, part]);
         let lost = self.b.emit_res(OP_F_ADD, f32_ty, &[lost_a, lost_b]);
-        let from = self.ray_toward_zero(sum, lost, [plane, from]);
+        let plane_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[plane]);
+        let any_inf_add = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[plane_inf, origin_inf]);
+        let from = self.ray_toward_zero(sum, lost, any_inf_add);
 
         let product = self.b.emit_res(OP_F_MUL, f32_ty, &[from, inv]);
         let a = self.ray_exponent_zero(from);
-        let b = self.ray_exponent_zero(inv);
-        let scaled = self.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
+        let scaled = self.b.emit_res(OP_F_MUL, f32_ty, &[a, inv_exp0]);
         let unscaled = self.b.emit_res(OP_F_NEGATE, f32_ty, &[scaled]);
-        let lost = self.b.glsl(f32_ty, GLSL_FMA, &[a, b, unscaled]);
-        self.ray_toward_zero(product, lost, [from, inv])
+        let lost = self.b.glsl(f32_ty, GLSL_FMA, &[a, inv_exp0, unscaled]);
+        let from_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[from]);
+        let any_inf_mul = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[from_inf, inv_inf]);
+        self.ray_toward_zero(product, lost, any_inf_mul)
     }
 
     fn ray_exponent_zero(&mut self, x: u32) -> u32 {
@@ -330,7 +401,7 @@ impl LoweringCtx<'_> {
         self.b.bitcast(f32_ty, bits)
     }
 
-    fn ray_toward_zero(&mut self, rounded: u32, lost: u32, inputs: [u32; 2]) -> u32 {
+    fn ray_toward_zero(&mut self, rounded: u32, lost: u32, any_inf: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
@@ -358,9 +429,6 @@ impl LoweringCtx<'_> {
         let closer = self.b.emit_res(OP_I_SUB, u32_ty, &[bits, one]);
         let bits = self.b.select(u32_ty, away, closer, bits);
 
-        let a_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[inputs[0]]);
-        let b_inf = self.b.emit_res(OP_IS_INF, bool_ty, &[inputs[1]]);
-        let any_inf = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[a_inf, b_inf]);
         let finite = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[any_inf]);
         let overflow = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[huge, finite]);
         let sign = self.b.const_u32(0x8000_0000);
@@ -400,10 +468,11 @@ impl LoweringCtx<'_> {
         let bool_ty = self.b.ty_bool();
         let uvec4_ty = self.b.ty_uvec4();
 
+        let raw = self.node_words(at, 0, 16);
         let vertices: Vec<[u32; 3]> = (0..5)
-            .map(|v| std::array::from_fn(|c| self.node_float(at, (3 * v + c) as u64)))
+            .map(|v| std::array::from_fn(|c| self.b.bitcast(f32_ty, raw[3 * v + c])))
             .collect();
-        let ids = self.node_word(at, 15);
+        let ids = raw[15];
         let kinds: [u32; 4] = std::array::from_fn(|k| {
             let k = self.b.const_u32(k as u32);
             self.b.emit_res(OP_I_EQUAL, bool_ty, &[kind, k])

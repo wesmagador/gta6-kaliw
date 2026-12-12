@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use pengvin_probe::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 
 use pengvin_linux::title::{self, Bits};
 use pengvin_shader::HostGfx;
@@ -12,7 +13,8 @@ use super::HandleView;
 use super::seam::{Card, Gone, HandleViews};
 use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::descriptors::native::NativeDescriptors;
-use crate::d3d12x::host_textures::HostTexture;
+use crate::d3d12x::host_textures::{HostTexture, PreparedView};
+use crate::d3d12x::slot_map::FastMap;
 use crate::d3d12x::textures::ImageViewKey;
 use crate::resource::ResourceDesc;
 use crate::vk::NativeImage;
@@ -32,7 +34,6 @@ pub(crate) struct Counts {
     pub swept: u64,
     pub pinned: u64,
     pub unpinned: u64,
-    pub drained: u64,
 }
 
 const REWRITTEN: usize = 0;
@@ -45,15 +46,16 @@ const NOT_UNIQUE: usize = 6;
 const SWEPT: usize = 7;
 const PINNED: usize = 8;
 const UNPINNED: usize = 9;
-const DRAINED: usize = 10;
-const COUNTS: usize = 11;
+const COUNTS: usize = 10;
 
 const SWEEPS: usize = 2;
 
+type Holders = SmallVec<[u64; 4]>;
+
 struct Show {
     since: u64,
-    by_words: Option<HashMap<[u32; 8], Vec<u64>>>,
-    moved: Vec<Moved>,
+    by_words: Option<FastMap<[u32; 8], Holders>>,
+    moved: SmallVec<[Moved; 1]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +102,7 @@ pub(crate) struct NativeViews {
     native: &'static NativeDescriptors,
     host_gfx: HostGfx,
     placeholders: Mutex<Placeholders>,
-    shows: Mutex<HashMap<u64, Show>>,
+    shows: Mutex<FastMap<u64, Show>>,
     pins: Mutex<Vec<Pin>>,
     retire: Box<dyn Fn(Unpinned) + Send + Sync>,
     counts: [AtomicU64; COUNTS],
@@ -110,14 +112,6 @@ pub(crate) struct NativeViews {
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn split_by_words(handle: u64) -> HashMap<[u32; 8], Vec<u64>> {
-    let mut by_words: HashMap<[u32; 8], Vec<u64>> = HashMap::new();
-    for (at, held) in crate::d3d12x::slot_map::held_by(handle) {
-        by_words.entry(held).or_default().push(at);
-    }
-    by_words
 }
 
 impl NativeViews {
@@ -133,7 +127,7 @@ impl NativeViews {
             native,
             host_gfx,
             placeholders: Mutex::new(Placeholders::default()),
-            shows: Mutex::new(HashMap::new()),
+            shows: Mutex::new(FastMap::default()),
             pins: Mutex::new(Vec::new()),
             retire: Box::new(drop),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -155,7 +149,6 @@ impl NativeViews {
             swept: c(SWEPT),
             pinned: c(PINNED),
             unpinned: c(UNPINNED),
-            drained: c(DRAINED),
         }
     }
 
@@ -165,41 +158,41 @@ impl NativeViews {
 
     /// Drains the title's table-write log before the holders are read, so a slot its writers filled since the last drain is a holder too.
     fn drain(&self) {
-        let before = crate::d3d12x::slot_map::handle_entries();
         crate::d3d12x::slot_map::drain_table_log();
-        let entered = crate::d3d12x::slot_map::handle_entries().saturating_sub(before);
-        self.count(DRAINED, entered);
     }
 
-    fn slot_words(&self, view: VkImageView) -> Option<ImageSlotWords> {
-        let host = self.native.sampled_image_tsharp(view)?;
-        Some(ImageSlotWords {
-            slot: self.host_gfx.title_tsharp(host),
-        })
+    fn prepare(&self, view: VkImageView) -> PreparedView {
+        let words = self.native.sampled_image_tsharp(view).map(|host| self.host_gfx.title_tsharp(host));
+        PreparedView { view, words }
     }
 
-    fn holders(&self, handle: u64, words: &[u32; 8]) -> Vec<u64> {
-        {
+    fn holders(&self, handle: u64, words: &[u32; 8]) -> Holders {
+        let showing = {
             let mut shows = locked(&self.shows);
-            match shows.get_mut(&handle) {
-                None => {
-                    drop(shows);
-                    self.drain();
-                    return split_by_words(handle).remove(words).unwrap_or_default();
+            if let Some(show) = shows.get_mut(&handle) {
+                if let Some(by) = show.by_words.as_mut() {
+                    return by.remove(words).unwrap_or_default();
                 }
-                Some(show) => {
-                    if let Some(by) = show.by_words.as_mut() {
-                        return by.remove(words).unwrap_or_default();
-                    }
-                }
+                true
+            } else {
+                false
+            }
+        };
+        self.drain();
+        let mut out = Holders::new();
+        let mut rest = FastMap::<_, Holders>::default();
+        for (at, held) in crate::d3d12x::slot_map::held_by(handle) {
+            if held == *words {
+                out.push(at);
+            } else if showing {
+                rest.entry(held).or_default().push(at);
             }
         }
-        self.drain();
-        let mut by = split_by_words(handle);
-        self.after_read();
-        let out = by.remove(words).unwrap_or_default();
-        if let Some(show) = locked(&self.shows).get_mut(&handle) {
-            show.by_words = Some(by);
+        if showing {
+            self.after_read();
+            if let Some(show) = locked(&self.shows).get_mut(&handle) {
+                show.by_words = Some(rest);
+            }
         }
         out
     }
@@ -265,11 +258,11 @@ impl NativeViews {
     fn sweep(&self, handle: u64, targets: &[Moved]) -> HashSet<[u32; 8]> {
         for sweep in 0..=SWEEPS {
             self.drain();
-            let found: Vec<(u64, Moved)> = crate::d3d12x::slot_map::held_by(handle)
+            let found: SmallVec<[(u64, &Moved); 4]> = crate::d3d12x::slot_map::held_by(handle)
                 .into_iter()
                 .filter_map(|(at, held)| {
                     let target = targets.iter().find(|m| m.words == held)?;
-                    Some((at, *target))
+                    Some((at, target))
                 })
                 .collect();
             self.after_read();
@@ -290,32 +283,42 @@ impl NativeViews {
 
 impl Card for NativeViews {
     type Texture = HostTexture;
-    type View = VkImageView;
+    type View = PreparedView;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
         texture.desc().mip_levels.max(1)
     }
 
-    fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<VkImageView> {
-        super::card::sampled_view(self.ctx, texture.image()?, key)
+    fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<PreparedView> {
+        texture.take_ready(key).or_else(|| {
+            super::card::sampled_view(self.ctx, texture.image()?, key).map(|view| self.prepare(view))
+        })
     }
 
-    fn placeholder(&self, key: &ImageViewKey) -> Option<VkImageView> {
-        let made = locked(&self.placeholders).make(self.ctx, key, &|what| self.count(what, 1));
-        if made.is_some() {
-            self.count(PLACEHOLDERS, 1);
-        }
-        made
+    fn make_ready(&self, texture: &HostTexture, keys: &[ImageViewKey]) {
+        texture.make_ready(keys, |image, key| {
+            super::card::sampled_view(self.ctx, image, key).map(|view| self.prepare(view))
+        });
+    }
+
+    fn unused_ready(&self, texture: &HostTexture) -> Vec<PreparedView> {
+        texture.unused_ready()
+    }
+
+    fn placeholder(&self, key: &ImageViewKey) -> Option<PreparedView> {
+        let view = locked(&self.placeholders).make(self.ctx, key, &|what| self.count(what, 1))?;
+        self.count(PLACEHOLDERS, 1);
+        Some(self.prepare(view))
     }
 
     fn words(
         &self,
-        host: VkImageView,
+        host: PreparedView,
         _: Option<&Arc<HostTexture>>,
         _: &HandleView,
         _: u64,
     ) -> Option<ImageSlotWords> {
-        self.slot_words(host)
+        Some(ImageSlotWords { slot: host.words? })
     }
 
     /// The words are entered in the slot map under the handle's key, under its shard lock, with
@@ -342,30 +345,30 @@ impl Card for NativeViews {
     fn repoint(
         &self,
         handle: u64,
-        old: VkImageView,
-        new: VkImageView,
+        old: PreparedView,
+        new: PreparedView,
         _: Option<&Arc<HostTexture>>,
         texture: &Arc<HostTexture>,
     ) -> usize {
-        let (Some(was), Some(now)) = (self.slot_words(old), self.slot_words(new)) else {
+        let (Some(was), Some(now)) = (old.words, new.words) else {
             return 0;
         };
-        let now = Some((now, texture.first()));
-        let holders = self.holders(handle, &was.slot);
-        let done = self.rewrite(handle, &holders, &was.slot, now);
+        let now = Some((ImageSlotWords { slot: now }, texture.first()));
+        let holders = self.holders(handle, &was);
+        let done = self.rewrite(handle, &holders, &was, now);
         self.count(REWRITTEN, done as u64);
-        self.moved(handle, Moved { view: old, words: was.slot, now });
+        self.moved(handle, Moved { view: old.view, words: was, now });
         done
     }
 
-    fn unregister(&self, handle: u64, view: VkImageView) {
-        let Some(was) = self.slot_words(view) else {
+    fn unregister(&self, handle: u64, view: PreparedView) {
+        let Some(was) = view.words else {
             return;
         };
-        let holders = self.holders(handle, &was.slot);
-        let done = self.rewrite(handle, &holders, &was.slot, None);
+        let holders = self.holders(handle, &was);
+        let done = self.rewrite(handle, &holders, &was, None);
         self.count(CLEARED, done as u64);
-        self.moved(handle, Moved { view, words: was.slot, now: None });
+        self.moved(handle, Moved { view: view.view, words: was, now: None });
     }
 
     fn begin(&self, handle: u64, since: u64) {
@@ -374,7 +377,7 @@ impl Card for NativeViews {
             Show {
                 since,
                 by_words: None,
-                moved: Vec::new(),
+                moved: SmallVec::new(),
             },
         );
     }
@@ -382,23 +385,22 @@ impl Card for NativeViews {
     fn end(&self, handle: u64, old_texture: Option<&Arc<HostTexture>>) {
         let show = locked(&self.shows).remove(&handle);
         let since = show.as_ref().map_or(0, |s| s.since);
-        let moved = show.map(|s| s.moved).unwrap_or_default();
-        let pinned: Vec<Moved> = locked(&self.pins)
-            .iter()
-            .filter(|p| p.handle == handle)
-            .map(|p| p.moved)
-            .collect();
-        if moved.is_empty() && pinned.is_empty() {
+        let mut targets = show.map(|s| s.moved).unwrap_or_default();
+        let moved_count = targets.len();
+        targets.extend(locked(&self.pins).iter().filter(|p| p.handle == handle).map(|p| p.moved));
+        if targets.is_empty() {
             return;
         }
-        let targets: Vec<Moved> = moved.iter().chain(&pinned).copied().collect();
         let left = self.sweep(handle, &targets);
-        let unpinned: Vec<Pin> = {
+        let (moved, pinned) = targets.split_at(moved_count);
+        if left.is_empty() && pinned.is_empty() {
+            return;
+        }
+        let unpinned: SmallVec<[Pin; 1]> = {
             let mut pins = locked(&self.pins);
-            let (gone, kept) = std::mem::take(&mut *pins)
-                .into_iter()
-                .partition(|p| p.handle == handle && !left.contains(&p.moved.words));
-            *pins = kept;
+            let gone = pins
+                .extract_if(.., |p| p.handle == handle && !left.contains(&p.moved.words))
+                .collect();
             for m in moved.iter().filter(|m| left.contains(&m.words)) {
                 if !pinned.iter().any(|p| p.words == m.words) {
                     self.count(PINNED, 1);
@@ -438,12 +440,12 @@ impl Card for NativeViews {
             ("native_pinned", c.pinned),
             ("native_unpinned", c.unpinned),
             ("native_not_unique", c.not_unique),
-            ("native_drained", c.drained),
         ]
     }
 
     /// Not a pinned view (destroyed with its pin), nor the shared zero view.
-    fn destroy(&self, view: VkImageView) {
+    fn destroy(&self, prepared: PreparedView) {
+        let view = prepared.view;
         if let Some(pin) = locked(&self.pins)
             .iter_mut()
             .find(|p| p.moved.view == view)

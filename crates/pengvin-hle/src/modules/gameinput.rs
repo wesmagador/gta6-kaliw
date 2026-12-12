@@ -1,7 +1,6 @@
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -442,6 +441,21 @@ fn with_held_axes(pad: PadState, [lx, ly, rx, ry, lt, rt]: [f32; 6]) -> PadState
     }
 }
 
+/// How long the last wheel notch holds the d-pad with the phone up. Notches do not add up: while
+/// the wheel turns the d-pad stays held, and it lets go this long after the last notch (added up,
+/// a quick spin kept the camera zooming for seconds after the wheel stopped).
+const PHONE_WHEEL_NOTCH_US: u64 = 150_000;
+
+fn phone_zoom(held: (u32, u64), active: bool, wheel: i32, now: u64) -> (u32, u64) {
+    if !active {
+        return (0, 0);
+    }
+    if wheel == 0 {
+        return if now < held.1 { held } else { (0, 0) };
+    }
+    (if wheel > 0 { UP } else { DOWN }, now + PHONE_WHEEL_NOTCH_US)
+}
+
 fn arrows_dpad(keys: &[KeyState]) -> u32 {
     [(0x25u8, LEFT), (0x26, UP), (0x27, RIGHT), (0x28, DOWN)]
         .into_iter()
@@ -665,7 +679,7 @@ impl Slot {
             }
             (value, _) => return value,
         };
-        if added && self.told != sequence {
+        if cfg!(feature = "diagnostics") && added && self.told != sequence {
             self.told = sequence;
             tracing::info!(device = index, sequence, "input: a press the title has not read is kept until it does");
         }
@@ -718,6 +732,8 @@ struct State {
     wheel_stick: mouse::WheelStick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     wheel_hold: (u8, u64),
+    /// With the phone up, the d-pad button the wheel holds (UP / DOWN) and until when.
+    phone_wheel: (u32, u64),
     zoom_hold: (u8, u64),
     radio_tabs: (i32, f32, u64, u64),
 }
@@ -765,6 +781,7 @@ impl Hub {
                 menu_stepper: mouse::MenuStepper::default(),
                 wheel_stick: mouse::WheelStick::default(),
                 wheel_hold: (0, 0),
+                phone_wheel: (0, 0),
                 zoom_hold: (0, 0),
                 radio_tabs: (0, 0.0, 0, 0),
             }),
@@ -816,8 +833,9 @@ impl Hub {
         };
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
-        {
-            static OWN_WAS: pengvin_probe::Mutex<[u32; PADS]> = pengvin_probe::Mutex::new([0; PADS]);
+        if cfg!(feature = "diagnostics") {
+            static OWN_WAS: pengvin_probe::Mutex<[u32; PADS]> =
+                pengvin_probe::Mutex::new([0; PADS]);
             let mut was = OWN_WAS.lock().unwrap_or_else(|p| p.into_inner());
             for (slot, (&now, &before)) in own.iter().zip(was.iter()).enumerate() {
                 let down = now & !before;
@@ -935,8 +953,15 @@ impl State {
                 }
             }
 
+            let minigame = pengvin_loader::keyboard_events::IN_MINIGAME.load(Ordering::Relaxed);
+            let alt = if in_menu || in_wheel || minigame { None } else { pengvin_loader::turn::alt_view_stick() };
+            let phone = !in_map && !in_menu && !in_wheel && !minigame && alt.is_none()
+                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && (nm.wheel != 0 || self.phone_wheel.0 != 0 || self.wheel_hold.0 != 0)
+                && pengvin_loader::keyboard_events::phone_up();
+            self.phone_wheel = phone_zoom(self.phone_wheel, phone, nm.wheel, now);
             // Latched briefly so 20-30 FPS polls never miss notches (0x81/0x82 outside map).
-            if !in_map {
+            if !in_map && !phone {
                 if nm.wheel > 0 {
                     self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
                 } else if nm.wheel < 0 {
@@ -980,7 +1005,13 @@ impl State {
             let mut pad = PadState::default();
             if in_wheel {
                 self.menu_stepper.clear();
-                let (wx, wy) = if mouse::wheel_pointer_on() {
+                // The radio menu: the mouse moves nothing (as a stick it scrolled the stations and
+                // flipped the tabs while off centre); Q / E step the stations (R turns the radio off), the scroll wheel the tabs.
+                let radio = pengvin_loader::keyboard_events::radio_wheel_held();
+                let (wx, wy) = if radio {
+                    self.wheel_stick.clear();
+                    (0.0, 0.0)
+                } else if mouse::wheel_pointer_on() {
                     let entering = self.wheel_stick.is_clear();
                     let w = mouse::wheel_pointer_stick(entering);
                     self.wheel_stick.mark_open();
@@ -993,7 +1024,7 @@ impl State {
                 if pengvin_loader::keyboard_events::mouse_device_on() && (wx != 0.0 || wy != 0.0) {
                     pengvin_loader::keyboard_events::claim_pad_device();
                 }
-                if pengvin_loader::keyboard_events::radio_wheel_held() {
+                if radio {
                     if let Some(y) = self.radio_tab_stick(nm.wheel, now) {
                         pad.right_x = 0.0;
                         pad.right_y = y;
@@ -1022,7 +1053,7 @@ impl State {
                 } else {
                     self.menu_stepper.clear();
                 }
-            } else if pengvin_loader::keyboard_events::IN_MINIGAME.load(Ordering::Relaxed) {
+            } else if minigame {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
                 let (x, y) = mouse::minigame_stick();
@@ -1033,21 +1064,24 @@ impl State {
                     if pengvin_loader::keyboard_events::mouse_device_on() {
                         pengvin_loader::keyboard_events::claim_pad_device();
                     }
-                    static SAID: pengvin_probe::Mutex<Option<Instant>> = pengvin_probe::Mutex::new(None);
-                    let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
-                    if said.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-                        *said = Some(Instant::now());
-                        tracing::info!(
-                            x,
-                            y,
-                            lx,
-                            ly,
-                            paired = !pengvin_loader::keyboard_events::pair_tap_active(),
-                            "minigame: the mouse's right stick, the taps' left stick"
-                        );
+                    if cfg!(feature = "diagnostics") {
+                        static SAID: pengvin_probe::Mutex<Option<Instant>> =
+                            pengvin_probe::Mutex::new(None);
+                        let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+                        if said.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                            *said = Some(Instant::now());
+                            tracing::info!(
+                                x,
+                                y,
+                                lx,
+                                ly,
+                                paired = !pengvin_loader::keyboard_events::pair_tap_active(),
+                                "minigame: the mouse's right stick, the taps' left stick"
+                            );
+                        }
                     }
                 }
-            } else if let Some((x, y)) = pengvin_loader::turn::alt_view_stick() {
+            } else if let Some((x, y)) = alt {
                 // The Alt view: the mouse's motion also goes on the right stick, which the icon picker reads.
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
@@ -1067,12 +1101,27 @@ impl State {
                 if pengvin_loader::keyboard_events::arrows_are_dpad() {
                     pad.buttons |= arrows_dpad(&keys);
                 }
+                pad.buttons |= self.phone_wheel.0;
             }
             if pengvin_loader::keyboard_events::pair_tap_active() {
                 pad.buttons |= RIGHT_STICK;
             }
+            // A radio key in a vehicle: tapped, its d-pad button (Z: down, the objective; else left, the
+            // next station); held, d-pad left (the radio menu).
+            let (tap, radio) = pengvin_loader::keyboard_events::radio_key_buttons();
+            pad.buttons |= match tap {
+                Some(0x3000) => UP,
+                Some(0x3001) => RIGHT,
+                Some(0x3002) => DOWN,
+                Some(0x3003) => LEFT,
+                _ => 0,
+            };
+            if radio {
+                pad.buttons |= LEFT;
+            }
             with_held_axes(pad, pengvin_loader::keyboard_events::held_axes())
         } else {
+            self.phone_wheel = (0, 0);
             self.steer.smooth(mouse::read(&pad_keys), now)
         };
         {
@@ -1113,7 +1162,12 @@ impl State {
         *pending -= pending.signum();
         *push_end = now + RADIO_TAB_PUSH_US;
         *gap_end = *push_end + RADIO_TAB_GAP_US;
-        tracing::info!(up = *dir > 0.0, "radio wheel: a scroll notch steps its tabs");
+        if cfg!(feature = "diagnostics") {
+            tracing::info!(
+                up = *dir > 0.0,
+                "radio wheel: a scroll notch steps its tabs"
+            );
+        }
         Some(*dir)
     }
 
@@ -1898,6 +1952,18 @@ fn keyboard_only(down: &[(u8, bool)], real: impl Fn(u8) -> bool) -> Vec<u8> {
     only
 }
 
+fn title_keys(scripted: &[(u8, bool)], real: &[u8], keyboard_mouse: bool) -> (Vec<u8>, Vec<u8>) {
+    let real = if keyboard_mouse { real } else { &[] };
+    let marked = keyboard_only(scripted, |vk| real.contains(&vk));
+    let mut down: Vec<u8> = scripted.iter().map(|&(vk, _)| vk).collect();
+    for &vk in real {
+        if !down.contains(&vk) {
+            down.push(vk);
+        }
+    }
+    (marked, down)
+}
+
 fn mirrors(lists: [&Keys; 3]) -> bool {
     lists.iter().any(|keys| keys.iter().any(|&(.., marked)| !marked))
 }
@@ -2678,13 +2744,9 @@ mod x11_host {
             real.retain(|&vk| {
                 vk >= 0x08 && !(0x10..=0x12).contains(&vk) && !pengvin_core::menu::captures(vk)
             });
-            self.marked = keyboard_only(&scripted, |vk| real.contains(&vk));
-            let mut down: Vec<u8> = scripted.into_iter().map(|(vk, _)| vk).collect();
-            for vk in real {
-                if !down.contains(&vk) {
-                    down.push(vk);
-                }
-            }
+            let (marked, down) =
+                title_keys(&scripted, &real, crate::settings::settings().keyboard_mouse);
+            self.marked = marked;
             down.into_iter()
                 .map(|vk| KeyState {
                     scan_code: pengvin_win32::keys::scan_code(vk),
@@ -3131,7 +3193,7 @@ mod tests {
         for pulse in 2..=4 {
             let now = start + Duration::from_millis(400 * u64::from(pulse - 1));
             assert_eq!(
-                dismissal.poll(now - Duration::from_millis(1), true, false, true, true),
+                dismissal.poll(now.checked_sub(Duration::from_millis(1)).unwrap(), true, false, true, true),
                 PauseDismissalEvent::Idle
             );
             let event = dismissal.poll(now, true, false, true, true);
@@ -3195,7 +3257,7 @@ mod tests {
 
         assert_eq!(dismissal.poll(start, false, false, true, true), PauseDismissalEvent::Idle);
         assert_eq!(dismissal.poll(start, true, true, true, true), PauseDismissalEvent::Idle);
-        let pulse = dismissal.poll(deadline - Duration::from_millis(5), true, false, true, true);
+        let pulse = dismissal.poll(deadline.checked_sub(Duration::from_millis(5)).unwrap(), true, false, true, true);
         assert_eq!(pulse, PauseDismissalEvent::Pulse(1));
         publish_benchmark_pause_keys(hub, &pulse);
 
@@ -3351,6 +3413,23 @@ mod tests {
 
     fn release(reading: *const Reading) {
         slot::<extern "win64" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+    }
+
+    #[test]
+    fn a_wheel_spin_holds_the_phone_d_pad_only_until_a_notch_after_it_stops() {
+        let notch = PHONE_WHEEL_NOTCH_US;
+        let mut held = (0, 0);
+        for i in 0..20 {
+            held = phone_zoom(held, true, 3, i * 10_000);
+        }
+        let stopped = 19 * 10_000;
+        assert_eq!(held, (UP, stopped + notch), "a fast spin: held a notch past its last one");
+        assert_eq!(phone_zoom(held, true, 0, stopped + notch), (0, 0), "then let go");
+
+        let reversed = phone_zoom(held, true, -1, stopped + 1);
+        assert_eq!(reversed, (DOWN, stopped + 1 + notch), "turned back: the other way at once");
+        assert_eq!(phone_zoom(reversed, true, 0, stopped + 1 + notch), (0, 0), "and nothing of the spin after");
+        assert_eq!(phone_zoom(held, false, 1, stopped), (0, 0), "phone down: nothing");
     }
 
     #[test]
@@ -3698,33 +3777,23 @@ mod tests {
     }
 
     #[test]
-    fn a_pad_tap_between_two_title_reads_is_read_once() {
-        let (hub, host) = fake();
-        tap_enter_between_title_reads(&host, hub);
-        let pad_now = pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap());
-        assert_eq!(pad_now.buttons, A, "the stand-in pad's A, tapped between two reads");
-    }
-
-    #[test]
-    fn a_key_tap_between_two_title_reads_is_read_once() {
-        let (hub, host) = fake();
-        tap_enter_between_title_reads(&host, hub);
-        let keys_now = held_keys(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap());
-        assert_eq!(keys_now, [0x0D], "the keyboard's Enter, tapped between two reads");
-    }
-
-    #[test]
     fn a_tap_waits_for_its_read_and_goes_at_the_poll_after() {
-        let (hub, host) = fake();
-        tap_enter_between_title_reads(&host, hub);
-        for _ in 0..5 {
-            hub.poll();
+        for polls in [0, 5] {
+            let (hub, host) = fake();
+            tap_enter_between_title_reads(&host, hub);
+            for _ in 0..polls {
+                hub.poll();
+            }
+            for (keys, buttons) in [(&[0x0D][..], A), (&[][..], 0)] {
+                let keyboard = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+                assert_eq!(held_keys(keyboard), keys, "extra polls: {polls}");
+                release(keyboard);
+                let gamepad = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                assert_eq!(pad(gamepad).buttons, buttons, "extra polls: {polls}");
+                release(gamepad);
+                hub.poll();
+            }
         }
-        assert_eq!(held_keys(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap()), [0x0D]);
-        assert_eq!(pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).buttons, A);
-        hub.poll();
-        assert!(held_keys(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap()).is_empty());
-        assert_eq!(pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).buttons, 0);
     }
 
     #[test]
@@ -3824,5 +3893,40 @@ mod tests {
         let none = || Value::Keys(Vec::new());
         assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US - 1) == Value::Keys(vec![key(0x0D)]));
         assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US) == none());
+    }
+
+    #[test]
+    fn title_keys_drops_real_keys_when_keyboard_mouse_is_off() {
+        let cases = [
+            (
+                "off_drops_real_only",
+                &[][..],
+                &[b'W', 0x0D][..],
+                false,
+                &[][..],
+                &[][..],
+            ),
+            (
+                "off_keeps_scripted_and_marks",
+                &[(0x0D, true)][..],
+                &[b'W', 0x0D][..],
+                false,
+                &[0x0D][..],
+                &[0x0D][..],
+            ),
+            (
+                "on_merges_real_and_deduplicates",
+                &[(0x0D, true)][..],
+                &[b'W', 0x0D][..],
+                true,
+                &[][..],
+                &[0x0D, b'W'][..],
+            ),
+        ];
+        for (name, scripted, real, keyboard_mouse, want_marked, want_down) in cases {
+            let (marked, down) = title_keys(scripted, real, keyboard_mouse);
+            assert_eq!(marked, want_marked, "case {name}: marked");
+            assert_eq!(down, want_down, "case {name}: down");
+        }
     }
 }

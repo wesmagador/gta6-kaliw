@@ -36,10 +36,10 @@ impl UpscalerBackend {
             Self::Native => "Off (Native)",
             Self::Dlss => "NVIDIA DLSS",
             Self::Fsr3 => "AMD FSR 3.1",
-            Self::Fsr4 => "AMD FSR 4.1.2",
+            Self::Fsr4 => "AMD FSR 4",
             Self::XeSS => "Intel XeSS",
             Self::Sgsr2 => "Qualcomm SGSR 2",
-            Self::BuiltIn => "Rockstar TAAU",
+            Self::BuiltIn => "Built-in TAAU",
         }
     }
 }

@@ -88,15 +88,10 @@ pub(crate) fn evaluate(evidence: &Evidence) -> Result<Verdict, Error> {
     checks(evidence, &mut reasons);
     reasons.sort_by_key(|reason| *reason as u8);
     reasons.dedup();
-    let disqualified = reasons
-        .iter()
-        .any(|reason| *reason as u8 <= Reason::FocusLost as u8);
     Ok(if reasons.is_empty() {
         Verdict::Yes
-    } else if disqualified {
-        Verdict::No { reasons }
     } else {
-        Verdict::NotShown { reasons }
+        Verdict::No { reasons }
     })
 }
 
@@ -117,13 +112,15 @@ fn checks(evidence: &Evidence, reasons: &mut Vec<Reason>) {
     {
         reasons.push(Reason::MissingLaunchSnapshot);
     }
+    if evidence.launch_snapshot.as_ref().is_some_and(|snapshot| snapshot.without_depth_of_field()) {
+        reasons.push(Reason::SettingsMismatch);
+    }
     let checks = evidence.checks.observed();
     match checks.instruments_off {
         Some(true) => {}
         Some(false) => reasons.push(Reason::InstrumentsOn),
         None => reasons.push(Reason::MissingInstruments),
     }
-    // The launch snapshot and display provenance are boot values; a run after a live change is unverified.
     match checks.display_changed {
         Some(false) => {}
         Some(true) => reasons.push(Reason::DisplayChanged),
@@ -386,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_new_disqualifier_takes_precedence_over_missing_evidence() {
+    fn invalid_runs_retain_both_disqualifiers_and_evidence_gaps() {
         type Change = fn(&mut Evidence);
         let cases: [(Change, Reason); 6] = [
             (
@@ -455,7 +452,7 @@ mod tests {
             change(&mut evidence);
             assert_eq!(
                 verdict(&evidence),
-                Verdict::NotShown {
+                Verdict::No {
                     reasons: vec![reason]
                 }
             );
@@ -505,36 +502,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_evidence_is_not_shown() {
+    fn missing_evidence_invalidates_the_run() {
         type Change = fn(&mut Evidence);
-        let cases: [(&str, Change); 7] = [
-            ("no run end", no_run_end),
-            ("no flush", no_flush),
-            ("no observed route", no_observed_route),
-            ("unchecked route", unchecked_route),
-            ("one sample", |e| drop_measured_presents(e, 1)),
-            ("no dirty state", |e| e.provenance.pengvin_dirty = None),
-            ("no card", |e| e.provenance.gpu = None),
+        let cases: [(&str, Reason, Change); 8] = [
+            ("no run end", Reason::MissingRunEnd, no_run_end),
+            ("no flush", Reason::IncompleteFlush, no_flush),
+            ("no observed route", Reason::MissingProvenance, no_observed_route),
+            ("unchecked route", Reason::MissingProvenance, unchecked_route),
+            ("one sample", Reason::MissingSamples, |e| drop_measured_presents(e, 1)),
+            ("no dirty state", Reason::MissingProvenance, |e| e.provenance.pengvin_dirty = None),
+            ("no card", Reason::MissingProvenance, |e| e.provenance.gpu = None),
+            ("unavailable HUD query", Reason::MissingHudTiming, |e| {
+                let timing = e.events.iter_mut().find_map(|event| match &mut event.kind {
+                    EventKind::Present { outcome: PresentOutcome::Accepted, timing, .. } => Some(timing),
+                    _ => None,
+                }).unwrap();
+                timing.hud_gpu_compose_ns = None;
+            }),
         ];
-        let expected = [
-            Reason::MissingRunEnd,
-            Reason::IncompleteFlush,
-            Reason::MissingProvenance,
-            Reason::MissingProvenance,
-            Reason::MissingSamples,
-            Reason::MissingProvenance,
-            Reason::MissingProvenance,
-        ];
-        for ((name, change), reason) in cases.into_iter().zip(expected) {
+        for (name, reason, change) in cases {
             let mut evidence = complete_run(&wall_ms(4));
             change(&mut evidence);
-            assert_eq!(
-                verdict(&evidence),
-                Verdict::NotShown {
-                    reasons: vec![reason]
-                },
-                "case {name}"
-            );
+            assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![reason] }, "{name}");
         }
     }
 
@@ -550,22 +539,8 @@ mod tests {
         evidence.provenance.pengvin_revision = Some("0123456789abcdef".into());
         assert_eq!(
             verdict(&evidence),
-            Verdict::NotShown {
-                reasons: vec![Reason::MissingProvenance]
-            }
-        );
-    }
-
-    #[test]
-    fn legacy_geometry_evidence_cannot_certify_the_embedded_route() {
-        let mut evidence = complete_run(&wall_ms(4));
-        evidence.requirements.qualification = RouteQualification::Passed {
-            geometry_hash: "ab".repeat(32),
-        };
-        assert_eq!(
-            verdict(&evidence),
             Verdict::No {
-                reasons: vec![Reason::Uncertified]
+                reasons: vec![Reason::MissingProvenance]
             }
         );
     }
@@ -573,20 +548,22 @@ mod tests {
     #[test]
     fn a_known_disqualifier_is_no() {
         type Change = fn(&mut Evidence);
-        let cases: [(&str, Change); 9] = [
-            ("camera retaken", |e| {
-                push_event(e, EventKind::CameraRetaken)
+        let cases: [(Reason, Change); 11] = [
+            (Reason::CameraRetaken, |e| push_event(e, EventKind::CameraRetaken)),
+            (Reason::RouteAborted, |e| push_event(e, EventKind::RouteAborted)),
+            (Reason::Interrupted, |e| set_outcome(e, RunOutcome::Interrupted)),
+            (Reason::TitleFailed, |e| set_outcome(e, RunOutcome::TitleFailed)),
+            (Reason::DeviceLost, |e| set_outcome(e, RunOutcome::DeviceLost)),
+            (Reason::SettingsMismatch, |e| e.provenance.frame_generation = Some(true)),
+            (Reason::RouteUnqualified, failed_route),
+            (Reason::RouteMismatch, another_route),
+            (Reason::DisplayChanged, |e| e.checks.display_changed = Some(true)),
+            (Reason::Uncertified, |e| {
+                e.requirements.qualification = RouteQualification::Passed {
+                    geometry_hash: "ab".repeat(32),
+                };
             }),
-            ("route aborted", |e| push_event(e, EventKind::RouteAborted)),
-            ("interrupted", |e| set_outcome(e, RunOutcome::Interrupted)),
-            ("title failed", |e| set_outcome(e, RunOutcome::TitleFailed)),
-            ("device lost", |e| set_outcome(e, RunOutcome::DeviceLost)),
-            ("frame generation on", |e| {
-                e.provenance.frame_generation = Some(true)
-            }),
-            ("unqualified route", failed_route),
-            ("another route", another_route),
-            ("focus lost", |e| {
+            (Reason::FocusLost, |e| {
                 push_event(
                     e,
                     EventKind::FocusRun {
@@ -598,27 +575,10 @@ mod tests {
                 )
             }),
         ];
-        let expected = [
-            Reason::CameraRetaken,
-            Reason::RouteAborted,
-            Reason::Interrupted,
-            Reason::TitleFailed,
-            Reason::DeviceLost,
-            Reason::SettingsMismatch,
-            Reason::RouteUnqualified,
-            Reason::RouteMismatch,
-            Reason::FocusLost,
-        ];
-        for ((name, change), reason) in cases.into_iter().zip(expected) {
+        for (reason, change) in cases {
             let mut evidence = complete_run(&wall_ms(4));
             change(&mut evidence);
-            assert_eq!(
-                verdict(&evidence),
-                Verdict::No {
-                    reasons: vec![reason]
-                },
-                "case {name}"
-            );
+            assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![reason] });
         }
     }
 
@@ -669,7 +629,7 @@ mod tests {
         };
         assert_eq!(
             verdict(&gap),
-            Verdict::NotShown {
+            Verdict::No {
                 reasons: vec![Reason::InvalidPresentSequence]
             }
         );
@@ -683,19 +643,19 @@ mod tests {
         presents[2].at_ns.0 = presents[1].at_ns.0;
         assert_eq!(
             verdict(&early),
-            Verdict::NotShown {
+            Verdict::No {
                 reasons: vec![Reason::InvalidPresentSequence]
             }
         );
     }
 
     #[test]
-    fn a_stream_gap_or_lost_events_is_not_shown() {
+    fn a_stream_gap_or_lost_events_invalidates_the_run() {
         let mut gap = complete_run(&wall_ms(4));
         gap.events[3].seq += 1;
         assert_eq!(
             verdict(&gap),
-            Verdict::NotShown {
+            Verdict::No {
                 reasons: vec![Reason::EventLoss]
             }
         );
@@ -710,7 +670,7 @@ mod tests {
         }
         assert_eq!(
             verdict(&lost),
-            Verdict::NotShown {
+            Verdict::No {
                 reasons: vec![Reason::EventLoss]
             }
         );
@@ -828,23 +788,5 @@ mod tests {
 
         set_levels(&mut evidence, &[changes[0], changes[1], (start.0 + 1, Level::Ultra), (start.0 + 2, Level::Full)]);
         assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::HudChanged] });
-    }
-
-    #[test]
-    fn a_display_changed_after_boot_cannot_satisfy_yes() {
-        let mut evidence = complete_run(&[16, 20]);
-        evidence.checks.display_changed = Some(true);
-        assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::DisplayChanged] });
-    }
-
-    #[test]
-    fn an_unavailable_hud_query_cannot_satisfy_yes() {
-        let mut evidence = complete_run(&[16, 20]);
-        let timing = evidence.events.iter_mut().find_map(|event| match &mut event.kind {
-            EventKind::Present { outcome: PresentOutcome::Accepted, timing, .. } => Some(timing),
-            _ => None,
-        }).unwrap();
-        timing.hud_gpu_compose_ns = None;
-        assert_eq!(verdict(&evidence), Verdict::NotShown { reasons: vec![Reason::MissingHudTiming] });
     }
 }

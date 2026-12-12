@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -1788,7 +1787,6 @@ extern "win64" fn render_get_buffer(
     stream.staging.resize(bytes, 0);
     stream.staging[..bytes].fill(0);
     stream.pending_frames = num_frames_requested;
-    stream.sink.record_get_buffer();
     unsafe { *pp_data = stream.staging.as_mut_ptr() };
     S_OK
 }
@@ -2204,7 +2202,12 @@ struct IActivateAudioInterfaceCompletionHandler {
     vtable: *const IActivateAudioInterfaceCompletionHandlerVtbl,
 }
 
-fn activate_audio_interface_async_impl(
+/// # Safety
+///
+/// `riid` is null or a readable `Guid`; `completion_handler` is null or a live
+/// `IActivateAudioInterfaceCompletionHandler`; `activation_operation` is null or valid to write
+/// a pointer.
+unsafe fn activate_audio_interface_async_impl(
     forced_backend: Option<SinkBackend>,
     _device_interface_path: *const u16,
     riid: *const Guid,
@@ -2245,24 +2248,35 @@ fn activate_audio_interface_async_impl(
     S_OK
 }
 
-pub extern "win64" fn activate_audio_interface_async(
+/// # Safety
+///
+/// `riid` is null or a readable `Guid`; `completion_handler` is null or a live
+/// `IActivateAudioInterfaceCompletionHandler`; `activation_operation` is null or valid to write
+/// a pointer.
+pub unsafe extern "win64" fn activate_audio_interface_async(
     device_interface_path: *const u16,
     riid: *const Guid,
     activation_params: *mut c_void,
     completion_handler: *mut c_void,
     activation_operation: *mut *mut c_void,
 ) -> HRESULT {
-    activate_audio_interface_async_impl(
-        None,
-        device_interface_path,
-        riid,
-        activation_params,
-        completion_handler,
-        activation_operation,
-    )
+    // SAFETY: the caller's pointers, passed on unchanged.
+    unsafe {
+        activate_audio_interface_async_impl(
+            None,
+            device_interface_path,
+            riid,
+            activation_params,
+            completion_handler,
+            activation_operation,
+        )
+    }
 }
 
-pub fn create_mm_device_enumerator_with_backend(
+/// # Safety
+///
+/// `riid` is null or a readable `Guid`; `ppv` is null or valid to write a pointer.
+pub unsafe fn create_mm_device_enumerator_with_backend(
     forced_backend: Option<SinkBackend>,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -2288,7 +2302,11 @@ pub fn create_mm_device_enumerator_with_backend(
     S_OK
 }
 
-pub extern "win64" fn create_mm_device_enumerator(
+/// # Safety
+///
+/// `rclsid` and `riid` are each null or a readable `Guid`; `ppv` is null or valid to write a
+/// pointer.
+pub unsafe extern "win64" fn create_mm_device_enumerator(
     rclsid: *const Guid,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -2299,12 +2317,15 @@ pub extern "win64" fn create_mm_device_enumerator(
     if unsafe { *rclsid } != CLSID_MMDEVICE_ENUMERATOR {
         return E_NOTIMPL;
     }
-    create_mm_device_enumerator_with_backend(None, riid, ppv)
+    // SAFETY: the caller's pointers, passed on unchanged.
+    unsafe { create_mm_device_enumerator_with_backend(None, riid, ppv) }
 }
 
 pub fn register() {
-    register_class_factory(CLSID_MMDEVICE_ENUMERATOR, create_mm_device_enumerator);
-    register_activate_audio_interface_async(activate_audio_interface_async);
+    unsafe {
+        register_class_factory(CLSID_MMDEVICE_ENUMERATOR, create_mm_device_enumerator);
+        register_activate_audio_interface_async(activate_audio_interface_async);
+    }
 }
 
 #[cfg(test)]
@@ -2314,12 +2335,15 @@ mod tests {
 
     fn create_null_enumerator() -> *mut IMMDeviceEnumerator {
         let mut raw = ptr::null_mut();
+        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            create_mm_device_enumerator_with_backend(
-                Some(SinkBackend::Null),
-                &IID_IMMDEVICE_ENUMERATOR,
-                &mut raw
-            ),
+            unsafe {
+                create_mm_device_enumerator_with_backend(
+                    Some(SinkBackend::Null),
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    &mut raw
+                )
+            },
             S_OK
         );
         assert!(!raw.is_null());
@@ -2370,14 +2394,17 @@ mod tests {
     fn co_create_instance_dispatches_mm_device_enumerator() {
         register();
         let mut raw = ptr::null_mut();
+        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            pengvin_win32::com::CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR,
-                ptr::null_mut(),
-                0x17,
-                &IID_IMMDEVICE_ENUMERATOR,
-                &mut raw,
-            ),
+            unsafe {
+                pengvin_win32::com::CoCreateInstance(
+                    &CLSID_MMDEVICE_ENUMERATOR,
+                    ptr::null_mut(),
+                    0x17,
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    &mut raw,
+                )
+            },
             S_OK
         );
         assert!(!raw.is_null());
@@ -2794,15 +2821,18 @@ mod tests {
             got_client: AtomicBool::new(false),
         };
         let mut op_raw = ptr::null_mut();
+        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
         assert_eq!(
-            activate_audio_interface_async_impl(
-                Some(SinkBackend::Null),
-                ptr::null(),
-                &IID_IAUDIO_CLIENT,
-                ptr::null_mut(),
-                (&raw mut handler).cast(),
-                &mut op_raw,
-            ),
+            unsafe {
+                activate_audio_interface_async_impl(
+                    Some(SinkBackend::Null),
+                    ptr::null(),
+                    &IID_IAUDIO_CLIENT,
+                    ptr::null_mut(),
+                    (&raw mut handler).cast(),
+                    &mut op_raw,
+                )
+            },
             S_OK
         );
         assert!(handler.called.load(Ordering::SeqCst));

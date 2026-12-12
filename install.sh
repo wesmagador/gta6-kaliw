@@ -61,6 +61,28 @@ missing() {
   fi
 }
 
+asset() {
+  local repo=lobomfz/PengVIn
+  if command -v gh >/dev/null && GH_HOST=github.com GH_PROMPT_DISABLED=1 gh release download -R "$repo" -p "$1" --clobber -O "$2" 2>/dev/null; then
+    return 0
+  fi
+  curl --proto '=https' --connect-timeout 10 -fsSL "https://github.com/$repo/releases/latest/download/$1" -o "$2"
+}
+
+package() (
+  local file=pengvin-linux-x86_64 tmp commit digest base patch
+  mkdir -p "$1" || exit 2
+  tmp=$(mktemp -d "$1/package.XXXXXXXX") || exit 2
+  trap 'rm -rf "$tmp"' EXIT
+  asset "$file.txt" "$tmp/manifest" 2>/dev/null || exit 1
+  read -r commit digest base patch < "$tmp/manifest" || exit 2
+  [[ $commit =~ ^[a-f0-9]{40}$ && $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
+  step "Downloading PengVIn"
+  asset "$file" "$tmp/$file" || exit 2
+  (cd "$tmp" && printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status) || exit 2
+  chmod +x "$tmp/$file" && "$tmp/$file" install || exit 2
+)
+
 main() {
   [ "$(uname -sm)" = "Linux x86_64" ] || stop "PengVIn runs on x86-64 Linux, and this is $(uname -sm)"
   [ "$(id -u)" != 0 ] || stop "run this as your own user, not as root"
@@ -75,21 +97,29 @@ main() {
     step "Updating PengVIn"
     "$pengvin" update
   else
-    local lacking
-    lacking=$(missing)
-    [ -z "$lacking" ] || stop "$lacking"$'\n'"Then run this again."
-
-    if [ ! -d "$src/.git" ]; then
-      step "Fetching PengVIn into $src"
-      mkdir -p "$data"
-      GIT_TERMINAL_PROMPT=0 git clone "$seed/$rid.git" "$src"
+    local result=0
+    package "$data" || result=$?
+    if [ "$result" = 2 ]; then
+      stop "Could not verify or install the package."
     fi
+    if [ "$result" = 1 ]; then
+      step "No release available. Building from source."
+      local lacking
+      lacking=$(missing)
+      [ -z "$lacking" ] || stop "$lacking"$'\n'"Then run this again."
 
-    step "Building PengVIn, which takes a few minutes"
-    (cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked -p pengvin)
+      if [ ! -d "$src/.git" ]; then
+        step "Fetching PengVIn into $src"
+        mkdir -p "$data"
+        GIT_TERMINAL_PROMPT=0 git clone "$seed/$rid.git" "$src"
+      fi
 
-    step "Installing PengVIn"
-    "$src/target/release/pengvin" install
+      step "Building PengVIn, which takes a few minutes"
+      (cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked -p pengvin)
+
+      step "Installing PengVIn"
+      "$src/target/release/pengvin" install
+    fi
   fi
 
   if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then

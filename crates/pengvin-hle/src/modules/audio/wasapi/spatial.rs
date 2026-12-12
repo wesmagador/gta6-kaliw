@@ -1288,12 +1288,15 @@ mod tests {
 
     fn spatial_client() -> (*mut IMMDevice, *mut SpatialAudioClient) {
         let mut enumerator = ptr::null_mut();
+        // SAFETY: a static id and a local out slot.
         assert_eq!(
-            create_mm_device_enumerator_with_backend(
-                Some(SinkBackend::Null),
-                &IID_IMMDEVICE_ENUMERATOR,
-                &mut enumerator
-            ),
+            unsafe {
+                create_mm_device_enumerator_with_backend(
+                    Some(SinkBackend::Null),
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    &mut enumerator
+                )
+            },
             S_OK
         );
         let enumerator = enumerator.cast::<IMMDeviceEnumerator>();

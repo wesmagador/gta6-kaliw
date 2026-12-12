@@ -47,6 +47,21 @@ weather IDs and an airport waypoint documented by [Kerosene](https://github.com/
 and the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
+## Vignette and depth of field
+
+`apps/pengvin/src/vignette.rs` follows `crates/larp-hle/src/screenfx.rs` of
+freaky-larp (<https://gitlab.com/freaky-larp-group/freaky-larp>, GPL-3.0-or-later,
+commits `cf2a9b1` by `DrinkYourKoolAid` and `52af8ad` by `gamingwithhomie`):
+the call that builds the title's post-processing settings, the time-of-day
+values of the vignette and the screen gradient that are made to do nothing
+around it, and the requested vignettes that are dropped and put back. The
+addresses and indices were read again in build 1.0.2.1 before use.
+
+The depth of field's code patch (`depth_of_field` in
+`crates/pengvin-game/src/hooks/table.rs`) follows research on build 1.0.2.1
+shared by the `larp` community: the store of the mode in use that is left out
+so every reader of the mode treats depth of field as absent.
+
 ## Vesuvite and larp
 
 Parts of `crates/pengvin-gpu/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
@@ -64,6 +79,14 @@ note that the driver answers the per-feature extension queries with
 `FAIL_NotImplemented`, so `NVSDK_NGX_VULKAN_RequiredExtensions` supplies them.
 No NVIDIA SDK header, library, or snippet is
 included in this repository.
+
+`crates/pengvin-game/src/pager.rs` and `pager/` (the allocator of streamed memory
+that takes the title's pager's place) are adapted from `UMCEKO/vesuvite`
+`crates/larp-gpu/src/pager.rs` at `896443e`: the buddy allocator, the small
+pages, the budget counters and the release checks. The title's counters, the
+system and the storage queue sit behind the `Counters` and `Host` traits, the
+map is read into plain sizes by the caller, and the counters, breach reports
+and tests are rewritten.
 
 `crates/pengvin-win32/src/winsock.rs` is adapted in part from the same
 repository's `crates/larp-win32-linux/src/net_stub/winsock.rs` (revision
@@ -247,6 +270,19 @@ from the first vertex instead of computing them, and keeps a triangle with no co
 (the second triangle empty); integer and non-`vec4` outputs and merged clip and cull rows, which
 our translator never writes, are not taken.
 
+## larp-villain
+
+`crates/pengvin-loader/src/first_person.rs` (first person as the View button's fourth step, by the
+title's own toggle, with its tests) is adapted from larp-villain
+(<https://github.com/Villain-GH/larp-villain>, author `villain`,
+`crates/larp-loader/src/first_person.rs` at revision `48d3a71`), licensed under GPL-3.0-or-later,
+the same license as this repository (see `LICENSE`).
+
+Modified for PengVIn (2026-12-10): switched by the setting `title.first_person` instead of
+`LARP_FIRST_PERSON`; the hook takes the title's calling convention on Linux (`win64`); a View press
+that asks nothing and the changes of the view state are logged. The camera menu's part is new
+here: its list filled in first person too, and first person an entry of the list's own.
+
 ## FAudio
 
 `crates/pengvin-hle/src/modules/audio/xaudio2/matrix.rs` is the default
@@ -277,8 +313,9 @@ misrepresented as being the original software.
 
 ## Splash picture
 
-`splash.png` is the project's own logo, made from `logo.jpg` in this repository
-(added in `6e9162f1`).
+`splash.svg` is the project's own logo, and `logo-light.svg` (the README's on a
+light page) is the same with dark lettering. The earlier `splash.png` and `logo.jpg`
+are in the history (`logo.jpg` added in `6e9162f1`).
 
 ## Cal Sans
 
@@ -389,6 +426,15 @@ archives `gta-vi-linux-57ef5d039-part1-host-gfx.zip` and
 they "wanted to open source my code so that you guys could pull whatever you
 want from it". The archives name no public repository and carry no license file
 for Hufflez's own code.
+
+## Bounded loads (Hufflez's translator)
+
+The straight-line shape of bounded title loads in
+`crates/pengvin-shader/src/spirv/{salu,mem,addresses}.rs` (read every dword at an
+address that cannot fault, then select what is in range) follows the
+translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
+`spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
+is copied. Used with Hufflez's permission.
 
 ## Inter
 

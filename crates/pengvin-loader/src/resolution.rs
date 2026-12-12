@@ -325,6 +325,38 @@ pub enum Fsr4Preset {
 }
 
 impl Fsr4Preset {
+    pub const ALL: [Self; 6] = [
+        Self::NativeAA,
+        Self::UltraQuality,
+        Self::Quality,
+        Self::Balanced,
+        Self::Performance,
+        Self::UltraPerformance,
+    ];
+
+    pub fn label(self, upscaler: Upscaler) -> &'static str {
+        match self {
+            Self::NativeAA => "Native AA (100%)",
+            Self::UltraQuality => "Ultra Quality (77%)",
+            Self::Quality => "Quality (67%)",
+            Self::Balanced => "Balanced (59%)",
+            Self::Performance => "Performance (50%)",
+            Self::UltraPerformance if upscaler == Upscaler::Title => "Performance (50%)",
+            Self::UltraPerformance => "Ultra Performance (33%)",
+        }
+    }
+
+    pub fn available(upscaler: Upscaler) -> &'static [Self] {
+        if upscaler == Upscaler::Title { &Self::ALL[..5] } else { &Self::ALL }
+    }
+
+    pub fn choices(upscaler: Upscaler) -> pengvin_core::config::Shape {
+        use pengvin_core::config::{Choice, Shape};
+
+        let options = Self::available(upscaler).iter().map(|preset| Choice::new(preset, preset.label(upscaler))).collect();
+        Shape::Choice { options, open: false }
+    }
+
     pub fn asked() -> Option<Self> {
         crate::settings::settings().fsr4.preset()
     }
@@ -411,14 +443,11 @@ impl<'de> serde::Deserialize<'de> for Fsr4 {
     }
 }
 
-pengvin_core::choices!(Fsr4Preset {
-    Fsr4Preset::NativeAA => "Native AA (100%)",
-    Fsr4Preset::UltraQuality => "Ultra Quality (77%)",
-    Fsr4Preset::Quality => "Quality (67%)",
-    Fsr4Preset::Balanced => "Balanced (59%)",
-    Fsr4Preset::Performance => "Performance (50%)",
-    Fsr4Preset::UltraPerformance => "Ultra Performance (33%)",
-});
+impl pengvin_core::config::Setting for Fsr4Preset {
+    fn shape() -> pengvin_core::config::Shape {
+        Self::choices(Upscaler::Fsr4)
+    }
+}
 
 /// Which upscaler makes the output picture from the render size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -436,10 +465,10 @@ pub enum Upscaler {
 }
 
 pengvin_core::choices!(Upscaler {
-    Upscaler::Title => "The title's upscaler",
+    Upscaler::Title => "Built-in TAAU",
     Upscaler::Fsr4 => "AMD FSR 4",
     Upscaler::Fsr3 => "AMD FSR 3.1",
-    Upscaler::Off => "Off (native)",
+    Upscaler::Off => "Off (Native)",
 });
 
 impl Upscaler {

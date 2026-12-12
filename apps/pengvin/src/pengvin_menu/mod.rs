@@ -23,7 +23,6 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug)]
 pub struct BootAppliedState {
     pub upscaler: i32,
-    /// display.upscaler asked for AMD FSR but its files are not under paths.deps.
     pub fsr_missing: bool,
     pub quality: i32,
     pub aspect: i32,
@@ -34,6 +33,7 @@ pub struct BootAppliedState {
     pub sized: bool,
     pub aspect_override: Option<f32>,
     pub use_vi_ultrawide: bool,
+    pub hud_scale: f32,
     pub native_pool: bool,
 }
 
@@ -48,6 +48,10 @@ pub fn enabled() -> bool {
 
 pub fn boot_state() -> Option<BootAppliedState> {
     BOOT_STATE.get().copied()
+}
+
+pub fn boot_render_scale() -> Option<f32> {
+    ultrawide::boot_render_scale()
 }
 
 pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool) -> bool {
@@ -173,7 +177,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
     ));
     let _ = BOOT_STATE.set(BootAppliedState {
         upscaler: booted_upscaler(ups, fsr_active),
-        fsr_missing: display.fidelityfx().preset().is_some() && !fsr_files,
+        fsr_missing: !fsr_files,
         quality: qual,
         aspect: aspect_idx,
         res_preset,
@@ -182,6 +186,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
         sized,
         aspect_override,
         use_vi_ultrawide,
+        hud_scale: config::hud_scale(),
         native_pool,
     });
 }
@@ -190,9 +195,7 @@ pub fn install(image_base: usize, data_dir: &Path) {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
-    if config::ini_path().exists() {
-        engine::mark_engine_dirty();
-    }
+    engine::mark_engine_dirty(config::overrides());
     log(&format!(
         "pengvin-menu native (PengVIn fast) installing at image_base={image_base:#x}; data_dir={} ({})",
         data_dir.display(),

@@ -240,11 +240,18 @@ mod retile_reach_stats {
         pub parked_cleared: u64,
     }
 
+    const ON: bool = cfg!(feature = "diagnostics");
+
     pub(super) fn note_whole() {
-        WHOLE.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            WHOLE.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_not_whole(at: u64, len: u64) {
+        if !ON {
+            return;
+        }
         let (shown, total) = crate::um::shown_page_counts(at as usize, len.max(1) as usize);
         if shown == 0 {
             UNSHOWN.fetch_add(1, Ordering::Relaxed);
@@ -259,23 +266,33 @@ mod retile_reach_stats {
     }
 
     pub(super) fn note_parked() {
-        PARKED.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            PARKED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_parked_cleared() {
-        PARKED_CLEARED.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            PARKED_CLEARED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_kept_whole_unshown() {
-        KEPT_WHOLE_UNSHOWN.fetch_add(1, Ordering::Relaxed);
+        if ON {
+            KEPT_WHOLE_UNSHOWN.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_gap_retiled(levels: u64) {
-        GAP_RETILED.fetch_add(levels, Ordering::Relaxed);
+        if ON {
+            GAP_RETILED.fetch_add(levels, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_gap_unshown(levels: u64) {
-        GAP_UNSHOWN.fetch_add(levels, Ordering::Relaxed);
+        if ON {
+            GAP_UNSHOWN.fetch_add(levels, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn snapshot() -> Snapshot {
@@ -322,7 +339,6 @@ pub(crate) struct TrackedTexture {
     born: u64,
     made_in: u64,
     retiles: u64,
-    retiled_in: u64,
     first: u32,
     reach: u64,
     whole: bool,
@@ -386,7 +402,6 @@ impl TrackedTexture {
             born: 0,
             made_in: 0,
             retiles: 0,
-            retiled_in: 0,
             first: 0,
             reach: size,
             whole: false,
@@ -1581,7 +1596,7 @@ impl Store {
         crate::d3d12x::slot_map::gone(&images_of(&gone.1, &gone.2, &gone.3));
         sync::retire_since((gone, pins), born);
         if held == 0 {
-            crate::d3d12x::slot_map::res_pass(|r| r.husks_empty += 1);
+            crate::d3d12x::slot_map::res_note(|r| r.husks_empty += 1);
         }
         held
     }
@@ -1596,7 +1611,9 @@ impl Store {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
         }
-        if let Some(native) = e.native {
+        if cfg!(feature = "diagnostics")
+            && let Some(native) = e.native
+        {
             crate::d3d12x::slot_map::destroyed_any(native.image, &why());
         }
         crate::d3d12x::slot_map::gone(&images_of(&e.vk_image, &e.twin, &e.stencil_twin));
@@ -1626,7 +1643,7 @@ impl Store {
                 entry.first = first.min(entry.shape.mips.saturating_sub(1));
                 entry.reach = entry.reach_from(entry.first);
                 entry.named_from(entry.first);
-                tracing::trace!(va, first, call = claim.call, mip = claim.mip, "texture claim registered");
+                tracing::trace!(va, first = entry.first, call = claim.call, mip = claim.mip, "texture claim registered");
                 (self.insert(entry), false)
             }
         }
@@ -1732,7 +1749,9 @@ fn note_alias_parted(va: u64, entry_desc: &ResourceDesc, want_desc: &ResourceDes
         want_desc.flags,
         want_desc.sample_count,
     );
-    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(u32, u32, u32, u32, u32, u32, u32, u32)>>> =
+    /// The two descriptions' dimension, format, flags and sample count.
+    type AliasShape = (u32, u32, u32, u32, u32, u32, u32, u32);
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<AliasShape>>> =
         std::sync::LazyLock::new(Mutex::default);
     let newly_seen = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1937,28 +1956,26 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
         None
     };
     let mut store = write_store();
-    let Some(entry) = find(&store).and_then(|id| store.entries.get_mut(&id)) else {
-        return None;
-    };
-    if let Some((packed4, init, bytes)) = fresh {
-        if entry.packed4.is_none() {
-            sync::init_image(init);
-            entry.packed4 = Some(packed4);
-            static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if count == 1 {
-                tracing::info!(
-                    va = format!("{va:#x}"),
-                    width = desc.width,
-                    height = desc.height,
-                    layers = desc.depth_or_array_size,
-                    mips = desc.mip_levels,
-                    scratch_bytes = bytes,
-                    "a 4-bit render target is drawn through an 8-bit stand-in (#573); later ones are counted at debug level"
-                );
-            } else {
-                tracing::debug!(va = format!("{va:#x}"), count, "another 4-bit render target gets a stand-in (#573)");
-            }
+    let entry = find(&store).and_then(|id| store.entries.get_mut(&id))?;
+    if let Some((packed4, init, bytes)) = fresh
+        && entry.packed4.is_none()
+    {
+        sync::init_image(init);
+        entry.packed4 = Some(packed4);
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count == 1 {
+            tracing::info!(
+                va = format!("{va:#x}"),
+                width = desc.width,
+                height = desc.height,
+                layers = desc.depth_or_array_size,
+                mips = desc.mip_levels,
+                scratch_bytes = bytes,
+                "a 4-bit render target is drawn through an 8-bit stand-in (#573); later ones are counted at debug level"
+            );
+        } else {
+            tracing::debug!(va = format!("{va:#x}"), count, "another 4-bit render target gets a stand-in (#573)");
         }
     }
     let dimension = entry.desc.dimension;
@@ -2125,7 +2142,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
-            crate::d3d12x::slot_map::res_pass(|r| r.adopted += 1);
+            crate::d3d12x::slot_map::res_note(|r| r.adopted += 1);
         }
         if e.native.is_none() && wants_depth(desc) && !e.depth {
             e.depth = true;
@@ -2211,19 +2228,18 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
             && claim_entry(e, e.seq.load(std::sync::atomic::Ordering::Relaxed))
                 != super::slot_map::Verdict::Go;
         if held {
-            if e.vk_image.as_ref().is_some_and(|i| !i.owns_memory()) {
-                let n =
-                    super::slot_map::counts_of(&images_of(&e.vk_image, &e.twin, &e.stencil_twin))
-                        .into_iter()
-                        .max()
-                        .unwrap_or(0);
-                super::slot_map::res_pass(|r| {
-                    r.released_borrowed_kept += 1;
-                    r.borrowed_named_max = r.borrowed_named_max.max(n);
-                });
-            }
-            if !title_mapped(e) {
-                super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
+            if cfg!(feature = "diagnostics") {
+                if e.vk_image.as_ref().is_some_and(|i| !i.owns_memory()) {
+                    let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
+                    let n = super::slot_map::counts_of(&images).into_iter().max().unwrap_or(0);
+                    super::slot_map::res_pass(|r| {
+                        r.released_borrowed_kept += 1;
+                        r.borrowed_named_max = r.borrowed_named_max.max(n);
+                    });
+                }
+                if !title_mapped(e) {
+                    super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
+                }
             }
             let e = store.entries.get_mut(&id).unwrap();
             e.released = true;
@@ -2232,7 +2248,7 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id);
-            super::slot_map::res_pass(|r| r.released_kept += 1);
+            super::slot_map::res_note(|r| r.released_kept += 1);
             return;
         }
         store.retire(id, &|| "its last resource was released".into());
@@ -2528,7 +2544,7 @@ fn ensure_reaching_urgent(
         None => (None, None),
     };
     if store.un_husk(id) {
-        crate::d3d12x::slot_map::res_pass(|r| r.husks_remade += 1);
+        crate::d3d12x::slot_map::res_note(|r| r.husks_remade += 1);
     }
     let e = store.entries.get_mut(&id)?;
     e.born = sync::now();
@@ -2563,10 +2579,7 @@ fn ensure_reaching_urgent(
         sync::init_image(init);
     }
     let urgent = if want_urgent {
-        match take_urgent(id, e, || Some(primary_init)) {
-            Some(urgent) => Some(urgent),
-            None => None,
-        }
+        take_urgent(id, e, || Some(primary_init))
     } else {
         sync::init_image(primary_init);
         None
@@ -2612,7 +2625,6 @@ fn take_urgent(
     }
     image.set_urgent_init_pending(true);
     e.retiles += 1;
-    e.retiled_in = crate::frame::current();
     Some((init, RetileJob { va: e.va, desc: e.desc, image, layout, runs, gpu_write: None }))
 }
 
@@ -3045,7 +3057,10 @@ struct Zero {
     views: HashMap<ImageViewKey, View>,
 }
 
-static ZEROS: std::sync::LazyLock<Mutex<HashMap<(u32, u32, bool), Option<Zero>>>> = std::sync::LazyLock::new(Mutex::default);
+/// By format, dimension and whether it is depth.
+type Zeros = HashMap<(u32, u32, bool), Option<Zero>>;
+
+static ZEROS: std::sync::LazyLock<Mutex<Zeros>> = std::sync::LazyLock::new(Mutex::default);
 
 fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
     let side = resource::element(desc.format).map_or(1, |(_, block)| block.max(1));
@@ -3425,7 +3440,6 @@ pub(crate) fn take_promoted() -> Vec<RetileJob> {
         } else {
             took.add(retile_take::JOB);
             entry.retiles += 1;
-            entry.retiled_in = crate::frame::current();
             jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
         }
     }
@@ -3572,7 +3586,6 @@ pub(crate) fn take_pending() -> (Vec<RetileJob>, bool) {
         } else {
             took.add(retile_take::JOB);
             entry.retiles += 1;
-            entry.retiled_in = crate::frame::current();
             jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
         }
     }
@@ -3782,42 +3795,28 @@ fn record_retile_job(
     let mut i = 0;
     while i < job.runs.len() {
         if can_multi_2d {
-            let mut batch = [0u32; crate::vk::retile::MULTI_MAX_MIPS];
-            let mut batch_len = 0usize;
-            let mut batch_wgs = 0u32;
-            let mut j = i;
-            while j < job.runs.len() && batch_len < crate::vk::retile::MULTI_MAX_MIPS {
-                let (mip, layer, count) = job.runs[j];
-                if layer != 0 || count != 1 {
-                    break;
-                }
-                let Some(wgs) = crate::vk::retile::GpuRetiler::multi_2d_mip_wgs(&plane.layout, mip) else {
-                    break;
-                };
-                if batch_wgs + wgs > 65_535 {
-                    break;
-                }
-                batch[batch_len] = mip;
-                batch_len += 1;
-                batch_wgs += wgs;
-                j += 1;
-            }
-            if batch_len >= 2 {
-                let mips = &batch[..batch_len];
+            let batch = crate::vk::retile::MultiBatch::gather(
+                &plane.layout,
+                job.runs[i..]
+                    .iter()
+                    .map(|&(mip, layer, count)| (layer == 0 && count == 1).then_some((mip, mip))),
+            );
+            let levels = batch.levels();
+            if levels.len() >= 2 {
                 let done = retiler.record_retile_multi_2d(
                     cmd,
                     card_src,
                     &job.image,
-                    mips,
+                    levels,
                     &plane.layout,
                     &mut flips_va,
                     last_pipeline,
                 );
                 if let Err(why) = done {
-                    tracing::warn!(%why, va = format_args!("{:#x}", job.va), ?mips, "multi retile not recorded");
+                    tracing::warn!(%why, va = format_args!("{:#x}", job.va), ?levels, "multi retile not recorded");
                     break;
                 }
-                i = j;
+                i += levels.len();
                 continue;
             }
         }
@@ -5156,7 +5155,7 @@ fn husk_emptied(va: u64, image: &Arc<NativeImage>) {
         return;
     }
     store.husk(id, crate::frame::current());
-    slot_map::res_pass(|r| r.husks_other += 1);
+    slot_map::res_note(|r| r.husks_other += 1);
 }
 
 #[derive(Clone)]
@@ -5227,7 +5226,10 @@ fn let_go() -> &'static LetGo {
     queue
 }
 
-pub(crate) fn notify_unmapped(at: u64, len: u64) {
+/// Tells our images that `[at, at + len)` of title memory stopped being shown or handed out: a
+/// paged image there gives its levels back, and one whole in memory of its own whose range shows no
+/// page is judged by the death rule (applied at the next settle).
+pub fn notify_unmapped(at: u64, len: u64) {
     if len != 0 {
         let mut unmapped = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
         unmapped.push((at, len));
@@ -5784,12 +5786,12 @@ pub(crate) mod liveness {
         else {
             return;
         };
-        if let crate::d3d12x::accounts::Given::Gone(()) = sweeper.give(()) {
-            if !ENDED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "texture deaths: the sweep's thread ended (its work panicked), so no texture is found dead any more"
-                );
-            }
+        if let crate::d3d12x::accounts::Given::Gone(()) = sweeper.give(())
+            && !ENDED.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "texture deaths: the sweep's thread ended (its work panicked), so no texture is found dead any more"
+            );
         }
     }
 
@@ -6058,6 +6060,9 @@ mod retile_take {
         }
 
         pub(super) fn tally(self, queue: usize) {
+            if !cfg!(feature = "diagnostics") {
+                return;
+            }
             for (count, n) in COUNTS[queue].iter().zip(self.0.into_iter().chain([self.1])) {
                 if n != 0 {
                     count.fetch_add(n, Ordering::Relaxed);
@@ -6118,8 +6123,10 @@ mod defer_finer {
         [const { AtomicU64::new(0) }; (2 + NOT_DEFERRED.len()) * 2];
 
     fn add(pair: usize, bytes: u64) {
-        COUNTS[pair * 2].fetch_add(1, Ordering::Relaxed);
-        COUNTS[pair * 2 + 1].fetch_add(bytes, Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            COUNTS[pair * 2].fetch_add(1, Ordering::Relaxed);
+            COUNTS[pair * 2 + 1].fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_deferred(bytes: u64) {
@@ -7194,13 +7201,11 @@ mod retile_ownership_tests {
     #[test]
     fn a_reach_past_unheld_coarser_levels_retiles_them_in_the_same_job() {
         let _isolation = isolate();
-        let before = retile_reach_stats::snapshot().gap_retiled;
         assert_eq!(with_uncovered_levels(&[(0, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
         assert_eq!(
             with_uncovered_levels(&[(0, 0, 1), (3, 0, 1)], 0..5, |_| true),
             vec![(0, 0, 1), (1, 0, 1), (2, 0, 1), (3, 0, 1), (4, 0, 1)]
         );
-        assert_eq!(retile_reach_stats::snapshot().gap_retiled - before, 4);
         assert_eq!(with_uncovered_levels(&[(0, 0, 1), (1, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
         assert_eq!(with_uncovered_levels(&[(2, 0, 1)], 2..2, |_| true), vec![(2, 0, 1)]);
     }

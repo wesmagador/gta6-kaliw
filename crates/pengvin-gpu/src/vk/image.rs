@@ -723,7 +723,13 @@ static PAGED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::At
 static ZERO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 pub(crate) fn note_drop_zeroed(bytes: u64) {
-    ZERO[2].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    noted(&ZERO[2], bytes);
+}
+
+fn noted(counter: &std::sync::atomic::AtomicU64, n: u64) {
+    if pengvin_probe::ON {
+        counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const SMALL: u64 = 256 << 10;
@@ -789,6 +795,9 @@ impl Share {
     }
 
     fn add(&self, t: &Tally) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         if t.small() {
             let at = usize::from(t.paged) * 6;
@@ -805,6 +814,9 @@ impl Share {
     }
 
     fn sub(&self, t: &Tally) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         if t.small() {
             let at = usize::from(t.paged) * 6;
@@ -821,12 +833,15 @@ impl Share {
     }
 
     fn held(&self, from: u64, to: u64) {
+        if !pengvin_probe::ON {
+            return;
+        }
         let mut c = self.cells();
         c[12] = c[12].saturating_sub(from) + to;
     }
 
     fn mark_twin(&self, t: &mut Tally) {
-        if !t.twin {
+        if pengvin_probe::ON && !t.twin {
             t.twin = true;
             self.cells()[13] += t.taken;
         }
@@ -1000,7 +1015,7 @@ impl Paged {
         if reqs.memoryTypeBits & (1 << kind) == 0 {
             return None;
         }
-        PAGED[0].fetch_add(1, Ordering::Relaxed);
+        noted(&PAGED[0], 1);
         Some((Paged { space, from, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
     }
 
@@ -2027,7 +2042,7 @@ impl NativeImage {
         }
         let to = finest_held(&paged.from, held.bytes).max(mip);
         let Some(runs) = super::memory::pages(self.ctx, want - held.bytes) else {
-            PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            noted(&PAGED[3], 1);
             return None;
         };
         let base = paged.space.address;
@@ -2036,7 +2051,7 @@ impl NativeImage {
             let entries = Self::build_reach_batch(base, start_at, &runs);
             let mapped = crate::um::show_image_pages_batch(&entries);
             if let Err(keep_indices) = mapped {
-                PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                noted(&PAGED[3], 1);
                 let (keep_runs, release_runs) = Self::split_failed_reach_runs(runs, &keep_indices);
                 if !keep_runs.is_empty() {
                     kept_after_failed_mapping(base + start_at, keep_runs);
@@ -2062,8 +2077,8 @@ impl NativeImage {
                         zeroed += bytes;
                     }
                 }
-                ZERO[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-                ZERO[1].fetch_add(zeroed, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[0], size);
+                noted(&ZERO[1], zeroed);
                 if let Some((prev_at, prev_run)) = held.runs.last_mut()
                     && *prev_at + prev_run.size == at
                     && prev_run.can_merge_with(&run)
@@ -2087,7 +2102,7 @@ impl NativeImage {
                     cpu_map,
                 );
                 if !mapped {
-                    PAGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    noted(&PAGED[3], 1);
                     kept_after_failed_mapping(base + at, [run]);
                     return None;
                 }
@@ -2106,8 +2121,8 @@ impl NativeImage {
                         zeroed += bytes;
                     }
                 }
-                ZERO[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-                ZERO[1].fetch_add(zeroed, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[0], size);
+                noted(&ZERO[1], zeroed);
                 if let Some((prev_at, prev_run)) = held.runs.last_mut()
                     && *prev_at + prev_run.size == at
                     && prev_run.can_merge_with(&run)
@@ -2192,7 +2207,7 @@ impl NativeImage {
                         slice_len as usize,
                     )
                 };
-                ZERO[2].fetch_add(slice_len, std::sync::atomic::Ordering::Relaxed);
+                noted(&ZERO[2], slice_len);
             }
         }
         let hidden = crate::um::hide_image_pages(at as usize, bytes as usize);
@@ -2212,7 +2227,7 @@ impl NativeImage {
             if from >= want {
                 if run.window != 0 {
                     unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
-                    ZERO[2].fetch_add(run.size, std::sync::atomic::Ordering::Relaxed);
+                    noted(&ZERO[2], run.size);
                 }
                 run.zeroed();
                 gone.push(run);
@@ -2223,7 +2238,7 @@ impl NativeImage {
             {
                 if rest.window != 0 {
                     unsafe { std::ptr::write_bytes(rest.window as *mut u8, 0, rest.size as usize) };
-                    ZERO[2].fetch_add(rest.size, std::sync::atomic::Ordering::Relaxed);
+                    noted(&ZERO[2], rest.size);
                 }
                 rest.zeroed();
                 gone.push(rest);
@@ -2233,7 +2248,7 @@ impl NativeImage {
         paged.set_bytes(&mut held, want);
         held.uncovered_pending &= !mip_range_mask(0, mip);
         if hidden {
-            PAGED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            noted(&PAGED[2], 1);
         } else {
             kept_after_failed_mapping(at, gone);
         }

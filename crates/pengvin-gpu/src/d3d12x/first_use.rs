@@ -32,6 +32,7 @@ const ORIGIN_HEAD: usize = 32 + 1 + 4;
 pub(crate) const GRAPHICS: u8 = 0;
 pub(crate) const COMPUTE: u8 = 1;
 pub(crate) const COUNTED: u8 = 2;
+const COUNTED_GRAPHICS: u8 = 3;
 
 pub(crate) const NATIVE: u8 = 0;
 pub(crate) const STREAM: u8 = 1;
@@ -160,7 +161,7 @@ fn records(name: &str, magic: &[u8; 8], whole: impl Fn(&[u8]) -> usize) -> (Vec<
     records_in(&super::object_store::shaders_dir(), name, magic, whole)
 }
 
-fn records_in(
+pub(super) fn records_in(
     dir: &Path,
     name: &str,
     magic: &[u8; 8],
@@ -223,6 +224,28 @@ fn append_batches(batches: &[(&str, &[u8])]) {
     append_batches_in(&super::object_store::shaders_dir(), batches);
 }
 
+pub(super) fn append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
+    locked(dir, || {
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header).ok()?;
+        if &header != magic {
+            return None;
+        }
+        let len = file.metadata().ok()?.len();
+        let partial = len.checked_sub(header.len() as u64)? % stride as u64;
+        let end = len - partial;
+        if partial != 0 {
+            file.set_len(end).ok()?;
+        }
+        if file.write_all(bytes).is_err() {
+            let _ = file.set_len(end);
+            return None;
+        }
+        Some(())
+    }).ok().flatten().is_some()
+}
+
 fn append_batches_in(dir: &Path, batches: &[(&str, &[u8])]) {
     let _ = locked(dir, || {
         for (name, out) in batches {
@@ -256,10 +279,13 @@ fn word(bytes: &[u8], k: usize) -> u32 {
     u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap())
 }
 
+/// The topology word of a use drawn through our rect stage, as journals have held it since `U80j`.
+const RECT_RECORD: u32 = 5;
+
 fn targets_bytes(t: &Targets) -> [u8; TARGETS] {
     let mut out = [0u8; TARGETS];
     out[0] = t.count;
-    let rest = [t.depth, t.stencil, t.samples, t.topology_type];
+    let rest = [t.depth, t.stencil, t.samples, if t.rect { RECT_RECORD } else { t.topology_type }];
     for (k, w) in t.colors.iter().chain(&rest).enumerate() {
         out[1 + 4 * k..5 + 4 * k].copy_from_slice(&w.to_le_bytes());
     }
@@ -272,31 +298,38 @@ fn targets_from(bytes: &[u8]) -> Option<Targets> {
     (usize::from(bytes[0]) <= colors.len()).then(|| Targets {
         colors,
         count: bytes[0],
-        quad_mask: false,
+        mesh_statistics: false,
+        mesh_rows: false,
         depth: word(w, 8),
         stencil: word(w, 9),
         samples: word(w, 10),
-        topology_type: word(w, 11),
+        topology_type: match word(w, 11) {
+            RECT_RECORD => super::backend::topology_type(super::backend::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST),
+            topology_type => topology_type,
+        },
+        rect: word(w, 11) == RECT_RECORD,
+        masked: false,
     })
 }
 
-fn parse_use(r: &[u8], quad_mask: bool) -> Option<Use> {
+fn parse_use(r: &[u8], masked: bool) -> Option<Use> {
     let origin = key(&r[33..65]);
     Some(Use {
-        kind: r[0],
+        kind: if r[0] == COUNTED_GRAPHICS { GRAPHICS } else { r[0] },
         key: key(&r[1..33]),
         origin: (origin != [0; 32]).then_some(origin),
         targets: Targets {
-            quad_mask,
+            masked,
+            mesh_statistics: r[0] == COUNTED_GRAPHICS,
             ..targets_from(&r[65..USE_RECORD])?
         },
     })
 }
 
 fn parse_uses<'a>(name: &'static str, body: &'a [u8]) -> impl Iterator<Item = Use> + 'a {
-    let quad_mask = name == MASKED;
-    let records = body.chunks_exact(USE_RECORD);
-    let unread = records.clone().filter(|r| parse_use(r, quad_mask).is_none()).count();
+    let masked = name == MASKED;
+    let records = body.as_chunks::<USE_RECORD>().0.iter();
+    let unread = records.clone().filter(|r| parse_use(*r, masked).is_none()).count();
     if unread != 0 {
         tracing::warn!(
             unread,
@@ -304,11 +337,11 @@ fn parse_uses<'a>(name: &'static str, body: &'a [u8]) -> impl Iterator<Item = Us
             "{name} holds records that name more colour targets than a pipeline has: left out"
         );
     }
-    records.filter_map(move |r| parse_use(r, quad_mask))
+    records.filter_map(move |r| parse_use(r, masked))
 }
 
 fn use_bytes(out: &mut Vec<u8>, kind: u8, key: &[u8; 32], origin: Option<[u8; 32]>, targets: &Targets) {
-    out.push(kind);
+    out.push(if targets.mesh_statistics { COUNTED_GRAPHICS } else { kind });
     out.extend_from_slice(key);
     out.extend_from_slice(&origin.unwrap_or([0; 32]));
     out.extend_from_slice(&targets_bytes(targets));
@@ -349,13 +382,13 @@ fn journal() -> &'static Mutex<Journal> {
         }
         drop(masked);
         let (roots_raw, roots_ok) = records(ROOTS, ROOTS_MAGIC, fixed(ROOT_RECORD));
-        let roots = roots_raw.chunks_exact(ROOT_RECORD).map(parse_root).collect();
+        let roots = roots_raw.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect();
         drop(roots_raw);
         let (origins_raw, origins_ok) = records(ORIGINS, ORIGINS_MAGIC, origins_whole);
         let origins = parse_origins(&origins_raw).map(|(id, _, _)| id).collect();
         drop(origins_raw);
         let (stages_raw, stages_ok) = records(STAGES, STAGES_MAGIC, fixed(STAGE_RECORD));
-        let stages = stages_raw.chunks_exact(STAGE_RECORD).map(key).collect();
+        let stages = stages_raw.as_chunks::<STAGE_RECORD>().0.iter().map(|r| key(r)).collect();
         drop(stages_raw);
         Mutex::new(Journal {
             earlier: known.keys().copied().collect(),
@@ -411,7 +444,7 @@ fn flush() {
     for item in pending {
         match item {
             Pending::Graphics(first, origin) => {
-                let key = first.key();
+                let key = first.key;
                 let targets = first.targets();
                 uses.push((GRAPHICS, key, origin, targets, Some(first)));
             }
@@ -442,7 +475,7 @@ fn flush() {
         if let Some(origin) = &origin {
             chain(&mut j, origin, &mut origins);
         }
-        let out = if targets.quad_mask { &mut masked } else { &mut used };
+        let out = if targets.masked { &mut masked } else { &mut used };
         use_bytes(out, kind, &key, origin.map(|o| o.id), &targets);
     }
     let mut out = Vec::new();
@@ -472,6 +505,7 @@ fn flush() {
         .map(|(name, bytes)| (*name, bytes.as_slice()))
         .collect();
     append_batches(&batches);
+    pipeline::flush_outputs();
 }
 
 fn raw_uses(dir: &std::path::Path) -> UsesSnapshot {
@@ -560,7 +594,7 @@ fn rewrite_uses_in(
     out.extend_from_slice(USES_MAGIC);
     let mut masked = MASKED_MAGIC.to_vec();
     for u in uses {
-        let out = if u.targets.quad_mask { &mut masked } else { &mut out };
+        let out = if u.targets.masked { &mut masked } else { &mut out };
         use_bytes(out, u.kind, &u.key, u.origin, &u.targets);
     }
     locked(dir, || {
@@ -596,7 +630,7 @@ pub(crate) fn new_since_last_precompile(built: &[[u8; 32]]) -> std::io::Result<O
 fn against_precompiled(before: Option<&[u8]>, built: &[[u8; 32]]) -> (Option<usize>, Vec<u8>) {
     let listed: Option<HashSet<[u8; 32]>> = before
         .and_then(|data| data.strip_prefix(PRECOMPILED_MAGIC.as_slice()))
-        .map(|body| body.chunks_exact(32).map(key).collect());
+        .map(|body| body.as_chunks::<32>().0.iter().copied().collect());
     let new = listed.map(|listed| built.iter().filter(|k| !listed.contains(*k)).count());
     let mut out = PRECOMPILED_MAGIC.to_vec();
     for k in built {
@@ -678,7 +712,7 @@ pub(crate) fn journals_in(
     let uses = parse_uses(USES, use_body(&plain, USES_MAGIC))
         .chain(parse_uses(MASKED, use_body(&masked, MASKED_MAGIC)))
         .collect();
-    let roots = use_body(&roots, ROOTS_MAGIC).chunks_exact(ROOT_RECORD).map(parse_root).collect();
+    let roots = use_body(&roots, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect();
     let origins = parse_origins(use_body(&origins, ORIGINS_MAGIC))
         .map(|(id, kind, payload)| {
             let base = (kind == DERIVED).then(|| payload.get(..32).map(key)).flatten();
@@ -691,7 +725,9 @@ pub(crate) fn journals_in(
 pub(crate) fn native_stages(dir: &Path) -> HashMap<[u8; 32], [u8; 16]> {
     let data = std::fs::read(dir.join(STAGES)).unwrap_or_default();
     use_body(&data, STAGES_MAGIC)
-        .chunks_exact(STAGE_RECORD)
+        .as_chunks::<STAGE_RECORD>()
+        .0
+        .iter()
         .map(|r| (key(r), r[32..].try_into().unwrap()))
         .collect()
 }
@@ -739,7 +775,7 @@ pub(crate) fn journal_faults(dir: &Path, read_uses: usize) -> Vec<String> {
         if size != USE_RECORD {
             continue;
         }
-        let left_out = body.chunks_exact(USE_RECORD).filter(|r| parse_use(r, name == MASKED).is_none()).count();
+        let left_out = body.as_chunks::<USE_RECORD>().0.iter().filter(|r| parse_use(*r, name == MASKED).is_none()).count();
         if left_out != 0 {
             faults.push(format!("{name}: {left_out} records the reader leaves out"));
         }
@@ -845,7 +881,7 @@ pub(crate) fn merge_journals(
                 inputs[i].display()
             ));
         }
-        for (source, flags) in use_body(root_bytes, ROOTS_MAGIC).chunks_exact(ROOT_RECORD).map(parse_root) {
+        for (source, flags) in use_body(root_bytes, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)) {
             match roots.get(&source) {
                 Some(&had) if had != flags => {
                     return Err(format!(
@@ -867,7 +903,7 @@ pub(crate) fn merge_journals(
     let mut stages: HashMap<[u8; 32], &[u8]> = HashMap::new();
     let mut stages_bytes = STAGES_MAGIC.to_vec();
     for (i, [.., stage_bytes]) in files.iter().enumerate() {
-        for record in use_body(stage_bytes, STAGES_MAGIC).chunks_exact(STAGE_RECORD) {
+        for record in use_body(stage_bytes, STAGES_MAGIC).as_chunks::<STAGE_RECORD>().0 {
             let (source, shader) = (key(record), &record[32..]);
             match stages.insert(source, shader) {
                 Some(had) if had != shader => {
@@ -885,7 +921,7 @@ pub(crate) fn merge_journals(
         }
     }
 
-    let mut seen: HashSet<(u8, [u8; 32], [u8; TARGETS], bool)> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut origin_out: HashMap<[u8; 32], (u8, Vec<u8>)> = HashMap::new();
     let (mut plain_out, mut masked_out, mut origins_bytes) =
         (USES_MAGIC.to_vec(), MASKED_MAGIC.to_vec(), ORIGINS_MAGIC.to_vec());
@@ -924,7 +960,7 @@ pub(crate) fn merge_journals(
                 records.push((id, kind, payload));
             }
             let origin = base.unwrap_or_else(|| u.origin.expect("a resolved use has an origin"));
-            if !seen.insert((u.kind, origin, targets_bytes(&u.targets), u.targets.quad_mask)) {
+            if !seen.insert((u.kind, origin, u.targets)) {
                 c.same += 1;
                 continue;
             }
@@ -949,7 +985,7 @@ pub(crate) fn merge_journals(
                     }
                 }
             }
-            let file = if u.targets.quad_mask { &mut masked_out } else { &mut plain_out };
+            let file = if u.targets.masked { &mut masked_out } else { &mut plain_out };
             use_bytes(file, u.kind, &u.key, Some(origin), &u.targets);
             c.kept += 1;
         }
@@ -986,8 +1022,8 @@ fn hex(bytes: &[u8]) -> String {
 
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    let shipped = use_body(SHIPPED_ROOTS, ROOTS_MAGIC).chunks_exact(ROOT_RECORD).map(parse_root);
-    shipped.chain(kept.chunks_exact(ROOT_RECORD).map(parse_root)).collect()
+    let shipped = use_body(SHIPPED_ROOTS, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r));
+    shipped.chain(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r))).collect()
 }
 
 pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {

@@ -1670,7 +1670,7 @@ fn request(request: BenchmarkRequest) -> Result<(), String> {
         return Err(why);
     }
     let session = SESSION_HOOKS.get().ok_or("no benchmark session hooks")?;
-    let mut pending = BENCHMARK_PREPARATION.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = BENCHMARK_PREPARATION.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_some() {
         return Err("benchmark preparation is already in progress".into());
     }
@@ -1693,17 +1693,27 @@ fn request(request: BenchmarkRequest) -> Result<(), String> {
             let _ = ready.send(route);
         })
         .map_err(|why| format!("could not start benchmark preparation: {why}"))?;
-    *pending = Some(BenchmarkPreparation {
+    *BENCHMARK_PREPARATION_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    BENCHMARK_PREPARING.store(true, Ordering::SeqCst);
+    let preparation = BenchmarkPreparation {
         request,
         deadline: Instant::now() + BENCHMARK_PREPARATION_TIMEOUT,
         route,
-    });
-    *BENCHMARK_PREPARATION_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    BENCHMARK_PREPARING.store(true, Ordering::SeqCst);
-    drop(pending);
+    };
+    publish_preparation(pending, preparation, pengvin_core::menu::suspend);
+    // After the lock drops: activate() bumps ASKS, so a hold that read the older count releases the hook again.
     activate();
-    pengvin_core::menu::suspend();
     Ok(())
+}
+
+/// Suspends the menu before the lock drops, so the script thread cannot start the flight while it can open.
+fn publish_preparation(
+    mut pending: pengvin_probe::MutexGuard<'_, Option<BenchmarkPreparation>>,
+    preparation: BenchmarkPreparation,
+    suspend_menu: impl FnOnce(),
+) {
+    *pending = Some(preparation);
+    suspend_menu();
 }
 
 fn service_benchmark_preparation() {
@@ -2556,6 +2566,28 @@ mod tests {
         assert!(matches!(pending.poll(pending.deadline), Some(Err(why)) if why.contains("timed out")));
         reply.send(Err("fixture refusal".into())).unwrap();
         assert!(matches!(pending.poll(now), Some(Err(why)) if why == "fixture refusal"));
+    }
+
+    #[test]
+    fn a_published_preparation_suspends_the_menu_before_the_script_thread_can_take_it() {
+        // Arrange: a preparation slot of its own and a ready route.
+        let slot = Mutex::new(None);
+        let (_reply, route) = mpsc::channel();
+        let preparation = BenchmarkPreparation {
+            request: BenchmarkRequest::Start(BenchmarkOrigin::InGame),
+            deadline: Instant::now() + BENCHMARK_PREPARATION_TIMEOUT,
+            route,
+        };
+        let mut suspended_while_held = None;
+
+        // Act
+        publish_preparation(slot.lock().unwrap(), preparation, || {
+            suspended_while_held = Some(slot.try_lock().is_err());
+        });
+
+        // Assert: the script thread, which takes the slot under its lock, could not have seen it yet.
+        assert_eq!(suspended_while_held, Some(true), "the menu is suspended under the preparation lock");
+        assert!(slot.lock().unwrap().is_some());
     }
 
     #[test]

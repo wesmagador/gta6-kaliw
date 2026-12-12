@@ -345,14 +345,82 @@ pub enum Reason {
     MissingVram,
     MissingGtt,
     MissingHudTiming,
+    ExportFailed,
+}
+
+impl Reason {
+    pub fn missing_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::MissingRunEnd
+                | Self::MissingSamples
+                | Self::MissingProvenance
+                | Self::InvalidSegments
+                | Self::InvalidPresentSequence
+                | Self::EventLoss
+                | Self::IncompleteFlush
+                | Self::MissingLaunchSnapshot
+                | Self::MissingInstruments
+                | Self::MissingDisplayCheck
+                | Self::MissingCardFaults
+                | Self::MissingUrgentCompiles
+                | Self::MissingMemoryPressure
+                | Self::MissingVram
+                | Self::MissingGtt
+                | Self::MissingHudTiming
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Interrupted => "Run interrupted",
+            Self::TitleFailed => "The title stopped unexpectedly",
+            Self::DeviceLost => "GPU device lost",
+            Self::RouteMismatch => "Unexpected benchmark route",
+            Self::RouteAborted => "Route interrupted",
+            Self::CameraRetaken => "Camera control interrupted",
+            Self::PresentRejected => "Frame presentation failed",
+            Self::SettingsMismatch => "Benchmark settings mismatch",
+            Self::Uncertified => "Route not certified",
+            Self::RouteUnqualified => "Custom route",
+            Self::InstrumentsOn => "Diagnostics enabled",
+            Self::CardFault => "GPU fault detected",
+            Self::UrgentCompile => "Shader compilation during measurement",
+            Self::MemoryPressure => "High memory pressure",
+            Self::VramNearLimit => "VRAM usage near capacity",
+            Self::GttNearLimit => "GTT usage near capacity",
+            Self::HudChanged => "Performance HUD changed",
+            Self::DisplayChanged => "Display settings changed since launch",
+            Self::FocusLost => "Window lost focus",
+            Self::MissingRunEnd => "Run completion not recorded",
+            Self::MissingSamples => "Missing frame samples",
+            Self::MissingProvenance => "Incomplete run information",
+            Self::InvalidSegments => "Incomplete benchmark segments",
+            Self::InvalidPresentSequence => "Inconsistent frame sequence",
+            Self::EventLoss => "Missing benchmark events",
+            Self::IncompleteFlush => "Incomplete event recording",
+            Self::MissingLaunchSnapshot => "Launch settings unavailable",
+            Self::MissingInstruments => "Profiling status unknown",
+            Self::MissingDisplayCheck => "Display settings unavailable",
+            Self::MissingCardFaults => "GPU fault data unavailable",
+            Self::MissingUrgentCompiles => "Shader compilation data unavailable",
+            Self::MissingMemoryPressure => "Memory pressure data unavailable",
+            Self::MissingVram => "VRAM usage unavailable",
+            Self::MissingGtt => "GTT usage unavailable",
+            Self::MissingHudTiming => "HUD timing unavailable",
+            Self::ExportFailed => "Report not saved",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Verdict {
     Yes,
-    No { reasons: Vec<Reason> },
-    NotShown { reasons: Vec<Reason> },
+    #[serde(alias = "not_shown")]
+    No {
+        reasons: Vec<Reason>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,7 +463,7 @@ impl Provenance {
     ) {
         self.output_extent_px = Some(output);
         self.render_extent_px = Some(render);
-        self.upscaler = Some(upscaler);
+        self.upscaler = (!upscaler.is_empty()).then_some(upscaler);
         self.frame_generation = Some(frame_generation);
     }
 }
@@ -461,30 +529,4 @@ pub struct Report {
     pub evidence: Evidence,
     pub verdict: Verdict,
     pub statistics: Option<Statistics>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reported_display_replaces_the_requested_extents_and_upscaler() {
-        let cases = [
-            ("fsr4 applied", "fsr4:quality"),
-            ("the title's own upscaler", "title"),
-        ];
-        for (case, want) in cases {
-            let mut provenance = stats::test_fixture::complete_run(&[16]).provenance;
-            provenance.output_extent_px = Some([1920, 1080]);
-            provenance.render_extent_px = Some([1280, 720]);
-            provenance.upscaler = Some("ultra_quality".into());
-
-            provenance.record_display([2560, 1440], [1706, 960], want.to_owned(), false);
-
-            assert_eq!(provenance.output_extent_px, Some([2560, 1440]), "case {case}");
-            assert_eq!(provenance.render_extent_px, Some([1706, 960]), "case {case}");
-            assert_eq!(provenance.upscaler.as_deref(), Some(want), "case {case}");
-            assert_eq!(provenance.frame_generation, Some(false), "case {case}");
-        }
-    }
 }

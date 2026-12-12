@@ -1987,6 +1987,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced-x86"
+version = "1.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3210,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3243,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -3255,11 +3264,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "pengvin-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -3270,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3283,14 +3292,17 @@ dependencies = [
  "pengvin-probe",
  "pengvin-shader",
  "pengvin-win32",
+ "resvg",
  "serde",
+ "smallvec",
+ "tempfile",
  "tracing",
  "zlib-rs",
 ]
 
 [[package]]
 name = "pengvin-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fontique",
  "png",
@@ -3301,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-hle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libdeflater",
@@ -3324,23 +3336,24 @@ dependencies = [
 
 [[package]]
 name = "pengvin-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengvin-linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gimli",
  "libc",
  "pengvin-probe",
+ "tempfile",
 ]
 
 [[package]]
 name = "pengvin-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3361,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-pe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -3369,13 +3382,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-probe"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "pengvin-profile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gimli",
+ "iced-x86",
  "libc",
  "libdeflater",
  "object",
@@ -3388,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-shader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pengvin-core",
  "thiserror 2.0.21",
@@ -3397,13 +3411,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "pengvin-core",
  "pengvin-linux",
  "pengvin-probe",
  "serde",
+ "tempfile",
  "tracing",
 ]
 
@@ -3811,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",
@@ -4160,6 +4175,7 @@ checksum = "1c513481458768be8e3521948c1d00d3b90b6a56df93790a77773c69cbda1a60"
 dependencies = [
  "const-field-offset",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

@@ -21,6 +21,9 @@ fn describe(found: &Found) {
     println!("  kind:    {:?}", found.kind);
     println!("  bus:     {}", bus_name(found.bus));
     println!("  rumble:  {}", if found.rumble { "yes" } else { "no" });
+    if found.keyboard_joystick {
+        println!("  left out: the joystick of a device that is also a keyboard, not a pad");
+    }
     match &found.hidraw {
         Some(node) => println!("  hidraw:  {}", node.display()),
         None => println!("  hidraw:  none (no output reports: triggers and light bar)"),

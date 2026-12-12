@@ -5,6 +5,7 @@ use pengvin_probe::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::bench::Benched;
+use super::scene::Scened;
 use super::channel::Progress;
 use super::failure::Failure;
 
@@ -67,10 +68,13 @@ pub enum Event {
         total: u64,
     },
     Bench(Benched),
+    Scene(Scened),
     Ended {
         code: i32,
         outcome: Outcome,
         record: PathBuf,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        xids: Vec<super::record::Xid>,
     },
     #[serde(rename = "ended")]
     BenchmarkEnded {
@@ -254,8 +258,14 @@ impl Reporter {
             Event::Bench(benched) => {
                 let _ = writeln!(out, "{benched}");
             }
-            Event::Ended { record, .. } => {
+            Event::Scene(scened) => {
+                let _ = writeln!(out, "{scened}");
+            }
+            Event::Ended { record, xids, .. } => {
                 let _ = writeln!(out, "run record: {}", record.display());
+                for xid in xids {
+                    let _ = writeln!(out, "{xid}");
+                }
             }
             Event::BenchmarkEnded {
                 run,

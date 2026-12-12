@@ -8,6 +8,8 @@ use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use pengvin_linux::{clock, futex};
+
 use super::{AudioSpec, SharedState, apply_volume_and_mute, mix_add_f32};
 
 const PW_DIRECTION_OUTPUT: c_int = 1;
@@ -46,55 +48,27 @@ pub(crate) fn native_failed() -> bool {
     FAILED.load(Ordering::Relaxed)
 }
 
-fn futex_wait_word(word: &AtomicU32, expected: u32, nanos: i64) {
-    let timeout = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: nanos as libc::c_long,
-    };
-    // SAFETY: a futex wait on a live static u32 with a relative timeout.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            &timeout as *const libc::timespec,
-        );
-    }
-}
-
-fn futex_wake_word(word: &AtomicU32, count: i32) {
-    // SAFETY: waking waiters on a live static u32 is a non-blocking syscall.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-        );
-    }
-}
-
 fn wait_for_quantum(ms: u32) -> bool {
     if !ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
     let start = QUANTUM.load(Ordering::Acquire);
-    futex_wait_word(&QUANTUM, start, i64::from(ms.clamp(1, 20)) * 1_000_000);
+    let until = clock::monotonic().saturating_add(Duration::from_millis(u64::from(ms.clamp(1, 20))));
+    futex::wait(&QUANTUM, start, clock::Deadline::Monotonic(until));
     true
 }
 
 fn tick_quantum() {
     QUANTUM.fetch_add(1, Ordering::Release);
     // The title's pump waits on `QUANTUM`; wake every waiter.
-    futex_wake_word(&QUANTUM, i32::MAX);
+    futex::wake(&QUANTUM, u32::MAX);
     NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex_wake_word(&NOTIFY_SEQ, i32::MAX);
+    futex::wake(&NOTIFY_SEQ, u32::MAX);
 }
 
 pub(super) fn notify_after_write() {
     NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex_wake_word(&NOTIFY_SEQ, 1);
+    futex::wake(&NOTIFY_SEQ, 1);
 }
 
 fn should_notify_sink(shared: &SharedState, from_quantum: bool) -> Option<u32> {
@@ -149,7 +123,8 @@ fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) 
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
     while !stop.load(Ordering::Acquire) {
-        futex_wait_word(&NOTIFY_SEQ, seen_notify, 20_000_000);
+        let until = clock::monotonic().saturating_add(Duration::from_millis(20));
+        futex::wait(&NOTIFY_SEQ, seen_notify, clock::Deadline::Monotonic(until));
         let now_notify = NOTIFY_SEQ.load(Ordering::Acquire);
         if now_notify == seen_notify {
             continue;
@@ -174,14 +149,14 @@ fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) 
         }
         let snapshot = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for shared in snapshot {
-            if let Some(padding) = should_notify_sink(&shared, from_quantum) {
+            if should_notify_sink(&shared, from_quantum).is_some() {
                 let cb = shared
                     .period_callback
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(cb) = cb
-                    && shared.record_wake(padding)
+                    && shared.wakes()
                 {
                     cb();
                 }
@@ -804,7 +779,7 @@ mod tests {
 
     #[test]
     fn should_notify_sink_keeps_up_across_cycles_shorter_and_longer_than_period() {
-        use super::super::{CtrlState, PacingState, PcmRing, SinkBackend};
+        use super::super::{CtrlState, PcmRing, SinkBackend};
         use std::time::Instant;
 
         let cases = [
@@ -839,7 +814,6 @@ mod tests {
                 pw_last_cycle_frames: AtomicU32::new(0),
                 pw_write_epoch: AtomicU64::new(0),
                 pw_woken_write_epoch: AtomicU64::new(0),
-                pacing: Mutex::new(PacingState::default()),
             });
 
             let period_pcm = vec![0.25_f32; PERIOD * CH];

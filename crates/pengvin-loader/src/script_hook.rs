@@ -209,9 +209,9 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
     ),
     (
         Native::SetCamRelative,
-        "_0x19A22EB794602C16 (camera heading, pitch)",
-        0x19A2_2EB7_9460_2C16,
-        0x3CD_0020,
+        "_0x9DE5429C2D9AB686 (camera heading, pitch, rate)",
+        0x9DE5_429C_2D9A_B686,
+        0x3CC_DBD0,
     ),
     (
         Native::GetVehiclePedIsUsing,
@@ -444,7 +444,9 @@ fn functions(base: usize, pdata: &pengvin_pe::SectionInfo) -> Vec<(u32, u32)> {
     let words =
         unsafe { std::slice::from_raw_parts((base + pdata.rva as usize) as *const u32, count * 3) };
     let mut all: Vec<(u32, u32)> = words
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|w| (w[0], w[1]))
         .filter(|&(b, e)| b != 0 && e > b)
         .collect();
@@ -856,9 +858,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
     // SAFETY: reads of the title's globals (in `.data`) and of this thread's block.
     unsafe {
         let frame = ((hook.base + FRAME_NUMBER) as *const u32).read_volatile();
-        let Some(block) = crate::title_tls::title_block() else {
-            return None;
-        };
+        let block = crate::title_tls::title_block()?;
         let current = (block + TLS_SCRIPT_THREAD) as *mut usize;
         let was = current.read();
         let running = |t: usize| t != 0 && ((t + THREAD_CALLS) as *const u32).read() != 0;
@@ -969,6 +969,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             }
             if tick_world {
                 crate::route::tour::tick(frame, ped != 0, &natives);
+                crate::route::scene::tick(frame, ped != 0, &natives);
             }
             if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) {
                 hook.stub.last_frame().store(frame, Ordering::Relaxed);
@@ -1002,6 +1003,8 @@ pub struct Script {
     pub aim: crate::route::Aim,
     pub weapon_wheel: Option<crate::route::Wheel>,
     pub clock: Option<crate::route::Clock>,
+    /// The folder a scene's shots are written to.
+    pub shots: std::path::PathBuf,
 }
 
 /// The title's rendered camera as of the last tick: position, up, right, forward, in world metres (z up).
@@ -1057,12 +1060,15 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     let tour = (!downtown && flight.is_none())
         .then(crate::route::tour::Switches::asked)
         .flatten();
+    let scene = (!downtown && flight.is_none())
+        .then(crate::route::scene::asked)
+        .flatten();
     let menu = (!downtown && flight.is_none()).then(crate::mod_menu::requested).flatten();
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
     // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
-    let held = session && flight.is_none() && tour.is_none() && menu.is_none() && !camera;
-    if !downtown && flight.is_none() && tour.is_none() && menu.is_none() && !session && !camera {
+    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !camera;
+    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !session && !camera {
         return;
     }
     let route_natives = |flight: bool| {
@@ -1070,6 +1076,8 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             || flight
             || menu.is_some()
             || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
+            // A scene's weather step calls SET_WEATHER_TYPE, one of these.
+            || scene.is_some()
     };
     // SAFETY: the caller's promise.
     let mut installed = unsafe {
@@ -1111,11 +1119,14 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             if let Some(tour) = tour {
                 crate::route::tour::start(tour);
             }
+            if let Some(scene) = scene {
+                crate::route::scene::start(scene);
+            }
             if let Some(dir) = menu {
                 crate::mod_menu::start(dir);
             }
         }
-        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some(), held, menu.is_some()) {
+        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu.is_some()) {
             InstallLoss::Flight => {
                 tracing::error!("camera flight: off: script hook not installed: {why:#}");
                 crate::route::lost(format_args!("script hook not installed: {why:#}"));

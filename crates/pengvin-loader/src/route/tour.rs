@@ -172,8 +172,8 @@ impl World for Natives<'_> {
     fn cam_relative(&self, heading: f32, pitch: f32) {
         self.call(
             Native::SetCamRelative,
-            &mut cells(&[u64::from(heading.to_bits()), u64::from(pitch.to_bits())]),
-            2,
+            &mut cells(&[u64::from(heading.to_bits()), u64::from(pitch.to_bits()), 0]),
+            3,
             0,
         );
     }
@@ -195,7 +195,7 @@ pub(crate) struct Stop {
     pub(crate) dwell: Option<u32>,
 }
 
-fn number(s: &str, what: &str) -> Result<f32, String> {
+pub(super) fn number(s: &str, what: &str) -> Result<f32, String> {
     s.trim()
         .parse::<f32>()
         .ok()
@@ -203,7 +203,7 @@ fn number(s: &str, what: &str) -> Result<f32, String> {
         .ok_or_else(|| format!("{what} `{s}` is not a number"))
 }
 
-fn height(s: &str) -> Result<Height, String> {
+pub(super) fn height(s: &str) -> Result<Height, String> {
     let s = s.trim();
     match s.strip_prefix("air") {
         Some("") => Ok(Height::Air(None)),
@@ -215,7 +215,7 @@ fn height(s: &str) -> Result<Height, String> {
     }
 }
 
-fn heading(s: &str) -> Result<Option<f32>, String> {
+pub(super) fn heading(s: &str) -> Result<Option<f32>, String> {
     if s.trim() == "-" {
         Ok(None)
     } else {
@@ -291,7 +291,7 @@ pub(crate) struct Switches {
     clock: Option<(u32, u32)>,
 }
 
-const READY_TICKS: u32 = 60;
+pub(super) const READY_TICKS: u32 = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Aim {
@@ -470,11 +470,11 @@ const LOOK_LEVEL_MS: u128 = 2000;
 const RELEVEL_EVERY_MS: u128 = 250;
 const AIM_EVERY_MS: u128 = 500;
 const FIRE_MS: u128 = 120;
-const AFTER_TICKS: u32 = 500;
-const TELEPORT_MOST_TICKS: u32 = 900;
+pub(super) const AFTER_TICKS: u32 = 500;
 const AIR_M: f32 = 200.0;
 const STILL_TICKS: u32 = 60;
 const ARRIVE_M: f32 = 5.0;
+const TELEPORT_WAIT_MS: u128 = 60_000;
 const TELEPORT_RETRY_TICKS: u32 = 60;
 const FALL_MAX: u32 = 1800;
 const FELL_THROUGH: f32 = -100.0;
@@ -516,7 +516,7 @@ impl Switches {
                 let stops = file.read().and_then(|text| parse_tour(&text));
                 (stops.map_err(|e| format!("{file}: {e}"))?, "tour")
             }
-            Route::Downtown | Route::Flight(_) => return Ok(None),
+            Route::Downtown | Route::Flight(_) | Route::Scene(_) => return Ok(None),
             Route::Fly(never) => match *never {},
         };
         Ok(Some(Switches {
@@ -541,6 +541,8 @@ enum Phase {
         waited: u32,
         begun: bool,
         asked: u32,
+        /// The machine's clock at the first ask.
+        since: u128,
     },
     Fall {
         stop: usize,
@@ -576,7 +578,10 @@ pub(crate) struct Machine {
     us: fn() -> u64,
     pan: Option<Pan>,
     load: Option<Load>,
+    replacing: bool,
     cost: Cost,
+    /// Whether the last stop's leaving ends the route; a scene's step does not.
+    ends: bool,
 }
 
 static MACHINE: Mutex<Option<Machine>> = Mutex::new(None);
@@ -827,13 +832,45 @@ impl Machine {
             us: || crate::script_hook::process_us() as u64,
             pan: None,
             load: None,
+            replacing: false,
             cost: Cost::default(),
+            ends: true,
         }
+    }
+
+    /// One `go` of a scene: the player placed at once (the scene waited for the world), the clock left to the
+    /// scene, and done once the place has loaded, without ending the route. `ms` is the scene's clock.
+    pub(crate) fn go(stop: Stop, ms: fn() -> u128) -> Machine {
+        let sw = Switches {
+            stops: vec![Stop { dwell: Some(0), ..stop }],
+            what: "scene",
+            spin: 0,
+            stick: 0.0,
+            aim: Aim::Off,
+            wheel: None,
+            look_down: 0,
+            clock: None,
+        };
+        Machine {
+            ready: READY_TICKS,
+            phase: Phase::Place(0),
+            clock_set: true,
+            ends: false,
+            ms,
+            ..Machine::new(sw)
+        }
+    }
+
+    /// Arrived and loaded, or lost on the way (the route then says so).
+    pub(crate) fn finished(&self) -> bool {
+        self.phase == Phase::Done
     }
 
     fn label(&self, stop: usize) -> String {
         if self.sw.what == "teleport" {
             "script teleport:".into()
+        } else if self.sw.what == "scene" {
+            format!("script scene: go {}:", self.sw.stops[stop].name)
         } else {
             format!(
                 "script tour: stop {}/{} {}:",
@@ -881,6 +918,30 @@ impl Machine {
                 stamp(frame)
             );
         }
+    }
+
+    fn fixed_pan(&self, i: usize) -> bool {
+        self.sw.what == "tour" && self.pans() && matches!(self.sw.stops[i].z, Height::Feet(_))
+    }
+
+    fn check_pan(&mut self, i: usize, p: [f32; 3]) -> bool {
+        let stop = &self.sw.stops[i];
+        if !self.fixed_pan(i) || (p[0] - stop.x).hypot(p[1] - stop.y) <= ARRIVE_M {
+            return true;
+        }
+        release_pad();
+        self.pan = None;
+        self.spin_from = None;
+        if self.replacing {
+            TOURING.store(false, Ordering::Relaxed);
+            self.phase = Phase::Done;
+            crate::route::lost(format_args!("{} the player moved away to {}", self.label(i), at(p)));
+        } else {
+            tracing::info!("{} the player moved to {}; placing again", self.label(i), at(p));
+            self.replacing = true;
+            self.phase = Phase::Place(i);
+        }
+        false
     }
 
     fn advance_spin_turns(&mut self, stop: usize, frame: u32, spin_ms: u128) {
@@ -987,6 +1048,7 @@ impl Machine {
                     waited: 0,
                     begun: false,
                     asked: 0,
+                    since: (self.ms)(),
                 };
             }
             Phase::Teleport {
@@ -994,6 +1056,7 @@ impl Machine {
                 waited,
                 begun,
                 asked: asked_at,
+                since,
             } => {
                 let waited = waited + 1;
                 let active = world.teleport_active();
@@ -1011,14 +1074,16 @@ impl Machine {
                     waited,
                     begun,
                     asked: asked_at,
+                    since,
                 };
                 if waited < 3 {
                     return;
                 }
-                let cap = TELEPORT_MOST_TICKS;
+                let elapsed = (self.ms)().saturating_sub(since);
+                let waiting = elapsed < TELEPORT_WAIT_MS;
                 let there = away <= ARRIVE_M;
                 // Under way, the player is at the place for a few ticks and then put back, so a place reached meanwhile is not an arrival.
-                if active && waited < cap {
+                if active && waiting {
                     return;
                 }
                 if there {
@@ -1063,7 +1128,7 @@ impl Machine {
                     }
                     return;
                 }
-                if waited < cap {
+                if waiting {
                     if waited - asked_at >= TELEPORT_RETRY_TICKS {
                         tracing::warn!(
                             "{} not at the stop after {waited} ticks ({}): at {} asked {}; asking the engine's teleport again, {}",
@@ -1084,6 +1149,7 @@ impl Machine {
                             waited,
                             begun,
                             asked: waited,
+                            since,
                         };
                     }
                     return;
@@ -1092,7 +1158,7 @@ impl Machine {
                     world.stop_teleport();
                 }
                 tracing::warn!(
-                    "{} did not arrive after {waited} ticks ({}): at {} asked {}; the tour stops here, did not arrive, {}",
+                    "{} did not arrive after {waited} ticks, {elapsed} ms ({}): at {} asked {}; the tour stops here, did not arrive, {}",
                     self.label(i),
                     if begun {
                         "it began and ended away"
@@ -1208,12 +1274,21 @@ impl Machine {
                     stamp(frame)
                 );
                 self.load = None;
+                if self.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
+                    return;
+                }
                 checkpoint(i, &self.sw.stops[i].name, RouteStep::Arrived);
                 self.phase = Phase::Dwell { stop: i, waited: 0 };
             }
             Phase::Dwell { stop: i, waited } => {
                 let waited = waited + 1;
                 self.phase = Phase::Dwell { stop: i, waited };
+                if self.fixed_pan(i) && waited.is_multiple_of(60) && self.spin_from.is_some() {
+                    let p = self.timed(|| world.coords(world.player()));
+                    if !self.check_pan(i, p) {
+                        return;
+                    }
+                }
                 let wheel_ms = if self.sw.wheel.is_none() { 0 } else { wheel_lead(i) + WHEEL_MS };
                 let look_ms = u128::from(self.sw.look_down);
                 let look_all = if look_ms > 0 { look_ms + LOOK_LEVEL_MS } else { 0 };
@@ -1371,8 +1446,17 @@ impl Machine {
                     return;
                 }
                 let p = world.coords(world.player());
+                if !self.ends {
+                    tracing::info!("{} there at {}, {}", self.label(i), at(p), stamp(frame));
+                    self.phase = Phase::Done;
+                    return;
+                }
                 stretch_end();
                 tracing::info!("{} leaves at {}, {}", self.label(i), at(p), stamp(frame));
+                if !self.check_pan(i, p) {
+                    return;
+                }
+                self.replacing = false;
                 checkpoint(i, &self.sw.stops[i].name, RouteStep::Left);
                 let next = i + 1;
                 self.phase = if next < self.sw.stops.len() {
@@ -1654,5 +1738,64 @@ mod tests {
         }
         assert!(held);
         assert!(m.pan.is_none());
+    }
+
+    /// An engine teleport that stays active and never moves the player.
+    struct Away;
+
+    impl World for Away {
+        fn player(&self) -> Ped {
+            [1, 2]
+        }
+        fn coords(&self, _: Ped) -> [f32; 3] {
+            [0.0; 3]
+        }
+        fn freeze(&self, _: Ped, _: bool) {}
+        fn request_collision(&self, _: [f32; 3]) {}
+        fn max_wanted_level(&self, _: i32) {}
+        fn invincible(&self, _: Ped, _: bool) {}
+        fn teleport_active(&self) -> bool {
+            true
+        }
+    }
+
+    /// The phase after `ticks` ticks of a teleport to one stop, `ms_per_tick` apart on the machine's clock.
+    fn teleport_after(ms_per_tick: u128, ticks: u32) -> Phase {
+        let sw = Switches {
+            stops: parse_tour("a 100 200 30 - 0\n").unwrap(),
+            what: "tour",
+            spin: 0,
+            stick: 0.5,
+            aim: Aim::Off,
+            wheel: None,
+            look_down: 0,
+            clock: None,
+        };
+        let mut m = Machine::new(sw);
+        m.ms = || u128::from(TOUR_US.with(Cell::get) / 1000);
+        m.us = || TOUR_US.with(Cell::get);
+        m.ready = READY_TICKS;
+        m.phase = Phase::Place(0);
+        for frame in 0..ticks {
+            TOUR_US.with(|us| us.set(u64::from(frame) * u64::try_from(ms_per_tick).unwrap() * 1000));
+            m.tick(frame, true, &Away);
+        }
+        m.phase
+    }
+
+    #[test]
+    fn the_teleport_deadline_is_independent_of_tick_rate() {
+        let cases = [
+            (10, 4_501, false),
+            (10, 6_000, false),
+            (10, 6_001, true),
+            (100, 600, false),
+            (100, 601, true),
+        ];
+        for (ms_per_tick, ticks, ended) in cases {
+            let phase = teleport_after(ms_per_tick, ticks);
+            assert_eq!(phase == Phase::Done, ended, "{ms_per_tick} ms x {ticks}: {phase:?}");
+            assert!(ended || matches!(phase, Phase::Teleport { .. }), "{phase:?}");
+        }
     }
 }

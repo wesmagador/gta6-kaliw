@@ -756,7 +756,7 @@ fn fixed_to_i32(f: i32) -> i32 {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Close,
-    ToggleFullscreen(bool),
+    ToggleFullscreen,
 }
 
 /// Commands queued from other threads and executed on the Wayland event thread
@@ -1137,9 +1137,7 @@ impl WindowState {
         } else if !self.keys_down.contains(&evdev) {
             self.keys_down.push(evdev);
             if evdev == 28 && (self.keys_down.contains(&56) || self.keys_down.contains(&100)) {
-                self.fullscreen = !self.fullscreen;
-                self.events
-                    .push_back(Event::ToggleFullscreen(self.fullscreen));
+                self.events.push_back(Event::ToggleFullscreen);
             }
         }
     }
@@ -1670,6 +1668,7 @@ impl Inner {
     }
 
     unsafe fn apply_fullscreen(&self, fullscreen: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).fullscreen = fullscreen;
         let toplevel = self
             .proxies
             .lock()

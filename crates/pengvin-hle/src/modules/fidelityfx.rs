@@ -2,7 +2,6 @@
 //! Creation, queries and dispatch name PengVIn's Vulkan device and images in place of the console's. Only the upscaler is served.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -203,6 +202,7 @@ fn serve_from(dir: &Path) -> Result<String, String> {
     let names: Vec<_> = without_device.into_iter().map(|(_, n)| n).collect();
     let mut what = format!("AMD's FidelityFX upscaler {version} (FSR 4 where the device can run it; without a device it offers {})", names.join(", "));
     if dir.join(FRAMEGEN_DLL).is_file() {
+        pengvin_loader::counter_polls::pace(FRAMEGEN_DLL);
         match load(dir, FRAMEGEN_DLL) {
             Ok((fg, version)) => {
                 pengvin_gpu::vk::framegen::serve(pengvin_gpu::vk::framegen::Fns {
@@ -576,6 +576,11 @@ fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -
     base * TITLE_EXPOSURE_PRE_SCALE
 }
 
+/// The dispatch's first settings word with its `enableSharpening` byte set to `on`, the padding bytes after it kept.
+fn sharpened(word: u32, on: bool) -> u32 {
+    word & !0xff | u32::from(on)
+}
+
 extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -601,10 +606,11 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let title = unsafe { desc.cast::<DispatchUpscale>().read() };
     pengvin_gpu::d3d12x::discard_zero::upscaling(title.render_size, title.upscale_size);
     let r = |i: usize| title.resources[i].resource.cast_const();
-    // What the title gives each upscaling over time (first 16, every 1000th, every reset): values that decide how FSR reuses history.
+    // What the title gives each upscaling over time (every reset; with diagnostics the first 16 and every 1000th too): values that decide how FSR reuses history.
     static UPSCALES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RESET_UPSCALES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = UPSCALES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = cfg!(feature = "diagnostics")
+        .then(|| UPSCALES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let s = title.settings;
     let f = |i: usize| f32::from_bits(s[i]);
     let reset = s[4] & 0xff != 0;
@@ -614,7 +620,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     } else {
         RESET_UPSCALES.load(std::sync::atomic::Ordering::Relaxed)
     };
-    if n < 16 || n.is_multiple_of(1000) || reset {
+    if reset || n.is_some_and(|n| n < 16 || n.is_multiple_of(1000)) {
         tracing::info!(n, total_resets, jitter = ?title.jitter, motion_scale = ?title.motion_scale, render = ?title.render_size,
             sharpen = s[0] & 0xff != 0, sharpness = f(1), frame_ms = f(2),
             pre_exposure, title_pre_exposure = f(3), reset,
@@ -661,6 +667,10 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 ..title
             };
             dispatch.settings[3] = pre_exposure.to_bits();
+            if let Some(strength) = crate::settings::settings().fsr_sharpness {
+                dispatch.settings[0] = sharpened(dispatch.settings[0], strength.get() > 0.0);
+                dispatch.settings[1] = strength.get().to_bits();
+            }
             dispatch.header.next = null_mut();
             // SAFETY: the library's dispatch on PengVIn's images and command buffer; the context is live and held.
             code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };

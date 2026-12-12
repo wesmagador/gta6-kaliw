@@ -1,14 +1,15 @@
-use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use crate::frame::{CompositionClock, CompositionQuery, CompositionTiming, HudPresent, PresentAttempt};
+use crate::pacing::Target;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use super::VkError;
-use super::compose::{Composer, HDR10_PQ_COLOR_SPACE, PerfHud, Plane};
+use super::compose::{Composer, Output, PerfHud, Plane};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
+use pengvin_win32::window::NativeWindow;
 
 const FRAMES_IN_FLIGHT: usize = 3;
 
@@ -36,6 +37,65 @@ pub(crate) fn synced_present() -> bool {
         _ => {}
     }
     crate::settings::settings().vsync
+}
+
+/// A Vulkan surface of a native window, destroyed with it.
+pub(crate) struct Surface {
+    ctx: &'static VkContext,
+    pub(crate) handle: VkSurfaceKHR,
+}
+
+impl Surface {
+    pub(crate) fn new(ctx: &'static VkContext, window: NativeWindow) -> Result<Self, VkError> {
+        if ctx.inst.destroy_surface_khr.is_none() {
+            return Err(VkError::Unsupported("vkDestroySurfaceKHR is missing".into()));
+        }
+        let mut handle = VK_NULL_HANDLE;
+        match window {
+            NativeWindow::Wayland { display, surface } => {
+                let create = ctx.inst.create_wayland_surface_khr.ok_or_else(|| {
+                    VkError::Unsupported("VK_KHR_wayland_surface not enabled on VkInstance".into())
+                })?;
+                let ci = VkWaylandSurfaceCreateInfoKHR {
+                    sType: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    display,
+                    surface,
+                };
+                // SAFETY: the display's live wl_display and wl_surface, which outlive the Vulkan surface.
+                VkError::check("vkCreateWaylandSurfaceKHR", unsafe {
+                    create(ctx.instance, &ci, std::ptr::null(), &mut handle)
+                })?;
+            }
+            NativeWindow::X11 { connection, window } => {
+                let create = ctx.inst.create_xcb_surface_khr.ok_or_else(|| {
+                    VkError::Unsupported("VK_KHR_xcb_surface not enabled on VkInstance".into())
+                })?;
+                let ci = VkXcbSurfaceCreateInfoKHR {
+                    sType: VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    connection,
+                    window,
+                };
+                // SAFETY: the display's live xcb connection and a window of it, which outlive the Vulkan surface.
+                VkError::check("vkCreateXcbSurfaceKHR", unsafe {
+                    create(ctx.instance, &ci, std::ptr::null(), &mut handle)
+                })?;
+            }
+        }
+        Ok(Self { ctx, handle })
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.ctx.inst.destroy_surface_khr {
+            // SAFETY: made by `new` on this instance; whatever was made of it (a swapchain) is gone first.
+            unsafe { destroy(self.ctx.instance, self.handle, std::ptr::null()) };
+        }
+    }
 }
 
 pub(crate) fn surface_formats(
@@ -96,8 +156,8 @@ pub(crate) fn present_mode_name(mode: u32) -> &'static str {
 
 pub struct SwapchainPresenter {
     ctx: &'static VkContext,
-    surface: VkSurfaceKHR,
-    owns_surface: bool,
+    /// Dropped after `Drop::drop` has destroyed the swapchain made of it.
+    surface: Surface,
     swapchain: VkSwapchainKHR,
     images: Vec<VkImage>,
     views: Vec<VkImageView>,
@@ -107,11 +167,14 @@ pub struct SwapchainPresenter {
     extent: VkExtent2D,
     present_mode: u32,
     surface_modes: Vec<u32>,
-    hdr10: bool,
+    output: Output,
     needs_recreate: bool,
     seen_resize_gen: u32,
     present_ids: Result<(), &'static str>,
-    present_timing: Result<(), &'static str>,
+    /// The id of the time domain presents ask for their records on, or why they ask for none.
+    present_timing: Result<u64, &'static str>,
+    /// Presents carry the time they are not to be shown before ([`crate::pacing`]'s targets).
+    present_at: bool,
 
     command_pool: VkCommandPool,
     cmd_buffers: [VkCommandBuffer; FRAMES_IN_FLIGHT],
@@ -131,86 +194,15 @@ unsafe impl Send for SwapchainPresenter {}
 
 impl SwapchainPresenter {
 
-    pub fn from_xcb(
+    /// A swapchain on the title's window, for `output`.
+    pub fn new(
         ctx: &'static VkContext,
-        connection: *mut c_void,
-        window: u32,
+        window: NativeWindow,
         width: u32,
         height: u32,
-        hdr10: bool,
+        output: Output,
     ) -> Result<Self, VkError> {
-        let create_xcb = ctx.inst.create_xcb_surface_khr.ok_or_else(|| {
-            VkError::Unsupported("VK_KHR_xcb_surface not enabled on VkInstance".into())
-        })?;
-        let ci = VkXcbSurfaceCreateInfoKHR {
-            sType: VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
-            pNext: std::ptr::null(),
-            flags: 0,
-            connection,
-            window,
-        };
-        let mut surface = VK_NULL_HANDLE;
-        VkError::check("vkCreateXcbSurfaceKHR", unsafe {
-            create_xcb(ctx.instance, &ci, std::ptr::null(), &mut surface)
-        })?;
-        match Self::from_surface(ctx, surface, false, width, height, hdr10) {
-            Ok(mut presenter) => {
-                presenter.owns_surface = true;
-                Ok(presenter)
-            }
-            Err(e) => {
-                if let Some(destroy_surface) = ctx.inst.destroy_surface_khr {
-                    unsafe { destroy_surface(ctx.instance, surface, std::ptr::null()) };
-                }
-                Err(e)
-            }
-        }
-    }
-
-    pub fn from_wayland(
-        ctx: &'static VkContext,
-        display: *mut c_void,
-        wl_surface: *mut c_void,
-        width: u32,
-        height: u32,
-        hdr10: bool,
-    ) -> Result<Self, VkError> {
-        let create_wayland = ctx.inst.create_wayland_surface_khr.ok_or_else(|| {
-            VkError::Unsupported("VK_KHR_wayland_surface not enabled on VkInstance".into())
-        })?;
-        let ci = VkWaylandSurfaceCreateInfoKHR {
-            sType: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
-            pNext: std::ptr::null(),
-            flags: 0,
-            display,
-            surface: wl_surface,
-        };
-        let mut surface = VK_NULL_HANDLE;
-        VkError::check("vkCreateWaylandSurfaceKHR", unsafe {
-            create_wayland(ctx.instance, &ci, std::ptr::null(), &mut surface)
-        })?;
-        match Self::from_surface(ctx, surface, false, width, height, hdr10) {
-            Ok(mut presenter) => {
-                presenter.owns_surface = true;
-                Ok(presenter)
-            }
-            Err(e) => {
-                if let Some(destroy_surface) = ctx.inst.destroy_surface_khr {
-                    unsafe { destroy_surface(ctx.instance, surface, std::ptr::null()) };
-                }
-                Err(e)
-            }
-        }
-    }
-
-    pub fn from_surface(
-        ctx: &'static VkContext,
-        surface: VkSurfaceKHR,
-        owns_surface: bool,
-        width: u32,
-        height: u32,
-        hdr10: bool,
-    ) -> Result<Self, VkError> {
+        let surface = Surface::new(ctx, window)?;
         if !ctx.extensions.swapchain
             || ctx.dev.create_swapchain_khr.is_none()
             || ctx.dev.queue_present_khr.is_none()
@@ -226,7 +218,7 @@ impl SwapchainPresenter {
                 get_support(
                     ctx.physical_device,
                     ctx.graphics_queue().family(),
-                    surface,
+                    surface.handle,
                     &mut supported,
                 )
             })?;
@@ -321,7 +313,6 @@ impl SwapchainPresenter {
         let mut presenter = Self {
             ctx,
             surface,
-            owns_surface,
             swapchain: VK_NULL_HANDLE,
             images: Vec::new(),
             views: Vec::new(),
@@ -334,11 +325,12 @@ impl SwapchainPresenter {
             },
             present_mode: VK_PRESENT_MODE_FIFO_KHR,
             surface_modes: Vec::new(),
-            hdr10,
+            output,
             needs_recreate: false,
             seen_resize_gen: LIVE_RESIZE_GEN.load(Ordering::Acquire),
             present_ids: Err("no swapchain yet"),
             present_timing: Err("no swapchain yet"),
+            present_at: false,
             command_pool,
             cmd_buffers,
             acquire_semaphores,
@@ -362,7 +354,8 @@ impl SwapchainPresenter {
         self.surface_modes.iter().map(|&m| present_mode_name(m)).collect()
     }
 
-    fn timing_surface(&self) -> Result<(), &'static str> {
+    /// Whether the surface reports when presents go out, and whether it also takes a time to show one at.
+    fn timing_surface(&self) -> Result<bool, &'static str> {
         if !self.ctx.extensions.present_timing
             || self.ctx.dev.get_past_presentation_timing_ext.is_none()
             || self.ctx.dev.set_swapchain_present_timing_queue_size_ext.is_none()
@@ -383,7 +376,7 @@ impl SwapchainPresenter {
         let info = VkPhysicalDeviceSurfaceInfo2KHR {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
             pNext: std::ptr::null(),
-            surface: self.surface,
+            surface: self.surface.handle,
         };
         // SAFETY: plain data, every field written by the driver or zero.
         let mut caps = VkSurfaceCapabilities2KHR {
@@ -392,7 +385,18 @@ impl SwapchainPresenter {
             surfaceCapabilities: unsafe { std::mem::zeroed() },
         };
         let res = unsafe { get_caps2(self.ctx.physical_device, &info, &mut caps) };
-        timing_from_surface(res, timing.presentTimingSupported != 0, timing.presentStageQueries)
+        timing_from_surface(res, timing.presentTimingSupported != 0, timing.presentStageQueries)?;
+        let at_time = timing.presentAtAbsoluteTimeSupported != 0;
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            tracing::info!(
+                surface = at_time,
+                device = self.ctx.extensions.present_at_time,
+                relative = timing.presentAtRelativeTimeSupported != 0,
+                "presents at an absolute time (the surface; the device)"
+            )
+        });
+        Ok(at_time && self.ctx.extensions.present_at_time)
     }
 
     fn timing_queue(&self, swapchain: VkSwapchainKHR) -> Result<(), &'static str> {
@@ -401,6 +405,29 @@ impl SwapchainPresenter {
             VK_SUCCESS => Ok(()),
             _ => Err("vkSetSwapchainPresentTimingQueueSizeEXT failed"),
         }
+    }
+
+    /// The id of the time domain presents ask for their records on: one the swapchain offers, read beside
+    /// `CLOCK_MONOTONIC` ([`super::shown::offered`]).
+    fn time_domain(&self, swapchain: VkSwapchainKHR) -> Result<u64, &'static str> {
+        let get = self.ctx.dev.get_swapchain_time_domain_properties_ext.ok_or("the device lacks VK_EXT_present_timing")?;
+        let mut domains = [0i32; 8];
+        let mut ids = [0u64; 8];
+        let mut props = VkSwapchainTimeDomainPropertiesEXT {
+            sType: VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT,
+            pNext: std::ptr::null_mut(),
+            timeDomainCount: domains.len() as u32,
+            pTimeDomains: domains.as_mut_ptr(),
+            pTimeDomainIds: ids.as_mut_ptr(),
+        };
+        // SAFETY: both arrays hold `timeDomainCount` entries, as many as the call may write; the counter is not asked.
+        let res = unsafe { get(self.ctx.device, swapchain, &mut props, std::ptr::null_mut()) };
+        if res != VK_SUCCESS && res != VK_INCOMPLETE {
+            return Err("vkGetSwapchainTimeDomainPropertiesEXT failed");
+        }
+        let n = (props.timeDomainCount as usize).min(domains.len());
+        let offered = domains[..n].iter().copied().zip(ids[..n].iter().copied()).collect();
+        super::shown::offered(self.ctx, swapchain, offered).ok_or("the swapchain offers no time domain read beside CLOCK_MONOTONIC")
     }
 
     pub fn extent(&self) -> VkExtent2D {
@@ -450,7 +477,7 @@ impl SwapchainPresenter {
 
         let mut caps = VkSurfaceCapabilitiesKHR::default();
         VkError::check("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", unsafe {
-            get_caps(self.ctx.physical_device, self.surface, &mut caps)
+            get_caps(self.ctx.physical_device, self.surface.handle, &mut caps)
         })?;
         if caps.currentExtent.width == 0 || caps.currentExtent.height == 0 {
             self.needs_recreate = true;
@@ -459,8 +486,8 @@ impl SwapchainPresenter {
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
 
         let mut stands = super::framegen::stands();
-        let formats = surface_formats(self.ctx, self.surface)?;
-        let chosen_format = if self.hdr10 {
+        let formats = surface_formats(self.ctx, self.surface.handle)?;
+        let chosen_format = if self.output == Output::Hdr10 {
             // AMD's frame generation swapchain takes A2B10G10R10 alone (`framegen`): it is preferred then.
             let for_framegen = stands
                 .then(|| {
@@ -502,7 +529,7 @@ impl SwapchainPresenter {
         VkError::check("vkGetPhysicalDeviceSurfacePresentModesKHR(count)", unsafe {
             get_modes(
                 self.ctx.physical_device,
-                self.surface,
+                self.surface.handle,
                 &mut mode_count,
                 std::ptr::null_mut(),
             )
@@ -512,13 +539,14 @@ impl SwapchainPresenter {
             VkError::check("vkGetPhysicalDeviceSurfacePresentModesKHR", unsafe {
                 get_modes(
                     self.ctx.physical_device,
-                    self.surface,
+                    self.surface.handle,
                     &mut mode_count,
                     modes.as_mut_ptr(),
                 )
             })?;
         }
         let present_mode = present_mode_for(&modes, synced_present());
+        crate::pacing::policy().set_aim(synced_present());
 
         let extent = if caps.currentExtent.width != u32::MAX {
             caps.currentExtent
@@ -549,11 +577,7 @@ impl SwapchainPresenter {
         let format_changed = self.format.format != chosen_format.format
             || self.format.colorSpace != chosen_format.colorSpace;
         let next_composer = if self.composer.is_none() || format_changed {
-            Some(if self.hdr10 {
-                Composer::new_hdr10(self.ctx, chosen_format.format)?
-            } else {
-                Composer::new(self.ctx, chosen_format.format)?
-            })
+            Some(Composer::new(self.ctx, chosen_format.format, self.output)?)
         } else {
             None
         };
@@ -572,7 +596,7 @@ impl SwapchainPresenter {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             pNext: std::ptr::null(),
             flags: 0,
-            surface: self.surface,
+            surface: self.surface.handle,
             minImageCount: image_count,
             imageFormat: chosen_format.format,
             imageColorSpace: chosen_format.colorSpace,
@@ -600,7 +624,7 @@ impl SwapchainPresenter {
         let mut old_swapchain = old_swapchain;
         // AMD's swapchain made again in place keeps the images it made at first, in their first format: after
         // a format change (SDR to HDR10) the interpolation read 10-bit frames as 8-bit ones. It is made anew.
-        if let Some(framegen) = self.framegen.take_if(|_| format_changed || !stands) {
+        if let Some(framegen) = self.framegen.take_if(|fg| !stands || format_changed || fg.extent() != extent) {
             framegen.destroy(self.ctx, old_swapchain);
             old_swapchain = VK_NULL_HANDLE;
             new_swapchain = VK_NULL_HANDLE;
@@ -666,8 +690,9 @@ impl SwapchainPresenter {
         self.present_timing = match (self.framegen.is_some(), timing_surface) {
             (true, _) => Err("AMD's frame generation swapchain presents"),
             (false, Err(why)) => Err(why),
-            (false, Ok(())) => self.timing_queue(new_swapchain),
+            (false, Ok(_)) => self.timing_queue(new_swapchain).and_then(|()| self.time_domain(new_swapchain)),
         };
+        self.present_at = matches!(timing_surface, Ok(true)) && self.present_timing.is_ok();
         if let Err(why) = self.present_timing {
             static TOLD: pengvin_probe::Mutex<Vec<&'static str>> = pengvin_probe::Mutex::new(Vec::new());
             let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -766,7 +791,7 @@ impl SwapchainPresenter {
     }
 
     fn set_hdr_metadata(&self) {
-        if !self.hdr10 {
+        if self.output != Output::Hdr10 {
             return;
         }
         let settings = super::hdr_settings::settings();
@@ -823,7 +848,7 @@ impl SwapchainPresenter {
 
     /// `title_frame` is the title's frame current at its PresentX, for Anti-Lag's PRESENT update.
     pub fn present(&mut self, planes: &[Plane], title_frame: u64) -> Result<bool, VkError> {
-        self.present_sampled(planes, title_frame, &mut None)
+        self.present_sampled(planes, Output::for_planes(planes), title_frame, &mut None)
     }
 
     fn composition_query(
@@ -853,18 +878,16 @@ impl SwapchainPresenter {
     pub(crate) fn present_sampled(
         &mut self,
         planes: &[Plane],
+        output: Output,
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
     ) -> Result<bool, VkError> {
-        super::shown::presented(Err("nothing was presented"));
         if planes.is_empty() {
             return Ok(false);
         }
-        let hdr10 = planes
-            .iter()
-            .any(|plane| plane.color_space == HDR10_PQ_COLOR_SPACE);
-        if hdr10 != self.hdr10 {
-            self.hdr10 = hdr10;
+        let hdr10 = output == Output::Hdr10;
+        if output != self.output {
+            self.output = output;
             self.needs_recreate = true;
         }
         if !self.surface_modes.is_empty()
@@ -910,22 +933,9 @@ impl SwapchainPresenter {
             None => self.ctx.dev.acquire_next_image_khr.unwrap(),
         };
         let mut image_index = 0u32;
-        let acq_res = unsafe {
-            acquire_fn(
-                self.ctx.device,
-                self.swapchain,
-                u64::MAX,
-                acquire_sem,
-                VK_NULL_HANDLE,
-                &mut image_index,
-            )
-        };
-        if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
-            if !self.recreate_swapchain()? {
-                return Ok(false);
-            }
-            hdr_composition = prepare(self)?;
-            let retry = unsafe {
+        let acq_res = {
+            let _presenting = super::shown::presenting();
+            unsafe {
                 acquire_fn(
                     self.ctx.device,
                     self.swapchain,
@@ -934,6 +944,25 @@ impl SwapchainPresenter {
                     VK_NULL_HANDLE,
                     &mut image_index,
                 )
+            }
+        };
+        if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
+            if !self.recreate_swapchain()? {
+                return Ok(false);
+            }
+            hdr_composition = prepare(self)?;
+            let retry = {
+                let _presenting = super::shown::presenting();
+                unsafe {
+                    acquire_fn(
+                        self.ctx.device,
+                        self.swapchain,
+                        u64::MAX,
+                        acquire_sem,
+                        VK_NULL_HANDLE,
+                        &mut image_index,
+                    )
+                }
             };
             if retry != VK_SUCCESS && retry != VK_SUBOPTIMAL_KHR {
                 return Err(VkError::Vulkan("vkAcquireNextImageKHR(retry)", retry));
@@ -941,6 +970,7 @@ impl SwapchainPresenter {
         } else if acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR {
             return Err(VkError::Vulkan("vkAcquireNextImageKHR", acq_res));
         }
+        let plan = crate::pacing::accept();
 
         VkError::check("vkResetFences(present)", unsafe {
             (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence)
@@ -992,7 +1022,7 @@ impl SwapchainPresenter {
                 title: planes.iter().map(|p| (p.image.desc.width, p.image.desc.height))
                     .max_by_key(|&(w, h)| u64::from(w) * u64::from(h)).unwrap_or_default(),
                 format: self.format.format,
-                pq: self.hdr10,
+                pq: hdr10,
                 shown: self.framegen.is_some().then(pengvin_win32::vk_thunk::dll_presents),
             };
             if self.framegen.is_some() {
@@ -1133,15 +1163,9 @@ impl SwapchainPresenter {
         };
         let present_id = self.present_ids.is_ok().then(super::shown::next_id);
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(self.swapchain);
-        let timing = VkPresentTimingInfoEXT {
-            sType: VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
-            pNext: std::ptr::null(),
-            flags: 0,
-            targetTime: 0,
-            timeDomainId: 0,
-            presentStageQueries: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
-            targetTimeDomainPresentStage: 0,
-        };
+        let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
+        let domain = self.present_timing.unwrap_or_default();
+        let timing = present_timing(aimed, domain, |t| super::shown::to_domain(self.ctx, self.swapchain, self.present_timing.ok()?, t));
         let timings = VkPresentTimingsInfoEXT {
             sType: VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
             pNext: std::ptr::null(),
@@ -1165,6 +1189,9 @@ impl SwapchainPresenter {
             pResults: std::ptr::null_mut(),
         };
         super::anti_lag::present(title_frame);
+        let guard = super::shown::presenting();
+        // No first pixel of this present goes out before its call begins: the lower bound of when it went out.
+        let handed = std::time::Instant::now();
         let pres_res = if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
@@ -1174,6 +1201,11 @@ impl SwapchainPresenter {
             let q = self.ctx.graphics_queue().lock();
             unsafe { present_fn(*q, &present_info) }
         };
+        let timed = match present_id {
+            Some(id) if timing_asked => super::shown::time_asked(&guard, self.swapchain, id, pres_res),
+            _ => false,
+        };
+        drop(guard);
         if let Some(attempt) = attempt.take() {
             let present_id = attempt.id();
             if self.framegen.is_some() {
@@ -1209,23 +1241,12 @@ impl SwapchainPresenter {
             }
             other => return Err(VkError::Vulkan("vkQueuePresentKHR", other)),
         }
-
-        let timed = match present_id {
-            Some(id) if timing_asked => super::shown::time_asked(self.swapchain, id, pres_res),
-            _ => false,
-        };
         if let Some(id) = present_id.filter(|_| present_accepted(pres_res)) {
-            super::shown::queued(self.ctx, self.swapchain, id, timed);
-        }
-        super::shown::presented(match (present_id, self.present_ids) {
-            (_, Err(why)) => Err(why),
-            (Some(_), _) if !present_accepted(pres_res) => Err("vkQueuePresentKHR did not accept the present"),
-            (Some(_), _) if !shown_in_order(self.present_mode) => {
-                Err("the present mode is not FIFO: a present replaced before a vblank is never shown, and its wait ends with a later one")
+            if let Some(plan) = &plan {
+                crate::pacing::policy().aimed(id, plan);
             }
-            (Some(id), Ok(())) => Ok(id),
-            (None, Ok(())) => Err("nothing was presented"),
-        });
+            super::shown::queued(self.ctx, self.swapchain, id, timed, self.present_timing.is_ok(), handed, self.extent);
+        }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         Ok(present_accepted(pres_res))
@@ -1251,6 +1272,25 @@ fn timing_from_surface(res: i32, supported: bool, stages: u32) -> Result<(), &'s
         Err("the surface does not report when a present's first pixel went out")
     } else {
         Ok(())
+    }
+}
+
+/// A present's timing: when its first pixel went out is asked on `domain`; one aimed at a refresh carries its target's
+/// `not_before` there (`to_domain` places a CLOCK_MONOTONIC time on it), three quarters of a refresh ahead of that
+/// refresh, and the presentation engine shows it on the first refresh at or after that time: its target, never the
+/// refresh before. Without `VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT`: gamescope (whose WSI layer
+/// hands a present's timing to it) and Mesa's Wayland swapchain take just under half a refresh off a time with it,
+/// gamescope half of the window's cycle, which its frame limiter lengthens; with it, frames went out a refresh before
+/// their target.
+fn present_timing(aimed: Option<Target>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
+    VkPresentTimingInfoEXT {
+        sType: VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+        pNext: std::ptr::null(),
+        flags: 0,
+        targetTime: aimed.and_then(|t| to_domain(t.not_before)).unwrap_or(0),
+        timeDomainId: domain,
+        presentStageQueries: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+        targetTimeDomainPresentStage: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
     }
 }
 
@@ -1302,12 +1342,6 @@ impl Drop for SwapchainPresenter {
         {
             unsafe { destroy_sc(self.ctx.device, self.swapchain, std::ptr::null()) };
         }
-        if self.owns_surface
-            && self.surface != VK_NULL_HANDLE
-            && let Some(destroy_surface) = self.ctx.inst.destroy_surface_khr
-        {
-            unsafe { destroy_surface(self.ctx.instance, self.surface, std::ptr::null()) };
-        }
     }
 }
 
@@ -1322,6 +1356,34 @@ fn hud_after_generation(shows_over: bool, split: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::hud_after_generation;
+    use super::present_timing;
+    use crate::pacing::schedule::{Display, Schedule};
+    use crate::vk::ffi::VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
+
+    #[test]
+    fn a_present_aimed_at_a_refresh_goes_out_on_it_and_never_the_refresh_before() {
+        const R: u64 = 8_333_333;
+        let origin = 1_000_000_000;
+        // The refresh gamescope shows a present on (its WSI layer hands it the timing; src/Utils/PresentTiming.h): the
+        // first whose scanout is at or after the present's time, less just under half a refresh with the nearest-refresh
+        // flag. Mesa's Wayland swapchain asks a compositor the same of wp_commit_timing.
+        let shown = |targeted: u64, flags: u32, screen: u64| {
+            let threshold = targeted - if flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT != 0 { (R - 1) / 2 } else { 0 };
+            screen + threshold.saturating_sub(screen).div_ceil(R) * R
+        };
+        // (case, where the screen's refreshes fall against the schedule's grid)
+        let cases = [("on the grid", origin), ("0.3 ms after it", origin + 300_000), ("0.3 ms before it", origin - 300_000)];
+        for (case, screen) in cases {
+            let mut s = Schedule::default();
+            s.set_display(Display { refresh: R, variable: false, surface: 1 });
+            s.scanned_out(0, origin);
+            // Ready early: authorised well before its slot, as a frame that waited for its deadline.
+            let target = s.plan(origin + 10 * R + 1_000_000, 33_333_334);
+            let timing = present_timing(Some(target), 0, Some);
+            let slot = screen + (target.scanout - origin);
+            assert_eq!(shown(timing.targetTime, timing.flags, screen), slot, "{case}");
+        }
+    }
 
     #[test]
     fn the_performance_hud_is_held_back_after_generation_on_hdr_output_too() {

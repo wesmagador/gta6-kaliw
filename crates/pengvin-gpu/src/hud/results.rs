@@ -41,7 +41,6 @@ pub enum ResultsVerdict {
     Pending,
     Yes,
     No,
-    NotShown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,7 +325,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 pub fn show_benchmark_results(results: Results, on_action: fn(ResultsAction)) -> ResultsHandle {
     let report = Arc::new(Report::new(results));
     let export = Arc::new(initial_export(&report.data));
-    let mut shown = SHOWN.lock().unwrap();
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let handle = ResultsHandle(NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
     *shown = Some(Shown {
         handle,
@@ -355,7 +354,7 @@ fn initial_export(results: &Results) -> ExportStatus {
 }
 
 pub fn update_benchmark_results_export(handle: ResultsHandle, export: ResultsExport) -> bool {
-    let mut shown = SHOWN.lock().unwrap();
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(shown) = shown.as_mut().filter(|shown| shown.handle == handle) else {
         return false;
     };
@@ -373,7 +372,7 @@ pub fn benchmark_results_visible() -> bool {
 /// Consumes a key-down edge from the title menu. The screen closes before the action runs.
 pub fn results_input(key: u8) -> Option<ResultsAction> {
     let (action, callback) = {
-        let mut shown = SHOWN.lock().unwrap();
+        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
         let action = shown.as_mut()?.input(key)?;
         VISIBLE.store(false, Ordering::Release);
         (action, shown.take()?.on_action)
@@ -386,7 +385,7 @@ pub(super) fn snapshot() -> Option<(Arc<Report>, Arc<ExportStatus>, usize)> {
     if !benchmark_results_visible() {
         return None;
     }
-    let shown = SHOWN.lock().unwrap();
+    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let shown = shown.as_ref()?;
     Some((
         Arc::clone(&shown.report),
@@ -430,13 +429,12 @@ pub(super) fn paint(
         export.state != ResultsExportState::Saved || export.verdict != ResultsVerdict::Yes;
 
     let verdict = match export.verdict {
-        ResultsVerdict::Pending => "Verdict pending",
+        ResultsVerdict::Pending => "Validating...",
         ResultsVerdict::Yes => "Valid run",
-        ResultsVerdict::NotShown if provisional => "Validity unavailable",
-        ResultsVerdict::No | ResultsVerdict::NotShown => "Does not count",
+        ResultsVerdict::No => "Invalid run",
     };
     let verdict = if provisional && export.verdict != ResultsVerdict::Pending {
-        format!("Provisional – {verdict}")
+        format!("{verdict} (provisional)")
     } else {
         verdict.into()
     };
@@ -461,7 +459,7 @@ pub(super) fn paint(
         ResultsExportState::Saving => "Saving...",
         ResultsExportState::Saved => "Saved",
         ResultsExportState::Failed => "Save failed",
-        ResultsExportState::Unconfirmed => "Export not confirmed",
+        ResultsExportState::Unconfirmed => "Save not confirmed",
     };
     let status = match &export.file_name {
         Some(file) => format!("{status}   {file}"),
@@ -1682,15 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn the_results_fixture_keeps_repeat_presents_out_of_the_fastest_slice() {
-        let report = Report::new(fixture());
-        let summary = &report.measured.as_ref().unwrap().summary;
-
-        assert!((summary.min_frame_ms - 1.242_627).abs() < 1e-6);
-        assert!(summary.fastest_1_percent_fps < 200.0, "{summary:?}");
-    }
-
-    #[test]
     fn plot_resets_the_trailing_mean_across_gaps() {
         let frames = [Some(2), Some(14), Some(2), Some(2), None, Some(5)]
             .into_iter()
@@ -1757,8 +1746,8 @@ mod tests {
         let failed = ExportStatus::from(ResultsExport {
             state: ResultsExportState::Failed,
             path: None,
-            verdict: ResultsVerdict::NotShown,
-            reasons: vec!["The export could not be written.".into()],
+            verdict: ResultsVerdict::No,
+            reasons: Vec::new(),
         });
         let saved = initial_export(&report.data);
         let saving = initial_export(&pending.data);

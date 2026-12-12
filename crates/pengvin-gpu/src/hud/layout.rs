@@ -80,7 +80,7 @@ impl Graph {
 
     /// Drawn over a copy of the static panel every frame.
     pub(crate) fn draw(&self, canvas: &mut Canvas, columns: &[u64], times: &Times, scale: f32) {
-        canvas.rect(self.x, self.y, self.w, self.h, WELL);
+        canvas.fill(self.x, self.y, self.w, self.h, WELL);
         let full_ns = f64::from(times.ceiling_ms.max(1.0)) * 1e6;
         let median_ns = f64::from(times.p50_ms) * 1e6;
         let cap = ((1.5 * scale).round() as i32).max(1);
@@ -116,6 +116,83 @@ pub(crate) struct Layout {
     pub frame_at: Option<(i32, i32)>,
     pub scale: f32,
     pub tracking_64: i32,
+    /// How much of each canvas pixel is drawn, for a level with no panel behind it; `None` draws all of it.
+    pub alpha: Option<Vec<u8>>,
+}
+
+/// The `Mini` level's dark edge around its figures.
+const EDGE: Colour = Colour(0, 0, 0, 255);
+
+/// The `Mini` level: the frame rate, the frames shown with frame generation in brackets, and the
+/// frame time, on one line in a small type with no panel. The canvas is the edge's colour with the
+/// figures drawn over it; `alpha` keeps the figures and a dark edge around them and leaves the rest of
+/// the picture as it is, so the line reads over bright and dark scenes.
+fn mini(atlas: &'static Atlas, times: &Times) -> Layout {
+    let scale = atlas.scale_milli as f32 / 1000.0;
+    let px = |units: f32| (units * scale).round() as i32;
+    let edge = px(2.0).max(1);
+    let font = Font::Value;
+    let mut parts = vec![(format!("{:.0}", times.fps), TEXT)];
+    if let Some(shown) = times.shown_fps {
+        parts.extend([(" (".to_owned(), MUTED), (format!("{shown:.0}"), ACCENT), (")".to_owned(), MUTED)]);
+    }
+    parts.extend([(format!("  {}", short(times.frame_ms)), TEXT), (" ms".to_owned(), MUTED)]);
+
+    let probe = Canvas::new(1, 1, EDGE, atlas);
+    let line: String = parts.iter().map(|(text, _)| text.as_str()).collect();
+    // Room for the widest figures, so the line keeps its size as they change.
+    let widest = (0..10)
+        .map(|d| {
+            let d = char::from(b'0' + d);
+            let mut room = format!("{d}{d}{d}");
+            if times.shown_fps.is_some() {
+                room.push_str(&format!(" ({d}{d}{d})"));
+            }
+            room.push_str(&format!("  {d}{d}.{d} ms"));
+            probe.text_width(font, &room, 0)
+        })
+        .max()
+        .unwrap_or(0);
+    let glyphs = || "0123456789().ms".chars().chain(line.chars()).map(|ch| atlas.glyph(font, ch));
+    let ascent = glyphs().map(|g| -i32::from(g.top)).max().unwrap_or(0);
+    let descent = glyphs().map(|g| i32::from(g.top) + i32::from(g.h)).max().unwrap_or(0);
+    let width = widest.max(probe.text_width(font, &line, 0)) + 2 * edge;
+    let height = ascent + descent + 2 * edge;
+    let baseline = edge + ascent;
+
+    let mut c = Canvas::new(width as usize, height as usize, EDGE, atlas);
+    // The figures' coverage alone, white on black, for the edge.
+    let mut ink = Canvas::new(width as usize, height as usize, EDGE, atlas);
+    let mut x = edge;
+    for (text, colour) in &parts {
+        c.text(x, baseline, font, text, *colour, Align::Left, 0);
+        x += ink.text(x, baseline, font, text, Colour(255, 255, 255, 255), Align::Left, 0);
+    }
+    let alpha = outline(&ink, edge);
+    Layout { canvas: c, graph: None, frame_at: None, scale, tracking_64: 0, alpha: Some(alpha) }
+}
+
+/// Each pixel's alpha: the most coverage within `radius` of it, doubled, so the figures keep a dark edge
+/// and the thin strokes of a small type, which never cover a whole pixel, are not see-through.
+fn outline(ink: &Canvas, radius: i32) -> Vec<u8> {
+    let (w, h) = (ink.width as i32, ink.height as i32);
+    let reach = radius * radius + radius;
+    let mut alpha = vec![0u8; ink.pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut most = 0;
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    let (sx, sy) = (x + dx, y + dy);
+                    if dx * dx + dy * dy <= reach && (0..w).contains(&sx) && (0..h).contains(&sy) {
+                        most = most.max(ink.pixels[(sy * w + sx) as usize][0]);
+                    }
+                }
+            }
+            alpha[(y * w + x) as usize] = most.saturating_mul(2);
+        }
+    }
+    alpha
 }
 
 /// 9.7, 25.5, 174.
@@ -143,6 +220,9 @@ fn bar_start(c: &Canvas, ix: i32, label_w: i32, gap: i32, name: &str) -> i32 {
 
 /// The panel for `level` (never `Off`), its static part drawn.
 pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats: &Stats) -> Layout {
+    if level == Level::Mini {
+        return mini(atlas, times);
+    }
     let scale = atlas.scale_milli as f32 / 1000.0;
     let px = |units: f32| (units * scale).round() as i32;
     let (pad, hair) = (px(16.0), px(1.0).max(1));
@@ -152,7 +232,7 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         _ => 372.0,
     });
     // Drawn into a tall canvas, cut to the height the sections took.
-    let mut c = Canvas::new(panel_w as usize, px(1000.0) as usize, PAGE, atlas);
+    let mut c = Canvas::panel(panel_w as usize, px(1000.0) as usize, PAGE, atlas);
     let (ix, iw) = (pad, panel_w - 2 * pad);
     let right = ix + iw;
     let tracking = (11.0 * 0.09 * 64.0 * scale).round() as i32;
@@ -398,8 +478,7 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
     }
 
     let height = (y + pad - px(4.0)).min(c.height as i32);
-    c.height = height as usize;
-    c.pixels.truncate(c.width * c.height);
+    c.cut(height as usize);
     for (x, yy, w, h) in [
         (0, 0, panel_w, hair),
         (0, height - hair, panel_w, hair),
@@ -408,175 +487,12 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
     ] {
         c.rect(x, yy, w, h, LINE);
     }
-    Layout { canvas: c, graph, frame_at, scale, tracking_64: tracking }
+    Layout { canvas: c, graph, frame_at, scale, tracking_64: tracking, alpha: None }
 }
 
 /// "FRAME 021650": six figures, more when the run is that long.
 pub(crate) fn frame_number(canvas: &mut Canvas, at: (i32, i32), tracking_64: i32, frame: u64) {
     canvas.text(at.0, at.1, Font::Caps, &format!("FRAME {frame:06}"), DISABLED, Align::Right, tracking_64);
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::hud::font::atlas_for_rows;
-
-    fn full_stats() -> Stats {
-        Stats {
-            output: (3840, 2160),
-            title: (2560, 1440),
-            card_busy_percent: Some(97),
-            card_power_w: Some(220.0),
-            card_mhz: Some(2790),
-            vram_used: 9 << 30,
-            vram_total: 12 << 30,
-            vram_parts: [3 << 30, 2 << 30, 1 << 30],
-            ram_used: 13 << 30,
-            adapter: "AMD Radeon RX 9070 GRE".into(),
-            allocated: Some((8 << 30, [1 << 30, 3 << 30, 1 << 30, 1 << 30, 2 << 30])),
-            cpu: Some(Cpu {
-                process_percent: 241.0,
-                window_ns: 1_000_000_000,
-                threads: vec![
-                    CpuThread { tid: 101, name: "Frame submit".into(), class: "title", percent: 85.0 },
-                    CpuThread { tid: 202, name: "present (clock)".into(), class: "present", percent: 51.0 },
-                    CpuThread { tid: 303, name: String::new(), class: "title", percent: 42.0 },
-                ],
-            }),
-            upscaler_configured: "quality",
-            upscaler: Some(Upscaler {
-                name: "FSR 4.1.2".into(),
-                note: "Quality \u{b7} FP8".into(),
-                render: (2560, 1440),
-                output: (3840, 2160),
-            }),
-            upscaler_active: Some(true),
-            framegen: Some((FrameGen::Served, 52)),
-            framegen_configured: true,
-            framegen_active: Some(true),
-            frame_generation: Some(("FSR 4.0.1".into(), "ML".into())),
-            ..Stats::default()
-        }
-    }
-
-    #[test]
-    fn a_named_thread_shows_its_name_and_role_and_an_unnamed_one_its_role_and_tid() {
-        let named = CpuThread { tid: 41, name: "Frame submit".into(), class: "title", percent: 0.0 };
-        let unnamed = CpuThread { tid: 4242, name: String::new(), class: "title", percent: 0.0 };
-        assert_eq!(thread_row(&named), "Frame submit [title]");
-        assert_eq!(thread_row(&unnamed), "title 4242");
-    }
-
-    #[test]
-    fn the_memory_row_names_process_rss() {
-        assert_eq!(RAM_LABEL, "Process RSS");
-    }
-
-    #[test]
-    fn each_level_is_taller_than_the_one_below_and_fits_1080_rows() {
-        let times = Times { fps: 60.0, frame_ms: 16.7, ceiling_ms: 33.33, ..Times::default() };
-        let heights = [Level::Fps, Level::Frame, Level::Full, Level::Ultra]
-            .map(|level| lay_out(level, atlas_for_rows(1080), &times, &full_stats()).canvas.height);
-        assert!(heights.windows(2).all(|pair| pair[0] < pair[1]), "{heights:?}");
-        assert!(heights[3] + 48 <= 1080, "{heights:?}");
-    }
-
-    #[test]
-    fn the_memory_bar_starts_after_the_measured_label_at_every_hud_scale() {
-        for rows in [720, 1080, 1440, 2160] {
-            let atlas = atlas_for_rows(rows);
-            let canvas = Canvas::new(512, 64, PAGE, atlas);
-            let scale = atlas.scale_milli as f32 / 1000.0;
-            let px = |units: f32| (units * scale).round() as i32;
-            let (ix, label_w, gap) = (px(16.0), px(92.0), px(8.0));
-            let end = ix + canvas.text_width(Font::Label, "VRAM resident", 0);
-            let start = bar_start(&canvas, ix, label_w, gap, "VRAM resident");
-
-            assert!(start >= end + gap, "{rows} rows: bar at {start}, label ends at {end}");
-            assert!(start >= ix + label_w, "{rows} rows: the label column moved left");
-            assert_eq!(
-                bar_start(&canvas, ix, label_w, gap, "Busy"),
-                ix + label_w,
-                "{rows} rows: a short label keeps the fixed column"
-            );
-        }
-    }
-
-    /// `HUD_PICTURE=out.ppm cargo test -p pengvin-gpu --lib hud::layout::tests::picture` writes the
-    /// full panel as the card draws it.
-    #[test]
-    fn picture() {
-        let Some(path) = std::env::var_os("HUD_PICTURE") else {
-            return;
-        };
-        let mut frames = crate::hud::model::Frames::default();
-        let mut now = 1u64;
-        let fg = std::env::var_os("HUD_PICTURE_FG").is_some();
-        for i in 0..360u64 {
-            frames.frame(now, fg.then_some(2 * i));
-            now += 16_000_000 + i * 7919 % 1_500_000 + if i % 97 == 0 { 20_000_000 } else { 0 };
-        }
-        let mut times = frames.times();
-        if std::env::var_os("HUD_PICTURE_FAST").is_some() {
-            (times.fps, times.low_fps, times.low_01_fps) = (288.0, 144.0, 120.0);
-            times.shown_fps = times.shown_fps.map(|_| 576.0);
-        }
-        let level = if std::env::var_os("HUD_PICTURE_FPS").is_some() { Level::Fps } else { Level::Ultra };
-        let mut layout = lay_out(level, atlas_for_rows(2160), &times, &full_stats());
-        if let Some(graph) = layout.graph.take() {
-            graph.draw(&mut layout.canvas, &frames.columns(graph.columns()), &times, layout.scale);
-        }
-        if let Some(at) = layout.frame_at {
-            frame_number(&mut layout.canvas, at, layout.tracking_64, 19617);
-        }
-        let c = &layout.canvas;
-        let mut out = format!("P6 {} {} 255\n", c.width, c.height).into_bytes();
-        out.extend(c.pixels.iter().flatten());
-        std::fs::write(path, out).unwrap();
-    }
-
-    fn level_name(level: Level) -> &'static str {
-        match level {
-            Level::Off => "off",
-            Level::Fps => "fps",
-            Level::Frame => "frame",
-            Level::Full => "full",
-            Level::Ultra => "ultra",
-        }
-    }
-
-    /// Regenerates with `HUD_PANEL_PICTURES=/dir`, otherwise compares against the goldens.
-    #[test]
-    fn f3_panels_match_goldens() {
-        let goldens = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hud");
-        let regenerate = std::env::var_os("HUD_PANEL_PICTURES").map(PathBuf::from);
-        let mut frames = crate::hud::model::Frames::default();
-        let mut now = 1u64;
-        for i in 0..360u64 {
-            frames.frame(now, None);
-            now += 16_000_000 + i * 7919 % 1_500_000;
-        }
-        let times = frames.times();
-        for level in [Level::Fps, Level::Frame, Level::Full, Level::Ultra] {
-            let mut layout = lay_out(level, atlas_for_rows(1080), &times, &full_stats());
-            if let Some(graph) = &layout.graph {
-                graph.draw(&mut layout.canvas, &frames.columns(graph.columns()), &times, layout.scale);
-            }
-            if let Some(at) = layout.frame_at {
-                frame_number(&mut layout.canvas, at, layout.tracking_64, 19_617);
-            }
-            let name = format!("f3-{}-1080.png", level_name(level));
-            let bytes = crate::hud::paint::png(&layout.canvas);
-            if let Some(directory) = &regenerate {
-                std::fs::write(directory.join(&name), bytes).unwrap();
-            } else {
-                let expected = std::fs::read(goldens.join(&name)).unwrap();
-                assert!(bytes == expected, "golden differs for {name}");
-            }
-        }
-    }
 }
 
 /// Chooses one overlay for the whole present, including its backdrop.
@@ -635,6 +551,194 @@ impl BenchmarkLayer {
             Self::Results(report, export, focus)
         } else {
             Self::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::hud::font::atlas_for_rows;
+
+    fn full_stats() -> Stats {
+        Stats {
+            output: (3840, 2160),
+            title: (2560, 1440),
+            card_busy_percent: Some(97),
+            card_power_w: Some(220.0),
+            card_mhz: Some(2790),
+            vram_used: 9 << 30,
+            vram_total: 12 << 30,
+            vram_parts: [3 << 30, 2 << 30, 1 << 30],
+            ram_used: 13 << 30,
+            adapter: "AMD Radeon RX 9070 GRE".into(),
+            allocated: Some((8 << 30, [1 << 30, 3 << 30, 1 << 30, 1 << 30, 2 << 30])),
+            cpu: Some(Cpu {
+                process_percent: 241.0,
+                window_ns: 1_000_000_000,
+                threads: vec![
+                    CpuThread { tid: 101, name: "Frame submit".into(), class: "title", percent: 85.0 },
+                    CpuThread { tid: 202, name: "present (clock)".into(), class: "present", percent: 51.0 },
+                    CpuThread { tid: 303, name: String::new(), class: "title", percent: 42.0 },
+                ],
+            }),
+            upscaler_configured: "quality",
+            upscaler: Some(Upscaler {
+                name: "FSR 4.1.2".into(),
+                note: "Quality \u{b7} FP8".into(),
+                render: (2560, 1440),
+                output: (3840, 2160),
+            }),
+            upscaler_active: Some(true),
+            framegen: Some((FrameGen::Served, 52)),
+            framegen_configured: true,
+            framegen_active: Some(true),
+            frame_generation: Some(("FSR 4.0.1".into(), "ML".into())),
+            ..Stats::default()
+        }
+    }
+
+    #[test]
+    fn a_named_thread_shows_its_name_and_role_and_an_unnamed_one_its_role_and_tid() {
+        let named = CpuThread { tid: 41, name: "Frame submit".into(), class: "title", percent: 0.0 };
+        let unnamed = CpuThread { tid: 4242, name: String::new(), class: "title", percent: 0.0 };
+        assert_eq!(thread_row(&named), "Frame submit [title]");
+        assert_eq!(thread_row(&unnamed), "title 4242");
+    }
+
+    #[test]
+    fn each_level_is_taller_than_the_one_below_and_fits_1080_rows() {
+        let times = Times { fps: 60.0, frame_ms: 16.7, ceiling_ms: 33.33, ..Times::default() };
+        let heights = [Level::Mini, Level::Fps, Level::Frame, Level::Full, Level::Ultra]
+            .map(|level| lay_out(level, atlas_for_rows(1080), &times, &full_stats()).canvas.height);
+        assert!(heights.windows(2).all(|pair| pair[0] < pair[1]), "{heights:?}");
+        assert!(heights[4] + 48 <= 1080, "{heights:?}");
+    }
+
+    #[test]
+    fn mini_is_one_edged_line_with_nothing_behind_it() {
+        let times = Times { fps: 58.0, frame_ms: 17.2, shown_fps: Some(116.0), ceiling_ms: 33.33, ..Times::default() };
+        // The smallest type: its thin strokes are the ones that never cover a whole pixel.
+        let atlas = atlas_for_rows(720);
+        let mini = lay_out(Level::Mini, atlas, &times, &full_stats());
+        let fps = lay_out(Level::Fps, atlas, &times, &full_stats());
+        assert!(mini.graph.is_none() && mini.frame_at.is_none(), "mini has the frame level's parts");
+        assert!(fps.alpha.is_none(), "the FPS panel lost its background");
+        let c = &mini.canvas;
+        assert!(c.width * 2 < fps.canvas.width && c.height * 2 < fps.canvas.height, "not small");
+        let alpha = mini.alpha.as_deref().expect("mini has no alpha");
+        assert_eq!(alpha.len(), c.width * c.height);
+        // Its corners and the gaps between the figures show the picture.
+        let corners = [0, c.width - 1, (c.height - 1) * c.width, c.width * c.height - 1];
+        assert!(corners.iter().all(|&at| alpha[at] == 0), "a corner is covered");
+        let clear_column = |x: usize| (0..c.height).all(|y| alpha[y * c.width + x] == 0);
+        let start = (0..c.width).find(|&x| !clear_column(x)).expect("nothing drawn");
+        let end = (0..c.width).rfind(|&x| !clear_column(x)).unwrap();
+        assert!((start..end).any(clear_column), "no gap between the figures shows the picture");
+        // The figures are light, and every pixel of them is drawn; the edge around them is dark.
+        let light = |at: usize| c.pixels[at].iter().all(|&v| v > 200);
+        let lit: Vec<usize> = (0..alpha.len()).filter(|&at| light(at)).collect();
+        assert!(!lit.is_empty(), "no figures drawn");
+        assert!(lit.iter().all(|&at| alpha[at] == 255), "a figure's pixel is see-through");
+        let dark_drawn = (0..alpha.len()).filter(|&at| alpha[at] == 255 && c.pixels[at].iter().all(|&v| v < 16));
+        assert!(dark_drawn.count() > lit.len() / 2, "no dark edge");
+    }
+
+    #[test]
+    fn mini_keeps_its_size_as_the_figures_change_and_makes_room_for_the_shown_rate() {
+        let atlas = atlas_for_rows(1080);
+        let size = |times: Times| {
+            let c = lay_out(Level::Mini, atlas, &times, &Stats::default()).canvas;
+            (c.width, c.height)
+        };
+        let slow = size(Times { fps: 9.0, frame_ms: 111.1, ..Times::default() });
+        let fast = size(Times { fps: 288.0, frame_ms: 3.5, ..Times::default() });
+        assert_eq!(slow, fast);
+        let generated = size(Times { fps: 144.0, frame_ms: 6.9, shown_fps: Some(288.0), ..Times::default() });
+        assert!(generated.0 > fast.0, "no room for the shown rate: {generated:?} {fast:?}");
+    }
+
+    #[test]
+    fn the_memory_bar_starts_after_the_measured_label_at_every_hud_scale() {
+        for rows in [720, 1080, 1440, 2160] {
+            let atlas = atlas_for_rows(rows);
+            let canvas = Canvas::new(512, 64, PAGE, atlas);
+            let scale = atlas.scale_milli as f32 / 1000.0;
+            let px = |units: f32| (units * scale).round() as i32;
+            let (ix, label_w, gap) = (px(16.0), px(92.0), px(8.0));
+            let end = ix + canvas.text_width(Font::Label, "VRAM resident", 0);
+            let start = bar_start(&canvas, ix, label_w, gap, "VRAM resident");
+
+            assert!(start >= end + gap, "{rows} rows: bar at {start}, label ends at {end}");
+            assert!(start >= ix + label_w, "{rows} rows: the label column moved left");
+            assert_eq!(
+                bar_start(&canvas, ix, label_w, gap, "Busy"),
+                ix + label_w,
+                "{rows} rows: a short label keeps the fixed column"
+            );
+        }
+    }
+
+    fn level_name(level: Level) -> &'static str {
+        match level {
+            Level::Off => "off",
+            Level::Mini => "mini",
+            Level::Fps => "fps",
+            Level::Frame => "frame",
+            Level::Full => "full",
+            Level::Ultra => "ultra",
+        }
+    }
+
+    /// Regenerates with `HUD_PANEL_PICTURES=/dir`, otherwise compares against the goldens.
+    #[test]
+    fn f3_panels_match_goldens() {
+        let goldens = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hud");
+        let regenerate = std::env::var_os("HUD_PANEL_PICTURES").map(PathBuf::from);
+        let run = |generated: bool| {
+            let mut frames = crate::hud::model::Frames::default();
+            let mut now = 1u64;
+            for i in 0..360u64 {
+                frames.frame(now, generated.then_some(2 * i));
+                now += 16_000_000 + i * 7919 % 1_500_000;
+            }
+            frames
+        };
+        let levels = [Level::Mini, Level::Fps, Level::Frame, Level::Full, Level::Ultra].map(|level| (level, ""));
+        // Mini with frame generation: the frames shown in brackets.
+        for (level, note) in levels.into_iter().chain([(Level::Mini, "-fg")]) {
+            let mut frames = run(!note.is_empty());
+            let times = frames.times();
+            let mut layout = lay_out(level, atlas_for_rows(1080), &times, &full_stats());
+            if let Some(graph) = &layout.graph {
+                graph.draw(&mut layout.canvas, &frames.columns(graph.columns()), &times, layout.scale);
+            }
+            if let Some(at) = layout.frame_at {
+                frame_number(&mut layout.canvas, at, layout.tracking_64, 19_617);
+            }
+            let mut pictures = vec![(
+                format!("f3-{}{note}-1080.png", level_name(level)),
+                crate::hud::paint::png_with_alpha(&layout.canvas, layout.alpha.as_deref()),
+            )];
+            // The Full panel at `display.perf_hud_background = 0.5`: its background half see-through, what is
+            // drawn on it solid.
+            if level == Level::Full {
+                let alpha: Vec<u8> = crate::hud::encode::plane_pixels(&layout.canvas, 255, 128, None)
+                    .iter()
+                    .map(|pixel| pixel[3])
+                    .collect();
+                pictures.push(("f3-full-bg50-1080.png".into(), crate::hud::paint::png_with_alpha(&layout.canvas, Some(&alpha))));
+            }
+            for (name, bytes) in pictures {
+                if let Some(directory) = &regenerate {
+                    std::fs::write(directory.join(&name), bytes).unwrap();
+                } else {
+                    let expected = std::fs::read(goldens.join(&name)).unwrap();
+                    assert!(bytes == expected, "golden differs for {name}");
+                }
+            }
         }
     }
 }

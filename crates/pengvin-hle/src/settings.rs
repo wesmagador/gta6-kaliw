@@ -10,10 +10,13 @@ pub struct Settings {
     pub text_entry: fn(&TextEntry) -> Option<String>,
     pub frame_generation: bool,
     pub mute: bool,
+    pub keyboard_mouse: bool,
     pub mouse_sensitivity: Sensitivity,
     pub mouse_aim_sensitivity: Sensitivity,
     pub fly: Option<Fly>,
     pub fly_where: bool,
+    /// `dev.fsr_sharpness`: the sharpening AMD's upscaler gets in place of the title's (none: the title's).
+    pub fsr_sharpness: Option<FsrSharpness>,
     pub keys: Keys,
 }
 
@@ -31,6 +34,13 @@ pub struct Keys {
     pub menu: Option<KeyScript>,
     pub world: Option<KeyScript>,
 }
+
+pengvin_core::bounded!(
+    /// FSR's RCAS strength: 0 sharpens nothing, 1 the most.
+    pub struct FsrSharpness(f32),
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0"
+);
 
 pengvin_core::bounded!(
     pub struct Sensitivity(f32) = 1.0,

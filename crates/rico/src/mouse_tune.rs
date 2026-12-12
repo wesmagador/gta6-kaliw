@@ -45,16 +45,31 @@ const UNSET: Tune = Tune {
 };
 
 fn parse(text: &str) -> Tune {
+    checked(text).0
+}
+
+pub fn valid(text: &str) -> bool {
+    checked(text).1
+}
+
+fn checked(text: &str) -> (Tune, bool) {
     let mut t = UNSET;
+    let mut valid = true;
+    let mut any = false;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        any = true;
         let Some((key, value)) = line.split_once('=') else {
+            valid = false;
             continue;
         };
         let Ok(v) = value.trim().parse::<f32>() else {
+            valid = false;
             continue;
         };
         if !v.is_finite() {
+            valid = false;
             continue;
         }
         match key.trim() {
@@ -75,10 +90,10 @@ fn parse(text: &str) -> Tune {
             "full_speed" if v >= 0.0 => t.full_speed = v.max(50.0),
             "deadzone" if v >= 0.0 => t.deadzone = v.min(0.9),
             "curve" if v >= 0.0 => t.curve = v.clamp(0.2, 5.0),
-            _ => {}
+            _ => valid = false
         }
     }
-    t
+    (t, valid && any)
 }
 
 struct Live {

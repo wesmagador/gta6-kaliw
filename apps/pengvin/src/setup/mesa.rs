@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,11 +17,12 @@ const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
+const PORTABLE: bool = option_env!("PENGVIN_PORTABLE").is_some();
 const OPTIONS: [&str; 20] = [
     "--buildtype",
     "release",
-    "-Dc_args=-march=native",
-    "-Dcpp_args=-march=native",
+    if PORTABLE { "-Dc_args=-march=x86-64-v3" } else { "-Dc_args=-march=native" },
+    if PORTABLE { "-Dcpp_args=-march=x86-64-v3" } else { "-Dcpp_args=-march=native" },
     "-Db_ndebug=true",
     "-Dvulkan-drivers=amd",
     "-Dgallium-drivers=",
@@ -74,6 +76,45 @@ const NEEDS: [Need; 22] = [
     module("wayland-server >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
 ];
 
+struct Driver {
+    icd: &'static str,
+    digest: &'static str,
+    library: &'static [u8],
+}
+
+static DRIVER: Option<Driver> = include!(concat!(env!("OUT_DIR"), "/driver.rs"));
+
+pub fn bundled() -> bool {
+    DRIVER.is_some()
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).at(dir.display())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).at(dir.display())?;
+    temp.write_all(bytes).at(path.display())?;
+    temp.persist(path).map_err(|error| error.error).at(path.display())?;
+    Ok(())
+}
+
+impl Driver {
+    fn path(&self, mesa: &Mesa) -> PathBuf {
+        mesa.install.join(format!("libvulkan_radeon-{}.so", self.digest))
+    }
+
+    fn install(&self, mesa: &Mesa, reporter: &Reporter) -> Result<(), Failure> {
+        let path = self.path(mesa);
+        let mut icd: serde_json::Value = serde_json::from_str(self.icd).unwrap();
+        icd["ICD"]["library_path"] = serde_json::Value::from(path.to_str().ok_or_else(|| source_failure("invalid driver path".into()))?);
+        reporter.note("mesa: installing bundled RADV");
+        if !std::fs::read(&path).is_ok_and(|bytes| bytes == self.library) {
+            replace(&path, self.library)?;
+        }
+        replace(&mesa.icd, icd.to_string().as_bytes())?;
+        mesa.record(self.digest, true)
+    }
+}
+
 fn pin() -> String {
     format!("{COMMIT} {}", tool::sha256(PATCH))
 }
@@ -87,6 +128,7 @@ struct Built {
     tree: String,
     pin: Option<String>,
     options: Option<String>,
+    probe_schema: Option<u64>,
 }
 
 impl Built {
@@ -258,14 +300,26 @@ impl Mesa {
         serde_json::from_str(&std::fs::read_to_string(self.install.join(BUILT)).ok()?).ok()
     }
 
+    fn probe_schema(&self) -> Option<u64> {
+        if bundled() {
+            let patch = std::str::from_utf8(PATCH).ok()?;
+            let value = patch.lines().find_map(|line| line.strip_prefix("+#define PV_SCHEMA 0x"))?;
+            return u64::from_str_radix(value.trim_end_matches("ull"), 16).ok();
+        }
+        let header = std::fs::read_to_string(self.source.join("src/amd/vulkan/pengvin_probe.h")).ok()?;
+        let value = header.lines().find_map(|line| line.strip_prefix("#define PV_SCHEMA 0x"))?;
+        u64::from_str_radix(value.trim_end_matches("ull"), 16).ok()
+    }
+
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
             pin: patched.then(pin),
             options: Some(options()),
+            probe_schema: self.probe_schema(),
         };
         let path = self.install.join(BUILT);
-        std::fs::write(&path, serde_json::to_string(&built).unwrap_or_default()).at(path.display())
+        replace(&path, &serde_json::to_vec(&built).unwrap())
     }
 
     fn fetch(&self, reporter: &Reporter) -> Result<(), Failure> {
@@ -418,6 +472,9 @@ impl Mesa {
     }
 
     pub fn plan(&self) -> Result<String, Failure> {
+        if DRIVER.is_some() {
+            return Ok(format!("would install bundled RADV in {}", self.install.display()));
+        }
         let source = self.source()?;
         let built = self.built();
         let current = |tree: &str| built.as_ref().is_some_and(|built| built.of(tree));
@@ -441,19 +498,25 @@ impl Mesa {
     }
 
     pub fn run(&self, reporter: &Reporter) -> Result<(), Failure> {
+        if let Some(driver) = &DRIVER {
+            return driver.install(self, reporter);
+        }
         tool::require("mesa", &GIT)?;
         let source = self.source()?;
         let built = self.built();
         let (at, to) = (self.source.display(), self.install.display());
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(tree) => {
-                if built.pin != Some(pin()) {
+                if built.pin != Some(pin()) || built.probe_schema.is_none() {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
                 return Ok(());
             }
             (Source::Edited(tree), Some(built)) if built.of(tree) => {
+                if built.probe_schema.is_none() && self.probe_schema().is_some() {
+                    self.record(tree, false)?;
+                }
                 reporter.note(&format!("mesa: current in {to}, built from {at} as it is, which has changes the patch does not"));
                 return Ok(());
             }
@@ -487,6 +550,7 @@ impl Mesa {
     pub fn installed(&self) -> Installed {
         match self.built() {
             None => Installed::Missing,
+            Some(built) if DRIVER.as_ref().is_some_and(|driver| !built.of(driver.digest) || !driver.path(self).is_file()) => Installed::Stale,
             Some(built) if built.outdated().is_some() => Installed::Stale,
             Some(_) => Installed::Current,
         }
@@ -497,8 +561,21 @@ impl Mesa {
     }
 }
 
+pub fn probe_mismatch(settings: &Settings) -> Option<String> {
+    let mesa = Mesa::of(settings);
+    let schema = mesa.built()?.probe_schema?;
+    let expected = pengvin_probe::facts::digest();
+    (schema != expected).then(|| format!(
+        "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
+        mesa.source.display()
+    ))
+}
+
 pub fn stale(settings: &Settings) -> Option<String> {
     let mesa = Mesa::of(settings);
+    if DRIVER.is_some() && matches!(mesa.installed(), Installed::Stale) {
+        return Some("mesa: reinstall bundled RADV with pengvin setup mesa".to_owned());
+    }
     let why = mesa.built()?.outdated()?;
     Some(format!(
         "mesa: the RADV in {} was built {why}: pengvin setup rebuilds it",

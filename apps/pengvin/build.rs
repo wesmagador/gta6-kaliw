@@ -28,10 +28,56 @@ fn dirty(root: &Path) -> Option<bool> {
         .args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
         .output()
         .ok()?;
-    output.status.success().then(|| !output.stdout.is_empty())
+    output.status.success().then_some(!output.stdout.is_empty())
+}
+
+fn shader_inputs(root: &Path) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for path in [
+        "Cargo.lock", "Cargo.toml", "first-uses", "crates/pengvin-formats/src", "crates/pengvin-formats/Cargo.toml",
+        "crates/pengvin-gpu/src/d3d12x", "crates/pengvin-gpu/src/vk", "crates/pengvin-gpu/src/settings.rs",
+        "crates/pengvin-gpu/src/root.rs", "crates/pengvin-gpu/src/signature.rs",
+        "crates/pengvin-gpu/Cargo.toml", "apps/pengvin/src/run/precompile.rs", "apps/pengvin/src/shaders.rs",
+    ] {
+        for item in walkdir::WalkDir::new(root.join(path)).sort_by_file_name() {
+            let item = item.expect("shader compilation input");
+            if item.file_type().is_file() {
+                let relative = item.path().strip_prefix(root).unwrap();
+                hash.update(relative.as_os_str().as_encoded_bytes());
+                hash.update(blake3::hash(&std::fs::read(item.path()).unwrap()).as_bytes());
+            }
+        }
+    }
+    for (name, value) in std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>() {
+        if name.to_string_lossy().starts_with("CARGO_FEATURE_") {
+            hash.update(name.as_encoded_bytes()).update(value.as_encoded_bytes());
+        }
+    }
+    hash.finalize()
+}
+
+fn driver() {
+    println!("cargo:rerun-if-env-changed=PENGVIN_PORTABLE");
+    println!("cargo:rerun-if-env-changed=PENGVIN_PACKAGE_ICD");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let Some(path) = std::env::var_os("PENGVIN_PACKAGE_ICD").map(std::path::PathBuf::from) else {
+        std::fs::write(out.join("driver.rs"), "None").unwrap();
+        return;
+    };
+    assert!(std::env::var_os("PENGVIN_PORTABLE").is_some());
+    println!("cargo:rerun-if-changed={}", path.display());
+    let mut icd: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let library = Path::new(icd["ICD"]["library_path"].as_str().unwrap()).canonicalize().unwrap();
+    println!("cargo:rerun-if-changed={}", library.display());
+    let digest = blake3::hash(&std::fs::read(&library).unwrap()).to_hex();
+    icd["ICD"]["library_path"] = serde_json::Value::Null;
+    let json = icd.to_string();
+    let bundle = format!("Some(Driver {{ icd: {json:?}, digest: \"{digest}\", library: include_bytes!({library:?}) }})");
+    std::fs::write(out.join("driver.rs"), bundle).unwrap();
 }
 
 fn main() {
+    driver();
     let hash = git(&["rev-parse", "--short=8", "HEAD"]);
     let commit = git(&["rev-parse", "HEAD"]);
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -41,6 +87,7 @@ fn main() {
     let root = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(|dir| Path::new(&dir).join("..").join(".."))
         .unwrap_or_else(|| Path::new(".").to_path_buf());
+    println!("cargo:rustc-env=PENGVIN_SHADER_INPUTS={}", shader_inputs(&root));
     // Baked beside the revision: a copied install has no tree to ask, and the tree it came from
     // may have moved on. `None` says git could not tell, which is not the same as clean.
     let dirty = match dirty(&root) {

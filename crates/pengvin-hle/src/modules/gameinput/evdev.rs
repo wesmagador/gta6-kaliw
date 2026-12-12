@@ -1,5 +1,7 @@
 //! State is polled (`EVIOCGKEY`, `EVIOCGABS`), so a press shorter than one poll is missed, as with XInput.
 //! Face buttons depend on the bound driver: xpad and xone report X as `BTN_X`, hid-playstation reports Square as `BTN_WEST`.
+//! The drivers that name them by position are listed, as are Nintendo's uinput pads and Sony's pads on any driver;
+//! every other pad is read as xpad reports it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -44,6 +46,8 @@ const ABS_GAS: u16 = 0x09;
 const ABS_BRAKE: u16 = 0x0a;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
+const ABS_HAT2X: u16 = 0x14;
+const ABS_HAT2Y: u16 = 0x15;
 
 const RESCAN: Duration = Duration::from_secs(1);
 
@@ -54,25 +58,41 @@ fn bit(bits: &[u8], n: u16) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
-    /// Gamepad codes, X and Y as the Xbox drivers report them.
+    /// Gamepad codes, X and Y as the Xbox drivers report them: X is `BTN_X` (`BTN_NORTH`), Y is `BTN_Y` (`BTN_WEST`).
     Xbox,
+    /// Gamepad codes by position, as the kernel's `gamepad.rst` has them: the left face button is `BTN_WEST`, the top
+    /// one `BTN_NORTH`.
     Gamepad,
     Joystick,
 }
 
-/// Drivers that report the Xbox X and Y as `BTN_X` and `BTN_Y`: xpad, xone, and hid-microsoft over Bluetooth (045E:0B13:
-/// A, B, X, Y are 0x130, 0x131, 0x133, 0x134).
-const XBOX_DRIVERS: [&str; 3] = ["xpad", "xone-gip-gamepad", "microsoft"];
+/// Drivers whose pads have the left face button on `BTN_WEST` and the top one on `BTN_NORTH`, where `gamepad.rst` puts
+/// them: hid-playstation and hid-sony (Square and Triangle), and Nintendo's pads on hid-nintendo and hid-wiimote (Y and
+/// X: the Switch pads, the Wii U Pro Controller and the Classic Controller).
+const POSITIONAL_DRIVERS: [&str; 4] = ["playstation", "sony", "nintendo", "wiimote"];
 
-/// Vendors whose uinput pads imitate an Xbox pad as xpad reports it: Microsoft, and Valve (Steam Input's virtual pad).
-const XBOX_VENDORS: [u16; 2] = [0x045E, 0x28DE];
+/// Nintendo's vendor id. A uinput pad (no driver) with it relays hid-nintendo's codes, as joycond's combined Joy-Cons
+/// and its virtual Pro Controller (both 057E:2008) do.
+const NINTENDO: u16 = 0x057E;
 
-fn layout(keys: &[u8], driver: &str, vendor: u16) -> Option<Layout> {
+/// Every pad but those on [`POSITIONAL_DRIVERS`], Nintendo's uinput pads and Sony's pads takes the Xbox layout. The
+/// title's prompts are an Xbox pad's, a pad that speaks XInput binds xpad, and other drivers and virtual pads follow
+/// xpad's naming: xone, hid-microsoft over Bluetooth (045E:0B13: A, B, X, Y are 0x130, 0x131, 0x133, 0x134), hid-steam
+/// (the Steam Controllers and the Steam Deck's controls: the kernel's button tables give X `BTN_X` on every model), and
+/// Steam Input's virtual pad.
+///
+/// A pad [`Sony::of`] knows takes the positional layout whatever its driver (a uinput bridge, hid-generic), as it
+/// takes the PlayStation prompts.
+fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16) -> Option<Layout> {
     if bit(keys, BTN_GAMEPAD) {
-        let xbox = XBOX_DRIVERS.contains(&driver)
-            || (driver.is_empty() && XBOX_VENDORS.contains(&vendor))
-            || (vendor == 0x045E && driver != "hid-generic");
-        Some(if xbox { Layout::Xbox } else { Layout::Gamepad })
+        let positional = POSITIONAL_DRIVERS.contains(&driver)
+            || (driver.is_empty() && vendor == NINTENDO)
+            || Sony::of(vendor, product).is_some();
+        Some(if positional {
+            Layout::Gamepad
+        } else {
+            Layout::Xbox
+        })
     } else if bit(keys, BTN_JOYSTICK) {
         Some(Layout::Joystick)
     } else {
@@ -98,15 +118,20 @@ impl Snapshot<'_> {
         (self.abs)(code).map(|a| pedal(a.value.into(), a.minimum.into(), a.maximum.into()))
     }
 
+    /// Whether the axis's range starts at 0, as an analog trigger's does in `gamepad.rst`.
+    fn starts_at_zero(&self, code: u16) -> bool {
+        (self.abs)(code).is_some_and(|a| a.minimum == 0 && a.maximum > 0)
+    }
+
     fn hat(&self) -> (i32, i32) {
         let dir = |code| (self.abs)(code).map_or(0, |a| a.value.signum());
         (dir(ABS_HAT0X), dir(ABS_HAT0Y))
     }
 }
 
-fn read(layout: Layout, s: &Snapshot) -> PadState {
+fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
     if layout == Layout::Joystick {
-        return joystick(s);
+        return joystick(s, rx_ry_triggers);
     }
     let (x_code, y_code) = match layout {
         Layout::Xbox => (BTN_NORTH, BTN_WEST),
@@ -142,11 +167,17 @@ fn read(layout: Layout, s: &Snapshot) -> PadState {
             1 => DOWN,
             _ => 0,
         };
-    // The right stick is Rx/Ry (xpad, xone, hid-playstation); a HID pad
+    // The right stick is Rx/Ry (xpad, xone, hid-playstation, hid-steam); a HID pad
     // without them has it on Z/Rz and its triggers as Brake/Gas (an Xbox pad
-    // over Bluetooth, as `hid::generic` reads it).
+    // over Bluetooth, as `hid::generic` reads it). Without Z, the triggers are
+    // Hat2Y (left) and Hat2X (right) if Hat2Y starts at 0, as a trigger does in
+    // `gamepad.rst` and on hid-steam; a signed Hat2 is no trigger (hid-wiimote's
+    // Classic Controller has its right stick there, -30..30) and leaves them to
+    // BTN_TL2 / BTN_TR2.
     let (right, triggers) = if s.axis(ABS_RX).is_none() && s.axis(ABS_RZ).is_some() {
         ((ABS_Z, ABS_RZ), (ABS_BRAKE, ABS_GAS))
+    } else if s.axis(ABS_Z).is_none() && s.starts_at_zero(ABS_HAT2Y) && s.starts_at_zero(ABS_HAT2X) {
+        ((ABS_RX, ABS_RY), (ABS_HAT2Y, ABS_HAT2X))
     } else {
         ((ABS_RX, ABS_RY), (ABS_Z, ABS_RZ))
     };
@@ -168,7 +199,7 @@ fn read(layout: Layout, s: &Snapshot) -> PadState {
 }
 
 /// `BTN_JOYSTICK` + n is HID button n + 1 (hid-input's numbering).
-fn joystick(s: &Snapshot) -> PadState {
+fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> PadState {
     let hat = match s.hat() {
         (0, -1) => Some(0),
         (1, -1) => Some(1),
@@ -188,8 +219,38 @@ fn joystick(s: &Snapshot) -> PadState {
             .filter(|n| s.held(BTN_JOYSTICK + n))
             .map(|n| n + 1)
             .collect(),
+        rx_ry_triggers,
     };
     generic(&g)
+}
+
+/// How far from centre a stick axis may rest: a pad's stick drifts a little, a pedal or throttle rests at an end.
+const RESTING_MOST: f32 = 0.75;
+
+/// The axis `joystick` would read as a stick that rests at an end of its range: a wheel's pedal or a throttle,
+/// which would hold the stick pushed all the way while nothing touches it.
+fn resting_stick(s: &Snapshot) -> Option<u16> {
+    let right = if s.axis(ABS_Z).is_some() && s.axis(ABS_RZ).is_some() {
+        [ABS_Z, ABS_RZ]
+    } else {
+        [ABS_RX, ABS_RY]
+    };
+    [ABS_X, ABS_Y, right[0], right[1]]
+        .into_iter()
+        .find(|&code| s.axis(code).is_some_and(|v| v.abs() >= RESTING_MOST))
+}
+
+/// Why a device that has pad buttons is not seated.
+enum NotSeated {
+    Unreadable,
+    /// A joystick-type device with this stick axis resting at an end.
+    Resting(u16),
+}
+
+impl NotSeated {
+    fn unreadable(_: std::io::Error) -> NotSeated {
+        NotSeated::Unreadable
+    }
 }
 
 struct Pad {
@@ -197,21 +258,33 @@ struct Pad {
     pad: LinuxPad,
     layout: Layout,
     abs: [u8; ABS_BYTES],
+    rx_ry_triggers: bool,
     sony: bool,
     motors: (u16, u16),
     last: PadState,
 }
 
 impl Pad {
-    fn open(found: Found, id: u64) -> Option<Pad> {
-        let pad = LinuxPad::open_input(found).ok()?;
-        let events = pad.event_bits().ok()?;
+    fn open(found: Found, id: u64) -> Result<Pad, NotSeated> {
+        let pad = LinuxPad::open_input(found).map_err(NotSeated::unreadable)?;
+        let events = pad.event_bits().map_err(NotSeated::unreadable)?;
         if !bit(&events, EV_KEY) || !bit(&events, EV_ABS) {
-            return None;
+            return Err(NotSeated::Unreadable);
         }
-        let keys = pad.key_bits().ok()?;
-        let layout = layout(&keys, &pad.found.driver, pad.found.vendor)?;
-        let abs = pad.abs_bits().ok()?;
+        let keys = pad.key_bits().map_err(NotSeated::unreadable)?;
+        let layout = layout(&keys, &pad.found.driver, pad.found.vendor, pad.found.product)
+            .ok_or(NotSeated::Unreadable)?;
+        let abs = pad.abs_bits().map_err(NotSeated::unreadable)?;
+        let rx_ry_triggers = if layout == Layout::Joystick {
+            let read = |code: u16| bit(&abs, code).then(|| pad.read_abs(code).ok()).flatten();
+            let snapshot = Snapshot { keys: &keys, abs: &read };
+            if let Some(code) = resting_stick(&snapshot) {
+                return Err(NotSeated::Resting(code));
+            }
+            [ABS_RX, ABS_RY].into_iter().all(|code| snapshot.axis(code).is_some_and(|v| v <= -0.75))
+        } else {
+            false
+        };
         let sony = pad.found.kind.has_outputs()
             || Sony::of(pad.found.vendor, pad.found.product).is_some();
         tracing::info!(
@@ -221,13 +294,15 @@ impl Pad {
             vendor = format_args!("{:04x}", pad.found.vendor),
             product = format_args!("{:04x}", pad.found.product),
             can_rumble = pad.can_rumble(),
+            rx_ry_triggers,
             "evdev pad connected"
         );
-        Some(Pad {
+        Ok(Pad {
             id,
             pad,
             layout,
             abs,
+            rx_ry_triggers,
             sony,
             motors: (0, 0),
             last: PadState::default(),
@@ -253,6 +328,7 @@ impl Pad {
         };
         self.last = read(
             self.layout,
+            self.rx_ry_triggers,
             &Snapshot {
                 keys: &keys,
                 abs: &abs,
@@ -329,8 +405,27 @@ impl Pads {
         let found = pad::scan(dev, sys);
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
+        // A receiver's joystick interface can show up a scan before its keyboard one: let it go once it is known.
+        self.pads.retain(|pad| {
+            !found
+                .iter()
+                .any(|f| f.keyboard_joystick && f.event == pad.path())
+        });
         for entry in found {
             if self.pads.iter().any(|p| p.path() == entry.event) {
+                continue;
+            }
+            if entry.keyboard_joystick {
+                if !self.left_out.contains(&entry.event) {
+                    // Its axes rest in the middle, which reads as both triggers half pulled (#2118).
+                    tracing::info!(
+                        path = %entry.event.display(),
+                        vendor = format_args!("{:04x}", entry.vendor),
+                        product = format_args!("{:04x}", entry.product),
+                        "evdev pad left out: the joystick of a device that is also a keyboard"
+                    );
+                    self.left_out.push(entry.event);
+                }
                 continue;
             }
             if ignored.contains(&(entry.vendor, entry.product)) {
@@ -345,9 +440,25 @@ impl Pads {
                 }
                 continue;
             }
-            if let Some(pad) = Pad::open(entry, self.next_id) {
-                self.next_id += 1;
-                self.pads.push(pad);
+            let (event, vendor, product) = (entry.event.clone(), entry.vendor, entry.product);
+            match Pad::open(entry, self.next_id) {
+                Ok(pad) => {
+                    self.next_id += 1;
+                    self.pads.push(pad);
+                    self.left_out.retain(|p| *p != event);
+                }
+                // Tried again at each scan, so a pad whose stick was only held at plug-in is seated once it is let go.
+                Err(NotSeated::Resting(axis)) if !self.left_out.contains(&event) => {
+                    tracing::info!(
+                        path = %event.display(),
+                        vendor = format_args!("{vendor:04x}"),
+                        product = format_args!("{product:04x}"),
+                        axis = format_args!("{axis:#x}"),
+                        "evdev pad left out: a joystick whose stick axis rests at an end (a pedal or throttle)"
+                    );
+                    self.left_out.push(event);
+                }
+                Err(_) => {}
             }
         }
     }
@@ -389,6 +500,7 @@ mod tests {
         };
         read(
             layout,
+            false,
             &Snapshot {
                 keys: &k,
                 abs: &abs,
@@ -459,51 +571,114 @@ mod tests {
     }
 
     #[test]
+    fn triggers_come_from_hat2_only_where_it_starts_at_zero() {
+        // Each case: held buttons, axes, then the left and right triggers and
+        // the right stick's x and y.
+        type PadCase<'a> = (&'a str, &'a [u16], &'a [(u16, i32, i32, i32)], [f32; 4]);
+        let cases: [PadCase<'_>; 2] = [
+            // hid-steam (a Steam Controller or the Steam Deck): no Z/Rz, the
+            // left trigger on Hat2Y and the right on Hat2X (0..32767; 0..255 on
+            // the first Steam Controller); BTN_TL2 / BTN_TR2 come only at a full
+            // pull.
+            (
+                "hid-steam, left half and right a quarter pulled, right stick right",
+                &[],
+                &[
+                    (ABS_RX, 32767, -32767, 32767),
+                    (ABS_RY, 0, -32767, 32767),
+                    (ABS_HAT2Y, 16384, 0, 32767),
+                    (ABS_HAT2X, 8192, 0, 32767),
+                ],
+                [0.5, 0.25, 1.0, 0.0],
+            ),
+            // hid-wiimote's Classic Controller: no Z, its right stick on Hat2X /
+            // Hat2Y (-30..30), ZL as BTN_TL2.
+            (
+                "Classic Controller, right stick at rest, ZL held",
+                &[BTN_TL2],
+                &[(ABS_HAT2X, 0, -30, 30), (ABS_HAT2Y, 0, -30, 30)],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+        ];
+        for (name, held, axes, want) in cases {
+            let pad = snapshot_read(Layout::Xbox, held, axes);
+            let got = [
+                pad.left_trigger,
+                pad.right_trigger,
+                pad.right_x,
+                pad.right_y,
+            ];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01),
+                "{name}: got {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    #[test]
     fn layouts_come_from_buttons_and_driver() {
-        assert_eq!(layout(&keys(&[BTN_SOUTH]), "xpad", 0), Some(Layout::Xbox));
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "xone-gip-gamepad", 0x045E),
-            Some(Layout::Xbox)
-        );
-        assert_eq!(layout(&keys(&[BTN_SOUTH]), "", 0x28DE), Some(Layout::Xbox));
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "", 0x1234),
-            Some(Layout::Gamepad)
-        );
-        // An Xbox Wireless Controller over Bluetooth (045E:0B13) on hid-microsoft
-        // reports X as BTN_X and Y as BTN_Y, as xpad does (read on the pad).
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "microsoft", 0x045E),
-            Some(Layout::Xbox)
-        );
-        // xpadneo (a Microsoft pad over Bluetooth) and any other driver but
-        // hid-generic: a Microsoft vendor id reads as Xbox, another vendor does not.
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "xpadneo", 0x045E),
-            Some(Layout::Xbox)
-        );
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "other", 0x045E),
-            Some(Layout::Xbox)
-        );
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "xpadneo", 0x054C),
-            Some(Layout::Gamepad)
-        );
-        // A Microsoft pad on hid-generic is not taken for xpad's naming.
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "hid-generic", 0x045E),
-            Some(Layout::Gamepad)
-        );
-        assert_eq!(
-            layout(&keys(&[BTN_SOUTH]), "playstation", 0x054C),
-            Some(Layout::Gamepad)
-        );
-        assert_eq!(
-            layout(&keys(&[BTN_JOYSTICK]), "", 0),
-            Some(Layout::Joystick)
-        );
-        assert_eq!(layout(&keys(&[0x110, 30]), "", 0), None);
+        let pad = keys(&[BTN_SOUTH]);
+        // A pad on a driver takes the driver's layout; a uinput pad (no
+        // driver) its vendor's; a Sony pad the positional one on any driver.
+        let cases = [
+            ("xpad", 0, 0, &pad, Some(Layout::Xbox)),
+            ("xone-gip-gamepad", 0, 0, &pad, Some(Layout::Xbox)),
+            // hid-microsoft: an Xbox Wireless Controller over Bluetooth (045E:0B13).
+            ("microsoft", 0, 0, &pad, Some(Layout::Xbox)),
+            // A Steam Controller (28DE:1304 through its receiver) on hid-steam: X is BTN_X.
+            ("hid-steam", 0, 0, &pad, Some(Layout::Xbox)),
+            // uinput pads: Steam Input's virtual pad (28DE:11FF) and other remappers.
+            ("", 0x28DE, 0, &pad, Some(Layout::Xbox)),
+            ("", 0, 0, &pad, Some(Layout::Xbox)),
+            ("xpadneo", 0, 0, &pad, Some(Layout::Xbox)),
+            ("hid-generic", 0, 0, &pad, Some(Layout::Xbox)),
+            ("playstation", 0, 0, &pad, Some(Layout::Gamepad)),
+            ("sony", 0, 0, &pad, Some(Layout::Gamepad)),
+            ("nintendo", 0, 0, &pad, Some(Layout::Gamepad)),
+            // hid-wiimote: the Wii U Pro Controller's Y is BTN_WEST, X BTN_NORTH.
+            ("wiimote", 0, 0, &pad, Some(Layout::Gamepad)),
+            // joycond's combined Joy-Cons (057E:2008, uinput) relay hid-nintendo's codes.
+            ("", 0x057E, 0, &pad, Some(Layout::Gamepad)),
+            // A DualSense behind a uinput bridge and a DualShock 4 on hid-generic: Sony's, as their prompts are.
+            ("", 0x054C, 0x0CE6, &pad, Some(Layout::Gamepad)),
+            ("hid-generic", 0x054C, 0x09CC, &pad, Some(Layout::Gamepad)),
+            ("", 0, 0, &keys(&[BTN_JOYSTICK]), Some(Layout::Joystick)),
+            ("", 0, 0, &keys(&[0x110, 30]), None),
+        ];
+        for (driver, vendor, product, keys, want) in cases {
+            assert_eq!(
+                layout(keys, driver, vendor, product),
+                want,
+                "driver {driver:?}, vendor {vendor:04x}, product {product:04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_joystick_whose_stick_axis_rests_at_an_end_is_not_a_pad() {
+        // (case, axes as (code, value, min, max), the axis that rests at an end)
+        type PadCase<'a> = (&'a str, &'a [(u16, i32, i32, i32)], Option<u16>);
+        let cases: [PadCase<'_>; 6] = [
+            ("DirectInput pad, sticks centred", &[(ABS_X, 128, 0, 255), (ABS_Y, 127, 0, 255), (ABS_Z, 128, 0, 255), (ABS_RZ, 129, 0, 255)], None),
+            ("pad with a little drift", &[(ABS_X, 160, 0, 255), (ABS_Y, 100, 0, 255), (ABS_RX, 140, 0, 255), (ABS_RY, 128, 0, 255)], None),
+            ("wheel: pedals on Z and Rz at rest", &[(ABS_X, 32768, 0, 65535), (ABS_Y, 255, 0, 255), (ABS_Z, 255, 0, 255), (ABS_RZ, 255, 0, 255)], Some(ABS_Y)),
+            ("pedals alone on Rx/Ry", &[(ABS_RX, 0, 0, 1023), (ABS_RY, 0, 0, 1023)], Some(ABS_RX)),
+            ("flight stick, throttle on Rz", &[(ABS_X, 512, 0, 1023), (ABS_Y, 511, 0, 1023), (ABS_Z, 128, 0, 255), (ABS_RZ, 0, 0, 255)], Some(ABS_RZ)),
+            // With Z and Rz the right stick, Rx/Ry are the triggers, which rest at an end.
+            ("pad with triggers on Rx/Ry", &[(ABS_X, 128, 0, 255), (ABS_Z, 128, 0, 255), (ABS_RZ, 128, 0, 255), (ABS_RX, 0, 0, 255), (ABS_RY, 0, 0, 255)], None),
+        ];
+        for (case, axes, want) in cases {
+            let abs = |code: u16| {
+                axes.iter().find(|a| a.0 == code).map(|&(_, value, minimum, maximum)| AbsInfo {
+                    value,
+                    minimum,
+                    maximum,
+                    ..Default::default()
+                })
+            };
+            let k = keys(&[BTN_JOYSTICK]);
+            assert_eq!(resting_stick(&Snapshot { keys: &k, abs: &abs }), want, "{case}");
+        }
     }
 
 }

@@ -1,8 +1,6 @@
 //! shortcut: event offsets are ignored (every event is at the tick or the
 //! flip).
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use crate::clock::Instant;
 use pengvin_probe::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::cell::Cell;
@@ -10,15 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::object::{HRESULT, S_FALSE, S_OK, This};
+use crate::object::{E_INVALIDARG, E_POINTER, HRESULT, S_OK, This};
 use crate::vk::{VkContext, ffi::*};
 
-const TIMEOUT: HRESULT = S_FALSE;
 const ORIGIN: u32 = 0;
-const TOKEN_ON_TIMEOUT: u32 = 2;
-const SIXTIETH: Duration = Duration::from_micros(16_667);
-const FLIP_LATE: Duration = Duration::from_secs(10);
-static DEPTH: AtomicU64 = AtomicU64::new(1);
+const FLIP: u32 = 2;
 static LIVE_INTERVAL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn set_live_interval_ms(ms: Option<f64>) {
@@ -27,24 +21,9 @@ pub fn set_live_interval_ms(ms: Option<f64>) {
         Some(v) => (v.clamp(0.0, 1000.0) * 1e6).round() as u64,
     };
     LIVE_INTERVAL_NS.store(ns, Ordering::SeqCst);
-    let interval = match ns {
-        u64::MAX => asked().unwrap_or(SIXTIETH),
-        v => Duration::from_nanos(v),
-    };
-    let mut guard = clock();
-    if let Some(c) = guard.as_mut() {
-        let first = LAST
-            .iter()
-            .map(|t| t.load(Ordering::Relaxed))
-            .max()
-            .unwrap_or(c.first);
-        *c = Clock {
-            start: Instant::now(),
-            interval,
-            first,
-        };
-    }
-    tracing::info!(?interval, "frame interval updated live from PengVIn menu");
+    let policy = crate::pacing::policy();
+    policy.set_asked(asked().map(|d| d.as_nanos() as u64));
+    tracing::info!(interval_ns = policy.interval(), "frame interval updated live from PengVIn menu");
 }
 
 fn asked() -> Option<Duration> {
@@ -206,6 +185,9 @@ const TITLE_QUERY_LIMIT: usize = 256;
 const CLOSE_LIMIT_NS: u64 = 500_000_000;
 type ChildSampler = PresentSampler<fn() -> u64>;
 static PRESENT_SAMPLER: Mutex<Option<ChildSampler>> = Mutex::new(None);
+/// Held by a test that starts a sampling run, or presents while one could run: the sampler is the process's.
+#[cfg(test)]
+pub(crate) static SAMPLE_TEST: Mutex<()> = Mutex::new(());
 static PRESENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CURRENT_PRESENT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -1210,111 +1192,41 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
     }
 }
 
-struct Clock {
-    start: Instant,
-    interval: Duration,
-    first: u64,
-}
-
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn clock() -> pengvin_probe::MutexGuard<'static, Option<Clock>> {
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Device method: a frame every `length` microseconds. The period is how
-/// many intervals a frame may take to reach the display (pipeline depth),
+/// Device method (slot 78): a frame every `length` microseconds, as the title asks; PengVIn's own interval, when its
+/// settings ask one, in its place ([`asked`]). The period is how many intervals a frame may take to reach the screen,
 /// not part of the rate.
 pub(crate) extern "win64" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
+    period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let asked_by_title = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    let interval = asked().unwrap_or(asked_by_title);
-    DEPTH.store(u64::from(_period.max(1)), Ordering::Relaxed);
-    tracing::info!(?interval, title = ?asked_by_title, period = _period, "frame interval");
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    let policy = crate::pacing::policy();
+    policy.set_frame_interval(length);
+    policy.set_asked(asked().map(|d| d.as_nanos() as u64));
+    tracing::info!(interval_ns = policy.interval(), title_us = length, period, "frame interval");
     S_OK
 }
 
 pub(crate) extern "win64" fn schedule(
     _: This,
-    _kind: u32,
-    _offset: u32,
+    kind: u32,
+    offset: u32,
     _list: *const u8,
     _flags: u32,
 ) -> HRESULT {
-    S_OK
+    crate::pacing::policy().schedule_frame_event(kind, offset)
 }
 
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-pub(crate) fn tests_hold_the_count() -> pengvin_probe::MutexGuard<'static, ()> {
-    static COUNT: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
-    COUNT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
-}
-
-fn next_tick(kind: u32) -> (u64, Duration) {
-    let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
-        first: 0,
-    });
-    if c.interval.is_zero() {
-        let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO);
-    }
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-    )
-}
-
-#[cfg(test)]
-thread_local! {
-    static SLEEPS: std::cell::RefCell<Option<Vec<Duration>>> = const { std::cell::RefCell::new(None) };
-}
-
-fn sleep(span: Duration) {
-    #[cfg(test)]
-    if SLEEPS.with(|s| s.borrow_mut().as_mut().map(|s| s.push(span))).is_some() {
-        return;
-    }
-    let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Limiter, 0, 0);
-    std::thread::sleep(span);
-}
-
+/// Device method (slot 80): the title's frame waits, as the pacing policy says ([`crate::pacing`]). An origin wait
+/// begins a frame and hands out its token; a flip wait waits for the present of the token it is given.
 pub(crate) extern "win64" fn wait(
     _: This,
     kind: u32,
@@ -1323,76 +1235,43 @@ pub(crate) extern "win64" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
-    let origin = kind == ORIGIN;
-    let limit = Duration::from_millis(u64::from(timeout_ms));
-    let mut shown_paced = false;
-    let mut flipped_in_time = true;
-    if !origin && limit >= SIXTIETH {
-        shown_paced = crate::d3d12x::flips::paced_by_shown();
-        let depth = if shown_paced { 1 } else { DEPTH.load(Ordering::Relaxed) };
-        let flipped = crate::d3d12x::flips::flipped(depth, limit.min(FLIP_LATE));
-        flipped_in_time = flipped || limit >= FLIP_LATE;
-        if !flipped && limit >= FLIP_LATE {
-            static LATE: AtomicU64 = AtomicU64::new(0);
-            let times = LATE.fetch_add(1, Ordering::Relaxed) + 1;
-            if times <= 8 || times.is_power_of_two() {
-                tracing::error!(times, depth, ?FLIP_LATE, "the frames presented before did not reach the screen in time: the title's flip wait ends without them");
-            }
-        }
-    }
-    let (mut tick, mut wait) = next_tick(kind);
-    // An event already passed since the last wait ends at once on the tick that passed; sleeping on cost 17 ms of every 730 ms frame.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
-        tick -= 1;
-        wait = Duration::ZERO;
+    if token.is_null() {
+        return E_POINTER;
     }
     let _called = pengvin_probe::span!("the title's frame wait");
-    let hr = if shown_paced {
-        if flipped_in_time { S_OK } else { TIMEOUT }
-    } else if wait > limit {
-        sleep(limit);
-        TIMEOUT
-    } else {
-        if !wait.is_zero() {
-            sleep(wait);
-        }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
-    };
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        let frame = crate::vk::anti_lag::begin(|| FRAME.fetch_add(1, Ordering::Relaxed) + 1);
-        pengvin_probe::frame(frame);
-        if !token.is_null() {
+    let policy = crate::pacing::policy();
+    match kind {
+        ORIGIN => {
+            let frame = policy.origin(timeout_ms, flags, || {
+                let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+                pengvin_probe::frame(frame);
+                frame
+            });
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
+            S_OK
         }
+        FLIP => {
+            // SAFETY: as above.
+            let flip = unsafe { token.read() };
+            policy.flip(flip, timeout_ms, flags, |point, left| match crate::d3d12x::backend::get() {
+                Some(vk) => vk.wait_semaphores(&[point], false, left.unwrap_or(u64::MAX)),
+                None => true,
+            })
+        }
+        _ => E_INVALIDARG,
     }
-    #[cfg(feature = "diagnostics")]
-    tracing::debug!(
-        kind,
-        timeout_ms,
-        flags,
-        hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait"
-    );
-    hr
 }
 
+/// Device method (slot 81): when a frame's origin and present happened, on the title's QueryPerformanceCounter.
 pub(crate) extern "win64" fn statistics(
     _: This,
-    _token: u64,
-    _kinds: u32,
+    token: u64,
+    kinds: u32,
     count: *mut u32,
-    _out: *mut u8,
+    out: *mut u8,
 ) -> HRESULT {
-    if !count.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-    }
-    S_OK
+    crate::pacing::statistics(token, kinds, count, out.cast())
 }
 
 #[cfg(test)]
@@ -1526,7 +1405,6 @@ mod tests {
         assert!(unobserved.samples.is_empty());
     }
 
-    static SAMPLE_TEST: Mutex<()> = Mutex::new(());
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
     fn sequence() -> u64 {
@@ -2010,107 +1888,5 @@ mod tests {
         title.summarize(1_100, true, &mut mismatched);
         assert_eq!(mismatched.gpu_busy_ns, None);
         assert_eq!(mismatched.gpu_status, GpuTimingStatus::NoCommonDomain);
-    }
-
-    #[test]
-    #[ignore = "offline timing overhead measurement"]
-    fn present_sampling_host_overhead() {
-        use std::hint::black_box;
-
-        const COUNT: u64 = 100_000;
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        let baseline = monotonic_ns();
-        for _ in 0..COUNT {
-            black_box(PresentCall::enter());
-        }
-        let inactive_ns = (monotonic_ns() - baseline) as f64 / COUNT as f64;
-
-        start_test_run("overhead", 0);
-        let before = monotonic_ns();
-        for index in 0..COUNT {
-            if let Some(mark) = present_boundary(1) {
-                record_title_submission(mark, true, None);
-            }
-            no_surface(test_call());
-            if index % 256 == 255 {
-                black_box(drain_present_samples("overhead").unwrap());
-            }
-        }
-        let active_ns = (monotonic_ns() - before) as f64 / COUNT as f64;
-        let end = stop_present_sampling("overhead").unwrap();
-        assert_eq!(end.newly_lost_events, 0);
-        eprintln!(
-            "inactive {inactive_ns:.1} ns/call; active {active_ns:.1} ns/frame (one simulated submit); {} B/sample, {} B/queued slot, {} B/query record",
-            size_of::<PresentSample>(),
-            size_of::<BufferedSample>(),
-            size_of::<TitleQuery>()
-        );
-    }
-
-    fn wait_for(kind: u32, timeout_ms: u32, flags: u32, token: &mut u64) -> HRESULT {
-        wait(std::ptr::null(), kind, timeout_ms, std::ptr::null(), flags, token)
-    }
-
-    fn sleeping(run: impl FnOnce()) -> Vec<Duration> {
-        SLEEPS.with(|s| *s.borrow_mut() = Some(Vec::new()));
-        run();
-        SLEEPS.with(|s| s.borrow_mut().take()).unwrap_or_default()
-    }
-
-    fn set_clock(interval: Duration, first: u64) {
-        *clock() = Some(Clock { start: Instant::now(), interval, first });
-    }
-
-    #[test]
-    fn waits_end_on_ticks_and_count_frames() {
-        const FLIP: u32 = 2;
-        let _frames = tests_hold_the_count();
-        let null = std::ptr::null();
-        assert_eq!(set_interval(null, null, 2_000, 3, 0), S_OK);
-        assert_eq!(DEPTH.load(Ordering::Relaxed), 3);
-        let last_origin = || LAST[0].load(Ordering::Relaxed);
-
-        set_clock(Duration::ZERO, 0);
-        let (mut first, mut second) = (0, 0);
-        assert_eq!(wait_for(ORIGIN, 0, 0, &mut first), S_OK);
-        assert_eq!(wait_for(ORIGIN, 0, 0, &mut second), S_OK);
-        assert_eq!(second, first + 1);
-
-        set_clock(Duration::from_secs(3600), last_origin());
-        let (mut untouched, mut early) = (0, 0);
-        assert_eq!(wait_for(ORIGIN, 0, 0, &mut untouched), TIMEOUT);
-        assert_eq!(untouched, 0);
-        assert_eq!(wait_for(ORIGIN, 0, TOKEN_ON_TIMEOUT, &mut early), TIMEOUT);
-        assert_eq!(early, second + 1);
-
-        let pending = last_origin();
-        let slept = sleeping(|| {
-            for n in 1..=2 {
-                let mut token = 0;
-                assert_eq!(wait_for(ORIGIN, u32::MAX, 0, &mut token), S_OK);
-                assert_eq!(token, early + n);
-                assert_eq!(last_origin(), pending + n, "the wait publishes the future tick it slept to");
-            }
-        });
-        assert_eq!(slept.len(), 2, "{slept:?}");
-        assert!(slept[0] > Duration::from_secs(3000) && slept[1] > slept[0], "each deadline was still ahead: {slept:?}");
-
-        let passed = last_origin() + 3;
-        set_clock(Duration::from_secs(10), passed);
-        let mut next = 0;
-        assert_eq!(wait_for(ORIGIN, u32::MAX, 0, &mut next), S_OK);
-        assert_eq!(next, early + 3);
-        assert_eq!(last_origin(), passed, "a tick already passed ends the wait on that tick");
-
-        set_clock(Duration::ZERO, 0);
-        let frame = current();
-        let flipped = LAST[FLIP as usize].load(Ordering::Relaxed);
-        let mut token = 0;
-        for n in 1..=4 {
-            assert_eq!(wait_for(FLIP, u32::MAX, 0, &mut token), S_OK);
-            assert_eq!(LAST[FLIP as usize].load(Ordering::Relaxed), flipped + n);
-        }
-        assert_eq!((current(), token), (frame, 0), "a flip wait begins no frame");
-        *clock() = None;
     }
 }

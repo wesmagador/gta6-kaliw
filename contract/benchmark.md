@@ -187,10 +187,9 @@ applicable. Per-process byte samples remain in resource events.
 ## Verdict and statistics
 
 The verdict object has `status: "yes"` when the required evidence is complete
-and the run meets all conditions. A known disqualifier yields `"no"` with
-its reason codes. Otherwise insufficient evidence yields `"not_shown"`
-with its reason codes. Include all applicable codes once in the order below,
-including any evidence gaps alongside known disqualifiers.
+and the run meets all conditions. Otherwise the verdict is `"no"`. Include
+all applicable reason codes once in the order below, including missing
+evidence. Readers treat `"not_shown"` in older reports as `"no"`.
 
 | Reason code | Meaning |
 | --- | --- |
@@ -230,7 +229,6 @@ including any evidence gaps alongside known disqualifiers.
 | `missing_gtt` | GTT applicability or a valid GTT percentage is unavailable |
 | `missing_hud_timing` | A required HUD measurement is unavailable |
 
-The reason codes through `focus_lost` are disqualifiers.
 The byte samples for title-process RAM and VRAM are optional.
 Required provenance consists of the
 runtime and title build identities, dirty state where the build embeds a
@@ -252,7 +250,7 @@ Convert frame intervals to milliseconds in the report. Report the maximum
 observed RAM and VRAM samples inside the measured segment separately, in
 bytes. Missing resource values are null and are excluded from maxima.
 Publish the top-level summary statistics for a `yes` verdict.
-For `no` and `not_shown` verdicts, top-level statistics describe valid measured intervals and include `diagnostic: true`. They are null when no valid measured intervals exist. These reports retain the evidence and diagnosis.
+For `no` verdicts, top-level statistics describe valid measured intervals and include `diagnostic: true`. They are null when no valid measured intervals exist. These reports retain the evidence and diagnosis.
 
 The diagnosis lists segment summaries and the run-wide
 `reported_lost_events` from the flush, or null when no flush reported a
@@ -283,7 +281,7 @@ null when unavailable. The top-level object contains these fields.
 | --- | --- |
 | `schema_version` | Integer `4`. Schema 3 reports remain readable. |
 | `evidence` | Object with `run_id`, observed `route_hash` (null if unavailable), `clock: "monotonic"`, `provenance`, `launch_snapshot`, `checks`, `requirements`, and ordered `events` |
-| `verdict` | Object with `status` and, on no or not shown, nonempty `reasons` |
+| `verdict` | Object with `status` and, on `no`, nonempty `reasons` |
 | `statistics` | Object described below, or null |
 | `diagnosis` | Object with `segments` and `reported_lost_events` |
 | `lows_definition` | `worst_frame_time_mean_v1` |
@@ -373,15 +371,17 @@ keys and their value types are listed below.
 | Value type | Exact settings keys |
 | --- | --- |
 | Path presence (`set` or `unset`) | `game`, `paths.saves`, `paths.cache`, `paths.logs`, `paths.deps`, `title.dialog`, `display.hud_config`, `input.mouse_tune`, `dev.threads_log`, `dev.mod_menu`, `dev.script.route` |
-| Boolean | `title.splash`, `title.menu`, `display.fullscreen`, `display.vsync`, `display.frame_generation`, `display.hud`, `display.hdr`, `audio.mute`, `run.rest`, `profiling.ops`, `dev.arena`, `dev.hold_watchdog`, `dev.anti_lag` |
-| Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.hdr_paper_white`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `dev.present_limit` |
-| Enum or a checked variant | `display.frame_interval`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.perf_hud`, `driver.vulkan`, `run.precompile`, `title.console` |
+| Boolean | `title.splash`, `title.menu`, `display.fullscreen`, `display.vsync`, `display.frame_generation`, `display.hud`, `display.hdr`, `audio.mute`, `run.rest`, `profiling.ops`, `dev.arena`, `dev.hold_watchdog` |
+| Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.hdr_paper_white`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `display.perf_hud_background`, `dev.present_limit` |
+| Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console` |
 
 `display.upscaler` admits `title`, `fsr4`, `fsr3` and `off`;
+`display.frame_start` admits `off`, `present_timed` and `anti_lag`;
 `display.upscaler_quality` admits `native`, `ultra_quality`, `quality`,
 `balanced`, `performance` and `ultra_performance`. Snapshots from before
 `display.upscaler` carry `display.fsr4` with `off` or one of those qualities
-and stay valid.
+and stay valid, and snapshots from before `display.frame_start` carry
+`dev.anti_lag` with a boolean and stay valid.
 
 A custom `driver.vulkan` manifest carries the allowlisted driver family
 and only the presence of its ICD path. Use an allowlist for provenance.

@@ -22,7 +22,7 @@ fn one_click_on_each_tab_opens_its_page_after_the_opening() {
     let _surface = Offscreen::new(1280, 800).expect("offscreen window");
     let ui = AppWindow::new().expect("window");
     // The header's tabs, left-aligned and fixed in size, at y = 32 in a 1280-wide window.
-    let tabs = [(261.0, Page::Profiles), (342.0, Page::Settings), (413.0, Page::Logs), (188.0, Page::Home)];
+    let tabs = [(250.0, Page::Settings), (346.0, Page::Benchmark), (182.0, Page::Home)];
     let opened = Rc::new(RefCell::new(Vec::new()));
     let seen = opened.clone();
     ui.global::<App>().on_navigate(move |page| seen.borrow_mut().push(page));
@@ -51,9 +51,9 @@ fn a_click_during_the_opening_acts_and_ends_it() {
     // With motion the opening has only begun when the click comes.
     ui.invoke_play_intro();
     assert!(!ui.get_intro_over(), "the opening plays");
-    click(&ui, 299.0, 32.0);
+    click(&ui, 250.0, 32.0);
 
-    assert_eq!(*opened.borrow(), vec![Page::Profiles], "the tab must open on the first click");
+    assert_eq!(*opened.borrow(), vec![Page::Settings], "the tab must open on the first click");
     assert!(ui.get_intro_over(), "the click must end the opening");
 }
 

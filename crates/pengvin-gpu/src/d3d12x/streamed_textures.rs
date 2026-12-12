@@ -168,7 +168,7 @@ struct Record<T> {
     changes: VecDeque<Change<T>>,
     next_change: u64,
     content: Option<Content>,
-    born: std::time::Instant,
+    born: Option<std::time::Instant>,
 }
 
 impl<T> Record<T> {
@@ -510,7 +510,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: None,
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         let new = (range.first, range.levels.max(range.first));
         open_change(&mut record, range.first, new, texture);
@@ -543,7 +543,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: None,
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         // An upload or texture not queued goes after the handles' lock.
         let mut texture = texture;
@@ -679,7 +679,7 @@ impl<T, U> Streamed<T, U> {
             changes: VecDeque::new(),
             next_change: 0,
             content: Some(content),
-            born: std::time::Instant::now(),
+            born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         open_change(
             &mut record,
@@ -880,7 +880,7 @@ impl<T, U> Streamed<T, U> {
         })
     }
 
-    pub fn unshown_why(&self, handle: u64) -> Option<(UnshownWhy, std::time::Duration)> {
+    pub fn unshown_why(&self, handle: u64) -> Option<(UnshownWhy, Option<std::time::Duration>)> {
         self.with_shard(handle, |h| {
             let r = h.slots.get(handle).ok()?;
             let why = match r.changes.front() {
@@ -892,7 +892,7 @@ impl<T, U> Streamed<T, U> {
                 Some(c) if c.open > 0 => UnshownWhy::NotLanded,
                 Some(_) => UnshownWhy::Detiled,
             };
-            Some((why, r.born.elapsed()))
+            Some((why, r.born.map(|born| born.elapsed())))
         })
     }
 

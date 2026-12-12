@@ -222,14 +222,9 @@ fn install_fov_hook(base: usize, cave_cursor: &mut usize) {
     patch[0] = 0xe9;
     patch[1..5].copy_from_slice(&(rel_to_cave as i32).to_le_bytes());
 
-    let mut old = 0u32;
-    if unsafe { sys::VirtualProtect(target as *mut c_void, 8, 0x40, &mut old) } == 0 {
+    // The site is only 4-byte aligned, so it takes a byte copy, not a `u64` store.
+    if !write_code_bytes(target, &patch) {
         return;
-    }
-    unsafe {
-        std::ptr::write_volatile(target as *mut u64, u64::from_le_bytes(patch));
-        sys::VirtualProtect(target as *mut c_void, 8, old, &mut old);
-        sys::FlushInstructionCache(sys::GetCurrentProcess(), target as *const c_void, 8);
     }
 
     FOV_FLOAT_ADDR.store(float_addr, Ordering::Release);
@@ -268,6 +263,12 @@ pub(super) fn internal_scale(backend: i32, quality: i32) -> f32 {
 
 /// The scale the title's upscaler was set to at boot (`f32` bits; 0 before the boot patch).
 static BOOT_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Boot render scale written to (or left at) `OWN_SCALE` (`+0x28f1e78`) during `install`.
+pub fn boot_render_scale() -> Option<f32> {
+    let bits = BOOT_SCALE_BITS.load(Ordering::Acquire);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
 
 /// The title's own size routine (`+0x7e92f0`) re-runs the upscaler's set-up (`+0x28f1e70`) and takes both its
 /// render size (`+0x90`) and its largest render size (`+0x94`) from it; the post path and its targets follow
