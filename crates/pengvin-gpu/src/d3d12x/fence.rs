@@ -287,7 +287,10 @@ fn watch_loop() {
             state.submissions.append(&mut *w.incoming.lock().unwrap_or_else(|e| e.into_inner()));
             (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1)
         };
-        vk.wait_semaphores(&points, true, u64::MAX);
+        if !vk.wait_semaphores(&points, true, u64::MAX) {
+            super::report_failure("fence watcher: vkWaitSemaphores failed", false);
+            return;
+        }
         let reached = &mut points[lanes..];
         for (clock, value) in reached.iter_mut() {
             *value = vk.semaphore_read(*clock).unwrap_or(0);
@@ -465,8 +468,10 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
             && let Some(vk) = backend::get()
         {
             return wait_for_fence_value(f, value, || {
-                vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX);
-                Some(vk.semaphore_value(f.semaphore))
+                if !vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX) {
+                    return None;
+                }
+                vk.semaphore_read(f.semaphore).ok()
             });
         }
         return E_INVALIDARG;

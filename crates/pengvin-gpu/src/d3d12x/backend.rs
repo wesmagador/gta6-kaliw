@@ -1486,6 +1486,7 @@ pub(crate) struct SpirvTranslateOptions {
     /// The pipeline's blend reads a second source (`SRC1_*`): see `ShaderOptions::ps_dual_source`.
     pub ps_dual_source: bool,
     pub table_cbvs: Vec<pengvin_shader::UsedResource>,
+    pub variants: Option<pengvin_shader::Variants>,
     pub pixel_reads: Option<[u64; 4]>,
 }
 
@@ -1524,6 +1525,7 @@ impl Default for SpirvTranslateOptions {
             ps_per_sample: false,
             ps_dual_source: false,
             table_cbvs: Vec::new(),
+            variants: None,
             pixel_reads: None,
         }
     }
@@ -2375,6 +2377,14 @@ impl VkBackend {
         Ok(())
     }
 
+    pub(crate) fn store_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<()> {
+        self.object_store.save_merged(key, merged, variant).map(|_| ())
+    }
+
+    pub(crate) fn stored_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {
+        self.object_store.load_merged(key)
+    }
+
     pub(crate) fn stage_set(&self) -> &crate::d3d12x::objects::StageSet {
         &self.stage_set
     }
@@ -2654,20 +2664,16 @@ impl VkBackend {
     }
 
     pub(crate) fn semaphore_value(&self, sem: VkSemaphore) -> u64 {
-        self.semaphore_counter(sem).0
+        self.semaphore_read(sem).unwrap_or(0)
     }
 
     pub(crate) fn semaphore_read(&self, sem: VkSemaphore) -> Result<u64, VkResult> {
-        match self.semaphore_counter(sem) {
-            (val, VK_SUCCESS) => Ok(val),
-            (_, res) => Err(res),
-        }
-    }
-
-    fn semaphore_counter(&self, sem: VkSemaphore) -> (u64, VkResult) {
         let mut val = 0u64;
         let res = unsafe { (self.fns.get_semaphore_counter_value)(self.device, sem, &mut val) };
-        (val, res)
+        if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            super::report_failure("VK_ERROR_DEVICE_LOST in vkGetSemaphoreCounterValue", true);
+        }
+        if res == VK_SUCCESS { Ok(val) } else { Err(res) }
     }
 
     pub(crate) fn signal_semaphore(&self, sem: VkSemaphore, value: u64) -> bool {
@@ -2677,7 +2683,11 @@ impl VkBackend {
             semaphore: sem,
             value,
         };
-        unsafe { (self.fns.signal_semaphore)(self.device, &info) == VK_SUCCESS }
+        let res = unsafe { (self.fns.signal_semaphore)(self.device, &info) };
+        if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            super::report_failure("VK_ERROR_DEVICE_LOST in vkSignalSemaphore", true);
+        }
+        res == VK_SUCCESS
     }
 
     pub(crate) fn wait_semaphores(&self, points: &[(VkSemaphore, u64)], any: bool, timeout_ns: u64) -> bool {
@@ -2698,10 +2708,10 @@ impl VkBackend {
             p_semaphores: sems.as_ptr(),
             p_values: vals.as_ptr(),
         };
-        let waiting = pengvin_probe::waiting(pengvin_probe::Wait::Fence, 0, 0);
-        let res = unsafe { (self.fns.wait_semaphores)(self.device, &info, timeout_ns) };
-        drop(waiting);
-        res == VK_SUCCESS
+        let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Fence, 0, 0);
+        crate::vk::context::wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitSemaphores", |ns| {
+            unsafe { (self.fns.wait_semaphores)(self.device, &info, ns) }
+        }) == VK_SUCCESS
     }
 
     pub(crate) fn lanes(&self) -> usize {
@@ -2978,6 +2988,9 @@ impl VkBackend {
             }
         }
         drop(queue);
+        if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            super::report_failure("VK_ERROR_DEVICE_LOST in vkQueueSubmit2", true);
+        }
         if res == VK_SUCCESS { Ok(()) } else { Err(res) }
     }
 
@@ -3789,6 +3802,7 @@ pub(crate) fn shader_options(
         card_missed: crate::d3d12x::card_formats::missed(),
         table_cbvs: opts.table_cbvs.clone().into(),
         rq_null_tlas_counter,
+        variants: opts.variants.clone(),
         pixel_reads: pengvin_shader::spirv::HashedPixelReads(opts.pixel_reads),
         ..pengvin_shader::ShaderOptions::default()
     }

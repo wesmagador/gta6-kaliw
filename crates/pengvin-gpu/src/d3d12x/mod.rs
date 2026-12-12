@@ -206,20 +206,42 @@ pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
 }
 
-pub(crate) fn report_failure(why: &str, device_lost: bool) {
-    LOST_REASON.store(0x887A_0006_u32 as i32, Ordering::Release);
+#[cold]
+pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
+    if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
+        return;
+    }
+    GUARDED.store(true, Ordering::Release);
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
         tell(why);
     }
+    let (send, done) = std::sync::mpsc::channel();
+    let report = move || {
+        report_diagnostics(why, device_lost);
+        let _ = send.send(());
+    };
+    if std::thread::Builder::new().name("gpu loss".into()).spawn(report).is_err()
+        || done.recv_timeout(std::time::Duration::from_secs(1)).is_err()
+    {
+        tracing::warn!("device fault: diagnostics did not finish");
+    }
+    if let Some(f) = FAILURE.get() {
+        f(why);
+    }
+    tracing::error!(why, "d3d12x device failure");
+}
+
+fn report_diagnostics(why: &str, device_lost: bool) {
     let faults = if device_lost { crate::vk::context::report_device_fault() } else { Vec::new() };
     for (reported, precision) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
+        crate::host_rt::report_fault(at, len);
         let owners = textures::owners_of(at, len);
         let gone = crate::vk::image::let_go_over(at, len);
         let blocks = crate::vk::memory::whose(at, len);
         let slabs = crate::vk::directory::slabs_over(at, len);
         let dir_blocks = crate::vk::directory::blocks_over(at, len);
-        let range = format!("{at:#x}..={:#x}", at + len - 1);
+        let range = format!("{at:#x}..={:#x}", at + (len - 1));
         if owners.is_none() {
             tracing::error!(address = format_args!("{reported:#x}"), %range, "device fault: the texture store is held by another thread, our images not looked at");
         }
@@ -316,13 +338,8 @@ pub(crate) fn report_failure(why: &str, device_lost: bool) {
     if device_lost {
         last_binds::tell(why);
     }
-    GUARDED.store(true, Ordering::Release);
     crate::host_rt::run_ends();
     accounts::tell(AT_DEVICE_LOSS);
-    if let Some(f) = FAILURE.get() {
-        f(why);
-    }
-    tracing::error!(why, "d3d12x device failure");
 }
 
 pub const AT_DEVICE_LOSS: &str = "at the device's loss";

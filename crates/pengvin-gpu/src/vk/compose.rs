@@ -328,6 +328,7 @@ impl Grid {
             allocationSize: reqs.size,
             memoryTypeIndex: kind,
         };
+        crate::footprint::site(crate::footprint::Site::ComposeGrid);
         VkError::check("vkAllocateMemory(compose grid)", unsafe {
             (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut this.memory)
         })?;

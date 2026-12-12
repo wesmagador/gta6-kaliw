@@ -741,6 +741,8 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
     let mut cur_fn: Option<u32> = None;
     let mut fn_phys_loads: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut fn_first_param: HashMap<u32, u32> = HashMap::new();
+    let mut fn_blocks: HashMap<u32, usize> = HashMap::new();
+    let mut fn_switches: HashMap<u32, usize> = HashMap::new();
 
     for (op, args) in spirv_ops(&compiled.words) {
         match op {
@@ -759,6 +761,16 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
             }
             ops::OP_FUNCTION_END => {
                 cur_fn = None;
+            }
+            ops::OP_LABEL => {
+                if let Some(f) = cur_fn {
+                    *fn_blocks.entry(f).or_default() += 1;
+                }
+            }
+            ops::OP_SWITCH => {
+                if let Some(f) = cur_fn {
+                    *fn_switches.entry(f).or_default() += 1;
+                }
             }
             ops::OP_FUNCTION_PARAMETER => {
                 if let Some(f) = cur_fn {
@@ -805,6 +817,10 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
         .expect("missing formatted_load_x_coherent helper");
     assert!(called.contains(&plain_fn), "formatted_load_x must be called");
     assert!(called.contains(&coh_fn), "formatted_load_x_coherent must be called");
+    for (label, f) in [("formatted_load_x", plain_fn), ("formatted_load_x_coherent", coh_fn)] {
+        assert_eq!(fn_blocks.get(&f).copied().unwrap_or(0), 1, "{label} should be a single block on Rebased");
+        assert_eq!(fn_switches.get(&f).copied().unwrap_or(0), 0, "{label} should have no OpSwitch on Rebased");
+    }
 
     let plain_loads = fn_phys_loads.get(&plain_fn).expect("plain helper loads");
     let coh_loads = fn_phys_loads.get(&coh_fn).expect("coherent helper loads");
@@ -820,15 +836,16 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
         "coherent helper must set coherent/volatile memory operands"
     );
 
-    // Verify the 32/64/96/128-bit arm rebases `elem_va` once against dynamic `bits >> 3` before
+    // Verify the 32/64/96/128-bit load rebases `elem_va` once against dynamic `bits >> 3` before
     // adding the selected word byte offset (preserving whole-element rebasing on straddling reads).
     let param_va = fn_first_param[&plain_fn];
     let has_whole_elem_rebase = plain_loads.iter().any(|&(ptr, _)| {
         let Some((ops::OP_ACCESS_CHAIN, ac)) = defs.get(&ptr) else { return false };
         let Some((ops::OP_CONVERT_U_TO_PTR, c2p)) = defs.get(&ac[0]) else { return false };
-        let Some((ops::OP_I_ADD, add_word)) = defs.get(&c2p[0]) else { return false };
-        let Some((ops::OP_I_ADD, add_arena)) = defs.get(&add_word[0]) else { return false };
-        let Some((ops::OP_SELECT, sel)) = defs.get(&add_arena[1]) else { return false };
+        let Some((ops::OP_I_ADD, add_arena)) = defs.get(&c2p[0]) else { return false };
+        let Some((ops::OP_SELECT, sel_kept)) = defs.get(&add_arena[1]) else { return false };
+        let Some((ops::OP_I_ADD, add_word)) = defs.get(&sel_kept[1]) else { return false };
+        let Some((ops::OP_SELECT, sel)) = defs.get(&add_word[0]) else { return false };
         if sel[1] != param_va {
             return false;
         }

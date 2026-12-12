@@ -349,7 +349,7 @@ pub(crate) fn margin(total: u64) -> u64 {
     (total / 16).max(1 << 30)
 }
 
-fn mb(bytes: u64) -> u64 {
+pub(crate) fn mb(bytes: u64) -> u64 {
     bytes / MIB
 }
 
@@ -672,7 +672,8 @@ pub(crate) fn tell(when: &str) {
     let pools_ram_paged_in_driver_heap =
         accounts.iter().map(|a| a.ram_paged_in_driver_heap).sum::<u64>();
     // -1 in the line: the driver's usage is unknown (see `heap_usage`).
-    let driver = heap_usage().map(|(host_card, host_ram)| {
+    let heap = heap_usage();
+    let driver = heap.map(|(host_card, host_ram)| {
         driver_memory(
             host_card,
             host_ram,
@@ -793,6 +794,7 @@ pub(crate) fn tell(when: &str) {
             "card memory: image levels and small images, as the profiling build counts them"
         );
     }
+    crate::footprint::tell(when, heap.map(|(card, _)| card));
     told_apart(when, card);
 }
 

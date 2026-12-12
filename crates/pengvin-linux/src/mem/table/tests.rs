@@ -715,6 +715,8 @@ fn reservations_in_a_hold_come_from_the_table() {
     let a = reserve(within, K, align, Owner::Title).unwrap();
     let b = reserve(within, 2 * K, align, Owner::Title).unwrap();
     assert_eq!((a, b), (lo + align, lo + 2 * align));
+    let first = transact(|table| table.rows_over(a + K..b + PAGE).next()).unwrap();
+    assert_eq!(first.range, b..b + PAGE);
     assert_eq!(at(lo + K, K), Ok(lo + K));
     assert_eq!(at(a, K), Err(Refused::Taken));
     assert_eq!(at(b + K, K), Err(Refused::Taken));

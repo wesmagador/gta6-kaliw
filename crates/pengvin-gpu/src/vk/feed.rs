@@ -3,7 +3,7 @@
 //! a word the CPU rewrites with its last sent value can keep the card's; and what the card writes
 //! never comes back to RAM.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -211,15 +211,86 @@ pub struct FeedSnapshot {
 }
 
 #[derive(Default)]
+struct WholePages {
+    leaves: BTreeMap<u64, u64>,
+    len: usize,
+}
+
+impl WholePages {
+    const SPAN: u64 = 64 * PAGE;
+
+    fn leaf(page: u64) -> u64 {
+        page - page % Self::SPAN
+    }
+
+    fn bit(page: u64) -> u64 {
+        1 << (page % Self::SPAN / PAGE)
+    }
+
+    fn insert(&mut self, page: u64) {
+        debug_assert!(page.is_multiple_of(PAGE));
+        let mask = self.leaves.entry(Self::leaf(page)).or_default();
+        let bit = Self::bit(page);
+        self.len += usize::from(*mask & bit == 0);
+        *mask |= bit;
+    }
+
+    fn remove(&mut self, page: u64) {
+        if !page.is_multiple_of(PAGE) {
+            return;
+        }
+        if let Entry::Occupied(mut leaf) = self.leaves.entry(Self::leaf(page)) {
+            let bit = Self::bit(page);
+            let mask = leaf.get_mut();
+            self.len -= usize::from(*mask & bit != 0);
+            *mask &= !bit;
+            if *mask == 0 {
+                leaf.remove();
+            }
+        }
+    }
+
+    fn contains(&self, page: u64) -> bool {
+        page.is_multiple_of(PAGE)
+            && self
+                .leaves
+                .get(&Self::leaf(page))
+                .is_some_and(|mask| mask & Self::bit(page) != 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    fn over(&self, at: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        self.leaves
+            .range(Self::leaf(at)..=Self::leaf(end))
+            .flat_map(|(&base, &bits)| {
+                let mut mask = bits;
+                std::iter::from_fn(move || {
+                    if mask == 0 {
+                        return None;
+                    }
+                    let page = base + u64::from(mask.trailing_zeros()) * PAGE;
+                    mask &= mask - 1;
+                    Some(page)
+                })
+            })
+            .filter(move |&page| at <= page && page < end)
+    }
+}
+
+#[derive(Default)]
 struct Pages {
     shadows: Shadows,
     claimed: Ranges,
     initialized: Ranges,
     announced: Ranges,
-    whole: BTreeSet<u64>,
+    whole: WholePages,
     carry: Marked,
     cpu_generation: Option<(u64, u64)>,
     views: Vec<View>,
+    card_views: Option<(u64, Vec<View>)>,
     asks: Vec<(WatchRun, Range<usize>)>,
     counts: Counts,
     interval_unwatched_preads: u64,
@@ -490,7 +561,7 @@ struct StagePage<'a> {
     kind: Kind,
     unwatched: bool,
     piece: Option<(u64, u64)>,
-    runs: Ranges,
+    runs: &'a [(u64, u64)],
 }
 
 struct StageOut<'a> {
@@ -637,9 +708,16 @@ fn pages(at: u64, end: u64) -> impl Iterator<Item = u64> {
     (first..end).step_by(PAGE as usize)
 }
 
-fn changed_capped(was: &[u8], now: &[u8], max_runs: Option<usize>) -> Ranges {
+fn changed_capped(was: &[u8], now: &[u8], max_runs: Option<usize>, runs: &mut Vec<(u64, u64)>) {
     debug_assert_eq!(was.len(), now.len());
-    let mut runs: Vec<(u64, u64)> = Vec::new();
+    runs.clear();
+    #[cfg(target_arch = "x86_64")]
+    if was.len() == PAGE as usize && now.len() == PAGE as usize && is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the CPU supports AVX2 and both inputs are complete pages.
+        return unsafe { changed_page_avx2(was, now, max_runs, runs) };
+    }
+
     let mut collapsed = false;
     let mut refine = |base: usize, old: &[u8], new: &[u8]| {
         for (i, (a, b)) in old.chunks(4).zip(new.chunks(4)).enumerate() {
@@ -669,7 +747,62 @@ fn changed_capped(was: &[u8], now: &[u8], max_runs: Option<usize>) -> Ranges {
         }
     }
     refine(new.len() * 32, old_tail, new_tail);
-    Ranges(runs)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_page_avx2(
+    was: &[u8],
+    now: &[u8],
+    max_runs: Option<usize>,
+    runs: &mut Vec<(u64, u64)>,
+) {
+    use std::arch::x86_64::{
+        _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+    };
+
+    let mut collapsed = false;
+    let (old, _) = was.as_chunks::<128>();
+    let (new, _) = now.as_chunks::<128>();
+    for (i, (a, b)) in old.iter().zip(new).enumerate() {
+        let mut equal = 0u32;
+        for j in 0..4 {
+            // SAFETY: each unaligned 32-byte load stays within its 128-byte chunk.
+            let (x, y) = unsafe {
+                (
+                    _mm256_loadu_si256(a.as_ptr().add(j * 32).cast()),
+                    _mm256_loadu_si256(b.as_ptr().add(j * 32).cast()),
+                )
+            };
+            let lanes = _mm256_cmpeq_epi32(x, y);
+            equal |= (_mm256_movemask_ps(_mm256_castsi256_ps(lanes)) as u32) << (j * 8);
+        }
+
+        let mut changed = !equal;
+        let base = (i * 128) as u64;
+        while changed != 0 {
+            if collapsed {
+                runs[0].1 = base + u64::from(32 - changed.leading_zeros()) * 4;
+                break;
+            }
+            let first = changed.trailing_zeros();
+            let last = first + (changed >> first).trailing_ones();
+            let start = base + u64::from(first) * 4;
+            let end = base + u64::from(last) * 4;
+            if let Some(prev) = runs.last_mut()
+                && prev.1 == start
+            {
+                prev.1 = end;
+            } else if max_runs == Some(runs.len()) {
+                runs.truncate(1);
+                runs[0].1 = end;
+                collapsed = true;
+            } else {
+                runs.push((start, end));
+            }
+            changed &= u32::MAX.unbounded_shl(last);
+        }
+    }
 }
 
 /// The pool offsets the CPU wrote since the last flush, by pool, each with whether it was found
@@ -807,13 +940,13 @@ impl Pages {
                     };
                     if let Some(slot) = slot {
                         self.shadows.adopt(dst, slot);
-                        self.whole.remove(&dst);
+                        self.whole.remove(dst);
                     } else if kept.initialized.contains(&src)
                         || (!fresh && self.initialized.contains(src))
                     {
                         if self.claimed.contains(dst) {
                             self.initialized.insert(dst, dst + PAGE);
-                            self.whole.remove(&dst);
+                            self.whole.remove(dst);
                         } else {
                             self.taken_as_sent(dst, written, baselines);
                         }
@@ -824,16 +957,18 @@ impl Pages {
                 let end = at.saturating_add(len);
                 self.forget(at, end);
                 for view in title.card(at, end) {
-                    self.whole.extend(pages(view.at, view.end));
+                    for page in pages(view.at, view.end) {
+                        self.whole.insert(page);
+                    }
                 }
             }
             Change::Taken(at, len) => {
                 let end = at.saturating_add(len);
                 self.forget(at, end);
                 self.announced.remove(at, end);
-                let owed: Vec<u64> = self.whole.range(at..end).copied().collect();
+                let owed: Vec<u64> = self.whole.over(at, end).collect();
                 for page in owed {
-                    self.whole.remove(&page);
+                    self.whole.remove(page);
                 }
             }
         }
@@ -853,7 +988,7 @@ impl Pages {
             return;
         }
         self.shadows.insert(page, (*pool, *offset), bytes);
-        self.whole.remove(&page);
+        self.whole.remove(page);
     }
 
     fn baselines(&self, changes: &[Change], title: &dyn Title) -> Baselines {
@@ -995,9 +1130,17 @@ impl Pages {
         self.shadows.insert(page, shows, &bytes);
     }
 
+    fn take_card_views(&mut self, generation: Option<u64>) -> Option<Vec<View>> {
+        self.card_views
+            .take()
+            .filter(|(cached, _)| Some(*cached) == generation)
+            .map(|(_, views)| views)
+    }
+
     fn card_wrote(&mut self, title: &dyn Title, view: View, from: u64, src: &[u8]) {
         let to = from + src.len() as u64;
-        let mut card = None;
+        let generation = title.card_generation();
+        let mut card = self.take_card_views(generation);
         let mut page = from - from % PAGE;
         while page < to {
             let (lo, hi) = (from.max(page), to.min(page + PAGE));
@@ -1044,6 +1187,7 @@ impl Pages {
             }
             page += PAGE;
         }
+        self.card_views = generation.zip(card);
     }
 
     /// A page joining a piece is read before the CPU's writes are scanned, and the changes run
@@ -1053,12 +1197,15 @@ impl Pages {
         let baselines = self.baselines(changes, title);
         let (mut written, saw_unwatched, unwatched_ranges) = self.written(title, watch);
         self.changes(changes, title, &written, &baselines);
-        let mut work: Vec<(u64, Kind)> =
-            self.whole.iter().map(|&page| (page, Kind::Whole)).collect();
+        let mut work = Vec::with_capacity(self.whole.len);
+        work.extend(self.whole.over(0, u64::MAX).map(|page| (page, Kind::Whole)));
         for &(at, end) in &self.claimed.0 {
             work.extend(self.shadows.over(at, end).map(|page| (page, Kind::Handoff)));
         }
-        let card_views = title.card(0, u64::MAX);
+        let card_generation = title.card_generation();
+        let card_views = self
+            .take_card_views(card_generation)
+            .unwrap_or_else(|| title.card(0, u64::MAX));
         let unwatched_lookups = u64::from(saw_unwatched);
         for view in &card_views {
             let from = view.offset(view.at);
@@ -1071,7 +1218,7 @@ impl Pages {
                 }
                 let page = offset.wrapping_sub(view.delta);
                 if self.shadows.contains(page)
-                    && !self.whole.contains(&page)
+                    && !self.whole.contains(page)
                     && !self.claimed.contains(page)
                 {
                     work.push((
@@ -1097,7 +1244,7 @@ impl Pages {
         work.dedup_by_key(|&mut (page, _)| page);
         Planned {
             card: card_views,
-            card_generation: title.card_generation(),
+            card_generation,
             work,
             saw_unwatched,
             unwatched_ranges,
@@ -1127,22 +1274,28 @@ impl Pages {
         Ok(Some(Ranges(runs)))
     }
 
-    fn diff_page(&self, page: u64, kind: Kind, now: &[u8]) -> Ranges {
+    fn diff_page<'a>(
+        &self,
+        page: u64,
+        kind: Kind,
+        now: &[u8],
+        runs: &'a mut Ranges,
+    ) -> &'a [(u64, u64)] {
         if matches!(kind, Kind::Whole) {
-            return Ranges(vec![(0, PAGE)]);
+            return &[(0, PAGE)];
         }
         let was = self
             .shadows
             .get(page)
             .expect("a compared page has a shadow");
         let max_runs = matches!(kind, Kind::Changed { .. }).then_some(MAX_PAGE_RUNS);
-        let mut runs = changed_capped(was, now, max_runs);
+        changed_capped(was, now, max_runs, &mut runs.0);
         if !self.announced.0.is_empty() {
             for (at, end) in self.announced.over(page, page + PAGE) {
                 runs.insert(at - page, end - page);
             }
         }
-        runs
+        &runs.0
     }
 
     fn stage(
@@ -1166,6 +1319,7 @@ impl Pages {
         // through another address of the same piece is not staged again. That address's copy
         // takes the staged bytes, which a CPU write between the two reads may have changed.
         scratch.clear_batch();
+        let mut diff = Ranges::default();
         let mut read_pool = 0u64;
         let mut read_delta = 0u64;
         let mut read_base = 0u64;
@@ -1175,6 +1329,7 @@ impl Pages {
         let mut sparse_start = 0u64;
         let mut sparse_end = 0u64;
         let mut sparse_is_hole = false;
+        let mut piece_run = None;
         while let Some(&(page, kind)) = work.get(next) {
             let unwatched = matches!(
                 kind,
@@ -1327,7 +1482,7 @@ impl Pages {
                             kind,
                             unwatched,
                             piece,
-                            runs: Ranges(vec![(0, PAGE)]),
+                            runs: &[(0, PAGE)],
                         },
                         page_copy,
                         &mut out,
@@ -1339,14 +1494,19 @@ impl Pages {
                 }
             }
 
-            let piece = title.piece_of(page);
+            if piece_run.is_none_or(|(end, _, _)| page >= end) {
+                piece_run = title.piece_run(page);
+            }
+            let piece = piece_run.map(|(_, mem, delta)| (mem, page.wrapping_add(delta)));
 
             if !kind.batched() {
+                let announced;
                 let runs = if matches!(kind, Kind::Announced) {
-                    self.read_announced(title, &view, page, page_copy)?
+                    announced = self.read_announced(title, &view, page, page_copy)?;
+                    announced.as_ref().map(|runs| runs.0.as_slice())
                 } else {
                     title.read_changed(view.pool, view.offset(page), page_copy)?
-                        .then(|| self.diff_page(page, kind, page_copy))
+                        .then(|| self.diff_page(page, kind, page_copy, &mut diff))
                 };
                 let Some(runs) = runs else {
                     batch.unread += 1;
@@ -1527,7 +1687,7 @@ impl Pages {
                 }
             }
 
-            let runs = self.diff_page(page, kind, now_slice);
+            let runs = self.diff_page(page, kind, now_slice, &mut diff);
             let mut out = StageOut {
                 budget,
                 batch,
@@ -1566,6 +1726,7 @@ impl Pages {
             piece,
             runs,
         } = input;
+        let keep_shadow = || !matches!(kind, Kind::Announced) || self.shadows.contains(page);
         if piece.is_some_and(|(mem, off)| out.scratch.has_zero_page(mem, off)) {
             if unwatched {
                 *out.saw_unwatched = true;
@@ -1583,12 +1744,13 @@ impl Pages {
                 || (matches!(kind, Kind::Whole) && self.claimed.contains(page))
             {
                 out.batch.initialized.push(page);
-            } else if matches!(kind, Kind::Whole) || self.shadows.contains(page) {
+            } else if keep_shadow() {
                 out.batch.push_zero_shadow(page, page + PAGE);
             }
             return true;
         }
         let before = piece.and_then(|p| out.scratch.staged.get(&p));
+        let remaining;
         let send = match before {
             Some(before) => {
                 let mut prev: Vec<_> = out.batch.segments[before.clone()]
@@ -1596,9 +1758,10 @@ impl Pages {
                     .map(|&(start, end, _)| (start, end))
                     .collect();
                 prev.sort_unstable();
-                subtract(&runs.0, &prev)
+                remaining = subtract(runs, &prev);
+                remaining.as_slice()
             }
-            None => runs.0,
+            None => runs,
         };
         let bytes: usize = send
             .iter()
@@ -1629,7 +1792,7 @@ impl Pages {
             if let Some(before) = before {
                 out.batch.segments.extend_from_within(before.clone());
             }
-            for &(start, end) in &send {
+            for &(start, end) in send {
                 out.batch.segments.push((start, end, out.batch.staged.len()));
                 out.batch.push(&now[start as usize..end as usize], page + start);
             }
@@ -1647,9 +1810,7 @@ impl Pages {
             || (matches!(kind, Kind::Whole) && self.claimed.contains(page))
         {
             out.batch.initialized.push(page);
-        } else if !segments.is_empty()
-            && (matches!(kind, Kind::Whole) || self.shadows.contains(page))
-        {
+        } else if !segments.is_empty() && keep_shadow() {
             out.batch.shadows.push(Shadow {
                 page,
                 shows: (view.pool, view.offset(page)),
@@ -1671,7 +1832,7 @@ impl Pages {
         let mut had_whole = !self.whole.is_empty();
         for page in batch.dropped.drain(..) {
             if had_whole {
-                self.whole.remove(&page);
+                self.whole.remove(page);
             }
             if self.claimed.contains(page) {
                 self.shadows.remove(page);
@@ -1679,7 +1840,7 @@ impl Pages {
         }
         for page in batch.initialized.drain(..) {
             if had_whole {
-                self.whole.remove(&page);
+                self.whole.remove(page);
             }
             self.shadows.remove(page);
             self.initialized.insert(page, page + PAGE);
@@ -1687,7 +1848,7 @@ impl Pages {
         for (at, end) in batch.zero_shadows.drain(..) {
             if had_whole {
                 for page in pages(at, end) {
-                    self.whole.remove(&page);
+                    self.whole.remove(page);
                 }
                 had_whole = !self.whole.is_empty();
             }
@@ -1697,7 +1858,7 @@ impl Pages {
         }
         for shadow in batch.shadows.drain(..) {
             if had_whole {
-                self.whole.remove(&shadow.page);
+                self.whole.remove(shadow.page);
             }
             self.shadows.patch(
                 shadow.page,
@@ -1729,7 +1890,7 @@ impl Pages {
             card_shown_mib = shown >> 20,
             card_distinct_mib = distinct >> 20,
             card_pieces_mib = pieces >> 20,
-            owed_pages = self.whole.len(),
+            owed_pages = self.whole.len,
             copies = c.copies,
             sent_mib = c.bytes >> 20,
             whole_pages = c.whole,
@@ -2008,13 +2169,14 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             });
             pages.say(sub_unwatched_preads, sub_unwatched_lookups, shown);
         }
+        pages.card_views = planned.card_generation.map(|generation| (generation, planned.card));
         Ok(Flushed::Ready(self.wait()))
     }
 
     pub fn counts(&self) -> (usize, usize, Counts) {
         let inner = self.inner();
         let pages = &inner.pages;
-        (pages.shadows.len(), pages.whole.len(), pages.counts)
+        (pages.shadows.len(), pages.whole.len, pages.counts)
     }
 
     pub fn shadowed(&self) -> (Vec<(u64, u64)>, Duration) {

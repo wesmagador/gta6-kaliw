@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pengvin_linux::input::pad::{self, ABS_BYTES, AbsInfo, Found, KEY_BYTES, Pad as LinuxPad};
+use pengvin_linux::input::pad::{
+    self, ABS_BYTES, AbsInfo, Found, KEY_BYTES, Kind, Pad as LinuxPad,
+};
+use pengvin_linux::input::steam;
 
 use super::hid::{Generic, Sony, generic, normalise, pedal};
 use super::{
@@ -18,6 +21,7 @@ const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 
 const BTN_JOYSTICK: u16 = 0x120;
+const BTN_THUMB2: u16 = 0x122;
 const BTN_GAMEPAD: u16 = 0x130;
 const BTN_SOUTH: u16 = 0x130;
 const BTN_EAST: u16 = 0x131;
@@ -97,6 +101,40 @@ fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16) -> Option<Layout
         Some(Layout::Joystick)
     } else {
         None
+    }
+}
+
+fn steam_state(report: steam::Report) -> PadState {
+    let [left_x, left_y, right_x, right_y] =
+        report.sticks.map(|v| (f32::from(v) / 32767.0).max(-1.0));
+    let [left_trigger, right_trigger] = report.triggers.map(|v| f32::from(v.max(0)) / 32767.0);
+    let buttons = [
+        (0, A),
+        (1, B),
+        (2, X),
+        (3, Y),
+        (5, RIGHT_STICK),
+        (6, MENU),
+        (9, RIGHT_SHOULDER),
+        (10, DOWN),
+        (11, RIGHT),
+        (12, LEFT),
+        (13, UP),
+        (14, VIEW),
+        (15, LEFT_STICK),
+        (19, LEFT_SHOULDER),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| report.buttons & (1 << bit) != 0)
+    .fold(0, |all, (_, button)| all | button);
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x,
+        left_y,
+        right_x,
+        right_y,
     }
 }
 
@@ -285,8 +323,7 @@ impl Pad {
         } else {
             false
         };
-        let sony = pad.found.kind.has_outputs()
-            || Sony::of(pad.found.vendor, pad.found.product).is_some();
+        let sony = Sony::of(pad.found.vendor, pad.found.product).is_some();
         tracing::info!(
             path = %pad.found.event.display(),
             driver = %pad.found.driver,
@@ -320,8 +357,16 @@ impl Pad {
             let gone = err.raw_os_error() == Some(libc::ENODEV);
             return (!gone).then_some(self.last);
         }
+        let steam = self.pad.found.driver == "hid-steam";
+        let right_pad_up = steam
+            && self.pad.found.kind == Kind::SteamController2015
+            && !bit(&keys, BTN_THUMB2)
+            && !bit(&keys, BTN_THUMBR);
         let abs = |code: u16| {
-            if !bit(&self.abs, code) {
+            if !bit(&self.abs, code)
+                || (steam && matches!(code, ABS_HAT0X | ABS_HAT0Y))
+                || (right_pad_up && matches!(code, ABS_RX | ABS_RY))
+            {
                 return None;
             }
             self.pad.read_abs(code).ok()
@@ -376,13 +421,21 @@ fn parse_ignored(list: &str) -> Vec<(u16, u16)> {
 #[derive(Default)]
 pub(super) struct Pads {
     pads: Vec<Pad>,
+    steam: Vec<(u64, steam::Controller)>,
+    manual: Vec<PathBuf>,
+    focused: bool,
     scanned: Option<Instant>,
     next_id: u64,
     left_out: Vec<PathBuf>,
 }
 
 impl Pads {
-    pub fn connected(&mut self) -> Vec<(u64, PadState)> {
+    pub fn connected(&mut self, focused: bool) -> Vec<(u64, PadState)> {
+        if self.focused != focused {
+            self.focused = focused;
+            self.steam.clear();
+            self.scanned = None;
+        }
         if self.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
             self.scanned = Some(Instant::now());
             self.scan(Path::new("/dev"), Path::new("/sys"), steam_list());
@@ -398,11 +451,28 @@ impl Pads {
                 false
             }
         });
+        self.steam.retain_mut(|(id, controller)| match controller.state() {
+            Ok(Some(report)) => {
+                out.push((*id, steam_state(report)));
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::TimedOut) {
+                    self.manual.push(controller.node.clone());
+                    tracing::warn!(path = %controller.node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
+                } else {
+                    tracing::info!(path = %controller.node.display(), %error, "Steam Controller disconnected");
+                }
+                false
+            }
+        });
         out
     }
 
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
+        self.manual.retain(|node| node.exists());
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
         // A receiver's joystick interface can show up a scan before its keyboard one: let it go once it is known.
@@ -412,9 +482,6 @@ impl Pads {
                 .any(|f| f.keyboard_joystick && f.event == pad.path())
         });
         for entry in found {
-            if self.pads.iter().any(|p| p.path() == entry.event) {
-                continue;
-            }
             if entry.keyboard_joystick {
                 if !self.left_out.contains(&entry.event) {
                     // Its axes rest in the middle, which reads as both triggers half pulled (#2118).
@@ -438,6 +505,35 @@ impl Pads {
                     );
                     self.left_out.push(entry.event);
                 }
+                continue;
+            }
+            let seated = self.pads.iter().position(|p| p.path() == entry.event);
+            if let Some(node) = entry.steam_client()
+                && !self.manual.iter().any(|path| path == node)
+            {
+                if !self.focused || self.steam.iter().any(|(_, pad)| pad.node == node) {
+                    continue;
+                }
+                match steam::Controller::open(&entry) {
+                    Ok(controller) => {
+                        tracing::info!(path = %node.display(), "Steam Controller connected");
+                        let id = if let Some(index) = seated {
+                            self.pads.remove(index).id
+                        } else {
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            id
+                        };
+                        self.steam.push((id, controller));
+                        continue;
+                    }
+                    Err(error) if seated.is_none() => {
+                        tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
+                    }
+                    Err(_) => {}
+                }
+            }
+            if seated.is_some() {
                 continue;
             }
             let (event, vendor, product) = (entry.event.clone(), entry.vendor, entry.product);
@@ -470,6 +566,8 @@ impl Pads {
     pub fn rumble(&mut self, id: u64, low: u16, high: u16) {
         if let Some(pad) = self.pads.iter_mut().find(|p| p.id == id) {
             pad.rumble(low, high);
+        } else if let Some((_, controller)) = self.steam.iter().find(|(i, _)| *i == id) {
+            controller.rumble(low, high);
         }
     }
 }

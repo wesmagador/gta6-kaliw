@@ -221,6 +221,7 @@ impl VkCopies {
             allocationSize: needs.size,
             memoryTypeIndex: kind,
         };
+        crate::footprint::site(crate::footprint::Site::FeedCopies);
         let made =
             unsafe { (dev.allocate_memory)(device, &info, std::ptr::null(), &mut copies.memory) };
         if made != VK_SUCCESS {

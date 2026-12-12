@@ -2666,11 +2666,11 @@ mod x11_host {
 
     impl Source for Host {
         fn pads(&mut self) -> [Option<PadState>; PADS] {
-            let connected = self.pads.connected();
+            let focused = window::focused();
+            let connected = self.pads.connected(focused);
             self.held_exit(&connected);
             let touring = pengvin_loader::tour_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
-            let focused = window::focused();
             self.results_pad = if focused {
                 connected
                     .iter()

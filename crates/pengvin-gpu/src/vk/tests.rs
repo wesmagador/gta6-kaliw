@@ -983,7 +983,7 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
             unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
         }
     };
-    let pairs: [(NativeImageDesc, NativeImageDesc, bool, &[(u32, bool)]); 13] = [
+    let pairs: [(NativeImageDesc, NativeImageDesc, bool, &[(u32, bool)]); 14] = [
         (tex(10, true, false), tex(10, false, false), false, &[]),
         (tex(10, true, false), tex(10, false, true), true, &[]),
         (tex(10, true, false), tex(12, false, false), true, &[]),
@@ -994,6 +994,7 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
         (tex(28, true, false), tex(27, false, false), false, &[(30, false)]),
         (tex(27, true, false), tex(30, false, false), false, &[]),
         (tex(27, true, false), tex(27, false, false), false, &[(30, true)]),
+        (tex(41, true, true), tex(42, false, true), false, &[(43, false)]),
         (tex(10, false, false), tex(10, true, false), true, &[]),
         (tex(10, false, false), tex(12, false, true), false, &[]),
         (msaa(10, true, false), msaa(10, true, true), false, &[]),

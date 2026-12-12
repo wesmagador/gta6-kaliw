@@ -318,6 +318,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         Mode::Execute { .. } => (true, false),
     };
 
+    // A pool view's hole is allocated in the title's cgroup while dumped, and the OOM cuts the core.
+    if !crate::settings::get().dev.dump_shared
+        && let Err(why) = pengvin_linux::crash::leave_shared_memory_out_of_cores()
+    {
+        tracing::warn!("core dumps keep shared memory: {why}");
+    }
     if execute {
         check_cpu_features()?;
         pengvin_linux::wait::supported().map_err(anyhow::Error::msg)?;
@@ -523,16 +529,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
     }
     let auto_pager = matches!(mode, Mode::Execute { auto_pager: true });
-    let pager_vram = dev.pager_vram && (!auto_pager || gate_hooks.is_some());
-    if pager_vram {
-        crate::stream_pager::ledger::set_switches(crate::stream_pager::ledger::Switches::of(dev));
-        println!("pager vram     placed chunks in card memory, the title's writes into them told (dev.pager_vram)");
-    }
-    if dev.nv05 && (gate_hooks.is_some() || pager_vram) {
+    if dev.nv05 && (gate_hooks.is_some() || (dev.pager_vram && !auto_pager)) {
         let mapped = Mapped { base, size };
+        let switches = crate::stream_pager::ledger::Switches::of(dev);
         // SAFETY: the retail image is mapped and no title thread has started.
         // Any refusal exits this launch before title code can see the image.
-        unsafe { crate::stream_pager::startup::install(&hash, &mapped, base) }?;
+        unsafe { crate::stream_pager::startup::install(&hash, &mapped, base, switches, auto_pager) }?;
     }
     if crate::settings::get().dev.rico.key_prompts {
         if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {

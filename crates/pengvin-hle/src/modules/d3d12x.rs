@@ -42,7 +42,7 @@ unsafe extern "win64" fn create_device(
 
 fn host_gpu_failed(what: &str) -> ! {
     pengvin_loader::log_crash(&format!("PengVIn: host GPU failure: {what}"));
-    std::process::exit(1);
+    pengvin_linux::sys::exit_now(1);
 }
 
 pub(crate) fn module() -> HleModule {

@@ -220,6 +220,7 @@ fn cache_observation(root: &Path, listed: usize) -> Option<ShaderObjectCache> {
 pub(crate) struct ObjectStore {
     root: PathBuf,
     spirv_root: PathBuf,
+    merged_root: PathBuf,
     hits: AtomicU64,
     delta_hits: AtomicU64,
     misses: AtomicU64,
@@ -233,6 +234,7 @@ impl ObjectStore {
     pub(crate) fn open(base_dir: PathBuf, identity: ObjectStoreIdentity) -> Self {
         let root = base_dir.join(identity.dir_name());
         let spirv_root = base_dir.join(identity.spirv_dir_name());
+        let merged_root = base_dir.join(format!("{}-merged", identity.dir_name()));
         if preload::on() {
             preload::start(&root);
         } else {
@@ -241,6 +243,7 @@ impl ObjectStore {
         Self {
             root,
             spirv_root,
+            merged_root,
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -308,6 +311,27 @@ impl ObjectStore {
 
     pub(crate) fn save_spirv(&self, spirv_key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
         self.save_in(&self.spirv_root, spirv_key, binary)
+    }
+
+    /// Records that the object `key` is the merged object of translation `merged` run as
+    /// program `variant` ([`pengvin_shader::merge`]).
+    pub(crate) fn save_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<usize> {
+        let mut record = merged.to_vec();
+        record.extend_from_slice(&variant.to_le_bytes());
+        self.save_in(&self.merged_root, key, &record)
+    }
+
+    /// The merged translation and the variant the object `key` runs as, when one was recorded.
+    pub(crate) fn load_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {
+        if SET_ASIDE.load(Ordering::Relaxed) {
+            return None;
+        }
+        let raw = std::fs::read(Self::entry_path_in(&self.merged_root, key)).ok()?;
+        check_entry(&raw).ok()?;
+        let record = raw.get(HEADER_LEN..).filter(|r| r.len() == 36)?;
+        let merged: [u8; 32] = record[..32].try_into().ok()?;
+        let variant = u32::from_le_bytes(record[32..].try_into().ok()?);
+        (variant < pengvin_shader::merge::MAX_PROGRAMS as u32).then_some((merged, variant))
     }
 
     pub(crate) fn load(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
@@ -822,6 +846,33 @@ mod tests {
         let warm = store.cache_observation().unwrap();
         assert_eq!(warm.key, cold.key);
         assert_eq!(warm.listed, 2);
+    }
+
+    #[test]
+    fn a_merged_record_loads_only_as_it_was_saved() {
+        let scratch = Scratch::new("merged");
+        let store = scratch.store();
+        let merged = key(0x77, 0x01);
+        let cases: [(&str, u32, Option<&[u8]>, Option<([u8; 32], u32)>); 3] = [
+            ("a record as saved", 3, None, Some((merged, 3))),
+            ("a variant past the last program", pengvin_shader::merge::MAX_PROGRAMS as u32, None, None),
+            ("a record with a word more", 3, Some(&[0, 0, 0, 0]), None),
+        ];
+        for (k, (what, variant, extra, want)) in cases.into_iter().enumerate() {
+            // Arrange
+            let member = key(0x10, k as u8);
+            match extra {
+                None => store.save_merged(&member, &merged, variant).map(drop),
+                Some(extra) => store.save_in(&store.merged_root, &member, &[merged.as_slice(), &variant.to_le_bytes(), extra].concat()).map(drop),
+            }
+            .expect("saved");
+
+            // Act
+            let got = store.load_merged(&member);
+
+            // Assert
+            assert_eq!(got, want, "{what}");
+        }
     }
 
     #[test]

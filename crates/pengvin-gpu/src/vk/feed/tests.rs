@@ -25,6 +25,8 @@ struct Ram {
     scans: Cell<usize>,
     card: Vec<View>,
     card_generation: u64,
+    unknown_generation: bool,
+    card_scans: Cell<usize>,
     fail_read: bool,
     mapped_reads: Cell<usize>,
     read_bytes: Cell<usize>,
@@ -66,6 +68,11 @@ impl Ram {
         ram
     }
 
+    fn card_mut(&mut self) -> &mut Vec<View> {
+        self.card_generation += 1;
+        &mut self.card
+    }
+
     fn write(&mut self, pool: u64, offset: u64, bytes: &[u8]) {
         let pool = self.pools.get_mut(&pool).expect("the pool");
         pool[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
@@ -78,7 +85,7 @@ impl Ram {
 
 impl Title for Ram {
     fn card_generation(&self) -> Option<u64> {
-        Some(self.card_generation)
+        (!self.unknown_generation).then_some(self.card_generation)
     }
 
     fn cpu_generation(&self) -> Option<(u64, u64)> {
@@ -91,6 +98,9 @@ impl Title for Ram {
     }
 
     fn card(&self, at: u64, end: u64) -> Vec<View> {
+        if (at, end) == (0, u64::MAX) {
+            self.card_scans.set(self.card_scans.get() + 1);
+        }
         clip(&self.card, at, end)
     }
 
@@ -341,21 +351,23 @@ impl Setup {
 #[test]
 fn the_runs_of_changed_words_are_exact() {
     let was = vec![0u8; 64];
-    assert!(changed_capped(&was, &was, None).0.is_empty());
+    let mut runs = Vec::new();
     let mut now = was.clone();
     now[0] = 1;
     now[7] = 1;
     now[8] = 1;
     now[20..37].fill(1);
     now[63] = 1;
-    assert_eq!(
-        changed_capped(&was, &now, None).0,
-        [(0, 12), (20, 40), (60, 64)]
-    );
+    changed_capped(&was, &now, None, &mut runs);
+    assert_eq!(runs, [(0, 12), (20, 40), (60, 64)]);
+    changed_capped(&was, &was, None, &mut runs);
+    assert!(runs.is_empty());
     now.fill(0);
     now[62] = 1;
-    assert_eq!(changed_capped(&was[..63], &now[..63], None).0, [(60, 63)]);
-    assert_eq!(changed_capped(&was[..63], &[1; 63], None).0, [(0, 63)]);
+    changed_capped(&was[..63], &now[..63], None, &mut runs);
+    assert_eq!(runs, [(60, 63)]);
+    changed_capped(&was[..63], &[1; 63], None, &mut runs);
+    assert_eq!(runs, [(0, 63)]);
 }
 
 #[test]
@@ -379,6 +391,14 @@ fn the_feed_reuses_merged_watch_runs_until_cpu_views_change() {
     marks.calls.borrow_mut().clear();
     pages.written(&ram, &mut marks);
     assert_eq!(*marks.calls.borrow(), [(T, T + P), (T + 5 * P, T + 6 * P)]);
+}
+
+#[test]
+fn the_feed_rescans_card_views_each_flush_without_a_generation() {
+    let setup = Setup::new(Ram { unknown_generation: true, ..Ram::default() });
+    setup.flush(&[]).unwrap();
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.ram.borrow().card_scans.get(), 2);
 }
 
 #[test]
@@ -515,21 +535,30 @@ fn where_the_card_and_the_cpu_write_one_page_each_keeps_its_own_bytes() {
 }
 
 #[test]
-fn a_word_the_cpu_writes_back_with_its_last_sent_value_keeps_the_cards() {
-    let setup = Setup::new(Ram::one(1, 3));
+fn a_write_matching_the_shadow_keeps_card_bytes_except_where_announced() {
+    let mut ram = Ram::one(1, 0);
+    ram.pools.get_mut(&1).unwrap().fill(0);
+    let setup = Setup::new(ram);
     setup.flush(&[Change::Given(T, P)]).unwrap();
     setup.sent();
-    let was = setup.in_ram(T + 8, 4);
     setup.card.borrow_mut().write(T + 8, &[0xcc; 4]);
-    setup.cpu_writes(T + 8, &was);
+    setup.cpu_writes(T + 8, &[0; 4]);
     setup.flush(&[]).unwrap();
     assert!(setup.sent().is_empty());
     assert_eq!(setup.on_card(T + 8, 4), [0xcc; 4]);
+
+    setup.cpu_writes(T + 9, &[0; 2]);
+    setup.feed.announce(T + 9, T + 11);
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.on_card(T + 8, 4), [0xcc, 0, 0, 0xcc]);
+    assert_eq!(setup.sent()[0].regions, [(T + 9, 2)]);
 }
 
 #[test]
 fn a_value_the_card_wrote_is_stored_in_ram_and_never_sent_back_over_a_newer_one() {
     let setup = Setup::new(Ram::one(1, 3));
+    setup.card_wrote(T, &[1]).unwrap();
+    assert_eq!(setup.ram.borrow().card_scans.get(), 0);
     setup.flush(&[Change::Given(T, P)]).unwrap();
     setup.sent();
     setup.card.borrow_mut().write(T + 8, &[0x11; 4]);
@@ -540,6 +569,7 @@ fn a_value_the_card_wrote_is_stored_in_ram_and_never_sent_back_over_a_newer_one(
     setup.cpu_writes(T + 1000, &[0x33; 4]);
     setup.flush(&[]).unwrap();
     assert_eq!(setup.sent()[0].regions, [(T + 1000, 4)]);
+    assert_eq!(setup.ram.borrow().card_scans.get(), 1);
     assert_eq!(setup.on_card(T + 8, 4), [0x22; 4], "the card's newer value stays");
     assert_eq!(setup.card_wrote(T + 2 * P, &[0x44; 4]), Ok(0), "no pool page under it");
 }
@@ -567,7 +597,7 @@ fn a_page_shown_other_pool_pages_is_sent_the_new_pages_whole() {
     setup.sent();
     {
         let mut ram = setup.ram.borrow_mut();
-        ram.card = vec![shown(T, P, 1, 0), shown(T + P, P, 2, 0)];
+        *ram.card_mut() = vec![shown(T, P, 1, 0), shown(T + P, P, 2, 0)];
         ram.cpu = ram.card.clone();
     }
     setup
@@ -582,7 +612,7 @@ fn pages_whose_pieces_were_taken_are_sent_nothing_until_given_again() {
     let setup = Setup::new(Ram::one(2, 3));
     setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
     setup.sent();
-    setup.ram.borrow_mut().card.clear();
+    setup.ram.borrow_mut().card_mut().clear();
     setup.flush(&[Change::Taken(T, 2 * P)]).unwrap();
     assert_eq!(setup.feed.counts().0, 0, "what was sent there is forgotten");
     setup.cpu_writes(T + 5, &[1]);
@@ -591,12 +621,46 @@ fn pages_whose_pieces_were_taken_are_sent_nothing_until_given_again() {
         setup.sent().is_empty(),
         "no view, no piece: nothing to send"
     );
-    setup.ram.borrow_mut().card.push(shown(T, 2 * P, 1, 0));
+    setup.ram.borrow_mut().card_mut().push(shown(T, 2 * P, 1, 0));
     setup
         .flush(&[Change::Fresh(T, 2 * P), Change::Given(T, 2 * P)])
         .unwrap();
     assert_eq!(setup.sent()[0].regions, [(T, 2 * P)]);
     assert_eq!(setup.on_card(T, 2 * P), setup.in_ram(T, 2 * P));
+}
+
+#[test]
+fn taken_removes_only_owed_page_starts_in_the_range() {
+    let edge = 64 * P;
+    let last = u64::MAX - (P - 1);
+    let ram = Ram {
+        card: vec![shown(edge - 2 * P, 6 * P, 1, 0), shown(last, P - 1, 2, 0)],
+        ..Ram::default()
+    };
+    let mut pages = Pages::default();
+    let changes = [
+        Change::Given(last, P),
+        Change::Fresh(edge - 2 * P, 6 * P),
+        Change::Given(edge - 2 * P, 6 * P),
+        Change::Taken(edge - P + 1, P),
+        Change::Taken(edge + 2 * P, P),
+    ];
+    pages.work(&changes, &ram, &mut Marks::default());
+    let whole = &mut pages.whole;
+    whole.remove(edge - P + 1);
+    whole.remove(edge + 4 * P);
+    assert!(!whole.contains(edge - P + 1));
+    assert!(whole.contains(edge - P));
+    assert_eq!(whole.len, 5);
+    assert_eq!(
+        whole.over(0, u64::MAX).collect::<Vec<_>>(),
+        [edge - 2 * P, edge - P, edge + P, edge + 3 * P, last]
+    );
+
+    let clear = Change::Taken(edge - 2 * P, u64::MAX);
+    let plan = pages.work(&[clear], &ram, &mut Marks::default());
+    assert!(plan.work.is_empty());
+    assert!(pages.whole.is_empty());
 }
 
 #[test]
@@ -606,7 +670,7 @@ fn a_page_owed_whole_whose_view_went_is_owed_nothing() {
     assert!(setup.flush(&[Change::Given(T, 2 * P)]).is_err());
     assert_eq!(setup.feed.counts().1, 2);
     setup.card.borrow_mut().refuse = None;
-    setup.ram.borrow_mut().card.clear();
+    setup.ram.borrow_mut().card_mut().clear();
     assert_eq!(setup.flush(&[]), Ok(None));
     assert!(setup.sent().is_empty(), "nothing read, nothing sent");
     assert_eq!(setup.feed.counts().1, 0);
@@ -659,6 +723,7 @@ fn a_copy_the_card_refuses_changes_nothing_and_the_next_flush_sends_it() {
     );
     setup.card.borrow_mut().refuse = None;
     assert_eq!(setup.flush(&[]), Ok(Some((CLOCK, 2))));
+    assert_eq!(setup.ram.borrow().card_scans.get(), 2);
     let sent = setup.sent();
     assert_eq!(sent[0].regions, [(T + 68, 4)]);
     assert_eq!(sent[0].waits, [BIND, (CLOCK, 1)]);
@@ -1186,7 +1251,7 @@ fn unmap_remap_of_a_slice_uploads_it_whole_and_keeps_its_neighbours_gpu_bytes() 
         setup.flush(&[Change::Given(T, 16 * P)]).unwrap();
         setup.card.borrow_mut().write(T + P, &[221; 16]);
         setup.card.borrow_mut().write(T, &[222; 16]);
-        setup.ram.borrow_mut().card = vec![shown(T + P, 15 * P, 1, P)];
+        *setup.ram.borrow_mut().card_mut() = vec![shown(T + P, 15 * P, 1, P)];
         setup.flush(&[Change::Taken(T, P)]).unwrap();
         let pool = if another_pool { 2 } else { 1 };
         {
@@ -1194,7 +1259,7 @@ fn unmap_remap_of_a_slice_uploads_it_whole_and_keeps_its_neighbours_gpu_bytes() 
             if another_pool {
                 ram.pools.insert(2, bytes(P, 5));
             }
-            ram.card.insert(0, shown(T, P, pool, 0));
+            ram.card_mut().insert(0, shown(T, P, pool, 0));
         }
         setup.sent();
         setup.flush(&[Change::Given(T, P)]).unwrap();
@@ -1531,7 +1596,7 @@ fn an_unmapped_hole_in_an_announcement_is_skipped_and_forgotten() {
     setup.feed.announce(T + P - 1, T + 2 * P + 1);
     setup.flush(&[]).unwrap();
     assert_eq!(setup.sent()[0].regions, [(T + P - 1, 1), (T + 2 * P, 1)]);
-    setup.ram.borrow_mut().card = vec![shown(T, 3 * P, 1, 0)];
+    *setup.ram.borrow_mut().card_mut() = vec![shown(T, 3 * P, 1, 0)];
     setup.flush(&[]).unwrap();
     assert!(setup.sent().is_empty());
 }
@@ -1579,21 +1644,27 @@ fn staging_uses_the_pool_that_joined_the_piece_after_planning() {
             then(&*setup.ram.borrow());
             if !planned.replace(true) {
                 let mut ram = setup.ram.borrow_mut();
-                ram.card_generation += 1;
                 if unmap {
-                    ram.card.remove(0);
+                    ram.card_mut().remove(0);
                     ram.pieces.remove(0);
                     ram.pools.remove(&1);
                 } else {
-                    ram.card[0] = shown(T, P, 2, 0);
+                    ram.card_mut()[0] = shown(T, P, 2, 0);
                     ram.pieces[0].2 = 2;
                 }
             }
         };
         setup.feed.flush(&|| (vec![], None), &quiet, &held).unwrap();
-        let inner = setup.feed.inner();
-        assert_eq!(&inner.pages.shadows.get(ALIAS).unwrap()[..4], &[0x11; 4]);
-        assert_eq!(inner.pages.counts.unread, 0);
+        {
+            let inner = setup.feed.inner();
+            assert_eq!(&inner.pages.shadows.get(ALIAS).unwrap()[..4], &[0x11; 4]);
+            assert_eq!(inner.pages.counts.unread, 0);
+        }
+        setup.ram.borrow_mut().write(2, 0, &[0x33; 4]);
+        setup.feed.announce(T, T + 4);
+        setup.flush(&[]).unwrap();
+        assert_eq!(setup.ram.borrow().card_scans.get(), 2);
+        assert_eq!(setup.on_card(T, 4), if unmap { [0; 4] } else { [0x33; 4] });
     }
 }
 
@@ -1690,21 +1761,21 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
             .unwrap();
         match case {
             Case::PartlyShownAlias => {
-                setup.ram.borrow_mut().card[1].end = ALIAS + P / 2;
+                setup.ram.borrow_mut().card_mut()[1].end = ALIAS + P / 2;
                 setup.flush(&[Change::Taken(ALIAS + P / 2, P / 2)]).unwrap();
             }
             Case::SecondViewOnAlias => {
                 let q = P / 4;
-                setup.ram.borrow_mut().card[1].end = ALIAS + q;
-                setup
-                    .ram
-                    .borrow_mut()
-                    .card
-                    .push(shown(ALIAS + P / 2, P / 2, 1, P / 2));
+                {
+                    let mut ram = setup.ram.borrow_mut();
+                    let card = ram.card_mut();
+                    card[1].end = ALIAS + q;
+                    card.push(shown(ALIAS + P / 2, P / 2, 1, P / 2));
+                }
                 setup.flush(&[Change::Taken(ALIAS + q, q)]).unwrap();
             }
             Case::PartlyShownWriter => {
-                setup.ram.borrow_mut().card[0].end = T + P / 2;
+                setup.ram.borrow_mut().card_mut()[0].end = T + P / 2;
                 setup.flush(&[Change::Taken(T + P / 2, P / 2)]).unwrap();
             }
             Case::Shadowed | Case::Claimed => {}
@@ -1742,6 +1813,7 @@ fn card_bytes_do_not_reach_the_unshown_half_of_a_partly_shown_alias() {
 
     // Straddle the half-page boundary: `[P/2 - 2, P/2)` is pool 1, `[P/2, P/2 + 2)` is pool 2.
     setup.card_wrote(T + P / 2 - 2, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(setup.ram.borrow().card_scans.get(), 1);
     setup.sent();
 
     let at = ALIAS + P / 2;
@@ -1750,6 +1822,31 @@ fn card_bytes_do_not_reach_the_unshown_half_of_a_partly_shown_alias() {
     setup.flush(&[]).unwrap();
     let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
     assert_eq!(regions, [(at, 4)], "the write to pool 2 is sent");
+}
+
+#[test]
+fn card_wrote_rechecks_the_first_view_after_a_remap() {
+    for unknown in [false, true] {
+        let mut ram = Ram::one(1, 5);
+        ram.pools.insert(2, vec![0; P as usize]);
+        let setup = Setup::new(ram);
+        setup.flush(&[Change::Given(T, P)]).unwrap();
+        let at = P / 2 + 1;
+        let before = setup.in_ram(T + at, 1)[0];
+        {
+            let mut ram = setup.ram.borrow_mut();
+            *ram.card_mut() = vec![shown(T, P / 2, 2, 0), shown(T + P / 2, P / 2, 1, P / 2)];
+            ram.unknown_generation = unknown;
+        }
+
+        setup.card_wrote(T + at, &[!before]).unwrap();
+        assert_eq!(setup.in_ram(T + at, 1), [!before]);
+        let byte = setup.feed.inner().pages.shadows.get(T).unwrap()[at as usize];
+        assert_eq!(byte, before, "unknown={unknown}");
+
+        setup.card_wrote(T + at + 1, &[2]).unwrap();
+        assert_eq!(setup.ram.borrow().card_scans.get(), if unknown { 3 } else { 2 });
+    }
 }
 
 #[test]
@@ -1839,6 +1936,7 @@ fn a_wait_keeps_the_unsent_address_on_its_old_shadow_until_retry() {
     }
     setup.sent();
     setup.flush(&[]).unwrap();
+    assert_eq!(setup.ram.borrow().card_scans.get(), 2);
     assert_eq!(setup.sent()[0].regions, [(ALIAS + 32, 4), (ALIAS + P / 2, P / 2)]);
     assert_eq!(setup.feed.shadow_held(), P);
 }
@@ -1892,9 +1990,10 @@ fn joined_alias_inherits_shadow_and_is_not_sent_whole() {
     setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
     assert_eq!(setup.sent().len(), 1);
 
-    setup.ram.borrow_mut().card.push(shown(alias, 2 * P, 1, 0));
+    setup.ram.borrow_mut().card_mut().push(shown(alias, 2 * P, 1, 0));
     setup
         .flush(&[
+            Change::Fresh(alias, 2 * P),
             Change::Joined {
                 at: alias,
                 from: T,
@@ -1918,7 +2017,7 @@ fn joining_a_claimed_initialized_page_sends_nothing_and_the_cpu_s_later_writes_t
     assert!(setup.feed.shadowed().0.is_empty());
 
     let alias = T + 16 * P;
-    setup.ram.borrow_mut().card.push(shown(alias, P, 1, 0));
+    setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
     setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
     setup
         .flush(&[
@@ -1948,7 +2047,7 @@ fn an_address_joining_a_piece_its_source_left_in_the_same_flush_is_sent_only_the
     setup.sent();
 
     let alias = T + 16 * P;
-    setup.ram.borrow_mut().card = vec![shown(alias, P, 1, 0)];
+    *setup.ram.borrow_mut().card_mut() = vec![shown(alias, P, 1, 0)];
     setup.ram.borrow_mut().write(1, 5, &[3; 6]);
     setup.marks.wrote(T + 5, 6);
     setup
@@ -1980,7 +2079,7 @@ fn an_address_joining_a_claimed_page_its_source_left_in_the_same_flush_sends_not
     setup.sent();
 
     let alias = T + 16 * P;
-    setup.ram.borrow_mut().card = vec![shown(alias, P, 1, 0)];
+    *setup.ram.borrow_mut().card_mut() = vec![shown(alias, P, 1, 0)];
     setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
     setup
         .flush(&[
@@ -2010,7 +2109,7 @@ fn a_cpu_write_made_before_an_address_joins_a_claimed_page_is_sent() {
     setup.sent();
 
     let alias = T + 16 * P;
-    setup.ram.borrow_mut().card.push(shown(alias, P, 1, 0));
+    setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
     setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
     setup.ram.borrow_mut().write(1, 5, &[3; 6]);
     setup.marks.wrote(alias + 5, 6);
@@ -2139,7 +2238,7 @@ fn an_address_joining_a_holder_that_moves_to_another_pool_in_the_same_bind_is_se
     setup.sent();
 
     // `d` leaves pool 1's piece for pool 2's, and `b` takes pool 1's piece from `d`.
-    setup.ram.borrow_mut().card = vec![shown(d, P, 2, 0), shown(f, P, 2, 0), shown(b, P, 1, 0)];
+    *setup.ram.borrow_mut().card_mut() = vec![shown(d, P, 2, 0), shown(f, P, 2, 0), shown(b, P, 1, 0)];
     setup
         .flush(&[
             Change::Fresh(d, P),
@@ -2221,7 +2320,7 @@ fn an_address_whose_run_another_address_of_its_piece_sent_keeps_the_bytes_the_ca
 
         setup.ram.borrow().racing.set(None);
         setup.ram.borrow_mut().write(1, 0, &[18]);
-        setup.ram.borrow_mut().card.remove(0);
+        setup.ram.borrow_mut().card_mut().remove(0);
         setup.marks.wrote(alias, 1);
         setup.flush(&[Change::Taken(T, P)]).unwrap();
         let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
@@ -2238,7 +2337,7 @@ fn a_cpu_write_after_the_scan_to_an_address_joining_a_claimed_page_is_sent_next_
     setup.sent();
 
     let alias = T + 16 * P;
-    setup.ram.borrow_mut().card.push(shown(alias, P, 1, 0));
+    setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
     setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
     let racing = setup.ram.borrow().racing.clone();
     *setup.marks.after_scan.borrow_mut() = Some(Box::new(move || racing.set(Some(17))));
@@ -2289,16 +2388,23 @@ fn changed_capped_matches_naive_scan_across_edge_cases_and_run_cap() {
 
     let was = vec![0u8; P as usize];
     // Identical, single-byte boundary diffs, aligned/unaligned multi-word runs, full page, and >16 runs.
-    let mut cases: Vec<Vec<u8>> = vec![was.clone(), vec![0xFFu8; P as usize]];
+    let mut cases: Vec<Vec<u8>> = vec![vec![0xFFu8; P as usize], was.clone()];
     for pos in [0usize, 1, 7, 8, 9, 4088, 4095] {
         let mut buf = was.clone();
         buf[pos] = 1;
         cases.push(buf);
     }
     let mut many = was.clone();
-    for i in 0..24 {
-        many[i * 100 + 3] = (i as u8) + 1;
+    for i in 0..15 {
+        many[i * 8] = 1;
     }
+    many[124..133].fill(1);
+    cases.push(many.clone());
+    for pos in [144, 156, 168] {
+        many[pos] = 1;
+    }
+    cases.push(many.clone());
+    many[4091] = 1;
     cases.push(many);
     let mut mixed = was.clone();
     mixed[5..45].fill(0xAA);
@@ -2306,13 +2412,11 @@ fn changed_capped_matches_naive_scan_across_edge_cases_and_run_cap() {
     mixed[4090..4096].fill(0xCC);
     cases.push(mixed);
 
+    let mut runs = Vec::new();
     for (i, now) in cases.iter().enumerate() {
         for cap in [None, Some(MAX_PAGE_RUNS)] {
-            assert_eq!(
-                changed_capped(&was, now, cap).0,
-                naive(&was, now, cap),
-                "case {i} cap={cap:?}"
-            );
+            changed_capped(&was, now, cap, &mut runs);
+            assert_eq!(runs, naive(&was, now, cap), "case {i} cap={cap:?}");
         }
     }
 }
@@ -2446,7 +2550,7 @@ fn lower_address_copy_blocks_higher_address_zero_fill_on_shared_piece() {
     // and resident all-zero pages (`has_nonzero_alias`).
     let run_pages = MIN_ZERO_FILL / P;
     let run_bytes = run_pages * P;
-    let higher_alias = T + 4 * run_bytes;
+    let higher_alias = T + P;
     for (report_holes, announced) in [(true, false), (false, false), (true, true)] {
         // Pool 1 (mapped at lower address `T`) has non-zero bytes on page 0; Pool 2 (mapped at
         // higher address `higher_alias` sharing piece `(10, 0)`) is all zeros across `run_pages`.
@@ -2482,15 +2586,14 @@ fn lower_address_copy_blocks_higher_address_zero_fill_on_shared_piece() {
         feed.flush(&|| (changes.clone(), None), &quiet, &held).unwrap();
         let sent = std::mem::take(&mut card.borrow_mut().sent);
         assert_eq!(sent.len(), 1);
-        let touches_alias_page0 = sent[0]
-            .regions
-            .iter()
-            .any(|&(at, len)| at <= higher_alias && at + len > higher_alias);
-        assert!(
-            !touches_alias_page0,
-            "report_holes={report_holes}, announced={announced}: higher_alias page 0 overlaps lower-address copy at T and must not be overwritten (regions={:?})",
-            sent[0].regions
+        assert_eq!(
+            sent[0].regions,
+            [(T, P), (higher_alias + P, run_bytes - P)],
+            "report_holes={report_holes}, announced={announced}"
         );
+        if announced {
+            assert_eq!(feed.shadowed().0, [(higher_alias, higher_alias + run_bytes)]);
+        }
         assert_eq!(
             card.borrow().bytes(T, P),
             vec![0xABu8; P as usize],

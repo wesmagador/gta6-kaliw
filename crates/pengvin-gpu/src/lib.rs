@@ -2,6 +2,7 @@
 
 pub mod console;
 pub mod d3d12x;
+pub mod footprint;
 pub mod device;
 pub mod external;
 pub mod frame;

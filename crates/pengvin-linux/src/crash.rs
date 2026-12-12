@@ -460,6 +460,21 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     false
 }
 
+const CORE_FILTER: &str = "/proc/self/coredump_filter";
+
+const DUMP_ANON_SHARED: u32 = 0x2;
+
+/// Keeps anonymous-shared and memfd mappings out of this process's core dumps.
+pub fn leave_shared_memory_out_of_cores() -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(CORE_FILTER).map_err(|e| format!("read {CORE_FILTER}: {e}"))?;
+    let filter = u32::from_str_radix(text.trim(), 16)
+        .map_err(|e| format!("parse {CORE_FILTER} {text:?}: {e}"))?;
+    // The kernel parses the write with base 0, so the 0x prefix keeps it hex.
+    std::fs::write(CORE_FILTER, format!("0x{:x}", filter & !DUMP_ANON_SHARED))
+        .map_err(|e| format!("write {CORE_FILTER}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +492,38 @@ mod tests {
         let mut out = Vec::new();
         log.read_to_end(&mut out).unwrap();
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn core_filter() -> u32 {
+        u32::from_str_radix(std::fs::read_to_string(CORE_FILTER).unwrap().trim(), 16).unwrap()
+    }
+
+    #[test]
+    fn the_core_filter_loses_only_the_shared_memory_bit() {
+        // The filter belongs to the process, so the change happens in a child.
+        const CHILD: &str = "PENGVIN_TEST_CORE_FILTER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::fs::write(CORE_FILTER, "0x33").unwrap();
+            assert_eq!(core_filter(), 0x33);
+            leave_shared_memory_out_of_cores().unwrap();
+            assert_eq!(core_filter(), 0x31);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash::tests::the_core_filter_loses_only_the_shared_memory_bit",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

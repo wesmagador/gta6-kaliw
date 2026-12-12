@@ -779,10 +779,15 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
                                 GLSL_UNPACK_HALF_2X16 => {
                                     vec![bits(half(x as u16)), bits(half((x >> 16) as u16))]
                                 }
-                                GLSL_F_ABS => vec![x & 0x7FFF_FFFF],
+                                GLSL_F_ABS => v(&a[4]).iter().map(|&x| x & 0x7FFF_FFFF).collect(),
                                 GLSL_N_MIN => vec![bits(float(x).min(float(y.unwrap())))],
                                 GLSL_N_MAX => vec![bits(float(x).max(float(y.unwrap())))],
-                                GLSL_FMA => vec![bits(float(x).mul_add(float(y.unwrap()), float(s(&a[6]))))],
+                                GLSL_FMA => v(&a[4])
+                                    .iter()
+                                    .zip(v(&a[5]))
+                                    .zip(v(&a[6]))
+                                    .map(|((&a, &b), &c)| bits(float(a).mul_add(float(b), float(c))))
+                                    .collect(),
                                 GLSL_U_MIN => vec![x.min(y.unwrap())],
                                 GLSL_U_MAX => vec![x.max(y.unwrap())],
                                 GLSL_S_MIN => {

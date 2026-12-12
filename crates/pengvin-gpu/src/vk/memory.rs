@@ -226,6 +226,7 @@ pub struct Allocation {
     unknown: Vec<(u64, u64)>,
     zeroed: bool,
     aliasable: bool,
+    used_for: Option<ImageUse>,
 }
 
 impl Allocation {
@@ -254,6 +255,7 @@ impl Allocation {
             unknown: Vec::new(),
             zeroed: false,
             aliasable,
+            used_for: None,
         }
     }
 
@@ -300,7 +302,18 @@ impl Allocation {
                 self.unknown.push((shifted, len));
             }
         }
+        let before = self.size;
         self.size += next.size;
+        if let Some(used_for) = self.used_for {
+            IN_USE.sub(used_for, before);
+        }
+        if let Some(used_for) = next.used_for {
+            IN_USE.sub(used_for, next.size);
+        }
+        self.used_for = self.used_for.or(next.used_for);
+        if let Some(used_for) = self.used_for {
+            IN_USE.add(used_for, self.size);
+        }
         self.zeroed &= next.zeroed;
         let kind = next.memory_type as usize;
         if let Some(heap) = HEAP.get() {
@@ -324,7 +337,13 @@ impl Allocation {
             unknown: theirs,
             zeroed: self.zeroed,
             aliasable: false,
+            used_for: self.used_for,
         };
+        if let Some(used_for) = self.used_for {
+            IN_USE.sub(used_for, self.size);
+            IN_USE.add(used_for, keep);
+            IN_USE.add(used_for, rest.size);
+        }
         self.unknown = mine;
         self.size = keep;
         if let Some(heap) = HEAP.get() {
@@ -334,8 +353,17 @@ impl Allocation {
     }
 }
 
+impl Allocation {
+    fn uncount(&mut self) {
+        if let Some(used_for) = self.used_for.take() {
+            IN_USE.sub(used_for, self.size);
+        }
+    }
+}
+
 impl Drop for Allocation {
     fn drop(&mut self) {
+        self.uncount();
         if let Some(heap) = HEAP.get() {
             heap.give_back(self);
         }
@@ -1361,6 +1389,76 @@ impl ImageUse {
     fn index(self) -> usize {
         self as usize
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Depth => "depth",
+            Self::Storage => "storage",
+            Self::Sampled => "sampled",
+        }
+    }
+}
+
+const SIZE_CLASSES: [(&str, u64); 6] = [
+    ("under_64k", 64 << 10),
+    ("under_1m", 1 << 20),
+    ("under_4m", 4 << 20),
+    ("under_16m", 16 << 20),
+    ("under_64m", 64 << 20),
+    ("from_64m", u64::MAX),
+];
+
+/// Image allocations in card blocks as `[count, bytes]` by what the image is for and its size class.
+struct InUse([AtomicU64; ImageUse::ALL.len() * SIZE_CLASSES.len() * 2]);
+
+static IN_USE: InUse = InUse([const { AtomicU64::new(0) }; ImageUse::ALL.len() * SIZE_CLASSES.len() * 2]);
+
+impl InUse {
+    fn cell(what: ImageUse, class: usize) -> usize {
+        (what.index() * SIZE_CLASSES.len() + class) * 2
+    }
+
+    fn class(size: u64) -> usize {
+        SIZE_CLASSES.partition_point(|&(_, below)| size >= below)
+    }
+
+    fn add(&self, what: ImageUse, size: u64) {
+        let cell = Self::cell(what, Self::class(size));
+        self.0[cell].fetch_add(1, Ordering::Relaxed);
+        self.0[cell + 1].fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn sub(&self, what: ImageUse, size: u64) {
+        let cell = Self::cell(what, Self::class(size));
+        self.0[cell].fetch_sub(1, Ordering::Relaxed);
+        self.0[cell + 1].fetch_sub(size, Ordering::Relaxed);
+    }
+
+    fn get(&self, what: ImageUse, class: usize) -> (u64, u64) {
+        let cell = Self::cell(what, class);
+        (self.0[cell].load(Ordering::Relaxed), self.0[cell + 1].load(Ordering::Relaxed))
+    }
+}
+
+pub(crate) fn tell_images(when: &str) {
+    for what in ImageUse::ALL {
+        let classes: Vec<_> = (0..SIZE_CLASSES.len()).map(|class| IN_USE.get(what, class)).collect();
+        let by_size = SIZE_CLASSES
+            .iter()
+            .zip(&classes)
+            .map(|(&(name, _), &(n, bytes))| format!("{name}_n={n} {name}_mb={}", bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            when,
+            image_use = what.name(),
+            images = classes.iter().map(|c| c.0).sum::<u64>(),
+            mb = classes.iter().map(|c| c.1).sum::<u64>() >> 20,
+            by_size,
+            "card memory: image allocations in card blocks, by what the title asked the image for"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -1386,12 +1484,7 @@ impl Spilled {
             .iter()
             .map(|&what| {
                 let i = what.index();
-                let name = match what {
-                    ImageUse::Target => "target",
-                    ImageUse::Depth => "depth",
-                    ImageUse::Storage => "storage",
-                    ImageUse::Sampled => "sampled",
-                };
+                let name = what.name();
                 format!(
                     "{name}_mb={} {name}_images={} {name}_largest_mb={}",
                     self.bytes[i].load(Ordering::Relaxed) >> 20,
@@ -1485,7 +1578,7 @@ pub fn allocate(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: Imag
         let Some(kind) = kind else {
             continue;
         };
-        if let Some(allocation) = heap.take(kind, size, align, grow) {
+        if let Some(allocation) = heap.take(kind, size, align, grow).map(|allocation| heap.counted(allocation, what)) {
             if Some(kind) == spill && spill != card {
                 heap.note_spill(size, what);
             }
@@ -1521,13 +1614,13 @@ pub fn is_card_only(ctx: &'static VkContext, kind: u32) -> bool {
 
 /// An image block in card-only memory (`dev.targets_on_card`), or None when there is no such type for the image
 /// or the card has no room: the caller then takes title memory as before. Never spills to RAM.
-pub fn allocate_card_only(ctx: &'static VkContext, reqs: &VkMemoryRequirements) -> Option<Allocation> {
+pub fn allocate_card_only(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: ImageUse) -> Option<Allocation> {
     let kind = card_only_type(ctx, reqs.memoryTypeBits)?;
     let heap = heap(ctx);
     if !heap.card_room[kind as usize].load(Ordering::Acquire) {
         return None;
     }
-    heap.take(kind, granted(reqs.size), reqs.alignment.max(GRANULE).next_power_of_two(), true)
+    heap.take(kind, granted(reqs.size), reqs.alignment.max(GRANULE).next_power_of_two(), true).map(|allocation| heap.counted(allocation, what))
 }
 
 pub fn sparse(ctx: &'static VkContext) -> bool {
@@ -2158,6 +2251,7 @@ impl Heap {
             memoryTypeIndex: kind,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::ImageBlock);
         let res = unsafe { (self.ctx.dev.allocate_memory)(self.ctx.device, &info, std::ptr::null(), &mut memory) };
         if res != VK_SUCCESS {
             tracing::warn!(kind, mb = size >> 20, res, "no image memory block");
@@ -2167,6 +2261,16 @@ impl Heap {
             return None;
         }
         Some(Backing { memory, base: 0, address: 0, window: 0 })
+    }
+
+    /// Counts an image allocation in card blocks (the memory `usage_peek` calls `card_`) by what the image is for.
+    fn counted(&self, mut allocation: Allocation, what: ImageUse) -> Allocation {
+        let kind = allocation.memory_type;
+        if crate::footprint::ON && kind != self.space && kind != self.pages && self.title != Some(kind) && device_local(self.ctx, kind) {
+            allocation.used_for = Some(what);
+            IN_USE.add(what, allocation.size);
+        }
+        allocation
     }
 
     fn release(&self, kind: u32, backing: Backing) {
@@ -2187,7 +2291,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
     }
 
     fn finish_packed_take(
@@ -3159,6 +3263,39 @@ mod zero_tests {
     }
 
     #[test]
+    fn image_counts_return_to_zero_through_split_merge_and_uncount() {
+        // Sizes in the largest class, which no lavapipe test allocates, and only split pieces are
+        // merged, so the heap's counts that other tests share are left as they were.
+        const BIG: u64 = 1 << 30;
+        let large = SIZE_CLASSES.len() - 1;
+        let counted = |what| {
+            let mut a = Allocation::for_test(2 * BIG, false);
+            a.used_for = Some(what);
+            IN_USE.add(what, a.size);
+            a
+        };
+        let what = ImageUse::Storage;
+        let mut a = counted(what);
+        let rest = a.split(BIG).unwrap();
+        assert_eq!(IN_USE.get(what, large), (2, 2 * BIG));
+        a.merge_adjacent(rest);
+        assert_eq!(IN_USE.get(what, large), (1, 2 * BIG));
+        a.uncount();
+        assert_eq!(IN_USE.get(what, large), (0, 0));
+
+        let other = ImageUse::Depth;
+        let mut plain = Allocation::for_test(2 * BIG, false);
+        let mut next = plain.split(BIG).unwrap();
+        next.used_for = Some(other);
+        IN_USE.add(other, next.size);
+        plain.merge_adjacent(next);
+        assert_eq!(IN_USE.get(other, large), (1, 2 * BIG));
+        plain.uncount();
+        assert_eq!(IN_USE.get(other, large), (0, 0));
+        let _fake = [a, plain].map(std::mem::ManuallyDrop::new);
+    }
+
+    #[test]
     fn split_unknown_moves_the_part_after_keep_to_zero() {
         let (mine, theirs) = split_unknown(&[(0, 4), (6, 6), (14, 2)], 8);
         assert_eq!(mine, vec![(0, 4), (6, 2)]);
@@ -3194,7 +3331,7 @@ mod zero_tests {
 
     #[test]
     fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false };
+        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
         let mut rest = a.split(4 * PAGE).unwrap();
         assert_eq!(a.window, 0x1000_0000);
         assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
@@ -3219,6 +3356,7 @@ mod zero_tests {
             unknown: vec![(2 * PAGE, 2 * PAGE)],
             zeroed: false,
             aliasable: false,
+            used_for: None,
         };
         let b = Allocation {
             memory: 7,
@@ -3231,6 +3369,7 @@ mod zero_tests {
             unknown: vec![(0, PAGE), (3 * PAGE, PAGE)],
             zeroed: false,
             aliasable: false,
+            used_for: None,
         };
         assert!(a.can_merge_with(&b));
         a.merge_adjacent(b);

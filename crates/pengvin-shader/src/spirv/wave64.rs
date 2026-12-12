@@ -269,7 +269,7 @@ fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
     false
 }
 
-fn is_ballot_producer(name: &str) -> bool {
+pub(crate) fn is_ballot_producer(name: &str) -> bool {
     name.starts_with("v_cmp_")
         || name.starts_with("v_cmpx_")
         || name.contains("_co_")
@@ -8304,14 +8304,16 @@ enum HoistNode {
     Loop(Vec<HoistNode>),
     Break,
     Continue,
+    Exit(u32),
+    Dispatch(Vec<Vec<HoistNode>>),
 }
 
 impl HoistNode {
     /// True when the node can leave the rest of the innermost hoisted loop's iteration
-    /// (`Break`/`Continue`, or an `If` holding one outside a nested hoisted loop).
+    /// (`Break`/`Continue`/`Exit`, or an `If`/`Dispatch` holding one outside a nested hoisted loop).
     fn escapes(&self) -> bool {
         match self {
-            HoistNode::Break | HoistNode::Continue => true,
+            HoistNode::Break | HoistNode::Continue | HoistNode::Exit(_) => true,
             HoistNode::If {
                 then_nodes,
                 else_nodes,
@@ -8322,6 +8324,9 @@ impl HoistNode {
                         .as_ref()
                         .is_some_and(|e| e.iter().any(HoistNode::escapes))
             }
+            HoistNode::Dispatch(arms) => {
+                arms.iter().any(|arm| arm.iter().any(HoistNode::escapes))
+            }
             HoistNode::Inline(_)
             | HoistNode::LocalHalf(..)
             | HoistNode::Block(_)
@@ -8329,20 +8334,33 @@ impl HoistNode {
         }
     }
 
-    fn has_loop(&self) -> bool {
+    fn max_loop_depth(&self) -> u32 {
         match self {
-            HoistNode::Loop(_) => true,
+            HoistNode::Loop(body) => {
+                1 + body.iter().map(HoistNode::max_loop_depth).max().unwrap_or(0)
+            }
             HoistNode::If {
                 then_nodes,
                 else_nodes,
                 ..
             } => {
-                then_nodes.iter().any(HoistNode::has_loop)
-                    || else_nodes
-                        .as_ref()
-                        .is_some_and(|e| e.iter().any(HoistNode::has_loop))
+                let t = then_nodes
+                    .iter()
+                    .map(HoistNode::max_loop_depth)
+                    .max()
+                    .unwrap_or(0);
+                let e = else_nodes
+                    .as_ref()
+                    .and_then(|e| e.iter().map(HoistNode::max_loop_depth).max())
+                    .unwrap_or(0);
+                t.max(e)
             }
-            _ => false,
+            HoistNode::Dispatch(arms) => arms
+                .iter()
+                .flat_map(|arm| arm.iter().map(HoistNode::max_loop_depth))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
         }
     }
 }
@@ -9145,21 +9163,31 @@ impl<'a> LoweringCtx<'a> {
         // Hoisted loops keep one u32 per wave in LDS; with the deferred-RFL slots it must fit in
         // the 6 u32s `coop_barrier` reserves (`reserved_lds_bytes`), which this plan does not
         // otherwise use.
-        let has_hoisted_loop = steps.iter().any(|st| match st {
-            UniformStep::HoistedYieldIf {
-                then_nodes,
-                else_nodes,
-                ..
-            } => {
-                then_nodes.iter().any(HoistNode::has_loop)
-                    || else_nodes
+        let max_hoist_loop_depth = steps
+            .iter()
+            .map(|st| match st {
+                UniformStep::HoistedYieldIf {
+                    then_nodes,
+                    else_nodes,
+                    ..
+                } => {
+                    let t = then_nodes
+                        .iter()
+                        .map(HoistNode::max_loop_depth)
+                        .max()
+                        .unwrap_or(0);
+                    let e = else_nodes
                         .as_ref()
-                        .is_some_and(|e| e.iter().any(HoistNode::has_loop))
-            }
-            _ => false,
-        });
+                        .and_then(|e| e.iter().map(HoistNode::max_loop_depth).max())
+                        .unwrap_or(0);
+                    t.max(e)
+                }
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
         let waves = self.w64.plan.max_waves.max(1);
-        if has_hoisted_loop && waves * (1 + max_deferred_slots) > 6 {
+        if max_hoist_loop_depth > 0 && waves * (max_hoist_loop_depth + max_deferred_slots) > 6 {
             refuse("hoisted loop flags do not fit the reserved LDS");
             return None;
         }
@@ -9287,12 +9315,25 @@ impl<'a> LoweringCtx<'a> {
             }
             Region::Break if in_loop => Some(vec![HoistNode::Break]),
             Region::Continue if in_loop => Some(vec![HoistNode::Continue]),
+            Region::Exit(k) if in_loop => Some(vec![HoistNode::Exit(*k)]),
+            Region::Dispatch(arms) => {
+                let mut planned = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    planned.push(self.plan_hoisted_arm(
+                        arm,
+                        block_yields,
+                        local_meta,
+                        cont_live,
+                        in_loop,
+                    )?);
+                }
+                Some(vec![HoistNode::Dispatch(planned)])
+            }
             Region::End(_)
             | Region::Return
             | Region::Break
             | Region::Continue
-            | Region::Exit(_)
-            | Region::Dispatch(_) => None,
+            | Region::Exit(_) => None,
         }
     }
 
@@ -9612,17 +9653,53 @@ impl<'a> LoweringCtx<'a> {
                     else_nodes,
                 } => self.lower_hoisted_if(*header, cond_op, then_nodes, else_nodes.as_deref())?,
                 HoistNode::Loop(body) => self.lower_hoisted_loop(body)?,
-                HoistNode::Break | HoistNode::Continue => {
+                HoistNode::Break | HoistNode::Continue | HoistNode::Exit(_) => {
+                    if let HoistNode::Exit(k) = node {
+                        let var = self.exit_var();
+                        let v = self.b.const_u32(*k);
+                        self.b.store(var, v);
+                    }
                     let hoist = self.w64_hoist.as_ref().expect("hoisted arm");
                     let lp = hoist.loops.last().ok_or_else(|| {
                         SpirvError::Lowering("hoisted break outside a hoisted loop".into())
                     })?;
                     let (active, run) = (lp.active, lp.run);
                     let c_false = self.b.const_bool(false);
-                    if matches!(node, HoistNode::Break) {
+                    if matches!(node, HoistNode::Break | HoistNode::Exit(_)) {
                         self.b.store(active, c_false);
                     }
                     self.b.store(run, c_false);
+                }
+                HoistNode::Dispatch(arms) => {
+                    if !arms.is_empty() {
+                        let var = self.exit_var();
+                        let u32_ty = self.b.ty_u32();
+                        let bool_ty = self.b.ty_bool();
+                        let sel = self.b.load(u32_ty, var);
+                        let f = self.b.const_bool(false);
+                        let last = arms.len() - 1;
+                        let mut pred_vars = Vec::with_capacity(arms.len());
+                        for (k, arm) in arms.iter().enumerate() {
+                            if arm.is_empty() {
+                                pred_vars.push(None);
+                                continue;
+                            }
+                            let pv = self.b.local_var_init(bool_ty, f);
+                            let kc = self.b.const_u32(k as u32);
+                            let cond = if k == last {
+                                self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[sel, kc])
+                            } else {
+                                self.b.emit_res(OP_I_EQUAL, bool_ty, &[sel, kc])
+                            };
+                            self.b.store(pv, cond);
+                            pred_vars.push(Some(pv));
+                        }
+                        for (pv, arm) in pred_vars.into_iter().zip(arms.iter()) {
+                            if let Some(pv) = pv {
+                                self.lower_hoisted_level(pv, false, arm)?;
+                            }
+                        }
+                    }
                 }
             }
         }

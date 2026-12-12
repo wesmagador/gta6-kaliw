@@ -465,6 +465,7 @@ mod tests {
                 slot: 6,
             }]),
             rq_null_tlas_counter: None,
+            variants: None,
             pixel_reads: HashedPixelReads(None),
         }
     }

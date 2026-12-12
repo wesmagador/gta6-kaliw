@@ -924,9 +924,7 @@ impl SwapchainPresenter {
         let acquire_sem = self.acquire_semaphores[slot];
         let cmd = self.cmd_buffers[slot];
 
-        VkError::check("vkWaitForFences(present)", unsafe {
-            (self.ctx.dev.wait_for_fences)(self.ctx.device, 1, &fence, VK_TRUE, u64::MAX)
-        })?;
+        self.ctx.wait_fence(fence)?;
 
         let acquire_fn = match &self.framegen {
             Some(framegen) => framegen.acquire(),

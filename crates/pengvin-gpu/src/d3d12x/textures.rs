@@ -1033,11 +1033,68 @@ impl GpuWriteGuard {
 pub(crate) struct RetileHold {
     _images: Vec<Arc<NativeImage>>,
     _gpu_write: Option<GpuWriteGuard>,
+    _sources: Vec<SourceCopy>,
+}
+
+/// A retile's source copied by the CPU into a buffer the card reads, held until the submission that reads it retires.
+struct SourceCopy {
+    ctx: &'static crate::vk::VkContext,
+    buffer: Option<crate::vk::VkBufferAlloc>,
+}
+
+impl Drop for SourceCopy {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.ctx.destroy_buffer_alloc(buffer);
+        }
+    }
+}
+
+/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), yet the title
+/// makes textures there (the phone's photos): the CPU copies such a source into a buffer the card reads.
+fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u64) -> Option<SourceCopy> {
+    use crate::vk::ffi::{
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if len > isize::MAX as u64 || !crate::um::mapped(src_va as usize, len as usize) {
+        return None;
+    }
+    let buffer = ctx
+        .create_buffer(
+            len,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true,
+        )
+        .ok()?;
+    let copy = SourceCopy { ctx, buffer: Some(buffer) };
+    let buffer = copy.buffer.as_ref()?;
+    if buffer.mapped.is_null() || buffer.device_address == 0 {
+        return None;
+    }
+    let dst = unsafe {
+        buffer.mapped.write_bytes(0, len as usize);
+        std::slice::from_raw_parts_mut(buffer.mapped, len as usize)
+    };
+    if !read(src_va, dst) {
+        return None;
+    }
+    let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if times <= 8 || times.is_power_of_two() {
+        tracing::info!(
+            at = format_args!("{src_va:#x}"),
+            len = format_args!("{len:#x}"),
+            times,
+            "a retile's source is in title memory asked for without GPU access: retiled from a CPU copy"
+        );
+    }
+    Some(copy)
 }
 
 impl RetileHold {
     pub(crate) fn is_empty(&self) -> bool {
-        self._images.is_empty() && self._gpu_write.is_none()
+        self._images.is_empty() && self._gpu_write.is_none() && self._sources.is_empty()
     }
 }
 
@@ -3624,11 +3681,12 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
 pub(crate) struct RetileBatchHold {
     _images: Vec<Arc<NativeImage>>,
     _gpu_writes: Vec<GpuWriteGuard>,
+    _sources: Vec<SourceCopy>,
 }
 
 impl RetileBatchHold {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new() }
+        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new(), _sources: Vec::new() }
     }
 }
 
@@ -3636,7 +3694,7 @@ pub(crate) fn record_retile(cmd: VkCommandBuffer, job: RetileJob) -> RetileHold 
     let mut hold = RetileBatchHold::with_capacity(1);
     let mut last_pipeline = crate::vk::ffi::VK_NULL_HANDLE;
     record_retile_batched(cmd, job, &mut last_pipeline, &mut hold);
-    RetileHold { _images: hold._images, _gpu_write: hold._gpu_writes.pop() }
+    RetileHold { _images: hold._images, _gpu_write: hold._gpu_writes.pop(), _sources: hold._sources }
 }
 
 pub(crate) fn record_retile_batched(
@@ -3668,7 +3726,17 @@ fn record_retile_job(
     let three_d = job.desc.dimension == 4;
     let reach_source = |at: u64, len: u64| crate::um::reach("a retile's source", at, len);
     let mut unshown_span: Option<(u64, u64)> = None;
-    if three_d {
+    let copy_source = job.gpu_write.is_none() && src_va != 0
+        && crate::um::cpu_only_holds(src_va as usize, source_len as usize);
+    let mut copied = None;
+    if copy_source {
+        let Some(copy) = source_from_cpu_only(vk.ctx, src_va, source_len) else {
+            requeue_runs(job.va, &job.image, &job.runs);
+            return;
+        };
+        copied = copy.buffer.as_ref().map(|b| b.device_address);
+        hold._sources.push(copy);
+    } else if three_d {
         let total_checks = job.runs.len() as u64;
         if total_checks > 0 {
             if reach_source(src_va, source_len) {
@@ -3770,7 +3838,7 @@ fn record_retile_job(
         crate::um::used("an image a retile or copy job writes", at, len);
     }
     let direct = crate::vk::retile::writes_directly(&job.image);
-    let card_src = crate::um::to_gpu_va(src_va);
+    let card_src = copied.unwrap_or_else(|| crate::um::to_gpu_va(src_va));
     let mut flips_va = None;
     let min_mip = job.runs.iter().map(|r| r.0).min();
     let uncovered = min_mip.and_then(|m| job.image.reach_uncovering(m));

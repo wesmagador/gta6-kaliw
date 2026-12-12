@@ -832,18 +832,11 @@ pub(super) struct SharedState {
     frames_played: AtomicU64,
     backend_kind: Mutex<SinkBackend>,
     period_callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    pub(super) period_frames: u32,
+    pw_pacer: Mutex<pw_native::Pacer>,
     /// Monotonic count of frames drained by `pw_native::mix_sinks` (never reset on `stop`/`reset`).
     pub(super) pw_drained_frames: AtomicU64,
-    /// Sole-writer (`notify_loop`) cursor tracking notified frames; never exceeds `pw_drained_frames`.
-    pub(super) pw_notified_frames: AtomicU64,
     /// Last PipeWire cycle length drained by `pw_native::mix_sinks`.
     pub(super) pw_last_cycle_frames: AtomicU32,
-    /// Monotonic count of non-empty producer writes; lets `notify_loop` issue a follow-up wake
-    /// only after the title has answered the previous one.
-    pub(super) pw_write_epoch: AtomicU64,
-    /// `pw_write_epoch` observed when `notify_loop` last woke this sink.
-    pub(super) pw_woken_write_epoch: AtomicU64,
 }
 
 impl SharedState {
@@ -998,12 +991,9 @@ impl AudioSink {
             frames_played: AtomicU64::new(0),
             backend_kind: Mutex::new(SinkBackend::PipeWirePulse),
             period_callback: Mutex::new(None),
-            period_frames: spec.period_frames,
+            pw_pacer: Mutex::new(pw_native::Pacer::new(spec)),
             pw_drained_frames: AtomicU64::new(0),
-            pw_notified_frames: AtomicU64::new(0),
             pw_last_cycle_frames: AtomicU32::new(0),
-            pw_write_epoch: AtomicU64::new(0),
-            pw_woken_write_epoch: AtomicU64::new(0),
         });
 
         // PipeWire's realtime thread drives the consumer when the native stream opens; the worker
@@ -1288,10 +1278,6 @@ impl AudioSink {
             .unwrap_or_else(|e| e.into_inner())
             .write_frames(interleaved);
         if written > 0 {
-            self.shared.pw_write_epoch.fetch_add(1, Ordering::AcqRel);
-            if self.native.is_some() {
-                pw_native::notify_after_write();
-            }
             super::capture::played(self, self.spec, &interleaved[..written * usize::from(self.spec.channels)]);
         }
         written

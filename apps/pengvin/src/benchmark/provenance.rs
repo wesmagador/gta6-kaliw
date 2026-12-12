@@ -379,7 +379,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.shadow_batch"
         | "dev.pager_vram"
         | "dev.recording_async_compute"
-        | "dev.hold_watchdog" => Rule::Bool,
+        | "dev.hold_watchdog"
+        | "dev.dump_shared" => Rule::Bool,
         "profiling.sample_hz"
         | "profiling.deep_every"
         | "profiling.deep_slow_ms"

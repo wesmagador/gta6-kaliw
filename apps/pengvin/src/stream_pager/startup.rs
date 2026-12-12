@@ -4,6 +4,7 @@ use super::held::Holder;
 use super::{
     Counters, StreamPagerOwner,
     backing::{ProviderBacking, Refusal},
+    ledger::Switches,
     map_len,
 };
 use std::ops::Range;
@@ -30,6 +31,8 @@ struct Runtime {
     base: usize,
     pager: &'static StreamPager,
     streamed: &'static StreamedChunks,
+    switches: Switches,
+    auto_pager: bool,
     owner: Mutex<Option<StreamPagerOwner<ProviderBacking>>>,
 }
 
@@ -134,13 +137,15 @@ impl Runtime {
         };
 
         let mut owner = owner;
-        if super::ledger::on() {
-            // Before the first hand-out and the first block: asked for, card memory is had or the
-            // run stops here, never a RAM run that looks like one.
+        if self.switches.vram && self.auto_pager && a == b {
+            tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
+        } else if self.switches.vram {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
                 "dev.pager_vram: NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
+            super::ledger::set_switches(self.switches);
+            println!("pager vram     placed chunks in card memory, the title's writes into them told (dev.pager_vram)");
             tracing::info!("NV05 pager: placed chunks in card memory at window B (dev.pager_vram)");
         }
         let _ = ARENA.set(a..a + size);
@@ -1200,8 +1205,10 @@ pub(crate) unsafe fn install(
     hash: &str,
     image: &dyn pengvin_game::hooks::Image,
     base: usize,
+    switches: Switches,
+    auto_pager: bool,
 ) -> anyhow::Result<()> {
-    let plan = plan(hash, image, base, super::ledger::on())?;
+    let plan = plan(hash, image, base, switches.vram)?;
     anyhow::ensure!(
         RUNTIME.get().is_none(),
         "NV05 startup was already installed"
@@ -1235,6 +1242,8 @@ pub(crate) unsafe fn install(
             base,
             pager: plan.pager,
             streamed: plan.streamed,
+            switches,
+            auto_pager,
             owner: Mutex::new(None),
         })
         .is_err()

@@ -380,6 +380,7 @@ impl SharedMemoryHeap {
             memoryTypeIndex: memory_type,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::SharedHeap);
         let allocated = unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut memory) };
         VkError::check("vkAllocateMemory(SharedMemoryHeap)", allocated)?;
         Ok(Self {
@@ -1247,7 +1248,12 @@ impl NativeImage {
                 usage &= !VK_IMAGE_USAGE_STORAGE_BIT;
             }
 
-            if needs_unrestricted_mutability(desc.dxgi_format) {
+            if desc.dxgi_format == 41 && allow_storage {
+                // indexed image atomics need an unsigned view of R32_FLOAT.
+                flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
+                view_format_count = 2;
+            } else if needs_unrestricted_mutability(desc.dxgi_format) {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             } else if let Some(pair) = dcc_compatible_format_pair(info.vk_format) {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -1427,7 +1433,7 @@ impl NativeImage {
         }
 
         let card_only = targets_on_card(&desc, &params)
-            .then(|| super::memory::allocate_card_only(ctx, &reqs))
+            .then(|| super::memory::allocate_card_only(ctx, &reqs, spill_use(&desc, &params)))
             .flatten();
         let allocated = match card_only {
             Some(allocation) => Ok(allocation),
@@ -2837,6 +2843,23 @@ mod create_params_tests {
             r32_params.resolve_view_format(&r32_info, 41, false, false),
             Some((VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT)),
         );
+
+        let mut float_rt = NativeImageDesc::render_target(41, 64, 64);
+        float_rt.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        let float_info = dxgi_format_info(41).unwrap();
+        let storage = params_for(float_rt, true, true);
+        assert_eq!(
+            storage.resolve_view_format(&float_info, 42, false, false),
+            Some((VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT)),
+        );
+        assert_eq!(
+            &storage.view_formats[..storage.view_format_count as usize],
+            &[VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT],
+        );
+
+        float_rt.samples = VK_SAMPLE_COUNT_4_BIT;
+        let msaa = params_for(float_rt, false, true);
+        assert_eq!(msaa.resolve_view_format(&float_info, 42, false, false), None);
     }
 
     #[test]

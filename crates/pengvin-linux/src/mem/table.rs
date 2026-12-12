@@ -991,15 +991,20 @@ impl Table {
     }
 
     pub fn over(&self, range: Range<usize>) -> Vec<Row> {
-        if range.is_empty() {
-            return Vec::new();
-        }
-        let first = self.runs.range(..=range.start).next_back();
+        self.rows_over(range).collect()
+    }
+
+    pub(super) fn rows_over(&self, range: Range<usize>) -> impl Iterator<Item = Row> {
+        let start = (!range.is_empty()).then_some(range.start);
+        let first = start.and_then(|at| self.runs.range(..=at).next_back());
+        let rest = start
+            .into_iter()
+            .flat_map(move |at| self.runs.range(at + 1..range.end));
         first
             .into_iter()
-            .chain(self.runs.range(range.start + 1..range.end))
-            .filter(|(_, run)| run.end > range.start)
-            .filter_map(|(&start, run)| {
+            .chain(rest)
+            .filter(move |(_, run)| run.end > range.start)
+            .filter_map(move |(&start, run)| {
                 let (_, held) = self.reservations.range(..=start).next_back()?;
                 Some(Row {
                     range: start.max(range.start)..run.end.min(range.end),
@@ -1011,7 +1016,6 @@ impl Table {
                     shell: held.shell,
                 })
             })
-            .collect()
     }
 
     pub fn anonymous(&self, range: Range<usize>) -> Anonymous {

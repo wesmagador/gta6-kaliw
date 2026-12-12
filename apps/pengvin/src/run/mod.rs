@@ -536,7 +536,12 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         Ok(session) => session,
         Err(failures) => return refused(&reporter, &failures),
     };
-    let steps = session.plan.steps();
+    let mut steps = session.plan.steps();
+    if matches!(command, Shaders::Compile { .. }) {
+        // No title runs beside this pass: NVIDIA's heavy compiles are admitted by RSS under this
+        // budget, and under `run.keep_free` the largest ones had to wait for each other.
+        steps.memory_mib = session.plan.compile_memory_max_mib;
+    }
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let done = match command {
         Shaders::Compile { first_uses } => {

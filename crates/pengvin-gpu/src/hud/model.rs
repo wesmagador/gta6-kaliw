@@ -7,6 +7,9 @@ use pengvin_core::bench_stats::lows_from_sorted_intervals;
 
 /// The graph's span and the percentiles' window.
 pub(crate) const WINDOW_NS: u64 = 6_000_000_000;
+/// The 0.1% low needs this many frames, more than the window holds below 167 fps, so frames older
+/// than the window are kept until this many newer ones have come.
+const LOW_01_FRAMES: usize = 1_000;
 const MAX_DISPLAY_FRAME_NS: u64 = 4_000_000_000;
 /// The graph's full height is the first of these that holds the 95th percentile with room to spare.
 const CEILINGS: [f32; 10] = [8.33, 16.67, 33.33, 50.0, 66.67, 100.0, 200.0, 500.0, 1000.0, 4000.0];
@@ -14,7 +17,8 @@ const CEILINGS: [f32; 10] = [8.33, 16.67, 33.33, 50.0, 66.67, 100.0, 200.0, 500.
 #[derive(Default)]
 pub(crate) struct Frames {
     /// When each frame ended, how long it took and, with frame generation, how many frames were
-    /// shown in that time (generated ones included), oldest first.
+    /// shown in that time (generated ones included), oldest first: the window's frames and, while
+    /// there are fewer than `LOW_01_FRAMES` of them, older ones up to that count.
     frames: VecDeque<(u64, u64, Option<u64>)>,
     last_ns: Option<u64>,
     last_shown: Option<u64>,
@@ -32,7 +36,8 @@ pub(crate) struct Times {
     /// The rate over the window's slowest 1% of frames: their count over their summed time, so
     /// every stall in that tail counts in full and not only the one at its edge.
     pub low_fps: f32,
-    /// The same over the slowest 0.1%.
+    /// The same over the slowest 0.1% of the window's frames, or of the last `LOW_01_FRAMES` when
+    /// the window holds fewer; 0 until that many frames have come.
     pub low_01_fps: f32,
     pub p50_ms: f32,
     pub p95_ms: f32,
@@ -50,15 +55,25 @@ impl Frames {
             self.frames.push_back((now_ns, now_ns - last, shown_since));
         }
         (self.last_ns, self.last_shown) = (Some(now_ns), shown);
-        while self.frames.front().is_some_and(|&(end, _, _)| now_ns - end >= WINDOW_NS) {
+        while self.frames.len() > LOW_01_FRAMES
+            && self.frames.front().is_some_and(|&(end, _, _)| now_ns - end >= WINDOW_NS)
+        {
             self.frames.pop_front();
         }
+    }
+
+    /// The frames that ended within the window.
+    fn window(&self) -> impl DoubleEndedIterator<Item = &(u64, u64, Option<u64>)> {
+        let start = self.last_ns.map_or(0, |last| {
+            self.frames.partition_point(|&(end, _, _)| last - end >= WINDOW_NS)
+        });
+        self.frames.range(start..)
     }
 
     pub(crate) fn times(&mut self) -> Times {
         let mut t = Times::default();
         let (mut recent_ns, mut recent, mut shown) = (0u64, 0u64, Some(0u64));
-        for &(_, ns, shown_since) in self.frames.iter().rev() {
+        for &(_, ns, shown_since) in self.window().rev() {
             if recent_ns >= 500_000_000 && recent >= 2 {
                 break;
             }
@@ -71,7 +86,7 @@ impl Frames {
             t.frame_ms = (recent_ns as f64 * 1e-6 / recent as f64) as f32;
             t.shown_fps = shown.map(|shown| (shown as f64 * 1e9 / recent_ns as f64) as f32);
         }
-        let mut sorted: Vec<u64> = self.frames.iter().map(|&(_, ns, _)| ns).collect();
+        let mut sorted: Vec<u64> = self.window().map(|&(_, ns, _)| ns).collect();
         sorted.sort_unstable();
         let Some(&max) = sorted.last() else {
             self.ceiling_ms = CEILINGS[2];
@@ -84,7 +99,12 @@ impl Frames {
             display_ms(sorted[index.min(sorted.len() - 1)])
         };
         (t.p50_ms, t.p95_ms, t.p99_ms, t.max_ms) = (at(0.50), at(0.95), at(0.99), display_ms(max));
-        let (low_fps, low_01_fps) = lows_from_sorted_intervals(&sorted);
+        let (low_fps, mut low_01_fps) = lows_from_sorted_intervals(&sorted);
+        if sorted.len() < self.frames.len() {
+            let mut all: Vec<u64> = self.frames.iter().map(|&(_, ns, _)| ns).collect();
+            all.sort_unstable();
+            low_01_fps = lows_from_sorted_intervals(&all).1;
+        }
         (t.low_fps, t.low_01_fps) = (
             low_fps.unwrap_or_default() as f32,
             low_01_fps.unwrap_or_default() as f32,
@@ -112,7 +132,7 @@ impl Frames {
         let slice = (WINDOW_NS / n as u64).max(1);
         let newest = last.saturating_sub(1) / slice;
         let oldest = (newest + 1).saturating_sub(n as u64);
-        for &(end, ns, _) in &self.frames {
+        for &(end, ns, _) in self.window() {
             let ns = ns.min(MAX_DISPLAY_FRAME_NS);
             let first = (end.saturating_sub(ns) / slice).max(oldest);
             for i in first..=(end.saturating_sub(1) / slice).min(newest) {
@@ -209,6 +229,25 @@ mod tests {
         }
         assert_eq!(f.times().shown_fps, None);
         assert_eq!(at(&[20; 60]).times().shown_fps, None);
+    }
+
+    #[test]
+    fn the_point_one_percent_low_reads_below_167_fps() {
+        // At 60 fps the window holds 353 frames, too few for a 0.1% low on their own: it reads the
+        // last 1000 frames. The stall is older than the window but within them.
+        let mut durations = vec![17u64; 1200];
+        durations[300] = 50;
+        let t = at(&durations).times();
+        assert_eq!((t.low_01_fps.round(), t.max_ms.round()), (20.0, 17.0));
+        // 200 frames later the stall has left the last 1000.
+        durations.extend([17u64; 200]);
+        assert_eq!(at(&durations).times().low_01_fps.round(), 59.0);
+    }
+
+    #[test]
+    fn the_point_one_percent_low_waits_for_a_thousand_frames() {
+        assert_eq!(at(&[7; 999]).times().low_01_fps, 0.0);
+        assert_eq!(at(&[7; 1000]).times().low_01_fps.round(), 143.0);
     }
 
     #[test]

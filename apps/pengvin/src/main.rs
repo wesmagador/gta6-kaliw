@@ -164,6 +164,12 @@ enum ShadersCommand {
         #[arg(long)]
         translate: Option<String>,
     },
+    /// The near-identical compute programs a compile builds as one, translated for a target
+    /// (native or nvidia) alone and merged, as a TSV: indices, their words, the merged words.
+    Merges {
+        #[arg(long, default_value = "nvidia")]
+        translate: String,
+    },
 }
 
 fn maps_the_title() -> bool {
@@ -260,6 +266,15 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     let game = game(&resolved)?;
                     settings::install(&resolved.settings);
                     shaders::rank(game.path(), translate.as_deref())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ShadersCommand::Merges { translate } => {
+                    let resolved = resolved(&config)?;
+                    let game = game(&resolved)?;
+                    settings::install(&resolved.settings);
+                    for line in pengvin_gpu::d3d12x::precompile::merges(game.path(), &translate, |n| eprintln!("{n}")).map_err(|why| anyhow::anyhow!(why))? {
+                        println!("{line}");
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
             };

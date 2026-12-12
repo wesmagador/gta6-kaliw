@@ -1901,6 +1901,7 @@ impl Made {
             memoryTypeIndex: memory_type,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::DescriptorHeap);
         let res =
             unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut memory) };
         VkError::check("vkAllocateMemory", res)?;

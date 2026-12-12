@@ -314,7 +314,7 @@ impl CardBuffers {
             Err(e) => return Err(format!("the staging ring: {e:?}")),
         };
         let ring = Mutex::new(Ring::new(STAGING_BYTES));
-        if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize) {
+        if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool) {
             match crate::um::keep_cpu_buffer(memory, BINDLESS_POOL_BYTES, usage) {
                 Some(buffer) => {
                     return Ok(Self {

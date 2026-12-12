@@ -3229,7 +3229,7 @@ impl<'a> LoweringCtx<'a> {
             return None;
         };
         let plain = self.fused_grouping
-            && !(self.w64.active() && self.w64_yield_splits_blocks())
+            && !(self.w64.active() && self.w64.coop.is_some())
             && v.omod == 0
             && !v.clamp
             && v.sdwa.is_none_or(|s| s.dst_sel == 6)
@@ -3246,7 +3246,12 @@ impl<'a> LoweringCtx<'a> {
         let crate::gfx10::Fields::Valu(v) = fields else {
             return true;
         };
-        if name.starts_with("v_movrel") || name.starts_with("v_swaprel") {
+        if name.starts_with("v_movrel")
+            || name.starts_with("v_swaprel")
+            || (self.w64_hoist.is_some()
+                && (super::wave64::is_ballot_producer(name)
+                    || matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")))
+        {
             return true;
         }
         let touches = |op: &Operand| match *op {

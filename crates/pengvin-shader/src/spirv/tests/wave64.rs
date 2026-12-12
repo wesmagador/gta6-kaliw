@@ -3733,3 +3733,124 @@ fn paired_intra_half_ops_safe_on_partial_mesh_warp() {
         }
     }
 }
+
+#[test]
+fn paired_uniform_w64_mesh_hoists_multi_exit_loop_and_dispatch() {
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let sop1 = |code: u32, dst: u32, src: u32| 0xBE80_0000u32 | (dst << 16) | (code << 8) | src;
+    let sopp = |code: u32, imm: i16| 0xBF80_0000u32 | (code << 16) | u32::from(imm as u16);
+    const OUT: u64 = 0x2000_0000;
+
+    // 128-thread Mesh shader (2 Wave64s) with a top-level `If(s_cbranch_execz)` containing a
+    // multi-exit loop (`Exit(0)` for wave 0 on iter 1, `Exit(1)` for wave 1 on iter 2) followed
+    // by a `Region::Dispatch` where both exit arms contain cross-half yields (`v_readfirstlane_b32`).
+    let mut w: Vec<u32> = Vec::new();
+    w.extend(op("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x5555)]));
+    w.extend(op("s_mov_b32", Some(Arg::S(8)), &[Arg::Lit(2)]));
+    // Outer `If(s_cbranch_execz)`: active on lanes 0..95 (wave 0 full, wave 1 half, lanes 96..127 off).
+    w.extend(op("v_cmp_gt_u32", None, &[Arg::Lit(96), Arg::V(0)]));
+    w.push(sop1(0x24, 10, 106)); // s_and_saveexec_b64 s[10:11], vcc
+    let br_outer = w.len();
+    w.push(sopp(0x08, 0)); // s_cbranch_execz -> join_outer
+
+    // Multi-exit loop inside hoisted arm:
+    let loop_hdr = w.len();
+    w.extend(op("v_readfirstlane_b32", Some(Arg::S(4)), &[Arg::V(0)])); // wave 0 -> 0, wave 1 -> 64
+    // Two independent FMAs in the hoisted arm exercise `fused_grouping` before a yield.
+    w.extend(op("v_fma_f32", Some(Arg::V(6)), &[Arg::V(0), Arg::V(0), Arg::V(0)]));
+    w.extend(op("v_fma_f32", Some(Arg::V(7)), &[Arg::V(0), Arg::V(0), Arg::V(0)]));
+    w.extend(op("s_cmp_eq_u32", None, &[Arg::S(4), Arg::Code(128)]));
+    let br_exit0 = w.len();
+    w.push(sopp(0x05, 0)); // s_cbranch_scc1 -> exit0 (wave 0 takes Exit(0))
+    w.extend(op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Lit(10), Arg::V(2)]));
+    w.extend(op("s_add_u32", Some(Arg::S(8)), &[Arg::S(8), Arg::Lit(u32::MAX)]));
+    w.extend(op("s_cmp_eq_u32", None, &[Arg::S(8), Arg::Code(128)]));
+    let br_exit1 = w.len();
+    w.push(sopp(0x05, 0)); // s_cbranch_scc1 -> exit1 (wave 1 takes Exit(1) on iter 2)
+    let br_back = w.len();
+    w.push(sopp(0x02, (loop_hdr as i64 - br_back as i64 - 1) as i16)); // s_branch -> loop_hdr
+
+    // Dispatch arm 0 (wave 0): cross-half yield + distinct write
+    let exit0 = w.len();
+    w[br_exit0] = sopp(0x05, (exit0 as i64 - br_exit0 as i64 - 1) as i16);
+    w.extend(op("v_add_nc_u32", Some(Arg::V(3)), &[Arg::Lit(1000), Arg::V(0)]));
+    w.extend(op("v_readfirstlane_b32", Some(Arg::S(5)), &[Arg::V(3)])); // reads 1000
+    w.extend(op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::S(5), Arg::V(0)]));
+    let br_done0 = w.len();
+    w.push(sopp(0x02, 0)); // s_branch -> join_outer
+
+    // Dispatch arm 1 (wave 1): cross-half yield + distinct write
+    let exit1 = w.len();
+    w[br_exit1] = sopp(0x05, (exit1 as i64 - br_exit1 as i64 - 1) as i16);
+    w.extend(op("v_add_nc_u32", Some(Arg::V(3)), &[Arg::Lit(2000), Arg::V(0)]));
+    w.extend(op("v_readfirstlane_b32", Some(Arg::S(5)), &[Arg::V(3)])); // reads 2064
+    w.extend(op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::S(5), Arg::V(2)]));
+
+    let join_outer = w.len();
+    w[br_outer] = sopp(0x08, (join_outer as i64 - br_outer as i64 - 1) as i16);
+    w[br_done0] = sopp(0x02, (join_outer as i64 - br_done0 as i64 - 1) as i16);
+    w.push(sop1(0x04, 126, 10)); // s_mov_b64 exec, s[10:11]
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.extend(op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+    w.extend(op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+    w.extend(op("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+    w.extend([0xDC70_8000, 0x007D_0000 | (2 << 8) | 4]); // global_store_dword v[4:5], v2
+    // Keep v6/v7 live so fp_clean does not elide their fused_tiny settlement.
+    w.extend([0xDC70_8000 | 0x400, 0x007D_0000 | (6 << 8) | 4]);
+    w.extend([0xDC70_8000 | 0x800, 0x007D_0000 | (7 << 8) | 4]);
+    w.push(S_ENDPGM);
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Mesh,
+        wave64: true,
+        vgprs: 16,
+        user_sgpr_count: 4,
+        workgroup_size: [128, 1, 1],
+        mesh_max_vertices: 128,
+        mesh_max_primitives: 128,
+        target: Target {
+            wave64: Wave64::Paired,
+            ..super::denormals::nvidia()
+        },
+        ..ShaderOptions::default()
+    };
+    let (res, census) = uniform_w64_census(&words_to_bytes(&w), &opts);
+    let compiled = res.unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    assert_eq!(
+        census.path, "uniform_w64",
+        "multi-exit hoisted loop + dispatch must graduate to uniform_w64 (refused: {})",
+        census.refused
+    );
+    // The two independent `v_fma_f32` instructions inside the hoisted arm must group their
+    // `fused_tiny` calls into a single selection block (no `OpLabel` between the two calls).
+    let ft_id = named_id(&compiled.words, OP_NAME, "fused_tiny").expect("fused_tiny helper");
+    let mut ft_blocks = Vec::new();
+    let mut cur_blk = 0u32;
+    for (op_code, a) in spirv_ops(&compiled.words) {
+        if op_code == OP_LABEL {
+            cur_blk = a[0];
+        } else if op_code == OP_FUNCTION_CALL && a.get(2) == Some(&ft_id) {
+            ft_blocks.push(cur_blk);
+        }
+    }
+    assert_eq!(ft_blocks.len(), 2, "expected 2 fused_tiny calls: {ft_blocks:?}");
+    assert_eq!(
+        ft_blocks[0], ft_blocks[1],
+        "independent hoisted-arm FMAs must share one fused_group selection block"
+    );
+    let mut mem = HashMap::new();
+    simt::run_workgroup(&compiled.words, 128, &mut mem);
+    for lane in 0..128u32 {
+        let want = if lane < 64 {
+            1000 + lane
+        } else if lane < 96 {
+            0x5555 + 20 + 2064
+        } else {
+            0x5555
+        };
+        assert_eq!(mem[&(OUT + 4 * u64::from(lane))], want, "mesh lane {lane}");
+    }
+}

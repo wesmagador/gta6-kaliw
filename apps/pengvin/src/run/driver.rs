@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pengvin_core::config::Source;
-use pengvin_gpu::vk::host::{MenuFacts, Portable, Rdna};
+use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
 use crate::settings::{Family, Resolved, Settings, Vulkan};
 
@@ -77,13 +77,6 @@ impl Gpu {
             .and_then(|id| u32::try_from(id).ok())
             .is_some_and(|id| MenuFacts::resolve(self.vendor, id, "").rdna == Rdna::Rdna4)
     }
-
-    fn vram(&self) -> Option<(u64, u64)> {
-        let bytes = |name: &str| read(self.sysfs.join(name))?.parse::<u64>().ok();
-        let total = bytes("mem_info_vram_total")?;
-        let used = bytes("mem_info_vram_used")?;
-        Some((total, total.checked_sub(used)?))
-    }
 }
 
 fn nvidia_version() -> Option<String> {
@@ -104,27 +97,16 @@ pub struct Driver {
 
 impl Driver {
     pub fn for_run(resolved: &mut Resolved, gpus: &[Gpu]) -> Self {
-        const GIB: u64 = 1 << 30;
-        const MIN_VRAM: u64 = 15 * GIB;
-        const MIN_FREE: u64 = 13 * GIB;
-
         let driver = Self::choose(&resolved.settings, gpus);
-        let overridden = resolved.settings.driver.env.keys().any(|key| {
-            matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
-        });
-        let mut cards = gpus.iter().filter(|gpu| gpu.vendor == AMD);
-        let rdna4 = cards.next().filter(|card| {
-            driver.family == Family::Radv && !overridden && cards.next().is_none() && card.rdna4()
-        });
-        let dev = &mut resolved.settings.dev;
         if matches!(resolved.origins.of("dev.shadow_batch"), Source::Default) {
-            dev.shadow_batch = rdna4.is_some();
-        }
-        if matches!(resolved.origins.of("dev.pager_vram"), Source::Default) {
-            dev.pager_vram = dev.nv05
-                && dev.portable == Portable::Off
-                && driver.icd.as_deref() == Some(resolved.settings.paths.radv_icd().as_path())
-                && rdna4.and_then(Gpu::vram).is_some_and(|(total, free)| total >= MIN_VRAM && free >= MIN_FREE);
+            let overridden = resolved.settings.driver.env.keys().any(|key| {
+                matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
+            });
+            let mut cards = gpus.iter().filter(|gpu| gpu.vendor == AMD);
+            resolved.settings.dev.shadow_batch = driver.family == Family::Radv
+                && !overridden
+                && cards.next().is_some_and(Gpu::rdna4)
+                && cards.next().is_none();
         }
         driver
     }

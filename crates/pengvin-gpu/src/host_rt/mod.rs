@@ -326,12 +326,44 @@ impl CompactionTally {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PrebuildKey {
     pub is_tlas: bool,
     pub num_descs: u32,
     pub prim_total: u64,
     pub vk_flags: VkFlags,
+    transformed: Vec<u32>,
+}
+
+impl PrebuildKey {
+    fn blas(geometries: &[VkAccelerationStructureGeometryKHR], counts: &[u32], vk_flags: VkFlags) -> Self {
+        let mut transformed = Vec::new();
+        for (i, g) in geometries.iter().enumerate() {
+            // Only triangles initialise this union member.
+            if g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR
+                && unsafe { g.geometry.triangles.transformData.deviceAddress != 0 }
+            {
+                transformed.push(i as u32);
+            }
+        }
+        Self {
+            is_tlas: false,
+            num_descs: geometries.len() as u32,
+            prim_total: counts.iter().map(|&c| u64::from(c)).sum(),
+            vk_flags,
+            transformed,
+        }
+    }
+
+    fn tlas(count: u32, vk_flags: VkFlags) -> Self {
+        Self {
+            is_tlas: true,
+            num_descs: count,
+            prim_total: u64::from(count),
+            vk_flags,
+            transformed: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -360,8 +392,8 @@ impl PrebuildBudgetTracker {
         (va < start.saturating_add(len)).then_some((start, len))
     }
 
-    fn lookup_prebuild(&self, key: PrebuildKey) -> Option<XboxPrebuildInfo> {
-        if let Some(&info) = self.prebuilds.get(&key) {
+    fn lookup_prebuild(&self, key: &PrebuildKey) -> Option<XboxPrebuildInfo> {
+        if let Some(&info) = self.prebuilds.get(key) {
             return Some(info);
         }
         if key.is_tlas {
@@ -382,7 +414,7 @@ impl PrebuildBudgetTracker {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_build(
         &self,
-        key: PrebuildKey,
+        key: &PrebuildKey,
         is_update: bool,
         dest_va: u64,
         needed_as: u64,
@@ -486,6 +518,33 @@ pub(crate) fn check_update_source(
             "{kind} UPDATE requested for source {src_key:#x} built without ALLOW_UPDATE (vk_flags={f:#x})"
         )),
         Some(_) => Ok(true),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GeometryLayout {
+    Triangles {
+        primitives: u32,
+        flags: VkFlags,
+        format: VkFormat,
+        vertices: u32,
+        index_type: u32,
+        transformed: bool,
+    },
+    Aabbs { primitives: u32, flags: VkFlags },
+}
+
+#[derive(Clone, Debug)]
+enum UpdateLayout {
+    Fixed,
+    Blas(Arc<[GeometryLayout]>),
+    Tlas(u32),
+}
+
+impl OwnedAs {
+    fn with_layout(mut self, layout: UpdateLayout) -> Arc<Self> {
+        self.layout = layout;
+        Arc::new(self)
     }
 }
 
@@ -1044,6 +1103,38 @@ impl HostRtEngine {
     }
 }
 
+fn prebuild_triangles(
+    flags: u32,
+    vk_vfmt: VkFormat,
+    stride: u64,
+    vertex_count: u32,
+    index_type: u32,
+    transform3x4: u64,
+) -> VkAccelerationStructureGeometryKHR {
+    VkAccelerationStructureGeometryKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+        pNext: std::ptr::null(),
+        geometryType: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        geometry: VkAccelerationStructureGeometryDataKHR {
+            triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
+                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                pNext: std::ptr::null(),
+                vertexFormat: vk_vfmt,
+                vertexData: VkDeviceOrHostAddressConstKHR { deviceAddress: 0 },
+                vertexStride: stride,
+                maxVertex: vertex_count.saturating_sub(1),
+                indexType: index_type,
+                indexData: VkDeviceOrHostAddressConstKHR { deviceAddress: 0 },
+                // vkGetAccelerationStructureBuildSizesKHR only checks whether transformData is null.
+                transformData: VkDeviceOrHostAddressConstKHR {
+                    deviceAddress: if transform3x4 == 0 { 0 } else { 16 },
+                },
+            },
+        },
+        flags: vk_geometry_flags(flags),
+    }
+}
+
 impl PrebuildContext {
     fn index_type(&self, format: u32, vk_flags: VkFlags, update: bool) -> u32 {
         if self.ctx.storage_int16
@@ -1078,7 +1169,7 @@ impl PrebuildContext {
             buildScratchSize: 0,
         };
 
-        let (num_descs, prim_total) = if is_tlas {
+        let key = if is_tlas {
             let geom = VkAccelerationStructureGeometryKHR {
                 sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
                 pNext: std::ptr::null(),
@@ -1116,7 +1207,7 @@ impl PrebuildContext {
                     &mut sizes,
                 );
             }
-            (prim, u64::from(prim))
+            PrebuildKey::tlas(prim, vk_flags)
         } else {
             let mut vk_geoms = Vec::with_capacity(geometries.len());
             let mut prim_counts = Vec::with_capacity(geometries.len());
@@ -1124,6 +1215,7 @@ impl PrebuildContext {
                 match *g {
                     OwnedGeometry::Triangles {
                         flags,
+                        transform3x4,
                         index_format,
                         vertex_format,
                         index_count,
@@ -1143,25 +1235,10 @@ impl PrebuildContext {
                         };
                         let prims =
                             triangle_primitive_count(index_format, index_count, vertex_count);
-                        vk_geoms.push(VkAccelerationStructureGeometryKHR {
-                            sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-                            pNext: std::ptr::null(),
-                            geometryType: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                            geometry: VkAccelerationStructureGeometryDataKHR {
-                                triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
-                                    sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-                                    pNext: std::ptr::null(),
-                                    vertexFormat: vk_vfmt,
-                                    vertexData: VkDeviceOrHostAddressConstKHR { deviceAddress: 0 },
-                                    vertexStride: stride,
-                                    maxVertex: vertex_count.saturating_sub(1),
-                                    indexType: self.index_type(index_format, vk_flags, update),
-                                    indexData: VkDeviceOrHostAddressConstKHR { deviceAddress: 0 },
-                                    transformData: VkDeviceOrHostAddressConstKHR { deviceAddress: 0 },
-                                },
-                            },
-                            flags: vk_geometry_flags(flags),
-                        });
+                        vk_geoms.push(prebuild_triangles(
+                            flags, vk_vfmt, stride, vertex_count,
+                            self.index_type(index_format, vk_flags, update), transform3x4,
+                        ));
                         prim_counts.push(prims);
                     }
                     OwnedGeometry::Aabbs {
@@ -1212,8 +1289,7 @@ impl PrebuildContext {
                     );
                 }
             }
-            let prim_total = prim_counts.iter().map(|&c| u64::from(c)).sum();
-            (vk_geoms.len() as u32, prim_total)
+            PrebuildKey::blas(&vk_geoms, &prim_counts, vk_flags)
         };
 
         self.calls.add(1);
@@ -1226,15 +1302,7 @@ impl PrebuildContext {
         self.budgets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_prebuild(
-                PrebuildKey {
-                    is_tlas,
-                    num_descs,
-                    prim_total,
-                    vk_flags,
-                },
-                aligned,
-            );
+            .record_prebuild(key, aligned);
         Ok(aligned)
     }
 }
@@ -1483,12 +1551,12 @@ impl HostRtEngine {
                     return Err(msg);
                 }
             };
-            let dst_as = Arc::new(self.create_as_for_va(
+            let dst_as = self.create_as_for_va(
                 dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                 dst_size,
                 false,
-            )?);
+            )?.with_layout(src_as.layout.clone());
             let info = VkCopyAccelerationStructureInfoKHR {
                 sType: VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
                 pNext: std::ptr::null(),
@@ -1564,12 +1632,12 @@ impl HostRtEngine {
                     return Err(msg);
                 }
             };
-            let dst_as = Arc::new(self.create_as_for_va(
+            let dst_as = self.create_as_for_va(
                 dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                 dst_size,
                 false,
-            )?);
+            )?.with_layout(src_as.layout.clone());
             let info = VkCopyAccelerationStructureInfoKHR {
                 sType: VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
                 pNext: std::ptr::null(),
@@ -1620,6 +1688,37 @@ impl HostRtEngine {
         ))
     }
 
+    fn can_refit(
+        &self,
+        build: &OwnedBuild,
+        src_key: u64,
+        vk_flags: VkFlags,
+        source: Option<(&OwnedAs, VkFlags)>,
+        compatible: impl FnOnce(&UpdateLayout) -> bool,
+    ) -> Result<bool, String> {
+        let wants_update = build.flags & D3D12_BUILD_FLAG_PERFORM_UPDATE != 0;
+        if !check_update_source(build.is_tlas, wants_update, src_key, source.map(|(_, f)| f))
+            .inspect_err(|_| self.stats.unknown_update_sources.add(1))?
+        {
+            return Ok(false);
+        }
+        let (src, flags) = source.unwrap();
+        if check_update_flags(build.is_tlas, src_key, vk_flags, flags).is_err() {
+            self.stats.update_flag_mismatches.add(1);
+        } else if compatible(&src.layout) {
+            return Ok(true);
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                source = format_args!("{src_key:#x}"), flags, vk_flags,
+                tlas = build.is_tlas, count = build.num_descs,
+                "host_rt: incompatible update, rebuilding with private scratch"
+            );
+        }
+        Ok(false)
+    }
+
     fn prepare_blas<'a>(
         &mut self,
         cmd: VkCommandBuffer,
@@ -1634,6 +1733,8 @@ impl HostRtEngine {
             .ok_or("missing vkGetAccelerationStructureBuildSizesKHR")?;
 
         let (vk_flags, wants_update) = vk_build_flags(build.flags, true, self.position_fetch);
+        let updatable = vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR != 0;
+        let mut layout = smallvec::SmallVec::<[GeometryLayout; 8]>::new();
         let mut vk_geoms = Vec::with_capacity(build.geometries.len());
         let mut build_ranges = Vec::with_capacity(build.geometries.len());
         let mut prim_counts = Vec::with_capacity(build.geometries.len());
@@ -1762,6 +1863,16 @@ impl HostRtEngine {
                         transformOffset: 0,
                     });
                     prim_counts.push(prim_count);
+                    if updatable {
+                        layout.push(GeometryLayout::Triangles {
+                            primitives: prim_count,
+                            flags: vk_geometry_flags(flags),
+                            format: vk_vfmt,
+                            vertices: vertex_count,
+                            index_type: vk_itype,
+                            transformed: xfm_va != 0,
+                        });
+                    }
                 }
                 OwnedGeometry::Aabbs {
                     flags,
@@ -1794,6 +1905,9 @@ impl HostRtEngine {
                         transformOffset: 0,
                     });
                     prim_counts.push(prim);
+                    if updatable {
+                        layout.push(GeometryLayout::Aabbs { primitives: prim, flags: vk_geometry_flags(flags) });
+                    }
                 }
             }
         }
@@ -1810,35 +1924,18 @@ impl HostRtEngine {
             build.dest_va
         };
         let src_entry = self.blases.get(&src_key);
-        let can_update = match check_update_source(
-            false,
-            wants_update,
+        let can_update = self.can_refit(
+            build,
             src_key,
-            src_entry.map(|e| e.vk_flags),
-        ) {
-            Ok(can) => can,
-            Err(why) => {
-                self.stats.unknown_update_sources.add(1);
-                return Err(why);
-            }
-        };
-        let src_as_opt = can_update.then(|| Arc::clone(&src_entry.unwrap().as_obj));
-        let src_history = if can_update {
-            src_entry.map(|e| e.history)
-        } else {
-            None
-        };
-        let src_compacted_slot = if can_update {
-            src_entry.and_then(|e| e.compacted_slot.clone())
-        } else {
-            None
-        };
-        if can_update {
-            let src_vk_flags = src_entry.unwrap().vk_flags;
-            if check_update_flags(false, src_key, vk_flags, src_vk_flags).is_err() {
-                self.stats.update_flag_mismatches.add(1);
-            }
-        }
+            vk_flags,
+            src_entry.map(|e| (e.as_obj.as_ref(), e.vk_flags)),
+            |old| matches!(old, UpdateLayout::Blas(g) if g.as_ref() == layout.as_slice()),
+        )?;
+        let scratch = if wants_update && !can_update { 0 } else { build.scratch_va };
+        let refit = src_entry.filter(|_| can_update);
+        let src_as_opt = refit.map(|e| Arc::clone(&e.as_obj));
+        let src_history = refit.map(|e| e.history);
+        let src_compacted_slot = refit.and_then(|e| e.compacted_slot.clone());
         let mode = if can_update {
             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
         } else {
@@ -1889,23 +1986,18 @@ impl HostRtEngine {
             sizes.buildScratchSize.max(256)
         };
         if !build.is_rehydrate {
-            let prim_total: u64 = prim_counts.iter().map(|&c| u64::from(c)).sum();
+            let key = PrebuildKey::blas(&vk_geoms, &prim_counts, vk_flags);
             let check = self.prebuild
                 .budgets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check_build(
-                    PrebuildKey {
-                        is_tlas: false,
-                        num_descs: vk_geoms.len() as u32,
-                        prim_total,
-                        vk_flags,
-                    },
+                    &key,
                     can_update,
                     build.dest_va,
                     needed_as,
                     dst_needed,
-                    build.scratch_va,
+                    scratch,
                     scratch_size,
                     self.in_place_mode,
                 );
@@ -1915,43 +2007,30 @@ impl HostRtEngine {
             }
         }
 
-        let dst_as = if can_update {
-            let src = src_as_opt.as_ref().unwrap();
-            let reuse_in_place = match validate_update_placement(
-                false,
-                build.dest_va,
-                src_key,
-                src.size,
-                dst_needed,
-            ) {
-                Ok(reuse) => reuse,
-                Err(why) => {
-                    return Err(why);
-                }
-            };
-            if reuse_in_place {
-                Arc::clone(src)
-            } else {
-                Arc::new(self.create_as_for_va(
-                    build.dest_va,
-                    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-                    dst_needed,
-                    build.is_rehydrate,
-                )?)
-            }
+        let in_place = wants_update
+            && validate_update_placement(false, build.dest_va, src_key, src_entry.unwrap().as_obj.size, dst_needed)?;
+        let dst_as = if in_place && can_update {
+            Arc::clone(src_as_opt.as_ref().unwrap())
         } else {
-            Arc::new(self.create_as_for_va(
+            let recorded = if let Some(src) = &src_as_opt {
+                src.layout.clone()
+            } else if updatable {
+                UpdateLayout::Blas(Arc::from(layout.as_slice()))
+            } else {
+                UpdateLayout::Fixed
+            };
+            self.create_as_for_va(
                 build.dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-                sizes.accelerationStructureSize,
+                dst_needed,
                 build.is_rehydrate,
-            )?)
+            )?.with_layout(recorded)
         };
 
         let scratch_va = if build.is_rehydrate {
             0
         } else {
-            self.title_scratch(build.scratch_va, scratch_size)
+            self.title_scratch(scratch, scratch_size)
                 .unwrap_or(0)
         };
 
@@ -2133,7 +2212,10 @@ impl HostRtEngine {
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| p.dst_as.is_in_place())
-                .map(|(k, p)| (k, p.dst_as.bda, p.dst_as.size, p.can_update))
+                .map(|(k, p)| {
+                    let update = p.build.flags & D3D12_BUILD_FLAG_PERFORM_UPDATE != 0;
+                    (k, p.dst_as.bda, p.dst_as.size, update)
+                })
                 .collect();
             let overlap_res = if !batch_in_place.is_empty() {
                 let live_tlases = self.live_in_place_tlases();
@@ -2515,7 +2597,7 @@ impl HostRtEngine {
             .cmd_build_acceleration_structures_khr
             .ok_or("missing vkCmdBuildAccelerationStructuresKHR")?;
 
-        let (build_vk_flags, wants_update) = vk_build_flags(build.flags, false, false);
+        let (vk_flags, wants_update) = vk_build_flags(build.flags, false, false);
         let num_inst = build.num_descs;
 
         let src_key = if build.source_va != 0 {
@@ -2524,29 +2606,18 @@ impl HostRtEngine {
             build.dest_va
         };
         let src_slot = self.tlas_table.find(src_key).map(|(_, slot)| slot);
-        let src_vk_flags = src_slot.and_then(|s| s.as_obj.as_ref().map(|_| s.vk_flags));
-        let can_update = match check_update_source(true, wants_update, src_key, src_vk_flags) {
-            Ok(can) => can,
-            Err(why) => {
-                self.stats.unknown_update_sources.add(1);
-                return Err(why);
-            }
-        };
-        let src_tlas_opt = can_update
-            .then(|| src_slot.and_then(|s| s.as_obj.as_ref().map(Arc::clone)))
-            .flatten();
-        let src_compacted_slot = if can_update {
-            src_slot.and_then(|s| s.compacted_slot.clone())
-        } else {
-            None
-        };
-        if can_update {
-            let recorded_flags = src_vk_flags.unwrap();
-            if check_update_flags(true, src_key, build_vk_flags, recorded_flags).is_err() {
-                self.stats.update_flag_mismatches.add(1);
-            }
-        }
-        let vk_flags = build_vk_flags;
+        let source = src_slot.and_then(|s| s.as_obj.as_deref().map(|a| (a, s.vk_flags)));
+        let can_update = self.can_refit(
+            build,
+            src_key,
+            vk_flags,
+            source,
+            |old| matches!(old, UpdateLayout::Tlas(n) if *n == num_inst),
+        )?;
+        let scratch = if wants_update && !can_update { 0 } else { build.scratch_va };
+        let refit = src_slot.filter(|_| can_update);
+        let src_tlas_opt = refit.and_then(|s| s.as_obj.clone());
+        let src_compacted_slot = refit.and_then(|s| s.compacted_slot.clone());
         let mode = if can_update {
             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
         } else {
@@ -2613,17 +2684,12 @@ impl HostRtEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .check_build(
-                PrebuildKey {
-                    is_tlas: true,
-                    num_descs: num_inst,
-                    prim_total: u64::from(num_inst),
-                    vk_flags,
-                },
+                &PrebuildKey::tlas(num_inst, vk_flags),
                 can_update,
                 build.dest_va,
                 needed_as,
                 needed_as,
-                build.scratch_va,
+                scratch,
                 scratch_size,
                 self.in_place_mode,
             );
@@ -2632,34 +2698,19 @@ impl HostRtEngine {
             return Err(why);
         }
 
-        let tlas = if can_update {
-            let src = src_tlas_opt.as_ref().unwrap();
-            let reuse_in_place =
-                match validate_update_placement(true, build.dest_va, src_key, src.size, needed_as) {
-                    Ok(reuse) => reuse,
-                    Err(why) => {
-                        return Err(why);
-                    }
-                };
-            if reuse_in_place {
-                Arc::clone(src)
-            } else {
-                Arc::new(self.create_as_for_va(
-                    build.dest_va,
-                    VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-                    sizes.accelerationStructureSize,
-                    false,
-                )?)
-            }
+        let in_place = wants_update
+            && validate_update_placement(true, build.dest_va, src_key, source.unwrap().0.size, needed_as)?;
+        let tlas = if in_place && can_update {
+            Arc::clone(src_tlas_opt.as_ref().unwrap())
         } else {
-            Arc::new(self.create_as_for_va(
+            self.create_as_for_va(
                 build.dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-                sizes.accelerationStructureSize,
+                needed_as,
                 false,
-            )?)
+            )?.with_layout(UpdateLayout::Tlas(num_inst))
         };
-        let scratch_va = self.alloc_scratch(build.scratch_va, scratch_size, pinned)?;
+        let scratch_va = self.alloc_scratch(scratch, scratch_size, pinned)?;
 
         let instance_pass = if num_inst > 0 && build.instance_descs_va != 0 {
             let pipe = self.pipelines.pipeline(PrepKernel::RemapForTlas)?;
@@ -2691,7 +2742,7 @@ impl HostRtEngine {
             None
         };
         self.tlas_table.reserve(self.ctx, build.dest_va)?;
-        if tlas.is_in_place() && can_update {
+        if tlas.is_in_place() && wants_update {
             let live_tlases = self.live_in_place_tlases();
             let overlap_res = check_in_place_overlaps_indexed(
                 &self.in_place_blases,
@@ -3384,6 +3435,41 @@ fn hidden_let_go(start: u64, len: u64, by: hidden::Ended) {
     }
 }
 
+pub(crate) fn report_fault(at: u64, len: u64) {
+    let Some(Some(runtime)) = RUNTIME.get() else { return };
+    let Ok(engine) = runtime.engine.try_lock() else {
+        tracing::error!("device fault: ray tracing builder busy, its buffers not checked");
+        return;
+    };
+    let mut found = false;
+    let mut check = |kind: &str, start: u64, bytes: u64| {
+        if at < start.saturating_add(bytes) && start < at.saturating_add(len) {
+            found = true;
+            tracing::error!(
+                address = format_args!("{at:#x}"), kind, start = format_args!("{start:#x}"), bytes,
+                "device fault: possible fault range overlaps a ray tracing allocation"
+            );
+        }
+    };
+    for ring in [&engine.scratch, &engine.staging, &engine.decode_tables] {
+        for (kind, buf) in ring.buffers() {
+            check(kind, buf.device_address, buf.size);
+        }
+    }
+    let table = &engine.tlas_table.buf.alloc;
+    check("TLAS table", table.device_address, table.size);
+    for obj in engine.tlas_table.slots().iter().filter_map(|slot| slot.as_obj.as_ref()) {
+        check("TLAS", obj.bda, obj.size);
+    }
+    for entry in engine.blases.values() {
+        check("BLAS", entry.as_obj.bda, entry.as_obj.size);
+    }
+    if !found {
+        tracing::error!(address = format_args!("{at:#x}"),
+            "device fault: no overlap with current ray tracing structures, TLAS table or retained ring buffers");
+    }
+}
+
 pub(crate) fn run_ends() {
     let said = {
         let mut hidden = hidden();
@@ -3699,16 +3785,52 @@ mod tests {
     }
 
     #[test]
+    fn blas_budgets_distinguish_which_triangles_have_transforms() {
+        let triangles = |va| prebuild_triangles(0, VK_FORMAT_R32G32B32_SFLOAT, 12, 3, VK_INDEX_TYPE_UINT16, va);
+        let plain = triangles(0);
+        let aligned = triangles(1 << 32);
+        let unaligned = triangles(1);
+        for (geom, present) in [(plain, false), (aligned, true), (unaligned, true)] {
+            let marker = unsafe { geom.geometry.triangles.transformData.deviceAddress };
+            assert_eq!(marker != 0, present);
+            assert_eq!(marker % 16, 0);
+        }
+
+        let key = |geoms: &[_]| PrebuildKey::blas(geoms, &[1, 1], 0);
+        let mut built = aligned;
+        built.geometry.triangles.transformData.deviceAddress = 1 << 32;
+        let queries = [
+            (key(&[plain, plain]), key(&[plain, plain]), 1792),
+            (key(&[aligned, plain]), key(&[built, plain]), 5120),
+            (key(&[plain, unaligned]), key(&[plain, built]), 4096),
+        ];
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let mut tracker = PrebuildBudgetTracker::default();
+            for i in order {
+                let (query, _, scratch) = &queries[i];
+                tracker.record_prebuild(query.clone(), XboxPrebuildInfo {
+                    scratch_data_size: *scratch,
+                    ..Default::default()
+                });
+            }
+            for (_, build, scratch) in &queries {
+                assert_eq!(tracker.lookup_prebuild(build).unwrap().scratch_data_size, *scratch);
+            }
+        }
+    }
+
+    #[test]
     fn prebuild_budget_tracker_enforces_told_sizes_and_buffer_bounds() {
         let mut tracker = PrebuildBudgetTracker::default();
         let blas_key = PrebuildKey {
             is_tlas: false,
             num_descs: 2,
             prim_total: 1000,
+            transformed: Vec::new(),
             vk_flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
         };
         tracker.record_prebuild(
-            blas_key,
+            blas_key.clone(),
             XboxPrebuildInfo {
                 result_data_max_size: 4096,
                 scratch_data_size: 2048,
@@ -3724,36 +3846,31 @@ mod tests {
             (true, 4096, 512, true),
             (true, 4096, 768, false),
         ] {
-            let build = tracker.check_build(blas_key, update, dest, result_bytes, result_bytes, scratch, scratch_bytes, true);
+            let build = tracker.check_build(&blas_key, update, dest, result_bytes, result_bytes, scratch, scratch_bytes, true);
             assert_eq!(build.is_ok(), fits, "update={update} result={result_bytes} scratch={scratch_bytes}: {build:?}");
         }
 
         tracker.note_buffer(dest, 4096);
         tracker.note_buffer(scratch, 2048);
-        assert!(tracker.check_build(blas_key, false, dest, 4096, 4096, scratch, 2048, true).is_ok());
-        assert!(tracker.check_build(blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_err());
-        assert!(tracker.check_build(blas_key, true, dest + 2048, 4096, 2048, scratch, 512, true).is_ok());
-        assert!(tracker.check_build(blas_key, false, dest, 4096, 4096, scratch + 1024, 2048, true).is_err());
+        assert!(tracker.check_build(&blas_key, false, dest, 4096, 4096, scratch, 2048, true).is_ok());
+        assert!(tracker.check_build(&blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_err());
+        assert!(tracker.check_build(&blas_key, true, dest + 2048, 4096, 2048, scratch, 512, true).is_ok());
+        assert!(tracker.check_build(&blas_key, false, dest, 4096, 4096, scratch + 1024, 2048, true).is_err());
         tracker.release_range(dest, 4096);
-        assert!(tracker.check_build(blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_ok());
+        assert!(tracker.check_build(&blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_ok());
 
-        let tlas_prebuild = PrebuildKey {
-            is_tlas: true,
-            num_descs: 100,
-            prim_total: 100,
-            vk_flags: VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
-        };
+        let flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
         tracker.record_prebuild(
-            tlas_prebuild,
+            PrebuildKey::tlas(100, flags),
             XboxPrebuildInfo {
                 result_data_max_size: 8192,
                 scratch_data_size: 4096,
                 update_scratch_data_size: 1024,
             },
         );
-        let tlas_build = PrebuildKey { num_descs: 42, prim_total: 42, ..tlas_prebuild };
+        let tlas_build = PrebuildKey::tlas(42, flags);
         for (bytes, fits) in [(8192, true), (8448, false)] {
-            let build = tracker.check_build(tlas_build, true, 0x30_0000, bytes, bytes, 0, 1024, true);
+            let build = tracker.check_build(&tlas_build, true, 0x30_0000, bytes, bytes, 0, 1024, true);
             assert_eq!(build.is_ok(), fits, "{bytes}: {build:?}");
         }
     }

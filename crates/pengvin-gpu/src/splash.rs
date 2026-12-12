@@ -639,11 +639,7 @@ fn upload(
         };
         queue.submit2(ctx, &[submit], fence)?;
         submitted = true;
-        // SAFETY: our fence, just submitted.
-        VkError::check("vkWaitForFences(splash)", unsafe {
-            // No time limit: the objects below are destroyed after it, which a submission still running forbids.
-            (ctx.dev.wait_for_fences)(ctx.device, 1, &fence, VK_TRUE, u64::MAX)
-        })
+        ctx.wait_fence(fence)
     })();
     // Submitted but the wait ended without the completion known: the fence, pool, staging buffer and image may still be in use, so they are kept (a lost device frees them).
     let lost = matches!(result, Err(VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)));

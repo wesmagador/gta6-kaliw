@@ -329,6 +329,21 @@ pub struct VkContext {
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
 
+pub(crate) fn wait_gpu(timeout_ns: u64, why: &'static str, mut wait: impl FnMut(u64) -> VkResult) -> VkResult {
+    let unbounded = timeout_ns == u64::MAX;
+    let interval = if unbounded { 500_000_000 } else { timeout_ns };
+    loop {
+        let res = wait(interval);
+        if res == VK_TIMEOUT && unbounded {
+            continue;
+        }
+        if res == VK_ERROR_DEVICE_LOST {
+            crate::d3d12x::report_failure(why, true);
+        }
+        return res;
+    }
+}
+
 impl VkContext {
     pub fn global() -> Result<&'static VkContext, VkError> {
         static GLOBAL: OnceLock<Result<VkContext, VkError>> = OnceLock::new();
@@ -436,6 +451,7 @@ impl VkContext {
         unsafe {
             (inst.get_physical_device_memory_properties)(physical_device, &mut memory_properties)
         };
+        crate::footprint::memory_types(&memory_properties);
 
         let format_support = super::image::FormatSupport::probe(&inst, physical_device);
         super::image::set_format_support(format_support);
@@ -1325,6 +1341,7 @@ impl VkContext {
             unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             VkError::Loader(e)
         })?;
+        crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
 
         let mut queue_handles: Vec<((u32, u32), VkQueueHandle)> = Vec::new();
         let mut get_or_fetch_queue = |family: u32, index: u32| -> VkQueueHandle {
@@ -1691,6 +1708,13 @@ impl VkContext {
         }
     }
 
+    pub(crate) fn wait_fence(&self, fence: VkFence) -> Result<(), VkError> {
+        let res = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
+            (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, ns)
+        });
+        VkError::check("vkWaitForFences", res)
+    }
+
     pub fn wait_timeline(
         &self,
         sem: VkSemaphore,
@@ -1705,7 +1729,9 @@ impl VkContext {
             pSemaphores: &sem,
             pValues: &value,
         };
-        let res = unsafe { (self.dev.wait_semaphores)(self.device, &info, timeout_ns) };
+        let res = wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitSemaphores", |ns| unsafe {
+            (self.dev.wait_semaphores)(self.device, &info, ns)
+        });
         match res {
             VK_SUCCESS => Ok(true),
             VK_TIMEOUT => Ok(false),
@@ -1874,6 +1900,7 @@ impl VkContext {
             memoryTypeIndex: mem_type,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::buffer();
         let res = unsafe {
             (self.dev.allocate_memory)(self.device, &alloc_info, std::ptr::null(), &mut memory)
         };
@@ -2049,9 +2076,7 @@ impl VkContext {
                         pSignalSemaphoreInfos: std::ptr::null(),
                     };
                     queue.submit2(self, &[submit], fence)?;
-                    VkError::check("vkWaitForFences", unsafe {
-                        (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX)
-                    })
+                    self.wait_fence(fence)
                 });
                 unsafe { (self.dev.destroy_fence)(self.device, fence, std::ptr::null()) };
             }
@@ -2092,6 +2117,7 @@ impl VkContext {
                 memoryTypeIndex: mem_type,
             };
             let mut mem = VK_NULL_HANDLE;
+            crate::footprint::site(crate::footprint::Site::Anchor);
             let res = unsafe {
                 (self.dev.allocate_memory)(self.device, &alloc, std::ptr::null(), &mut mem)
             };
@@ -2236,7 +2262,9 @@ impl VkContext {
             pSemaphores: &semaphore,
             pValues: &value,
         };
-        let waited = unsafe { (self.dev.wait_semaphores)(self.device, &info, u64::MAX) };
+        let waited = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST waiting for card memory", |ns| unsafe {
+            (self.dev.wait_semaphores)(self.device, &info, ns)
+        });
         if waited == VK_SUCCESS {
             Ok(())
         } else {
@@ -2764,7 +2792,11 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         tracing::error!(res, "device fault: vkGetDeviceFaultInfoEXT (counts) failed");
         return Vec::new();
     }
-    counts.vendorBinarySize = 0;
+    let mut binary = Vec::<u8>::new();
+    if binary.try_reserve_exact(counts.vendorBinarySize as usize).is_err() {
+        tracing::error!(bytes = counts.vendorBinarySize, "device fault: no memory for the driver report");
+        return Vec::new();
+    }
     let mut addresses = vec![VkDeviceFaultAddressInfoEXT::default(); counts.addressInfoCount as usize];
     let mut vendors = vec![
         VkDeviceFaultVendorInfoEXT { description: [0; 256], vendorFaultCode: 0, vendorFaultData: 0 };
@@ -2776,7 +2808,11 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         description: [0; 256],
         pAddressInfos: addresses.as_mut_ptr(),
         pVendorInfos: vendors.as_mut_ptr(),
-        pVendorBinaryData: std::ptr::null_mut(),
+        pVendorBinaryData: if binary.capacity() == 0 {
+            std::ptr::null_mut()
+        } else {
+            binary.as_mut_ptr().cast()
+        },
     };
     let res = unsafe { get(device, &mut counts, &mut info) };
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();

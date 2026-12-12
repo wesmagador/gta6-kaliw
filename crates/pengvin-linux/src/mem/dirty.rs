@@ -196,7 +196,7 @@ pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written
             if faults == Faults::Every && table.watched(from) != Some((held.clone(), faults)) {
                 return Err(Refusal::NotWatched);
             }
-            let Some(row) = table.over(from..range.end).into_iter().next() else {
+            let Some(row) = table.rows_over(from..range.end).next() else {
                 return Ok(range.end);
             };
             let stop = row.range.end;

@@ -519,6 +519,7 @@ pub(crate) struct Bound {
     shaders: [VkShaderEXT; GRAPHICS_STAGES.len()],
     len: usize,
     id: BoundId,
+    variant: Option<u32>,
     programs: [u32; 4],
     _objects: Box<[Arc<StageObject>]>,
 }
@@ -530,6 +531,16 @@ impl Bound {
 
     pub(crate) fn compute(object: Arc<StageObject>) -> Result<Self, String> {
         Self::over(&[VK_SHADER_STAGE_COMPUTE_BIT], vec![object])
+    }
+
+    /// A merged compute object run as program `variant` ([`pengvin_shader::spirv::VARIANT`]).
+    pub(crate) fn merged(object: Arc<StageObject>, variant: u32) -> Result<Self, String> {
+        Ok(Self { variant: Some(variant), ..Self::compute(object)? })
+    }
+
+    /// The program of a merged object this bind runs, pushed with each dispatch.
+    pub(crate) fn variant(&self) -> Option<u32> {
+        self.variant
     }
 
     fn over(set: &[u32], objects: Vec<Arc<StageObject>>) -> Result<Self, String> {
@@ -546,7 +557,7 @@ impl Bound {
             }
             (shaders[slot], serials[slot]) = (object.compiled.shader, object.compiled.serial);
         }
-        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), programs: [0; 4], _objects: objects.into() })
+        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), variant: None, programs: [0; 4], _objects: objects.into() })
     }
 
     pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {

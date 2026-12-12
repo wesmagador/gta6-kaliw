@@ -3423,7 +3423,7 @@ impl VkDeviceFns {
                 unsafe { load_device_fn(get_proc, device, $name) }
             };
         }
-        Ok(Self {
+        let mut loaded = Self {
             destroy_device: req!(c"vkDestroyDevice"),
             device_wait_idle: req!(c"vkDeviceWaitIdle"),
             get_device_queue: req!(c"vkGetDeviceQueue"),
@@ -3558,7 +3558,9 @@ impl VkDeviceFns {
             get_calibrated_timestamps_khr: opt!(c"vkGetCalibratedTimestampsKHR"),
             set_hdr_metadata_ext: opt!(c"vkSetHdrMetadataEXT"),
             anti_lag_update_amd: opt!(c"vkAntiLagUpdateAMD"),
-        })
+        };
+        crate::footprint::intercept(&mut loaded);
+        Ok(loaded)
     }
 }
 

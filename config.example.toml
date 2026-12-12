@@ -28,4 +28,4 @@
 # read.
 
 # [run]
-# precompile = "first"           # shaders compiled before the title starts: "first" (the ones it used on earlier runs), "all" or "off"; default: "first"
+# precompile = "all"             # shaders compiled before the title starts: "all", "first" (previously used shaders) or "off"; default: "all"

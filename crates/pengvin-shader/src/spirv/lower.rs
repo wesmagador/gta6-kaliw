@@ -4084,6 +4084,29 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
+    /// True when the merged program running ([`super::VARIANT`]) is one of `mask`. A word past
+    /// the last program is none of them, so a merged object dispatched with a wrong word runs
+    /// only the shared instructions instead of shifting past 31.
+    fn variant_in(&mut self, mask: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let pc_var = self.b.push_constants_var();
+        let ptr_ty = self.b.ty_ptr(SC_PUSH_CONSTANT, u32_ty);
+        let c0 = self.b.const_u32(0);
+        let word = self.b.const_u32(super::VARIANT);
+        let at = self.b.access_chain(ptr_ty, pc_var, &[c0, word]);
+        let variant = self.b.load(u32_ty, at);
+        let programs = self.b.const_u32(crate::merge::MAX_PROGRAMS as u32);
+        let known = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[variant, programs]);
+        let mask = self.b.const_u32(mask);
+        let by = self.b.emit_res(OP_SELECT, u32_ty, &[known, variant, c0]);
+        let shifted = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[mask, by]);
+        let one = self.b.const_u32(1);
+        let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, one]);
+        let set = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bit, c0]);
+        self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[known, set])
+    }
+
     pub(crate) fn eval_branch_cond(&mut self, cond_op: &str) -> u32 {
         self.eval_branch_cond_in_block(cond_op, None)
     }
@@ -4119,6 +4142,7 @@ impl<'a> LoweringCtx<'a> {
                 let z = self.is_reg_mask_zero(126);
                 self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[z])
             }
+            c if let Some(mask) = super::cfg::variant_of(c) => self.variant_in(mask),
             _ => self.b.const_bool(false),
         }
     }

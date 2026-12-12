@@ -151,6 +151,7 @@ impl Canvas {
             .find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
             .ok_or_else(|| VkError::Unsupported("no card memory for the capture".into()))?;
         let alloc = VkMemoryAllocateInfo { sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pNext: std::ptr::null(), allocationSize: reqs.size, memoryTypeIndex: kind };
+        crate::footprint::site(crate::footprint::Site::Capture);
         VkError::check("vkAllocateMemory(capture)", unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut canvas.memory) })?;
         VkError::check("vkBindImageMemory(capture)", unsafe { (ctx.dev.bind_image_memory)(ctx.device, canvas.image, canvas.memory, 0) })?;
         let view = VkImageViewCreateInfo {

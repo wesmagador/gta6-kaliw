@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::report::{self, Output};
 
+const VALVE: u16 = 0x28de;
 const SONY: u16 = 0x054c;
 const DUALSENSE: u16 = 0x0ce6;
 const DUALSENSE_EDGE: u16 = 0x0df2;
@@ -84,6 +85,8 @@ pub enum Kind {
     DualSense,
     DualSenseEdge,
     DualShock4,
+    SteamController2015,
+    SteamController2026,
     Other,
 }
 
@@ -93,12 +96,17 @@ impl Kind {
             (SONY, DUALSENSE) => Kind::DualSense,
             (SONY, DUALSENSE_EDGE) => Kind::DualSenseEdge,
             (SONY, p) if DUALSHOCK4.contains(&p) => Kind::DualShock4,
+            (VALVE, 0x1102 | 0x1142) => Kind::SteamController2015,
+            (VALVE, 0x1302..=0x1305) => Kind::SteamController2026,
             _ => Kind::Other,
         }
     }
 
-    pub fn has_outputs(self) -> bool {
-        !matches!(self, Kind::Other)
+    fn has_sony_outputs(self) -> bool {
+        matches!(
+            self,
+            Kind::DualSense | Kind::DualSenseEdge | Kind::DualShock4
+        )
     }
 }
 
@@ -119,6 +127,12 @@ pub struct Found {
 }
 
 impl Found {
+    pub fn steam_client(&self) -> Option<&Path> {
+        self.hidraw
+            .as_deref()
+            .filter(|_| self.kind == Kind::SteamController2026 && self.driver == "hid-steam")
+    }
+
     pub fn is_usb(&self) -> bool {
         self.bus == BUS_USB
     }
@@ -214,9 +228,11 @@ fn probe(dev: &Path, sys: &Path, name: &str, keys: &str, keyboards: &[PathBuf]) 
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
-    let hidraw = hid
-        .filter(|_| kind.has_outputs())
-        .and_then(|hid| hidraw_node(&hid, dev));
+    let hidraw = hid.as_deref().and_then(|hid| match kind {
+        Kind::SteamController2026 if driver == "hid-steam" => steam_client(hid, dev),
+        kind if kind.has_sony_outputs() => hidraw_node(hid, dev),
+        _ => None,
+    });
     let ff = fs::read_to_string(device.join("capabilities/ff")).unwrap_or_default();
     let label = fs::read_to_string(device.join("name")).unwrap_or_default();
     let keyboard_joystick = joystick_only(keys)
@@ -261,6 +277,27 @@ fn hid_id(hid: &Path) -> Option<(u16, u16, u16)> {
     Some((bus as u16, vendor as u16, product as u16))
 }
 
+fn steam_client(hid: &Path, dev: &Path) -> Option<PathBuf> {
+    let uevent = fs::read_to_string(hid.join("uevent")).ok()?;
+    let id = uevent.lines().find(|s| s.starts_with("HID_ID="))?;
+    let phys = uevent.lines().find(|s| s.starts_with("HID_PHYS="))?;
+    let mut clients = fs::read_dir(hid.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path == hid {
+                return None;
+            }
+            let client = fs::read_to_string(path.join("uevent")).ok()?;
+            client.lines().any(|line| line == id).then_some(())?;
+            client.lines().any(|line| line == phys).then_some(())?;
+            hidraw_node(&path, dev)
+        });
+    let node = clients.next()?;
+    clients.next().is_none().then_some(node)
+}
+
 fn hidraw_node(hid: &Path, dev: &Path) -> Option<PathBuf> {
     fs::read_dir(hid.join("hidraw"))
         .ok()?
@@ -284,7 +321,22 @@ fn has_bit(bits: &str, code: u16) -> bool {
 }
 
 pub fn access_problem(found: &Found) -> Option<String> {
-    let node = found.hidraw.as_ref()?;
+    if found.kind == Kind::SteamController2026 && found.driver == "hid-steam" {
+        let available = found.hidraw.as_ref().is_some_and(|node| {
+            let Ok(path) = std::ffi::CString::new(node.as_os_str().as_encoded_bytes()) else {
+                return false;
+            };
+            unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+        });
+        return (!available).then(|| {
+            "Automatic gamepad mode unavailable. Hold Menu for half a second to switch modes."
+                .into()
+        });
+    }
+    let node = found
+        .hidraw
+        .as_ref()
+        .filter(|_| found.kind.has_sony_outputs())?;
     match OpenOptions::new().write(true).open(node) {
         Ok(_) => None,
         Err(error) => Some(format!(
@@ -314,6 +366,7 @@ impl Pad {
         let hid = found
             .hidraw
             .as_ref()
+            .filter(|_| found.kind.has_sony_outputs())
             .and_then(|node| OpenOptions::new().write(true).open(node).ok());
         Ok(Pad {
             found,

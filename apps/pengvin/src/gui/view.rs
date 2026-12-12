@@ -511,7 +511,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
     ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers"]),
     ("System", "Hardware", &["title.console", "driver.vulkan", "title.affinity"]),
-    ("System", "Memory", &["run.keep_free", "run.swap_max"]),
+    ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
 ];
 
 /// The section a key shows under on the Settings page, and that section's place in its group.

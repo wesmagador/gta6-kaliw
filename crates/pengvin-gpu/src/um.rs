@@ -1010,10 +1010,10 @@ impl Um {
     }
 
     fn memory(&self, bytes: u64, combined: bool, origin: Origin) -> Option<(u64, usize, bool)> {
-        if combined && let Some((memory, window)) = self.card_memory(bytes, origin) {
+        if combined && let Some((memory, window)) = self.card_memory(bytes, origin, crate::footprint::Site::UmPool) {
             return Some((memory, window, true));
         }
-        self.memory_of(bytes, self.ram?)
+        self.memory_of(bytes, self.ram?, crate::footprint::Site::UmPool)
             .map(|(memory, window)| (memory, window, false))
     }
 
@@ -1229,15 +1229,15 @@ impl Um {
         fits
     }
 
-    fn card_memory(&self, bytes: u64, origin: Origin) -> Option<(u64, usize)> {
+    fn card_memory(&self, bytes: u64, origin: Origin, site: crate::footprint::Site) -> Option<(u64, usize)> {
         let kind = self.vram?;
         if !self.card_room(bytes, 0, origin) {
             return None;
         }
-        self.memory_of(bytes, kind)
+        self.memory_of(bytes, kind, site)
     }
 
-    fn memory_of(&self, bytes: u64, memory_type: u32) -> Option<(u64, usize)> {
+    fn memory_of(&self, bytes: u64, memory_type: u32, site: crate::footprint::Site) -> Option<(u64, usize)> {
         use crate::vk::ffi::*;
         let export = VkExportMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -1251,6 +1251,7 @@ impl Um {
             memoryTypeIndex: memory_type,
         };
         let mut memory = 0u64;
+        crate::footprint::site(site);
         let allocated =
             unsafe { (self.ctx.dev.allocate_memory)(self.ctx.device, &info, std::ptr::null(), &mut memory) };
         if allocated != 0 {
@@ -1474,7 +1475,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         };
         (0, window, cpu)
     } else {
-        let (memory, window) = um.card_memory(bytes, origin)?;
+        let (memory, window) = um.card_memory(bytes, origin, crate::footprint::Site::UmPool)?;
         (memory, window, window)
     };
     let mut state = um.state();
@@ -1747,6 +1748,15 @@ fn notify_title_mapped(at: usize, len: usize) {
 
 pub fn notify_mapped(at: u64, len: u64) {
     crate::d3d12x::textures::notify_mapped(at, len);
+}
+
+/// A DirectStorage write at the pager's card address. The card may have changed
+/// bytes that still match the feed's CPU shadow.
+pub fn pager_landed(at: u64, len: u64) {
+    notify_mapped(at, len);
+    if let Some(um) = initialized() {
+        um.door.announce(at, at + len);
+    }
 }
 
 /// Tells our images the title's CPU rewrote `[at, at + len)`, through every address that shows the same pool bytes:
@@ -2313,14 +2323,14 @@ pub(crate) fn pager_memory(bytes: usize) -> Option<(u64, usize)> {
     if room.free.saturating_sub(room.reserve) < bytes as u64 {
         return None;
     }
-    um.memory_of(bytes as u64, um.vram?)
+    um.memory_of(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
 }
 
 /// Device-local, exportable, mapped memory from the host-visible card type (resizable BAR): `(VkDeviceMemory, CPU address)`.
 /// None without room or where the driver shows no memory of ours at title addresses.
-pub(crate) fn card_memory_for_keep_cpu(bytes: usize) -> Option<(u64, usize)> {
+pub(crate) fn card_memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option<(u64, usize)> {
     let um = get()?;
-    keep_cpu_memory(um.provider, || um.card_memory(bytes as u64, Origin::Ours))
+    keep_cpu_memory(um.provider, || um.card_memory(bytes as u64, Origin::Ours, site))
 }
 
 fn keep_cpu_memory(provider: ProviderFacts, make: impl FnOnce() -> Option<(u64, usize)>) -> Option<(u64, usize)> {
@@ -2716,6 +2726,7 @@ fn identity_memory(ctx: &crate::vk::VkContext) -> Option<(Vec<(u64, u64)>, u32)>
             memoryTypeIndex: kind,
         };
         let mut memory = 0u64;
+        crate::footprint::site(crate::footprint::Site::UmPool);
         let allocated = unsafe { (ctx.dev.allocate_memory)(ctx.device, &info, std::ptr::null(), &mut memory) };
         if allocated != VK_SUCCESS {
             for &(_, memory) in &windows {

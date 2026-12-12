@@ -796,6 +796,8 @@ struct BindPoint {
     pso: usize,
     serial: usize,
     bound: Option<BoundId>,
+    /// The program of a merged object the last dispatch ran ([`super::objects::Bound::variant`]).
+    variant: Option<u32>,
     resolved: u8,
     has_vertex: bool,
     cull: (u32, u32),
@@ -817,6 +819,7 @@ impl Default for BindPoint {
             pso: 0,
             serial: 0,
             bound: None,
+            variant: None,
             resolved: UNRESOLVED,
             has_vertex: false,
             cull: (0, 0),
@@ -1971,13 +1974,22 @@ impl CommandList {
         pc[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
     }
 
-    fn push(&mut self, vk: &backend::VkBackend, graphics: bool, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>) {
+    fn push(
+        &mut self,
+        vk: &backend::VkBackend,
+        graphics: bool,
+        pso: &pipeline::PipelineState,
+        threads: Option<[u32; 3]>,
+        variant: Option<u32>,
+    ) {
         let point = if graphics { &self.graphics } else { &self.compute };
         let mesh_only = graphics && matches!(&*pso.users, [pipeline::StageUser { kind: pipeline::StageKind::Mesh, .. }]);
         let bytes = if mesh_only && vk.quad_mask_on_card().is_some() {
             128
         } else if graphics {
             256
+        } else if variant.is_some() {
+            4 * (pengvin_shader::spirv::VARIANT + 1)
         } else if threads.is_some() {
             4 * (pengvin_shader::spirv::DISPATCH_THREADS + 3)
         } else {
@@ -1997,12 +2009,19 @@ impl CommandList {
             None => None,
         };
         if let Some(user) = single {
-            if let Some(threads) = threads {
+            if threads.is_some() || variant.is_some() {
+                // The counted dispatch's threads, then a merged program's variant past them.
                 const AT: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize;
-                let mut pc = [0u32; AT + 3];
+                const VARIANT: usize = pengvin_shader::spirv::VARIANT as usize;
+                let mut pc = [0u32; VARIANT + 1];
                 self.fill_stage_file(&mut pc[..32], user, false);
-                pc[AT..].copy_from_slice(&threads);
-                self.push_changed(vk, &pc, 4 * (AT as u32 + 3));
+                if let Some(threads) = threads {
+                    pc[AT..AT + 3].copy_from_slice(&threads);
+                }
+                if let Some(variant) = variant {
+                    pc[VARIANT] = variant;
+                }
+                self.push_changed(vk, &pc, bytes);
             } else {
                 let mut pc = [0u32; 32];
                 self.fill_stage_file(&mut pc, user, graphics);
@@ -2011,6 +2030,9 @@ impl CommandList {
         } else {
             let mut pc = [0u32; 64];
             self.graphics_words_into(&mut pc, pso);
+            if let Some(variant) = variant {
+                pc[pengvin_shader::spirv::VARIANT as usize] = variant;
+            }
             self.push_changed(vk, &pc, 256);
         }
         let point_pso = if graphics { self.graphics.pso } else { self.compute.pso };
@@ -2299,7 +2321,7 @@ impl CommandList {
             });
             return;
         }
-        self.push(vk, true, pso, None);
+        self.push(vk, true, pso, None, None);
         if call.indexed() && !self.bind_index_buffer() {
             return;
         }
@@ -2417,15 +2439,21 @@ impl CommandList {
         let Some(held) = self.compute_resolved.held(self.compute.resolved) else {
             return;
         };
-        if self.compute.bound != Some(held.id) {
+        let variant = held.bound.variant();
+        let changed = self.compute.bound != Some(held.id);
+        if changed {
             held.bound.bind(vk, self.cmd);
-            self.binds.bound(held.id.word(), false, self.draws_recorded, held.bound.programs());
             if self.compute.bound.is_none() {
                 vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
             }
             self.compute.bound = Some(held.id);
         }
-        self.push(vk, false, pso, threads);
+        // Programs merged into one object share its id: another of them is bound by its variant alone.
+        if changed || variant != self.compute.variant {
+            self.binds.bound(held.id.word(), false, self.draws_recorded, held.bound.programs());
+            self.compute.variant = variant;
+        }
+        self.push(vk, false, pso, threads, variant);
         self.title_work_outside();
         deferred::emit(vk, self.cmd, call);
     }

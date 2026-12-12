@@ -83,6 +83,7 @@ const GUESSED_ROOTS: [u32; 3] = [0xc00, 0x0, 0x400];
 enum Job {
     Graphics(usize),
     Compute(usize, bool),
+    Merged(usize, bool),
     Use(usize),
     ComputeGuess(usize, u8),
 }
@@ -95,6 +96,7 @@ impl Job {
             Job::Compute(k, true) => (2, k),
             Job::Use(i) => (3, i),
             Job::ComputeGuess(k, g) => (4 + g, k),
+            Job::Merged(k, counted) => (7 + u8::from(counted), k),
         };
         let mut out = [tag, 0, 0, 0, 0];
         out[1..].copy_from_slice(&(index as u32).to_le_bytes());
@@ -109,6 +111,7 @@ impl Job {
             2 => Some(Job::Compute(index, true)),
             3 => Some(Job::Use(index)),
             g @ 4..=6 => Some(Job::ComputeGuess(index, g - 4)),
+            7 | 8 => Some(Job::Merged(index, bytes[0] == 8)),
             _ => None,
         }
     }
@@ -206,14 +209,28 @@ enum Ready {
     Shipped(Box<pipeline::Shipped>),
     Variant(Box<PipelineState>, Targets),
     Compute(Box<NativeProgram>, bool),
+    /// Near-identical compute programs built as one ([`near_identical_groups`]).
+    Merged(Vec<NativeProgram>, bool),
 }
 
 impl Ready {
+    fn is_compute(&self) -> bool {
+        matches!(self, Ready::Compute(..) | Ready::Merged(..))
+    }
+
+    fn members(&self) -> Vec<&NativeProgram> {
+        match self {
+            Ready::Merged(members, _) => members.iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn key(&self) -> Option<[u8; 32]> {
         match self {
             Ready::Shipped(s) => Some(s.key()),
             Ready::Variant(pso, targets) => pso.variant_key(targets),
             Ready::Compute(cs, counted) => Some(pipeline::compute_key(cs, *counted)),
+            Ready::Merged(_, counted) => Some(pipeline::merged_compute_key(&self.members(), *counted)),
         }
     }
 
@@ -222,6 +239,7 @@ impl Ready {
             Ready::Shipped(s) => s.build(),
             Ready::Variant(pso, targets) => pso.build_variant(targets),
             Ready::Compute(cs, counted) => pipeline::build_shipped_compute(cs, *counted),
+            Ready::Merged(_, counted) => pipeline::build_merged_compute(&self.members(), *counted),
         }
     }
 
@@ -230,6 +248,7 @@ impl Ready {
             Ready::Shipped(s) => s.objects(vk, visit),
             Ready::Variant(pso, targets) => pso.variant_objects(targets, vk, visit),
             Ready::Compute(cs, counted) => pipeline::compute_objects(vk, cs, *counted, visit),
+            Ready::Merged(_, counted) => pipeline::merged_compute_objects(vk, &self.members(), *counted, visit),
         }
     }
 }
@@ -960,7 +979,7 @@ fn estimate_origin(
     if let Some(&job) = by_source.get(id) {
         return match job {
             Job::Graphics(k) => estimate_graphics(db, k),
-            Job::Compute(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
+            Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
             Job::Use(_) => JobComplexity {
                 weight: JobWeight::Normal,
                 estimated_spirv_words: 0,
@@ -1001,7 +1020,7 @@ fn classify_job(
 ) -> JobComplexity {
     match job {
         Job::Graphics(k) => estimate_graphics(db, k),
-        Job::Compute(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
+        Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
         Job::Use(i) => uses
             .get(i)
             .and_then(|u| u.origin.as_ref())
@@ -1176,7 +1195,7 @@ fn origin_info(
     if let Some(&job) = ctx.by_source.get(id) {
         return Some(match job {
             Job::Graphics(k) => graphics_info(ctx.db, k, ctx.buckets, Some(output_kinds)),
-            Job::Compute(k, _) | Job::ComputeGuess(k, _) => {
+            Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => {
                 compute_info(ctx.db, k, use_kind == first_use::COUNTED, ctx.buckets)
             }
             Job::Use(_) => return None,
@@ -1212,7 +1231,7 @@ fn origin_info(
 fn job_schedule_info(ctx: &ScheduleCtx<'_>, job: Job) -> JobMeta {
     match job {
         Job::Graphics(k) => graphics_info(ctx.db, k, ctx.buckets, None),
-        Job::Compute(k, counted) => compute_info(ctx.db, k, counted, ctx.buckets),
+        Job::Compute(k, counted) | Job::Merged(k, counted) => compute_info(ctx.db, k, counted, ctx.buckets),
         Job::ComputeGuess(k, _) => compute_info(ctx.db, k, false, ctx.buckets),
         Job::Use(i) => ctx
             .uses
@@ -1687,6 +1706,8 @@ struct Programs {
     by_source: HashMap<[u8; 32], Job>,
     uses: Vec<Use>,
     origins: HashMap<[u8; 32], (u8, Vec<u8>)>,
+    /// Per compute job that builds a near-identical group, the group's programs, its own first.
+    merged: HashMap<(usize, bool), Vec<usize>>,
 }
 
 struct Shared {
@@ -2339,12 +2360,13 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
                 ShippedGraphics::Ready(s) => Ok(Ready::Shipped(s)),
             }
         }
-        Job::Compute(k, counted) => {
-            let e = programs.db.compute(k).ok().ok_or(Skip::Refused)?;
-            let flags = programs.roots.get(&e.source()).copied().flatten();
-            pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
-                .map(|cs| Ready::Compute(Box::new(cs), counted))
-                .ok().ok_or(Skip::Refused)
+        Job::Compute(k, counted) => shipped_compute(programs, k)
+            .map(|cs| Ready::Compute(Box::new(cs), counted))
+            .ok_or(Skip::Refused),
+        Job::Merged(k, counted) => {
+            let group = programs.merged.get(&(k, counted)).ok_or(Skip::Refused)?;
+            let members: Option<Vec<_>> = group.iter().map(|&m| shipped_compute(programs, m)).collect();
+            members.map(|members| Ready::Merged(members, counted)).ok_or(Skip::Refused)
         }
         Job::ComputeGuess(k, g) => {
             let e = programs.db.compute(k).ok().ok_or(Skip::Refused)?;
@@ -2368,6 +2390,105 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
     }
 }
 
+fn shipped_compute(programs: &Programs, k: usize) -> Option<NativeProgram> {
+    let e = programs.db.compute(k).ok()?;
+    let flags = programs.roots.get(&e.source()).copied().flatten();
+    pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags).ok()
+}
+
+/// Groups the wave32 compute jobs whose programs share their options and differ in few enough
+/// instructions to merge: per group's first job, the group. Every other job of a group is left
+/// out of `jobs`, its program built with the first's.
+fn near_identical_groups(programs: &Programs, jobs: &mut Vec<Job>) -> HashMap<(usize, bool), Vec<usize>> {
+    use pengvin_shader::merge;
+    // Only NVIDIA's compiler builds a merged program faster than its members one by one. On RADV
+    // the merged programs cost more than they save: a cold precompile on an RX 7900 XT took
+    // about 18% longer with them.
+    if !super::backend::shader_target().nvidia_shapes {
+        return HashMap::new();
+    }
+    type Member = (usize, Vec<u8>, NativeProgram);
+    let mut buckets: HashMap<([u8; 32], bool), Vec<Vec<Member>>> = HashMap::new();
+    let mut groups: HashMap<(usize, bool), Vec<usize>> = HashMap::new();
+    for job in jobs.iter() {
+        let &Job::Compute(k, counted) = job else { continue };
+        let Some(cs) = shipped_compute(programs, k).filter(|cs| !cs.wave64) else { continue };
+        let code = cs.patched_code();
+        let bucket = buckets.entry((pipeline::compute_options_key(&cs, counted), counted)).or_default();
+        let joins = bucket.iter_mut().find(|g| {
+            g.len() < merge::MAX_PROGRAMS
+                && merge::near_identical(&g[0].1, &code)
+                && pipeline::merges(&g.iter().map(|(_, _, cs)| cs).chain([&cs]).collect::<Vec<_>>(), counted)
+        });
+        match joins {
+            Some(g) => g.push((k, code, cs)),
+            None => bucket.push(vec![(k, code, cs)]),
+        }
+    }
+    for ((_, counted), bucket) in buckets {
+        for g in bucket.into_iter().filter(|g| g.len() > 1) {
+            groups.insert((g[0].0, counted), g.into_iter().map(|(k, _, _)| k).collect());
+        }
+    }
+    let left_out: HashSet<(usize, bool)> =
+        groups.iter().flat_map(|(&(_, counted), g)| g[1..].iter().map(move |&k| (k, counted))).collect();
+    jobs.retain_mut(|job| {
+        let Job::Compute(k, counted) = *job else { return true };
+        if groups.contains_key(&(k, counted)) {
+            *job = Job::Merged(k, counted);
+        }
+        !left_out.contains(&(k, counted))
+    });
+    groups
+}
+
+/// Each program of a merged group, its group's build job.
+fn merged_members(merged: &HashMap<(usize, bool), Vec<usize>>) -> HashMap<Job, Job> {
+    merged
+        .iter()
+        .flat_map(|(&(first, counted), g)| g.iter().map(move |&k| (Job::Compute(k, counted), Job::Merged(first, counted))))
+        .collect()
+}
+
+fn covered_build(
+    job: Job,
+    made: &HashMap<[u8; 5], [u8; 32]>,
+    built: &HashMap<[u8; 32], bool>,
+) -> Option<[u8; 32]> {
+    made.get(&job.encode()).copied().filter(|key| built.get(key) == Some(&true))
+}
+
+/// Each member of a group without a successful build re-enters as an ordinary compute job.
+fn standalone_jobs(
+    in_group: &HashMap<Job, Job>,
+    made: &HashMap<[u8; 5], [u8; 32]>,
+    built: &HashMap<[u8; 32], bool>,
+) -> Vec<Job> {
+    let mut jobs: Vec<_> = in_group.iter()
+        .filter_map(|(&member, &group)| covered_build(group, made, built).is_none().then_some(member))
+        .collect();
+    jobs.sort_unstable_by_key(|job| job.encode());
+    jobs
+}
+
+/// A grouped program always keeps its own first-use key. A built merge or its own build
+/// can cover it independently of the other members.
+fn journal_key(
+    own_key: impl Fn(usize, bool) -> Option<[u8; 32]>,
+    in_group: &HashMap<Job, Job>,
+    made: &HashMap<[u8; 5], [u8; 32]>,
+    built: &HashMap<[u8; 32], bool>,
+    job: Job,
+) -> Option<([u8; 32], [u8; 32])> {
+    match (in_group.get(&job), job) {
+        (Some(&group), Job::Compute(k, counted)) => {
+            let key = own_key(k, counted)?;
+            Some((key, covered_build(group, made, built).unwrap_or(key)))
+        }
+        _ => made.get(&job.encode()).map(|&key| (key, key)),
+    }
+}
+
 fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::SpirvShape> {
     let ready = prepare(programs, job).ok()?;
     let mut total = pengvin_shader::SpirvShape::default();
@@ -2378,6 +2499,7 @@ fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::Sp
         Ready::Shipped(s) => s.translations(&mut stage),
         Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
         Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
+        Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
     }
     (total.words > 0).then_some(total)
 }
@@ -2640,14 +2762,14 @@ fn build_prepared(
                         Built::Compiled => "compiled",
                         Built::Failed => "failed",
                     },
-                    if matches!(ready, Ready::Compute(..)) { "compute" } else { "graphics" },
+                    if ready.is_compute() { "compute" } else { "graphics" },
                     &key,
                     &describe(&shared.programs.uses, &shared.programs.origins, job),
                 ));
                 guard.started_key = None;
                 c.live_builds.fetch_add(1, Ordering::Relaxed);
                 if matches!(built, Built::Compiled) {
-                    let kind = if matches!(ready, Ready::Compute(..)) {
+                    let kind = if ready.is_compute() {
                         BuildKind::Compute
                     } else {
                         BuildKind::Graphics
@@ -2708,6 +2830,8 @@ fn describe(uses: &[Use], origins: &HashMap<[u8; 32], (u8, Vec<u8>)>, job: Job) 
             "compute pipeline {k} of shaders.rpf, root flags guessed {:#x}",
             GUESSED_ROOTS.get(usize::from(g)).copied().unwrap_or(0)
         ),
+        Job::Merged(k, false) => format!("merged compute group starting at pipeline {k}"),
+        Job::Merged(k, true) => format!("merged compute group starting at pipeline {k}, counted dispatch"),
         Job::Compute(k, false) => format!("compute pipeline {k} of shaders.rpf"),
         Job::Compute(k, true) => format!("compute pipeline {k} of shaders.rpf, counted dispatch"),
         Job::Use(i) => {
@@ -2731,15 +2855,9 @@ fn plan_jobs(
     first_uses_only: bool,
 ) -> (Vec<Job>, Vec<Option<Job>>, usize) {
     let mut jobs = Vec::with_capacity(by_source.len() + uses.len());
-    let mut queued: HashSet<(u8, usize)> = HashSet::new();
+    let mut queued = HashSet::new();
     let mut push = |job: Job, jobs: &mut Vec<Job>| {
-        let id = match job {
-            Job::Graphics(k) => (0, k),
-            Job::Compute(k, counted) => (1 + u8::from(counted), k),
-            Job::Use(i) => (3, i),
-            Job::ComputeGuess(k, g) => (4 + g, k),
-        };
-        if queued.insert(id) {
+        if queued.insert(job.encode()) {
             jobs.push(job);
         }
     };
@@ -2759,7 +2877,7 @@ fn plan_jobs(
     let ordered_by_first_use = jobs.len();
     let mut rest: Vec<Job> = if first_uses_only { Vec::new() } else { by_source.values().copied().collect() };
     rest.sort_by_key(|j| match *j {
-        Job::Compute(k, _) => (0, k),
+        Job::Compute(k, _) | Job::Merged(k, _) => (0, k),
         Job::Graphics(k) => (1, k),
         Job::Use(i) => (2, i),
         Job::ComputeGuess(k, _) => (3, k),
@@ -2810,7 +2928,7 @@ impl SizeSource for PrecompileSizes<'_> {
         let ready = prepare(self.programs, job).ok()?;
         let key = ready.key()?;
         let skipped = self.guard.poisoned.contains(&key) || self.guard.refused.iter().any(|r| r.key == key);
-        let kind = if matches!(ready, Ready::Compute(..)) { BuildKind::Compute } else { BuildKind::Graphics };
+        let kind = if ready.is_compute() { BuildKind::Compute } else { BuildKind::Graphics };
         (!skipped).then_some((key, kind, ready))
     }
 
@@ -3254,7 +3372,18 @@ pub fn run(
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
-    let programs = Programs { db, roots, by_source, uses, origins };
+    let mut programs = Programs { db, roots, by_source, uses, origins, merged: HashMap::new() };
+    let grouping = Instant::now();
+    programs.merged = near_identical_groups(&programs, &mut jobs);
+    let merged_away: usize = programs.merged.values().map(|g| g.len() - 1).sum();
+    if merged_away != 0 {
+        note(&format!(
+            "{} near-identical compute programs merged into {} groups: {merged_away} fewer planned builds, grouped in {:.1}s",
+            merged_away + programs.merged.len(),
+            programs.merged.len(),
+            grouping.elapsed().as_secs_f64()
+        ));
+    }
     let total = jobs.len();
     let classified: Vec<(u8, Job, JobComplexity)> = jobs
         .into_iter()
@@ -3377,7 +3506,7 @@ pub fn run(
         shared.counts.failed.fetch_add(1, Ordering::Relaxed);
         shared.counts.done.fetch_add(1, Ordering::Relaxed);
     }
-    let snapshot = |shared: &Shared| {
+    let snapshot = |shared: &Shared, total| {
         let c = &shared.counts;
         Progress {
             done: c.done.load(Ordering::Relaxed),
@@ -3399,7 +3528,7 @@ pub fn run(
         for line in take_failures(&shared) {
             note(&line);
         }
-        let p = snapshot(&shared);
+        let p = snapshot(&shared, total);
         progress(&p);
         if p.done + deferred(&shared) >= total {
             break;
@@ -3436,7 +3565,7 @@ pub fn run(
     if checkpointed && shared.counts.done.load(Ordering::Relaxed) + deferred(&shared) < total {
         flush_state();
         report.object_store = super::backend::object_store_stats();
-        let p = snapshot(&shared);
+        let p = snapshot(&shared, total);
         progress(&p);
         let c = &shared.counts;
         report.checkpoint = true;
@@ -3448,12 +3577,12 @@ pub fn run(
         report.wall = t0.elapsed();
         return Ok(report);
     }
-    let mut wait = |shared: &Shared, until: &dyn Fn(&Progress) -> bool| {
+    let mut wait = |shared: &Shared, total, until: &dyn Fn(&Progress) -> bool| {
         loop {
             for line in take_failures(shared) {
                 note(&line);
             }
-            let p = snapshot(shared);
+            let p = snapshot(shared, total);
             progress(&p);
             if until(&p) {
                 break;
@@ -3468,14 +3597,30 @@ pub fn run(
     };
     let alone = std::mem::take(&mut *shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()));
     shared.guard.serial.store(true, Ordering::Relaxed);
-    for job in alone {
+    let mut run_serial = |job, total| {
         let one = Arc::clone(&shared);
         let before = shared.counts.done.load(Ordering::Relaxed);
         let estimated_words =
             classify_job(&shared.programs.db, &shared.programs.by_source, &shared.programs.uses, &shared.programs.origins, job)
                 .estimated_spirv_words;
         super::compiler::submit(move || build_or_fail(&one, job, estimated_words));
-        wait(&shared, &|p| p.done > before);
+        wait(&shared, total, &|p| p.done > before);
+    };
+    for job in alone {
+        run_serial(job, total);
+    }
+
+    let in_group = merged_members(&shared.programs.merged);
+    let fallback = standalone_jobs(
+        &in_group,
+        &shared.made.lock().unwrap_or_else(|e| e.into_inner()),
+        &shared.built.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    // The parallel queue has drained. Admit one fallback at a time under its own
+    // checkpoint key, even if the group died during sizing or a previous build.
+    let total = total + fallback.len();
+    for job in fallback {
+        run_serial(job, total);
     }
     record(&[FINISHED]);
     report.object_store = super::backend::object_store_stats();
@@ -3501,8 +3646,9 @@ pub fn run(
     let mut listed = HashSet::new();
     let mut kept = Vec::new();
     let mut covered_keys = Vec::new();
+    let own_key = |k, counted| shipped_compute(&shared.programs, k).map(|cs| pipeline::compute_key(&cs, counted));
     for (u, job) in shared.programs.uses.iter().zip(&use_jobs) {
-        let Some(key) = job.and_then(|job| made.get(&job.encode()).copied()) else {
+        let Some((key, built_as)) = job.and_then(|job| journal_key(own_key, &in_group, &made, &built, job)) else {
             report.first_uses_dropped += 1;
             continue;
         };
@@ -3513,7 +3659,7 @@ pub fn run(
         if key != u.key {
             report.first_uses_rekeyed += 1;
         }
-        let covered = built.get(&key) == Some(&true) && !shared.guard.poisoned.contains(&key);
+        let covered = built.get(&built_as) == Some(&true) && !shared.guard.poisoned.contains(&built_as);
         let slot = &mut report.first_uses_by_kind[usize::from(u.kind.min(2))];
         slot.0 += 1;
         if covered {
@@ -3568,24 +3714,31 @@ pub fn run(
     Ok(report)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alone {
     pub index: usize,
     pub counted: bool,
     pub guess: Option<u8>,
+    /// The other programs of a merge built as one with `index` (`compute:A+B+C`).
+    pub merged_with: Vec<usize>,
 }
 
 impl std::str::FromStr for Alone {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let wrong = || format!("{s}: expected compute:INDEX, compute:INDEX:counted or compute:INDEX:guess=0..{}", GUESSED_ROOTS.len() - 1);
+        let wrong = || {
+            format!(
+                "{s}: expected compute:INDEX, compute:INDEX:counted, compute:INDEX:guess=0..{} or compute:INDEX+INDEX[+...] for a merge",
+                GUESSED_ROOTS.len() - 1
+            )
+        };
         let mut parts = s.split(':');
         if parts.next() != Some("compute") {
             return Err(wrong());
         }
-        let index = parts.next().and_then(|i| i.parse().ok()).ok_or_else(wrong)?;
-        let mut alone = Alone { index, counted: false, guess: None };
+        let indices: Vec<usize> = parts.next().ok_or_else(wrong)?.split('+').map(|i| i.parse().ok()).collect::<Option<_>>().ok_or_else(wrong)?;
+        let mut alone = Alone { index: indices[0], counted: false, guess: None, merged_with: indices[1..].to_vec() };
         match parts.next() {
             None => {}
             Some("counted") => alone.counted = true,
@@ -3597,11 +3750,54 @@ impl std::str::FromStr for Alone {
                 alone.guess = Some(g);
             }
         }
-        if parts.next().is_some() {
+        if parts.next().is_some() || (alone.guess.is_some() && !alone.merged_with.is_empty()) {
             return Err(wrong());
         }
         Ok(alone)
     }
+}
+
+/// `which`'s programs built as one merged program, as a precompile builds a group: each with its
+/// recorded root, refused as the precompile refuses a merge.
+/// `spirv` keeps the merged module, translated again once the build's memory is noted.
+fn alone_merged(db: Shipped, which: &Alone, spirv: Option<&Path>, mut note: impl FnMut(&str)) -> Result<(), String> {
+    let roots = first_use::roots();
+    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
+    let indices: Vec<usize> = std::iter::once(which.index).chain(which.merged_with.iter().copied()).collect();
+    let members: Vec<NativeProgram> = indices
+        .iter()
+        .map(|&k| shipped_compute(&programs, k).ok_or_else(|| format!("compute pipeline {k} of shaders.rpf has no recorded root or is refused before translation")))
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<&NativeProgram> = members.iter().collect();
+    note(&format!("alone: compute pipelines {indices:?} merged"));
+    note(&resident_line("opened the device and shaders.rpf", resident_since_last()));
+    let started = Instant::now();
+    let (built, refusal) = pipeline::build_merged_compute(&refs, which.counted);
+    note(&format!(
+        "alone: merged {} in {:.1}s{}",
+        match built {
+            Built::Compiled => "compiled",
+            Built::Cached => "served by the driver's cache",
+            Built::Failed => "failed",
+        },
+        started.elapsed().as_secs_f64(),
+        refusal.map_or(String::new(), |r| format!(" ({:?})", r.why))
+    ));
+    note(&resident_line("pipeline destroyed", resident_since_last()));
+    let not_built = matches!(built, Built::Failed).then(|| format!("the merge of compute pipelines {indices:?} was not built"));
+    if let Some(path) = spirv {
+        let mut words = None;
+        pipeline::merged_compute_translation(&refs, which.counted, &mut |_, _, translate| words = Some(translate().1));
+        // A merge the driver refused still has a module worth keeping; one with no module was
+        // refused before translation, and that refusal is the error to give.
+        let Some(words) = words else {
+            return Err(not_built.unwrap_or_else(|| format!("the merge of compute pipelines {indices:?} has no module to keep")));
+        };
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        note(&format!("alone: kept the merged module, {} SPIR-V words, in {}", words.len(), path.display()));
+    }
+    not_built.map_or(Ok(()), Err)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3637,6 +3833,9 @@ pub fn alone(game: &Path, which: Alone, spirv: Option<&Path>, mut note: impl FnM
         note("ray tracing: the host's acceleration structures, every walk a ray query");
     }
     let db = Shipped::open(game)?;
+    if !which.merged_with.is_empty() {
+        return alone_merged(db, &which, spirv, note);
+    }
     if which.index >= db.compute_count() {
         return Err(format!("shaders.rpf has {} compute pipelines, no {}", db.compute_count(), which.index));
     }
@@ -3737,6 +3936,8 @@ fn stable_job_id(uses: &[Use], job: Job) -> String {
         Job::Graphics(k) => format!("shipped:graphics:{k}"),
         Job::Compute(k, false) => format!("shipped:compute:{k}"),
         Job::Compute(k, true) => format!("shipped:compute:{k}:counted"),
+        Job::Merged(k, false) => format!("shipped:merged:{k}"),
+        Job::Merged(k, true) => format!("shipped:merged:{k}:counted"),
         Job::ComputeGuess(k, g) => format!(
             "shipped:compute:{k}:guess={:#x}",
             GUESSED_ROOTS.get(usize::from(g)).copied().unwrap_or(0)
@@ -3806,7 +4007,7 @@ pub fn translation_requests_named(
         }
     }
     let (jobs, _, _) = plan_jobs(&uses, &by_source, &origins, first_uses_only);
-    let programs = Programs { db, roots, by_source, uses, origins };
+    let programs = Programs { db, roots, by_source, uses, origins, merged: HashMap::new() };
     let mut made = HashSet::new();
     for (place, &job) in jobs.iter().enumerate() {
         let Ok(ready) = prepare(&programs, job) else {
@@ -3830,6 +4031,7 @@ pub fn translation_requests_named(
             Ready::Shipped(s) => s.translations(&mut stage),
             Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
             Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
+            Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
         }
     }
     Ok(jobs.len())
@@ -3847,7 +4049,7 @@ pub fn translation_requests_asked(
 ) -> Result<Vec<(String, &'static str)>, String> {
     let db = Shipped::open(game)?;
     let roots = first_use::roots();
-    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new() };
+    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
     let jobs = graphics.iter().map(|&k| Job::Graphics(k)).chain(compute.iter().map(|&k| Job::Compute(k, false)));
     let mut unprepared = Vec::new();
     for job in jobs {
@@ -3884,6 +4086,7 @@ pub fn translation_requests_asked(
             Ready::Shipped(s) => s.translations(&mut stage),
             Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
             Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
+            Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
         }
     }
     Ok(unprepared)
@@ -4126,6 +4329,65 @@ pub fn rank_translated(game: &Path, target: &str, mut note: impl FnMut(&str)) ->
         wall: started.elapsed(),
         target: target.to_string(),
     })
+}
+
+/// The near-identical compute groups a precompile builds as one, each translated for
+/// [`named_target`] `target` as its programs alone and merged, without the Vulkan device
+/// ([`translate_for`]). One line per group: its compute indices, the programs' words, the merged
+/// program's words or why it was refused.
+pub fn merges(game: &Path, target: &str, mut note: impl FnMut(&str)) -> Result<Vec<String>, String> {
+    translate_for(named_target(target).ok_or_else(|| format!("no target named {target}"))?);
+    let db = Shipped::open(game)?;
+    let roots = first_use::roots();
+    let (_, compute) = sources(&db);
+    let mut jobs: Vec<Job> = compute
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.as_ref().is_ok_and(|s| roots.contains_key(s)))
+        .map(|(k, _)| Job::Compute(k, false))
+        .collect();
+    let programs = Programs {
+        db,
+        roots,
+        by_source: HashMap::new(),
+        uses: Vec::new(),
+        origins: HashMap::new(),
+        merged: HashMap::new(),
+    };
+    let before = jobs.len();
+    let mut groups: Vec<Vec<usize>> = near_identical_groups(&programs, &mut jobs).into_values().collect();
+    groups.sort();
+    note(&format!("{before} compute programs with a recorded root; {} groups hold {}", groups.len(), groups.iter().map(Vec::len).sum::<usize>()));
+    let words = |translate: &mut dyn FnMut(&mut pipeline::EachTranslation<'_>)| {
+        let mut total = 0;
+        translate(&mut |_, _, t| total += t().1.len());
+        total
+    };
+    let line = |g: &Vec<usize>| -> String {
+        let members: Vec<NativeProgram> = g.iter().filter_map(|&k| shipped_compute(&programs, k)).collect();
+        let refs: Vec<&NativeProgram> = members.iter().collect();
+        let alone: usize = refs.iter().map(|cs| words(&mut |v| pipeline::compute_translation(cs, false, v))).sum();
+        let merged = words(&mut |v| pipeline::merged_compute_translation(&refs, false, v));
+        let names: Vec<String> = g.iter().map(usize::to_string).collect();
+        format!("{}\t{alone}\t{}", names.join(","), if merged == 0 { "refused".to_string() } else { merged.to_string() })
+    };
+    let next = AtomicUsize::new(0);
+    let lines: Vec<Mutex<String>> = groups.iter().map(|_| Mutex::new(String::new())).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups.len()).max(1);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(g) = groups.get(k) else { break };
+                    let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| line(g)))
+                        .unwrap_or_else(|_| format!("{g:?}\tpanicked"));
+                    *lines[k].lock().unwrap_or_else(|e| e.into_inner()) = text;
+                }
+            });
+        }
+    });
+    Ok(lines.into_iter().map(|l| l.into_inner().unwrap_or_else(|e| e.into_inner())).collect())
 }
 
 /// Compute program `k` of `db` with root flags `flags`, translated as the precompile does.
@@ -4525,5 +4787,81 @@ mod stable_id_tests {
         assert_eq!(size.words, 900_000);
         assert!(size.heavy);
         assert_eq!(size.spirv_stages, [Some(ps_sk), None, None], "small vertex stage must not lock unrelated heavy pixel jobs");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_alone_build_names_one_program_or_a_merge() {
+        let alone = |index, counted, guess, merged_with: &[usize]| Some(Alone { index, counted, guess, merged_with: merged_with.to_vec() });
+        let cases = [
+            ("compute:7", alone(7, false, None, &[])),
+            ("compute:7:counted", alone(7, true, None, &[])),
+            ("compute:7:guess=1", alone(7, false, Some(1), &[])),
+            ("compute:2262+2265+2267", alone(2262, false, None, &[2265, 2267])),
+            ("compute:864+871:counted", alone(864, true, None, &[871])),
+            ("compute:864+871:guess=1", None),
+            ("compute:864+", None),
+            ("graphics:7", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(text.parse::<Alone>().ok(), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_merged_programs_first_use_keeps_its_own_key_and_is_covered_by_its_groups_build() {
+        // Arrange: programs 4 and 9 were built as one merged object under the first's job.
+        let merged = HashMap::from([((4, false), vec![4, 9])]);
+        let built_as = [7u8; 32];
+        let made = HashMap::from([(Job::Merged(4, false).encode(), built_as), (Job::Graphics(2).encode(), [2u8; 32])]);
+        let built = HashMap::from([(built_as, true)]);
+        let own_key = |k: usize, _| Some([k as u8; 32]);
+        let in_group = merged_members(&merged);
+        let cases = [
+            ("the group's first program", Job::Compute(4, false), Some(([4u8; 32], built_as))),
+            ("another program of the group", Job::Compute(9, false), Some(([9u8; 32], built_as))),
+            ("the same program counted, in no group", Job::Compute(9, true), None),
+            ("a job in no group", Job::Graphics(2), Some(([2u8; 32], [2u8; 32]))),
+        ];
+        for (what, job, want) in cases {
+            // Act
+            let got = journal_key(own_key, &in_group, &made, &built, job);
+
+            // Assert
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_or_failed_merge_falls_back_with_independent_first_use_coverage() {
+        let group = Job::Merged(4, false);
+        let merged_key = [50; 32];
+        let stamp = [0; 32];
+        let mut state = fresh_state(&Past::default(), &stamp);
+        state.extend_from_slice(&job_record(START, &merged_key, group));
+        assert_eq!(compiling(&past(&state, &stamp)), vec![(merged_key, group)]);
+
+        let first = Job::Compute(4, false);
+        let second = Job::Compute(9, false);
+        let in_group = merged_members(&HashMap::from([((4, false), vec![4, 9])]));
+        assert_eq!(standalone_jobs(&in_group, &HashMap::new(), &HashMap::new()), vec![first, second]);
+        let mut made = HashMap::from([(group.encode(), merged_key)]);
+        for (outcome, expected) in [(None, vec![first, second]), (Some(false), vec![first, second]), (Some(true), vec![])] {
+            let built: HashMap<_, _> = outcome.map(|warm| (merged_key, warm)).into_iter().collect();
+            assert_eq!(standalone_jobs(&in_group, &made, &built), expected, "{outcome:?}");
+        }
+        // The group did not build. The first fallback compiled and the second failed.
+        made.extend([(first.encode(), [4; 32]), (second.encode(), [9; 32])]);
+        let built = HashMap::from([([4; 32], true), ([9; 32], false)]);
+        let own_key = |k: usize, _| Some([k as u8; 32]);
+        for (job, key, warm) in [(first, [4; 32], true), (second, [9; 32], false)] {
+            let (journaled, built_as) = journal_key(own_key, &in_group, &made, &built, job).unwrap();
+            assert_eq!(journaled, key);
+            assert_eq!(built.get(&built_as), Some(&warm));
+        }
     }
 }

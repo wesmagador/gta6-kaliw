@@ -33,23 +33,6 @@ pub(super) fn drop_dead_code(
     }
     let class = |ptr: u32| ty_of.get(&ptr).and_then(|t| sc_of_ptr_ty.get(t)).copied();
 
-    // Uses inside function bodies only: a decoration or a name is not a use.
-    let in_function: Vec<bool> = {
-        let mut inside = false;
-        insts
-            .iter()
-            .map(|&(_, op, _)| {
-                if op == OP_FUNCTION {
-                    inside = true;
-                }
-                let was = inside;
-                if op == OP_FUNCTION_END {
-                    inside = false;
-                }
-                was
-            })
-            .collect()
-    };
     let removable = |op: u32, a: &[u32]| -> bool {
         match op {
             OP_LOAD => a.len() == 3 && matches!(class(a[2]), Some(SC_FUNCTION | SC_INPUT | SC_UNIFORM | SC_PUSH_CONSTANT)),
@@ -57,44 +40,53 @@ pub(super) fn drop_dead_code(
             _ => PURE.contains(&op),
         }
     };
-    let uses_of = |op: u32, a: &[u32]| -> std::ops::Range<usize> {
-        if removable(op, a) { 2..a.len() } else { 0..a.len() }
-    };
-    let mut uses: HashMap<u32, u32> = HashMap::new();
+    let bound = words[3] as usize;
+    let mut uses = vec![0u32; bound];
+    let mut def = vec![usize::MAX; bound];
+    let mut queue = Vec::new();
+    // Names and decorations outside functions do not keep results alive.
+    let mut inside = false;
     for (k, &(at, op, len)) in insts.iter().enumerate() {
-        if !in_function[k] {
+        if op == OP_FUNCTION {
+            inside = true;
+        }
+        if !inside {
             continue;
         }
         let a = &words[at + 1..at + len];
-        for &id in &a[uses_of(op, a)] {
-            *uses.entry(id).or_default() += 1;
+        inside = op != OP_FUNCTION_END;
+        let pure = removable(op, a);
+        if pure {
+            def[a[1] as usize] = k;
+            queue.push(k);
         }
-    }
-    // Each function result's instruction, to revisit when a use of it goes.
-    let mut def: HashMap<u32, usize> = HashMap::new();
-    for (k, &(at, op, len)) in insts.iter().enumerate() {
-        let a = &words[at + 1..at + len];
-        if in_function[k] && removable(op, a) {
-            def.insert(a[1], k);
+        // Literals can look like uses, but only values below the bound can name a result.
+        for &id in &a[if pure { 2 } else { 0 }..] {
+            if let Some(count) = uses.get_mut(id as usize) {
+                *count += 1;
+            }
         }
     }
     let mut dead = vec![false; insts.len()];
-    let mut removed: HashSet<u32> = HashSet::new();
-    let mut queue: Vec<usize> = def.values().copied().collect();
+    let mut removed = HashSet::new();
     while let Some(k) = queue.pop() {
         let (at, _, len) = insts[k];
         let a = &words[at + 1..at + len];
-        if dead[k] || uses.get(&a[1]).copied().unwrap_or(0) != 0 {
+        if dead[k] || uses[a[1] as usize] != 0 {
             continue;
         }
         dead[k] = true;
         removed.insert(a[1]);
-        for id in &a[2..] {
-            *uses.get_mut(id).unwrap() -= 1;
-            queue.extend(def.get(id));
+        for &id in &a[2..] {
+            if let Some(count) = uses.get_mut(id as usize) {
+                *count -= 1;
+                if *count == 0 && def[id as usize] != usize::MAX {
+                    queue.push(def[id as usize]);
+                }
+            }
         }
     }
-    if !dead.iter().any(|&d| d) {
+    if removed.is_empty() {
         return;
     }
     let mut out = Vec::with_capacity(words.len());
@@ -181,4 +173,33 @@ fn dead_code_removal_keeps_physical_loads_helper_queries_group_ops_and_pointer_w
         .map(|&(at, _, _)| words[at + 4])
         .collect();
     assert_eq!(glsl, [GLSL_MODF, GLSL_FREXP]);
+}
+
+#[test]
+fn dropping_a_phi_revisits_the_value_on_its_back_edge() {
+    use super::builder::SpirvBuilder;
+
+    let mut b = SpirvBuilder::new(EXEC_MODEL_FRAGMENT, "main");
+    let entry = b.alloc_id();
+    let header = b.alloc_id();
+    let back = b.alloc_id();
+    let exit = b.alloc_id();
+    let next = b.alloc_id();
+    let uint = b.ty_u32();
+    let one = b.const_u32(1);
+    let cond = b.const_bool(false);
+    b.branch(header);
+    b.label(header);
+    b.phi(uint, &[(one, entry), (next, back)]);
+    b.loop_merge(exit, back);
+    b.branch_cond(cond, back, exit);
+    b.label(back);
+    b.emit(OP_EXT_INST, &[uint, next, b.glsl_std450, GLSL_FIND_U_MSB, one]);
+    b.branch(header);
+    b.label(exit);
+    b.emit(OP_RETURN, &[]);
+
+    let words = b.finish(entry);
+
+    assert!(!instructions(&words).iter().any(|&(_, op, _)| op == OP_EXT_INST));
 }

@@ -2489,9 +2489,21 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 result(&mut vals, &mut ty_of, r);
             }
             OP_SELECT => {
-                let cond = s(&a[2]);
-                let picked = if cond.bits != 0 { v(&a[3]) } else { v(&a[4]) };
-                let r = picked.iter().map(|c| c.taint(cond.undefined())).collect();
+                let cond = v(&a[2]);
+                let (t, f) = (v(&a[3]), v(&a[4]));
+                let r = if cond.len() == 1 {
+                    let c = cond[0];
+                    let picked = if c.bits != 0 { t } else { f };
+                    picked.iter().map(|x| x.taint(c.undefined())).collect()
+                } else {
+                    cond.iter()
+                        .zip(t.iter().zip(f))
+                        .map(|(&c, (&tv, &fv))| {
+                            let picked = if c.bits != 0 { tv } else { fv };
+                            picked.taint(c.undefined())
+                        })
+                        .collect()
+                };
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
             }
@@ -3801,6 +3813,8 @@ fn card_check_lowers_native_buffer_accesses_both_ways() {
 
 mod denormals;
 mod memory_forms;
+mod merged_flow;
+mod merged_seeded;
 mod nan_conversions;
 #[cfg(feature = "op-tally")]
 mod op_tally;

@@ -27,6 +27,8 @@ pub mod texture_heap;
 #[cfg(test)]
 mod instructions;
 #[cfg(test)]
+mod merged;
+#[cfg(test)]
 mod ngx;
 #[cfg(test)]
 mod tests;

@@ -1996,10 +1996,38 @@ fn make_compute(
     }
 }
 
+/// The merged object a precompile made for this program, when one was recorded and its binary
+/// is still taken: never translated here, the program's own object stands in otherwise.
+fn use_merged(vk: &backend::VkBackend, input: &StageInput, program: u32, counted: bool) -> Option<Bound> {
+    let (merged, variant) = vk.stored_merged(&input.key())?;
+    let original = input.translation;
+    let started = std::time::Instant::now();
+    let input = StageInput { translation: merged, ..*input };
+    let bound = objects::stage(vk, &input, &|key| vk.stored_object(key), &|_| None, &|| {
+        Arc::new(Err("a merged program is not translated at its first use".to_string()))
+    })
+    .and_then(|(object, made)| {
+        let bound = Bound::merged(Arc::clone(&object), variant)?;
+        let stage = MadeStage { object, made, took: started.elapsed(), program };
+        used_in_title(&[stage], &format!("{program:08x}"), "merged compute", || compute_key_from_hash(&original, counted));
+        Ok(bound)
+    });
+    match &bound {
+        Ok(_) => tracing::info!(program = format_args!("{program:08x}"), variant, "a compute program bound as a variant of its merged object"),
+        Err(why) => tracing::warn!(program = format_args!("{program:08x}"), %why, "a merged program's object did not bind: its own is made"),
+    }
+    bound.ok()
+}
+
 fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     let vk = backend::get()?;
     let opts = compact_compute_options(cs, counted);
     let code = cs.patched_code();
+    if backend::shader_target().nvidia_shapes
+        && let Some(bound) = use_merged(vk, &compute_input(vk, &code, &opts), cs.code.program_id(), counted)
+    {
+        return Some(bound.of_programs([cs.code.program_id(), 0, 0, 0]));
+    }
     let stage = make_compute(vk, &code, &opts, &mut |_| {}).ok()?;
     used_in_title(
         std::slice::from_ref(&stage),
@@ -2366,6 +2394,103 @@ pub(crate) fn build_shipped_compute_seen(
     let opts = compute_options(cs, counted);
     let code = cs.patched_code();
     build_compute_code_seen(&code, &opts, seen)
+}
+
+/// The translation options of `cs` with its code left out: programs that share them may merge.
+/// A table CBV's register (`lower_bound`) is left out: the translator finds table CBVs by user
+/// data and table offset alone, so two programs that differ only there translate alike, and the
+/// merged program translates with the first one's options. Only for grouping: every program's
+/// own key still holds its registers.
+pub(crate) fn compute_options_key(cs: &NativeProgram, counted: bool) -> [u8; 32] {
+    let mut opts = compute_options(cs, counted);
+    for cbv in &mut opts.table_cbvs {
+        cbv.lower_bound = 0;
+    }
+    shader_hash(&[], &opts)
+}
+
+/// The merged code of near-identical compute programs that share their options, and the
+/// options it translates with.
+fn merged_compute(members: &[&NativeProgram], counted: bool) -> Result<(Vec<u8>, SpirvTranslateOptions), String> {
+    let first = members.first().ok_or("no programs to merge")?;
+    let shared = compute_options_key(first, counted);
+    if members.iter().any(|cs| compute_options_key(cs, counted) != shared) {
+        return Err("merged programs differ in their options".into());
+    }
+    let codes: Vec<Vec<u8>> = members.iter().map(|cs| cs.patched_code()).collect();
+    let programs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
+    let merged = pengvin_shader::merge::merge(&programs)?;
+    let opts = compute_options(first, counted);
+    pengvin_shader::spirv::merged::keeps_facts(&programs, &merged, &backend::shader_options(&opts, false)).map_err(|e| e.to_string())?;
+    let opts = SpirvTranslateOptions { variants: Some(merged.variants), ..opts };
+    Ok((merged.code, opts))
+}
+
+/// Whether `members` merge, each keeping what the translator knows at its instructions.
+pub(crate) fn merges(members: &[&NativeProgram], counted: bool) -> bool {
+    merged_compute(members, counted).is_ok()
+}
+
+pub(crate) fn merged_compute_key(members: &[&NativeProgram], counted: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"merged");
+    for cs in members {
+        h.update(&compute_key(cs, counted));
+    }
+    *h.finalize().as_bytes()
+}
+
+pub(crate) fn merged_compute_translation(
+    members: &[&NativeProgram],
+    counted: bool,
+    visit: &mut EachTranslation<'_>,
+) {
+    if let Ok((code, opts)) = merged_compute(members, counted) {
+        visit("cs", shader_hash(&code, &opts), &|| timed_translation(&code, &opts));
+    }
+}
+
+pub(crate) fn merged_compute_objects(
+    vk: &backend::VkBackend,
+    members: &[&NativeProgram],
+    counted: bool,
+    visit: &mut EachObject<'_>,
+) {
+    if let Ok((code, opts)) = merged_compute(members, counted) {
+        let input = compute_input(vk, &code, &opts);
+        let words = || stage_size(&input, &code, &opts);
+        visit(input.key(), &words);
+    }
+}
+
+/// The merged object of near-identical compute programs, with a record per program of the
+/// merged object and the variant it runs as ([`use_merged`]).
+pub(crate) fn build_merged_compute(members: &[&NativeProgram], counted: bool) -> (Built, Option<Refusal>) {
+    let name = || members.iter().map(|cs| format!("Cs-{:08x}", pengvin_shader::spirv::program_id(&cs.code))).collect::<Vec<_>>().join("+");
+    let Some(vk) = backend::get() else {
+        return (Built::Failed, Refusal::new(name(), Why::Unbuilt("no device")));
+    };
+    let (code, opts) = match merged_compute(members, counted) {
+        Ok(merged) => merged,
+        Err(why) => return (Built::Failed, Refusal::new(name(), Why::Translation(why))),
+    };
+    let stage = match make_compute(vk, &code, &opts, &mut |_| {}) {
+        Ok(stage) => stage,
+        Err(refusal) => return (Built::Failed, Some(refusal)),
+    };
+    let built = stored(vk, name, std::slice::from_ref(&stage));
+    if built.0 == Built::Failed {
+        return built;
+    }
+    let translation = shader_hash(&code, &opts);
+    for (variant, cs) in members.iter().enumerate() {
+        let key = compute_input(vk, &cs.patched_code(), &compute_options(cs, counted)).key();
+        if let Err(e) = vk.store_merged(&key, &translation, variant as u32) {
+            tracing::warn!(%e, "a merged program's record was not stored");
+            return (Built::Failed, Refusal::new(name(), Why::Unbuilt("a merged program's record was not stored")));
+        }
+    }
+    built
 }
 
 /// Uses `backend::shader_target`, which opens the device unless `backend::translate_for` ran first.

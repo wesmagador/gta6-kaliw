@@ -46,8 +46,7 @@ struct State {
     entries: BTreeMap<usize, Entry>,
 }
 
-/// What a twin is told: bytes landed (the texture tracker's `rewritten`) and bytes no longer
-/// handed out (its `unmapped`), each `(at, len)` in window B.
+/// Bytes landed and bytes no longer handed out, each `(at, len)` in window B.
 #[derive(Clone, Copy)]
 pub(super) struct Notices {
     pub rewritten: fn(u64, u64),
@@ -55,10 +54,8 @@ pub(super) struct Notices {
 }
 
 impl Notices {
-    const TEXTURES: Self = Self {
-        rewritten: |at, len| {
-            pengvin_gpu::texture_rewritten(at, len);
-        },
+    const GPU: Self = Self {
+        rewritten: pengvin_gpu::um::pager_landed,
         unmapped: pengvin_gpu::texture_unmapped,
     };
 }
@@ -82,7 +79,10 @@ pub struct PagerAllocations {
 impl PagerAllocations {
     pub fn new(arena: Range<usize>) -> Option<Self> {
         (arena.start < arena.end).then(|| Self {
-            arena,
+            arena: {
+                pengvin_gpu::footprint::note_range(arena.start as u64, arena.len() as u64, "stream pager window A");
+                arena
+            },
             state: Mutex::new(State::default()),
             twin: OnceLock::new(),
             told_twin: [const { AtomicU64::new(0) }; 2],
@@ -95,7 +95,7 @@ impl PagerAllocations {
     /// first hand-out. Refused for a second call and for a window that overlaps the arena (one
     /// shared window has no twin) or does not fit the address space.
     pub fn set_twin(&self, base: usize) -> bool {
-        self.set_twin_telling(base, Notices::TEXTURES)
+        self.set_twin_telling(base, Notices::GPU)
     }
 
     pub(super) fn set_twin_telling(&self, base: usize, notices: Notices) -> bool {
@@ -105,7 +105,11 @@ impl PagerAllocations {
         if base < self.arena.end && self.arena.start < end {
             return false;
         }
-        self.twin.set(Twin { base, notices }).is_ok()
+        let set = self.twin.set(Twin { base, notices }).is_ok();
+        if set {
+            pengvin_gpu::footprint::note_range(base as u64, self.arena.len() as u64, "stream pager window B");
+        }
+        set
     }
 
     /// The part of `range` inside the arena, at the same offsets in the twin.

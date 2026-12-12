@@ -318,12 +318,15 @@ impl<'de> Deserialize<'de> for EnvName {
 pengvin_core::section! {
     pub struct Run / RunLayer {
         #[title = "Precompile shaders"]
-        pub precompile: Precompile = Precompile::First,
+        pub precompile: Precompile = Precompile::All,
         #[title = "Compile remaining shaders on exit"]
         pub rest: bool = false,
         #[title = "Reserved RAM"]
         #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
+        #[title = "Reserved RAM while compiling"]
+        #[help = "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."]
+        pub compile_keep_free: Memory = Memory::from_mib(2048),
         #[title = "Swap limit"]
         #[help = "Maximum swap usage, e.g. 2G."]
         pub swap_max: Memory = Memory::from_mib(2048),
@@ -446,6 +449,8 @@ pengvin_core::section! {
         pub arena: bool = false,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
+        #[help = "Core dumps keep shared and memfd memory (the pool views). Off: they leave it out, so dumping the pool views cannot run the title's cgroup out of memory."]
+        pub dump_shared: bool = false,
         #[help = "Threads that record the title's frames: 5 (empty) is the title's own, 6 to 8 add threads (the retail build only)."]
         pub recording_threads: Option<u32> = None,
         #[help = "Off turns off the title's async compute switch. Needs recording_threads 6 to 8."]
@@ -477,7 +482,7 @@ pengvin_core::section! {
         #[help = "The title's pool-2 GPU heap only reserved, and backed by the card chunk by chunk (the retail build only)."]
         pub slot2_demand: bool = false,
         #[help = "NV05's placed chunks copied into card memory at window B, the title's later writes into them sent after. Needs nv05."]
-        pub pager_vram: bool = false,
+        pub pager_vram: bool = true,
         #[help = "Whether pager_vram's card copies stay the title's bytes, checked at each release. Needs pager_vram."]
         pub pager_drift: PagerDrift = PagerDrift::Off,
         #[help = "Values set in a copy of the title's settings.xml for this run, as name=value;name=value. The file itself is untouched."]
@@ -1158,6 +1163,9 @@ pub fn resolve(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Re
     }
     for flag in flags {
         settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
+    }
+    if !settings.dev.nv05 && matches!(origins.of("dev.pager_vram"), Source::Default) {
+        settings.dev.pager_vram = false;
     }
     Ok(Resolved {
         settings,

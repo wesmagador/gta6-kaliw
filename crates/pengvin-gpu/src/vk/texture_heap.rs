@@ -265,6 +265,7 @@ impl TextureHeap {
         };
         let mut memory = VK_NULL_HANDLE;
         let ctx = self.ctx;
+        crate::footprint::site(crate::footprint::Site::TextureHeap);
         let res =
             unsafe { (ctx.dev.allocate_memory)(ctx.device, &info, std::ptr::null(), &mut memory) };
         VkError::check(op, res)?;

@@ -31,15 +31,30 @@ require_build_tools() {
   fi
 }
 
+fetch_release() {
+  local output retries=0
+  until output=$(timeout --foreground -k 3 35 rad "$@" 2>&1); do
+    [[ $output == *'no candidate seeds'* ]] || stop "${output:-Could not fetch PengVIn from Radicle.}" 20
+    (( retries < 12 )) || stop "No PengVIn seed is reachable. Check your connections with 'rad node status' and try again." 20
+    if (( retries == 0 )); then
+      printf 'Waiting for Radicle to find a PengVIn seed…\n' >&2
+    fi
+    ((++retries))
+    timeout -k 1 5 rad node events 2>/dev/null | grep -Fm1 "rad:$rid" >/dev/null || :
+  done
+}
+
 sync_release() {
   command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
   rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
+  local fresh=false
   if [[ $mode != --check && ! -e $src ]]; then
-    timeout --foreground -k 3 35 rad clone --signed-refs-feature-level parent "rad:$rid" "$src" ||
-      stop "Could not clone PengVIn from Radicle." 20
+    fetch_release clone --signed-refs-feature-level parent "rad:$rid" "$src"
+    fresh=true
   fi
-  timeout --foreground -k 3 35 rad sync --fetch --signed-refs-feature-level parent "rad:$rid" >/dev/null ||
-    stop "Could not sync PengVIn with Radicle." 20
+  if [[ $fresh == false || $mode != install || -e $data/current ]]; then
+    fetch_release sync --fetch --signed-refs-feature-level parent "rad:$rid"
+  fi
   local ref
   ref=$(git ls-remote --exit-code "rad://$rid" refs/heads/main) || stop "Radicle has no main branch for PengVIn." 20
   release=${ref%%[[:space:]]*}

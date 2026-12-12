@@ -362,6 +362,7 @@ impl AsSlabPool {
 
 /// `Drop` destroys `handle` BEFORE returning `_backing` to the pool (if pooled).
 pub struct OwnedAs {
+    pub(super) layout: super::UpdateLayout,
     ctx: &'static VkContext,
     pub handle: VkAccelerationStructureKHR,
     pub bda: u64,
@@ -452,6 +453,7 @@ fn create_as_on(
     };
     let bda = unsafe { get_addr(ctx.device, &addr_info) };
     Ok(OwnedAs {
+        layout: super::UpdateLayout::Fixed,
         ctx,
         handle,
         bda,
@@ -501,6 +503,7 @@ pub fn create_as_in_pool(
     };
     let bda = unsafe { get_addr(ctx.device, &addr_info) };
     Ok(OwnedAs {
+        layout: super::UpdateLayout::Fixed,
         ctx,
         handle,
         bda,
@@ -619,6 +622,10 @@ impl DeviceRing {
             self.put_back(prev);
         }
         Ok(())
+    }
+
+    pub(super) fn buffers(&self) -> impl Iterator<Item = (&'static str, &VkBufferAlloc)> {
+        self.current.iter().chain(&self.spares).map(|chunk| (self.label, &chunk.buf.alloc))
     }
 
     pub fn stats(&self) -> RingStats {

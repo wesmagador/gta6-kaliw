@@ -504,6 +504,66 @@ mod tests {
         }
     }
 
+    /// Programs whose table CBVs differ only in their register merge as one (the grouping key
+    /// leaves `lower_bound` out), so it must not change what they translate to.
+    #[test]
+    fn a_table_cbvs_register_does_not_change_its_translation() {
+        // Arrange: two proven table CBVs, each read once.
+        let [l0, l1] = s_load_dwordx4(12, 8, 0xca0);
+        let [b0, b1] = s_buffer_load_dwordx4(20, 12, 0x100);
+        let [l2, l3] = s_load_dwordx4(16, 8, 0xcb0);
+        let [b2, b3] = s_buffer_load_dwordx4(24, 16, 0x200);
+        let code = words_to_bytes(&[
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 128),
+            l0,
+            l1,
+            b0,
+            b1,
+            l2,
+            l3,
+            b2,
+            b3,
+            S_ENDPGM,
+        ]);
+        let registers = |a: u32, b: u32| {
+            let mut first = cbv(4, 0xca0 / 4);
+            first.lower_bound = a;
+            let mut second = cbv(4, 0xcb0 / 4);
+            second.lower_bound = b;
+            HashedTableCbvs(vec![first, second])
+        };
+        let targets = [
+            Target::default(),
+            Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
+            Target { nvidia_shapes: true, ..Target::default() },
+        ];
+        for target in targets {
+            let opts = |table_cbvs| ShaderOptions {
+                stage: ShaderStage::Compute,
+                wave64: false,
+                user_sgpr_count: 8,
+                target,
+                table_cbvs,
+                ..ShaderOptions::default()
+            };
+            let plan = analyze(&crate::spirv::cfg::Cfg::build(&code, false, 0).unwrap(), &opts(registers(0, 1)), 0);
+            assert_eq!(plan.slot_count, 2, "both CBVs take the table CBV path");
+
+            // Act
+            let base = translate_gfx10_to_spirv(&code, &opts(registers(0, 1))).unwrap();
+            let others: Vec<_> = [(5, 6), (1432, 192), (208, 0)]
+                .into_iter()
+                .map(|(a, b)| ((a, b), translate_gfx10_to_spirv(&code, &opts(registers(a, b))).unwrap()))
+                .collect();
+
+            // Assert
+            for ((a, b), other) in others {
+                assert_eq!(other.words, base.words, "registers {a}, {b} on {target:?}");
+            }
+        }
+    }
+
     #[test]
     fn non_cbv_used_resources_are_filtered_out() {
         let srv = UsedResource {

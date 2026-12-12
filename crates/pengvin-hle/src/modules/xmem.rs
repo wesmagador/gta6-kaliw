@@ -351,6 +351,7 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
     if !cfg!(feature = "diagnostics") {
         return;
     }
+    pengvin_gpu::footprint::note_range(at as u64, size as u64, &format!("XMem kind {kind:#x} flags {flags:#x} protection {protect:#x}"));
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: pengvin_probe::Mutex<Option<Seen>> = pengvin_probe::Mutex::new(None);
     let (n, bytes) = {
@@ -1396,6 +1397,7 @@ extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u3
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
         && kind & MEM_RELEASE != 0 {
             pengvin_gpu::um::outside_block_gone(address as usize);
+            pengvin_gpu::footprint::forget_range(address as u64);
             // First, while the reservation is still cpu_only's if it was: the card never saw
             // those pages, and must not be shown them on the way out.
             unmap_released(address as usize);

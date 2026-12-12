@@ -389,7 +389,8 @@ fn lowered_ray_nodes_validate_inline_in_the_harness() {
 #[test]
 fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
     use super::{
-        MEM_ACCESS_ALIGNED, OP_FUNCTION_END, OP_LOAD, OP_NAME, OP_TYPE_INT, OP_TYPE_VECTOR,
+        MEM_ACCESS_ALIGNED, OP_FUNCTION_END, OP_LOAD, OP_NAME, OP_STORE, OP_TYPE_INT,
+        OP_TYPE_VECTOR, OP_VARIABLE, SC_FUNCTION,
     };
     let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
     let opts = ShaderOptions {
@@ -432,11 +433,17 @@ fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
     let mut in_fn = false;
     let mut uvec4_aligned16_loads = 0usize;
     let mut scalar_aligned_loads = 0usize;
+    let mut function_vars = 0usize;
+    let mut stores = 0usize;
     for &(op, a) in &insts {
         if op == OP_FUNCTION && a[1] == helper_id {
             in_fn = true;
         } else if in_fn && op == OP_FUNCTION_END {
             break;
+        } else if in_fn && op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION) {
+            function_vars += 1;
+        } else if in_fn && op == OP_STORE {
+            stores += 1;
         } else if in_fn && op == OP_LOAD {
             let aligned_16 = a.get(3) == Some(&MEM_ACCESS_ALIGNED) && a.get(4) == Some(&16);
             if a[0] == uvec4_ty && aligned_16 {
@@ -453,5 +460,13 @@ fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
     assert_eq!(
         scalar_aligned_loads, 0,
         "expected zero scalar PhysicalStorageBuffer node loads inside ray_nodes_intersect"
+    );
+    assert_eq!(
+        function_vars, 0,
+        "expected zero Function OpVariables inside ray_nodes_intersect"
+    );
+    assert_eq!(
+        stores, 0,
+        "expected zero OpStores inside ray_nodes_intersect"
     );
 }

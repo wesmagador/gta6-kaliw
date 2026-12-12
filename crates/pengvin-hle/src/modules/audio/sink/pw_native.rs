@@ -26,7 +26,6 @@ const STREAMING_TIMEOUT: Duration = Duration::from_secs(2);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static QUANTUM: AtomicU32 = AtomicU32::new(0);
-static NOTIFY_SEQ: AtomicU32 = AtomicU32::new(0);
 static RT_SKIPS: AtomicU64 = AtomicU64::new(0);
 const RT_LOCK_SPINS: u32 = 256;
 static STREAM_STATE: (Mutex<c_int>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -62,78 +61,73 @@ fn tick_quantum() {
     QUANTUM.fetch_add(1, Ordering::Release);
     // The title's pump waits on `QUANTUM`; wake every waiter.
     futex::wake(&QUANTUM, u32::MAX);
-    NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex::wake(&NOTIFY_SEQ, u32::MAX);
 }
 
-pub(super) fn notify_after_write() {
-    NOTIFY_SEQ.fetch_add(1, Ordering::Release);
-    futex::wake(&NOTIFY_SEQ, 1);
+pub(super) struct Pacer {
+    period_frames: u64,
+    period: Duration,
+    next: Duration,
+    notified: u64,
+    last_request: (u64, u64),
 }
 
-fn should_notify_sink(shared: &SharedState, from_quantum: bool) -> Option<u32> {
-    if !shared.running.load(Ordering::Acquire) {
-        return None;
+impl Pacer {
+    pub(super) fn new(spec: AudioSpec) -> Self {
+        Self {
+            period_frames: u64::from(spec.period_frames),
+            period: spec.period_duration(),
+            next: Duration::ZERO,
+            notified: 0,
+            last_request: (0, 0),
+        }
     }
-    let write_epoch = shared.pw_write_epoch.load(Ordering::Acquire);
-    if !from_quantum && write_epoch == shared.pw_woken_write_epoch.load(Ordering::Relaxed) {
-        return None;
-    }
-    let drained = shared.pw_drained_frames.load(Ordering::Acquire);
-    let notified = shared.pw_notified_frames.load(Ordering::Relaxed);
-    let period = u64::from(shared.period_frames);
-    if period == 0 {
-        return None;
-    }
-    let last_cycle = shared.pw_last_cycle_frames.load(Ordering::Acquire);
-    let (padding, avail) = {
+
+    fn request(&mut self, shared: &SharedState, now: Duration) -> bool {
+        if !shared.wakes() || now < self.next {
+            return false;
+        }
         let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            ring.available_read_frames() as u32,
-            ring.available_write_frames() as u32,
-        )
-    };
-    if avail < shared.period_frames {
-        shared.pw_notified_frames.store(drained, Ordering::Relaxed);
-        return None;
+        let drained = shared.pw_drained_frames.load(Ordering::Acquire);
+        let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
+        let written = ring.frames_written();
+        let padding = ring.available_read_frames() as u64;
+        let capacity = ring.capacity_frames() as u64;
+        drop(ring);
+        if (drained, written) == self.last_request {
+            return false;
+        }
+        if capacity - padding < self.period_frames {
+            self.notified = drained;
+            return false;
+        }
+        if drained.saturating_sub(self.notified) >= self.period_frames {
+            self.notified =
+                (self.notified + self.period_frames).max(drained.saturating_sub(capacity));
+        } else if cycle > self.period_frames && padding < cycle {
+            self.notified = drained;
+        } else {
+            return false;
+        }
+        self.last_request = (drained, written);
+        let earliest = now + self.period * 9 / 10;
+        self.next = (self.next + self.period).max(earliest);
+        true
     }
-    let owed = drained.saturating_sub(notified) >= period;
-    let needs_cushion = last_cycle > shared.period_frames && padding < last_cycle;
-    if !owed && !needs_cushion {
-        return None;
-    }
-    let capacity = u64::from(padding.saturating_add(avail));
-    let next = if owed {
-        notified
-            .saturating_add(period)
-            .max(drained.saturating_sub(capacity))
-    } else {
-        drained
-    };
-    shared.pw_notified_frames.store(next, Ordering::Relaxed);
-    shared
-        .pw_woken_write_epoch
-        .store(write_epoch, Ordering::Relaxed);
-    Some(padding)
 }
 
 fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) {
-    let mut seen_notify = NOTIFY_SEQ.load(Ordering::Acquire);
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
+    let mut deadline = clock::Deadline::Never;
     while !stop.load(Ordering::Acquire) {
-        let until = clock::monotonic().saturating_add(Duration::from_millis(20));
-        futex::wait(&NOTIFY_SEQ, seen_notify, clock::Deadline::Monotonic(until));
-        let now_notify = NOTIFY_SEQ.load(Ordering::Acquire);
-        if now_notify == seen_notify {
-            continue;
-        }
-        seen_notify = now_notify;
+        futex::wait(&QUANTUM, seen_quantum, deadline);
         let now_quantum = QUANTUM.load(Ordering::Acquire);
-        let from_quantum = now_quantum != seen_quantum;
-        seen_quantum = now_quantum;
-        if from_quantum {
+        if stop.load(Ordering::Acquire) || native_failed() {
+            break;
+        }
+        if now_quantum != seen_quantum {
+            seen_quantum = now_quantum;
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(500) {
                 let skips = RT_SKIPS.load(Ordering::Relaxed);
@@ -148,20 +142,30 @@ fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) 
             }
         }
         let snapshot = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut until = None::<Duration>;
         for shared in snapshot {
-            if should_notify_sink(&shared, from_quantum).is_some() {
-                let cb = shared
-                    .period_callback
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(cb) = cb
-                    && shared.wakes()
-                {
-                    cb();
-                }
+            let mut pacer = shared.pw_pacer.lock().unwrap_or_else(|e| e.into_inner());
+            let now = clock::monotonic();
+            let wake = pacer.request(&shared, now);
+            if pacer.next > now {
+                until = Some(until.map_or(pacer.next, |at| at.min(pacer.next)));
+            }
+            drop(pacer);
+            if !wake {
+                continue;
+            }
+            let cb = shared
+                .period_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = cb
+                && shared.wakes()
+            {
+                cb();
             }
         }
+        deadline = until.map_or(clock::Deadline::Never, clock::Deadline::Monotonic);
     }
 }
 
@@ -410,12 +414,12 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
             continue;
         };
         let read = ring.read_frames(&mut scratch[..samples]);
-        drop(ring);
-        scratch[read * ch..samples].fill(0.0);
-        sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
         sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);
+        drop(ring);
+        scratch[read * ch..samples].fill(0.0);
+        sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
         let volume = f32::from_bits(sink.volume_bits.load(Ordering::Relaxed));
         let muted = sink.muted.load(Ordering::Relaxed);
         apply_volume_and_mute(&mut scratch[..samples], volume, muted);
@@ -737,7 +741,7 @@ impl Drop for StreamGuard {
         ACTIVE.store(false, Ordering::Relaxed);
         if let Some((stop, notifier)) = self.notifier.take() {
             stop.store(true, Ordering::Release);
-            notify_after_write();
+            tick_quantum();
             let _ = notifier.join();
         }
         // SAFETY: the loop and stream are live until this drop; PipeWire requires the lock for
@@ -778,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn should_notify_sink_keeps_up_across_cycles_shorter_and_longer_than_period() {
+    fn paced_requests_keep_up_across_cycles_shorter_and_longer_than_period() {
         use super::super::{CtrlState, PcmRing, SinkBackend};
         use std::time::Instant;
 
@@ -808,12 +812,9 @@ mod tests {
                 frames_played: AtomicU64::new(0),
                 backend_kind: Mutex::new(SinkBackend::Null),
                 period_callback: Mutex::new(None),
-                period_frames: PERIOD as u32,
+                pw_pacer: Mutex::new(Pacer::new(AudioSpec::default())),
                 pw_drained_frames: AtomicU64::new(0),
-                pw_notified_frames: AtomicU64::new(0),
                 pw_last_cycle_frames: AtomicU32::new(0),
-                pw_write_epoch: AtomicU64::new(0),
-                pw_woken_write_epoch: AtomicU64::new(0),
             });
 
             let period_pcm = vec![0.25_f32; PERIOD * CH];
@@ -828,6 +829,11 @@ mod tests {
             let mut total_played = 0u64;
             let mut steady_underruns = 0u64;
 
+            let at = |n: usize| {
+                let frames = (n * cycle) as u64;
+                Duration::from_secs(1) + Duration::from_nanos(frames * 1_000_000_000 / 48_000)
+            };
+            let mut last = Duration::ZERO;
             for step in 0..cycles {
                 let before_underruns = shared.ring.lock().unwrap().underruns();
                 mix_sinks(&sinks, cycle, CH, &mut scratch, &mut mix);
@@ -836,22 +842,25 @@ mod tests {
                     steady_underruns += shared.ring.lock().unwrap().underruns() - before_underruns;
                 }
 
-                // Quantum tick wake.
-                if should_notify_sink(&shared, true).is_some() {
-                    // Before the title writes, a non-quantum check must not double-wake.
-                    assert!(
-                        should_notify_sink(&shared, false).is_none(),
-                        "case {name}: must not re-wake before title writes"
-                    );
-                    loop {
+                let mut now = at(step);
+                let mut pacer = shared.pw_pacer.lock().unwrap();
+                while now < at(step + 1) {
+                    if pacer.request(&shared, now) {
+                        assert!(now >= last + Duration::from_millis(9), "case {name}: burst");
+                        last = now;
+                        let next = pacer.next;
+                        assert!(
+                            !pacer.request(&shared, next),
+                            "case {name}: unanswered wake"
+                        );
                         let w = shared.ring.lock().unwrap().write_frames(&period_pcm);
                         assert_eq!(w, PERIOD, "case {name}: ring must accept a full period");
                         total_written += w as u64;
-                        shared.pw_write_epoch.fetch_add(1, Ordering::AcqRel);
-                        if should_notify_sink(&shared, false).is_none() {
-                            break;
-                        }
                     }
+                    if pacer.next <= now {
+                        break;
+                    }
+                    now = pacer.next;
                 }
             }
 

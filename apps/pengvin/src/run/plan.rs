@@ -101,6 +101,8 @@ pub struct Plan {
     pub driver: Driver,
     pub scope: bool,
     pub memory_max_mib: u64,
+    /// The memory a shader pass may use when no title runs beside it.
+    pub compile_memory_max_mib: u64,
     pub stamp: Stamp,
     pub notes: Vec<Note>,
 }
@@ -128,6 +130,11 @@ pub(crate) fn available_ram_mib() -> u64 {
         .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
         .unwrap_or(0)
         / 1024
+}
+
+/// The memory a step may use out of `available`, keeping `reserve` free; never under 2 GiB.
+fn budget(available: u64, reserve: u64) -> u64 {
+    available.saturating_sub(reserve).max(2048)
 }
 
 fn available_mib() -> u64 {
@@ -260,7 +267,9 @@ impl Plan {
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
-        let memory_max_mib = available_mib().saturating_sub(settings.run.keep_free.mib()).max(2048);
+        let available = available_mib();
+        let memory_max_mib = budget(available, settings.run.keep_free.mib());
+        let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
             settings,
             exe,
@@ -269,6 +278,7 @@ impl Plan {
             driver,
             scope,
             memory_max_mib,
+            compile_memory_max_mib,
             stamp,
             notes,
         })
@@ -288,5 +298,25 @@ impl Plan {
             scoped: self.scope,
             settings: self.settings.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::budget;
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_compile_keeps_less_free_than_a_run() {
+        let run = Settings::default().run;
+        let available = 26_000;
+        assert_eq!(budget(available, run.keep_free.mib()), 26_000 - 8192);
+        assert_eq!(budget(available, run.compile_keep_free.mib()), 26_000 - 2048);
+    }
+
+    #[test]
+    fn a_budget_never_falls_under_2_gib() {
+        assert_eq!(budget(4096, 8192), 2048);
+        assert_eq!(budget(9000, 8192), 2048);
     }
 }

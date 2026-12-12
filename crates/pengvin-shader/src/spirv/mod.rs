@@ -16,6 +16,7 @@ mod image_indexed;
 pub mod indexed_abi;
 mod lower;
 mod mem;
+pub mod merged;
 use mem::CARD_CHECK_SCALAR_LOAD;
 pub use mem::{
     CARD_CHECK_HEAD, CARD_CHECK_KEPT, CARD_CHECK_KINDS, CARD_CHECK_RECORD, CARD_FORMATS_GFX12,
@@ -150,6 +151,22 @@ const _: () = {
     assert!(MESH_ROW_PREFIX.end <= mesh_row(2).start);
     assert!(mesh_row(MESH_ROW_COUNT - 1).end <= QUAD_HIDDEN as usize);
 };
+
+/// The push-constant word that names which program of a merged compute program runs.
+pub const VARIANT: u32 = 35;
+
+/// The programs merged into one compute program: per console offset, the bit mask of the
+/// programs an instruction belongs to. Unlisted instructions belong to all of them. Bit `n` is
+/// the program that runs when push-constant word [`VARIANT`] holds `n`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Variants(pub std::sync::Arc<[(u32, u32)]>);
+
+impl Variants {
+    pub fn mask(&self, offset: usize) -> Option<u32> {
+        let at = u32::try_from(offset).ok()?;
+        self.0.binary_search_by_key(&at, |&(o, _)| o).ok().map(|k| self.0[k].1)
+    }
+}
 
 pub const PROBE_REGS: usize = 12;
 pub const PROBE_KEPT: u32 = 1 << 16;
@@ -343,6 +360,8 @@ pub struct ShaderOptions {
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
     pub rq_null_tlas_counter: Option<u64>,
+    /// Set when the code is several compute programs merged into one.
+    pub variants: Option<Variants>,
     pub pixel_reads: HashedPixelReads,
 }
 
@@ -397,6 +416,7 @@ impl std::hash::Hash for ShaderOptions {
             vertex_buffer_extents,
             table_cbvs,
             rq_null_tlas_counter,
+            variants,
             pixel_reads,
         } = self;
         let Target {
@@ -506,6 +526,10 @@ impl std::hash::Hash for ShaderOptions {
         if *ps_dual_source {
             state.write(b"pengvin-ps-dual-source-v1");
         }
+        if let Some(v) = variants {
+            state.write(b"pengvin-variants-v1");
+            std::hash::Hash::hash(v, state);
+        }
     }
 }
 
@@ -560,6 +584,7 @@ impl Default for ShaderOptions {
             card_check_takes: false,
             table_cbvs: HashedTableCbvs::default(),
             rq_null_tlas_counter: None,
+            variants: None,
             pixel_reads: HashedPixelReads::default(),
         }
     }
@@ -767,6 +792,12 @@ pub fn translate_gfx10_to_spirv(
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
     let mut cfg = cfg::Cfg::build(code, options.wave64, options.vgprs)?;
+    if let Some(variants) = &options.variants {
+        if options.wave64 || options.stage != ShaderStage::Compute {
+            return Err(SpirvError::Lowering("merged programs are wave32 compute only".into()));
+        }
+        cfg.guard_variants(variants)?;
+    }
     float_mode::refuse(code, &cfg)?;
     if options.target.wave64 == Wave64::Paired
         && options.wave64
@@ -795,6 +826,9 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
                 rq.unrewritten_hit_loads.len(),
                 program_id(code),
             )));
+        }
+        if rq.is_active() && options.variants.is_some() {
+            return Err(SpirvError::Lowering("merged programs make no ray queries".into()));
         }
         if rq.is_active() {
             rq.apply_to_cfg(&mut cfg, options.wave64);

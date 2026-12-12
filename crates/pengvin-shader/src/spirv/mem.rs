@@ -3392,52 +3392,86 @@ impl<'a> LoweringCtx<'a> {
         // Every GFX10 format packs each channel strictly inside a single 32-bit word, so a
         // 1-component load only ever needs the single byte / halfword / dword containing `offset`.
         let load_bits = self.b.select(u32_ty, need_load, bits, zero);
-        let l8 = self.b.alloc_id();
-        let l16 = self.b.alloc_id();
-        let l32 = self.b.alloc_id();
-        let none = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            load_bits,
-            none,
-            &[(8, l8), (16, l16), (32, l32), (64, l32), (96, l32), (128, l32)],
-        );
-        self.b.label(l8);
-        let v8_raw = self.phys_load_u8(elem_va);
-        let v8 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v8_raw]);
-        let l8_end = self.b.current_label();
-        self.b.branch(merge);
+        let word = if self.reads_cannot_fault() {
+            // Rebase the whole element once against `bits / 8`; inactive sizes read title
+            // address 0 (aligned for every size) so the helper stays a single basic block.
+            let elem_bytes32 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, c3]);
+            let elem_bytes64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[elem_bytes32]);
+            let (elem_off, _) = self.arena_offset(elem_va, elem_bytes64);
+            let (arena, _) = self.b.arena_and_size();
+            let nowhere = self.b.const_u64(0);
+            let c8 = self.b.const_u32(8);
+            let c16 = self.b.const_u32(16);
+            let b8 = self.b.emit_res(OP_I_EQUAL, bool_ty, &[load_bits, c8]);
+            let b16 = self.b.emit_res(OP_I_EQUAL, bool_ty, &[load_bits, c16]);
+            let b32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[load_bits, c32]);
+            let u8_ty = self.b.ty_u8();
+            let u16_ty = self.b.ty_u16();
+            let load_at = |ctx: &mut Self, kept: u32, own: u32, ty: u32, width: u32| {
+                let off = ctx.b.select(u64_ty, kept, own, nowhere);
+                let at = ctx.b.emit_res(OP_I_ADD, u64_ty, &[arena, off]);
+                let ptr = ctx.card_ptr(at, ty, width);
+                ctx.memory_load(ty, ptr, width)
+            };
+            let v8_raw = load_at(self, b8, elem_off, u8_ty, 1);
+            let v8 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v8_raw]);
+            let v16_raw = load_at(self, b16, elem_off, u16_ty, 2);
+            let v16 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v16_raw]);
+            let word_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[offset, c5]);
+            let byte_off = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[word_idx, c2]);
+            let byte_off64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[byte_off]);
+            let word_off = self.b.emit_res(OP_I_ADD, u64_ty, &[elem_off, byte_off64]);
+            let v32 = load_at(self, b32, word_off, u32_ty, 4);
+            let w = self.b.select(u32_ty, b32, v32, zero);
+            let w = self.b.select(u32_ty, b16, v16, w);
+            self.b.select(u32_ty, b8, v8, w)
+        } else {
+            let l8 = self.b.alloc_id();
+            let l16 = self.b.alloc_id();
+            let l32 = self.b.alloc_id();
+            let none = self.b.alloc_id();
+            let merge = self.b.alloc_id();
+            self.b.selection_merge(merge);
+            self.b.switch(
+                load_bits,
+                none,
+                &[(8, l8), (16, l16), (32, l32), (64, l32), (96, l32), (128, l32)],
+            );
+            self.b.label(l8);
+            let v8_raw = self.phys_load_u8(elem_va);
+            let v8 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v8_raw]);
+            let l8_end = self.b.current_label();
+            self.b.branch(merge);
 
-        self.b.label(l16);
-        let v16_raw = self.phys_load_u16(elem_va);
-        let v16 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v16_raw]);
-        let l16_end = self.b.current_label();
-        self.b.branch(merge);
+            self.b.label(l16);
+            let v16_raw = self.phys_load_u16(elem_va);
+            let v16 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[v16_raw]);
+            let l16_end = self.b.current_label();
+            self.b.branch(merge);
 
-        self.b.label(l32);
-        // Rebase `elem_va` once against the full element width (`bits / 8`), matching
-        // `load_words`'s whole-element span check, then index the selected 32-bit word.
-        let elem_bytes32 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, c3]);
-        let elem_bytes64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[elem_bytes32]);
-        let rebased_elem = self.title_va_bytes(elem_va, elem_bytes64);
-        let word_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[offset, c5]);
-        let byte_off = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[word_idx, c2]);
-        let byte_off64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[byte_off]);
-        let word_va = self.b.emit_res(OP_I_ADD, u64_ty, &[rebased_elem, byte_off64]);
-        let ptr = self.card_ptr(word_va, u32_ty, 4);
-        let v32 = self.memory_load(u32_ty, ptr, 4);
-        let l32_end = self.b.current_label();
-        self.b.branch(merge);
+            self.b.label(l32);
+            // Rebase `elem_va` once against the full element width (`bits / 8`), matching
+            // `load_words`'s whole-element span check, then index the selected 32-bit word.
+            let elem_bytes32 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, c3]);
+            let elem_bytes64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[elem_bytes32]);
+            let rebased_elem = self.title_va_bytes(elem_va, elem_bytes64);
+            let word_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[offset, c5]);
+            let byte_off = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[word_idx, c2]);
+            let byte_off64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[byte_off]);
+            let word_va = self.b.emit_res(OP_I_ADD, u64_ty, &[rebased_elem, byte_off64]);
+            let ptr = self.card_ptr(word_va, u32_ty, 4);
+            let v32 = self.memory_load(u32_ty, ptr, 4);
+            let l32_end = self.b.current_label();
+            self.b.branch(merge);
 
-        self.b.label(none);
-        self.b.branch(merge);
+            self.b.label(none);
+            self.b.branch(merge);
 
-        self.b.label(merge);
-        self.invalidate_cache();
-        let word = self
-            .b
-            .phi(u32_ty, &[(v8, l8_end), (v16, l16_end), (v32, l32_end), (zero, none)]);
+            self.b.label(merge);
+            self.invalidate_cache();
+            self.b
+                .phi(u32_ty, &[(v8, l8_end), (v16, l16_end), (v32, l32_end), (zero, none)])
+        };
 
         let one_f = self.b.const_u32(1.0f32.to_bits());
         let is_int = {
@@ -3459,7 +3493,6 @@ impl<'a> LoweringCtx<'a> {
             self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[a, is_sint])
         };
         let is_num = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[nfmt, c4]);
-        let is_float = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[nfmt, c6]);
 
         let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[offset, c31]);
         let u = self.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[word, bit, w]);
@@ -3497,7 +3530,6 @@ impl<'a> LoweringCtx<'a> {
         let float = self.b.select(u32_ty, is32, u, small_float);
         let norm_bits = self.b.bitcast(u32_ty, norm);
         let v = self.b.select(u32_ty, is_int, ival, float);
-        let v = self.b.select(u32_ty, is_float, float, v);
         let v = self.b.select(u32_ty, is_num, norm_bits, v);
 
         let is_w = self.b.emit_res(OP_I_EQUAL, bool_ty, &[ci, c3]);

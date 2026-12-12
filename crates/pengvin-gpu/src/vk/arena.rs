@@ -159,6 +159,73 @@ impl Plan {
     }
 }
 
+/// The arena's pieces (64 KiB each) by list. `held` has one `(title address, stale)` for each held
+/// piece: a piece shared by pool pages is told once, at its lowest address; `stale` means the
+/// title unmapped it and it waits out the idle window.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    pub chunks: u64,
+    pub free: u64,
+    pub leaving: u64,
+    pub pooled: u64,
+    pub held: Vec<(u64, bool)>,
+    pub wait: Duration,
+    pub copy: Duration,
+}
+
+impl Footprint {
+    pub fn in_no_list(&self) -> u64 {
+        self.chunks.saturating_sub(self.held.len() as u64 + self.free + self.leaving)
+    }
+
+    /// `[held, stale]` for each of `buckets` buckets of title addresses.
+    pub fn by_bucket(&self, buckets: usize, bucket: impl Fn(u64) -> usize) -> Vec<[u64; 2]> {
+        let mut rows = vec![[0; 2]; buckets];
+        for &(at, stale) in &self.held {
+            let row = &mut rows[bucket(at).min(buckets.saturating_sub(1))];
+            row[0] += 1;
+            row[1] += u64::from(stale);
+        }
+        rows
+    }
+}
+
+/// What `Table::footprint` copies under the lock: each held page as `(title address, pool page,
+/// stale)`, in address order. `split` groups the pool-backed ones outside it.
+pub struct Counted {
+    chunks: u64,
+    free: u64,
+    leaving: u64,
+    pooled: u64,
+    pages: Vec<(u64, Option<PoolPage>, bool)>,
+}
+
+impl Counted {
+    pub fn split(self) -> Footprint {
+        let mut held = Vec::with_capacity(self.pages.len());
+        let mut shared: HashMap<PoolPage, (u64, bool)> = HashMap::new();
+        for (at, pool, stale) in self.pages {
+            match pool {
+                None => held.push((at, stale)),
+                Some(pool) => {
+                    let piece = shared.entry(pool).or_insert((at, true));
+                    piece.1 &= stale;
+                }
+            }
+        }
+        held.extend(shared.into_values());
+        Footprint {
+            chunks: self.chunks,
+            free: self.free,
+            leaving: self.leaving,
+            pooled: self.pooled,
+            held,
+            wait: Duration::ZERO,
+            copy: Duration::ZERO,
+        }
+    }
+}
+
 pub(super) struct Table {
     span: u64,
     page: u64,
@@ -202,6 +269,21 @@ impl Table {
 
     pub fn page(&self) -> u64 {
         self.page
+    }
+
+    pub fn footprint(&self) -> Counted {
+        let pages = self
+            .held
+            .iter()
+            .map(|(page, held)| (page * self.page, held.pool, held.stale.is_some()))
+            .collect();
+        Counted {
+            chunks: self.chunks.values().sum::<usize>() as u64,
+            free: self.free.len() as u64,
+            leaving: self.leaving.len() as u64,
+            pooled: self.shared.len() as u64,
+            pages,
+        }
     }
 
     fn pages(&self, at: u64, len: u64) -> std::ops::Range<u64> {
@@ -1145,6 +1227,16 @@ impl<C: Card> Arena<C> {
         self.inner().table.counts()
     }
 
+    pub fn footprint(&self) -> Footprint {
+        let asked = Instant::now();
+        let (counted, wait, copy) = {
+            let inner = self.inner();
+            let locked = Instant::now();
+            (inner.table.footprint(), locked - asked, locked.elapsed())
+        };
+        Footprint { wait, copy, ..counted.split() }
+    }
+
     #[cfg(test)]
     pub fn piece_bytes(&self) -> u64 {
         let table = &self.inner().table;
@@ -1383,6 +1475,7 @@ impl Card for VkCard {
             memoryTypeIndex: self.memory_type,
         };
         let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::ArenaChunk);
         let made =
             unsafe { (self.allocate_memory)(self.device, &info, std::ptr::null(), &mut memory) };
         if made != VK_SUCCESS {
@@ -1418,7 +1511,9 @@ impl Card for VkCard {
             pSemaphores: &self.clock,
             pValues: &value,
         };
-        let waited = unsafe { (self.wait_semaphores)(self.device, &info, u64::MAX) };
+        let waited = super::context::wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST waiting for the arena", |ns| {
+            unsafe { (self.wait_semaphores)(self.device, &info, ns) }
+        });
         if waited != VK_SUCCESS {
             return Err(waited);
         }
@@ -1787,6 +1882,49 @@ pub(super) mod tests {
         let out = (plan.binds(PAGE), plan.behind_lanes);
         table.done(plan, value);
         out
+    }
+
+    #[test]
+    fn held_free_and_leaving_pieces_add_up_to_the_chunks_and_the_held_split_by_bucket() {
+        let mut t = table();
+        let now = Instant::now();
+        t.map(0, 8 * PAGE);
+        give(&mut t, &[(0, 8 * PAGE)], now, 1);
+        t.unmap(0, 2 * PAGE, now);
+        let split = t.footprint().split();
+        assert_eq!(split.by_bucket(2, |at| usize::from(at >= 4 * PAGE)), [[4, 2], [4, 0]]);
+        assert_eq!(split.held.len(), t.pieces());
+        assert_eq!(split.held.len() as u64 + split.free + split.leaving, split.chunks);
+        assert_eq!(split.in_no_list(), 0);
+    }
+
+    #[test]
+    fn a_piece_shared_by_two_pool_addresses_is_held_once_under_the_lowest() {
+        let mut t = table();
+        let now = Instant::now();
+        let pool = PoolPage { pool: 7, offset: 2 * PAGE };
+        let (a, b) = (PAGE, 5 * PAGE);
+        t.map(a, PAGE);
+        t.map(b, PAGE);
+        let mut next = 100u64;
+        let mut more = |_| {
+            next += 1;
+            Ok(next)
+        };
+        for (at, id) in [(a, 1), (b, 5)] {
+            let plan = t.plan_aliased(&[(at, PAGE)], &HashMap::from([(id, pool)]), now, &mut more).unwrap();
+            t.done(plan, 1);
+        }
+        let split = t.footprint().split();
+        assert_eq!((split.held.len(), split.pooled), (1, 1));
+        let rows = split.by_bucket(2, |at| usize::from(at >= 3 * PAGE));
+        assert_eq!(rows, [[1, 0], [0, 0]]);
+        assert_eq!(rows.iter().map(|row| row[0]).sum::<u64>(), t.pieces() as u64);
+        assert_eq!(split.in_no_list(), 0);
+        t.unmap(a, PAGE, now);
+        assert_eq!(t.footprint().split().held, [(a, false)]);
+        t.unmap(b, PAGE, now);
+        assert_eq!(t.footprint().split().held, [(a, true)]);
     }
 
     #[test]
