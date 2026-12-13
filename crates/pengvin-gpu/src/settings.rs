@@ -23,6 +23,7 @@ pub struct Settings {
     pub card_detail: CardDetail,
     pub deep: Deep,
     pub dlss: crate::external::dlss::Dlss,
+    pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
     pub frame_start: FrameStart,
     /// `dev.targets_on_card`: render targets and depth in card-only memory (see [`TargetsOnCard`]).
@@ -235,6 +236,7 @@ impl Settings {
             card_detail: CardDetail::default(),
             deep: Deep::default(),
             dlss: crate::external::dlss::Dlss::Off,
+            xefg: None,
             dlssg: None,
             frame_start: FrameStart::default(),
             targets_on_card: TargetsOnCard::default(),

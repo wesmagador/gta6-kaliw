@@ -383,6 +383,10 @@ pub(crate) struct QueuedPresent {
 }
 
 impl QueuedPresent {
+    pub(crate) fn light() -> Option<Self> {
+        crate::light::enabled().then_some(Self { boundary: None, queued_at_ns: 0 })
+    }
+
     pub(crate) fn begin(mut self, hold_ns: u64) -> Option<PresentAttempt> {
         let boundary = self.boundary.take()?;
         let mut slot = present_sampler();
@@ -660,6 +664,10 @@ pub(crate) struct CompositionQuery {
 }
 
 impl CompositionQuery {
+    pub(crate) fn duration_ns(&self, elapsed_ns: u64) -> Result<Option<u64>, ()> {
+        self.read(self.key, 0, elapsed_ns)
+    }
+
     fn read(&self, key: QueryKey, first: u32, elapsed_ns: u64) -> Result<Option<u64>, ()> {
         self.key.read(key, || {
             let Some(stamps) = self.read_values(first)? else {
@@ -949,6 +957,10 @@ pub(crate) enum UrgentWork {
 }
 
 pub(crate) fn benchmark_urgent_work(work: UrgentWork) {
+    match work {
+        UrgentWork::Compile => crate::light::Counter::Compile,
+        UrgentWork::Link => crate::light::Counter::Link,
+    }.add(1);
     let epoch = PRESENT_GENERATION.load(Ordering::Acquire);
     if epoch != 0
         && let Some(sampler) = present_sampler()

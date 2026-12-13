@@ -652,6 +652,7 @@ impl GpuPacer {
                 && let Some((duration, delay)) =
                     compute_frame_metrics(&slots, &gpu_ts[..frame.pairs * 2], &calibration)
             {
+                crate::light::pacer(duration, delay);
                 ctrl.on_frame(duration, delay);
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.evaluated += 1;

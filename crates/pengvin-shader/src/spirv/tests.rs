@@ -703,13 +703,33 @@ fn half_pixel_interp_uses_packed_vertices_only_when_p2_rounds_locally() {
             },
             ..ShaderOptions::default()
         };
-        let out = translate_gfx10_to_spirv(&code(first, second), &opts).unwrap();
+        let code = code(first, second);
+        let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_eq!(super::rect_interpolates_all(&code, &opts), !per_vertex);
         assert_spirv_valid(&out.as_bytes());
         let insts = spirv_insts(&out.words);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_DECORATE && a[1] == DEC_PER_VERTEX_KHR), per_vertex);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_CAPABILITY && a[0] == CAP_STORAGE_INPUT_OUTPUT_16), !per_vertex);
         assert_eq!(insts.iter().any(|&(op, a)| op == OP_EXECUTION_MODE && a[1] == EXEC_MODE_ROUNDING_MODE_RTZ), execution_rtz);
     }
+}
+
+#[test]
+fn a_flat_read_among_interpolated_halves_needs_a_rectangle_copy() {
+    let code = words_to_bytes(&[
+        0xd742_0002, 0x0202_0000, 0xd75a_0002, 0x040a_0200, // attr0.x, linear center
+        0xc80e_0102, // v_interp_mov_f32 v3, p0, attr0.y
+        0xf800_180f, 0x0302_0302, S_ENDPGM,
+    ]);
+    let opts = ShaderOptions {
+        stage: ShaderStage::Pixel,
+        ps_input_addr: 1 << 5,
+        ps_input_cntl: vec![crate::native::PS_INPUT_FP16],
+        ..ShaderOptions::default()
+    };
+    let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_eq!(super::rect_gs::pixel_reads(&out.words).unwrap().copy, [0]);
+    assert!(!super::rect_interpolates_all(&code, &opts));
 }
 
 #[test]

@@ -44,6 +44,7 @@ pub struct Progress {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
+    Performance { batch: Box<pengvin_gpu::light::Batch> },
     BenchmarkPrepare { request: u64 },
     BenchmarkRun {
         run_id: String,

@@ -228,6 +228,9 @@ impl Timed {
 
     fn record(&mut self, record: Record) {
         if let Some(id) = self.asked.pop_front() {
+            if matches!(record, Record::Out(_)) {
+                crate::light::Counter::Confirmed.add(1);
+            }
             self.read.push_back((id, record));
         }
     }

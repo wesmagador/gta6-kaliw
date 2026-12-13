@@ -4,8 +4,15 @@ use pengvin_pe::ImportSymbol;
 use pengvin_win32 as win;
 use std::ffi::c_void;
 use std::ffi::{CStr, c_char};
-pub(super) struct Compat(pub(super) HleResolver);
+pub(super) struct Compat {
+    pub(super) hle: HleResolver,
+    pub(super) frame_generation: bool,
+}
 impl ImportResolver for Compat {
+    fn accepts_late_image(&self, image: &[u8]) -> bool {
+        !self.frame_generation || pengvin_gpu::vk::dlssg::xefg::verify_dll(image)
+    }
+
     fn resolve(&self, dll: &str, s: &ImportSymbol) -> Resolution {
         let name = s.to_string();
         if dll.eq_ignore_ascii_case("d3d12.dll")
@@ -16,7 +23,7 @@ impl ImportResolver for Compat {
                     | "D3D12SerializeRootSignature"
             )
         {
-            return self.0.resolve("d3d12_xs.dll", s);
+            return self.hle.resolve("d3d12_xs.dll", s);
         }
         let addr = match name.as_str() {
             "GetModuleHandleExA" => module_a as *const () as usize,
@@ -45,10 +52,14 @@ impl ImportResolver for Compat {
             | "CM_Get_Device_ID_ListW"
             | "CM_Get_DevNode_PropertyW" => no_device as *const () as usize,
             "CM_MapCrToWin32Err" => map_error as *const () as usize,
+            "CreateDXGIFactory1" if self.frame_generation => pengvin_gpu::vk::dlssg::xefg::factory_address(),
+            "IIDFromString" if self.frame_generation => no_guid as *const () as usize,
+            "EnumDisplaySettingsA" | "GetMonitorInfoA" if self.frame_generation => unsupported as *const () as usize,
+            "EventActivityIdControl" if self.frame_generation => invalid_key as *const () as usize,
             "CreateDXGIFactory1" => no_dxgi as *const () as usize,
             "AreFileApisANSI" => ansi as *const () as usize,
             "_waccess" => no_access as *const () as usize,
-            _ => return self.0.resolve(dll, s),
+            _ => return self.hle.resolve(dll, s),
         };
         Resolution::Found {
             address: addr,
@@ -216,6 +227,9 @@ unsafe extern "win64" fn no_dxgi(_: usize, out: *mut usize) -> i32 {
         unsafe { *out = 0 }
     }
     0x80004002u32 as i32
+}
+extern "win64" fn no_guid() -> i32 {
+    0x800401f3u32 as i32
 }
 extern "win64" fn ansi() -> i32 {
     1

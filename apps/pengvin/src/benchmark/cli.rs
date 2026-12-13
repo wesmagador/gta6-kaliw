@@ -145,6 +145,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
     layer.display.frame_generation = Some(false);
+    layer.display.xefg = Some(false);
     layer.display.dlss_frame_generation = Some(pengvin_gpu::vk::dlssg::Mode::Off);
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =

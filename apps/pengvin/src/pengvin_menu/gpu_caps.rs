@@ -278,7 +278,6 @@ pub fn supported_upscalers() -> Vec<UpscalerBackend> {
         .collect()
 }
 
-/// Off, FSR, DLSS Lite and DLSS Full. The last two share the same library.
 pub fn supported_fg_backends() -> Vec<i32> {
     let mut out = vec![0];
     let settings = crate::settings::get();
@@ -287,6 +286,9 @@ pub fn supported_fg_backends() -> Vec<i32> {
     }
     if get().dlssg {
         out.extend([2, 3]);
+    }
+    if pengvin_gpu::vk::dlssg::xefg::available() {
+        out.push(4);
     }
     out
 }

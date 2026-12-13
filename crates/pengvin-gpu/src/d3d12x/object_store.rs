@@ -1,4 +1,6 @@
+use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -221,6 +223,7 @@ pub(crate) struct ObjectStore {
     root: PathBuf,
     spirv_root: PathBuf,
     merged_root: PathBuf,
+    leases: [Option<File>; 3],
     hits: AtomicU64,
     delta_hits: AtomicU64,
     misses: AtomicU64,
@@ -235,6 +238,13 @@ impl ObjectStore {
         let root = base_dir.join(identity.dir_name());
         let spirv_root = base_dir.join(identity.spirv_dir_name());
         let merged_root = base_dir.join(format!("{}-merged", identity.dir_name()));
+        let leases = [&root, &spirv_root, &merged_root].map(|dir| match hold_directory(dir) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                tracing::warn!(%err, path = %dir.display(), "could not protect shader cache from pruning");
+                None
+            }
+        });
         if preload::on() {
             preload::start(&root);
         } else {
@@ -244,6 +254,7 @@ impl ObjectStore {
             root,
             spirv_root,
             merged_root,
+            leases,
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -252,6 +263,31 @@ impl ObjectStore {
             saves: AtomicU64::new(0),
             bytes_saved: AtomicU64::new(0),
         }
+    }
+
+    /// Removes, on a thread of its own, the directories other identities left beside this store's.
+    pub(crate) fn prune_other_identities(&self) {
+        if self.leases.iter().any(Option::is_none) {
+            return;
+        }
+        let Some(base) = self.root.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let open = self.dir_names();
+        let pruned = std::thread::Builder::new()
+            .name("shader-objects-prune".into())
+            .spawn(move || prune_other_identities(&base, &open));
+        if let Err(err) = pruned {
+            tracing::warn!(%err, "shader objects of other identities left on disk");
+        }
+    }
+
+    /// The names of this store's own directories under the store base.
+    fn dir_names(&self) -> Vec<String> {
+        [&self.root, &self.spirv_root, &self.merged_root]
+            .iter()
+            .filter_map(|dir| dir.file_name()?.to_str().map(str::to_owned))
+            .collect()
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -502,6 +538,91 @@ fn check_entry(raw: &[u8]) -> Result<(), &'static str> {
         return Err("checksum mismatch");
     }
     Ok(())
+}
+
+fn hold_directory(path: &Path) -> std::io::Result<File> {
+    loop {
+        std::fs::create_dir_all(path)?;
+        let file = match File::open(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        file.lock_shared()?;
+        if file.metadata()?.nlink() != 0 {
+            return Ok(file);
+        }
+    }
+}
+
+fn idle_directory(dir: &Path) -> Option<File> {
+    let file = File::open(dir).ok()?;
+    file.try_lock().ok()?;
+    (file.metadata().ok()?.nlink() != 0).then_some(file)
+}
+
+/// The directory name prefixes of each store layout, with how many identities other than the open one keep their
+/// directories on disk. Two installed versions, or two cards in one machine, alternate identities, so the most
+/// recently used other one of each kind is kept; `v1-` is a layout no build reads any more.
+const IDENTITY_KINDS: [(&str, usize); 3] = [("v2-", 1), ("spirv-v1-", 1), ("v1-", 0)];
+
+/// A `v2-<hex>` store keeps its merged records beside it in `v2-<hex>-merged`: the two are one identity.
+const MERGED_SUFFIX: &str = "-merged";
+
+/// Removes the directories of other identities under `base`, past the most recently used few of each kind, after
+/// marking the open ones used. Every update that changes the translator or RADV starts new ones, at ~0.7 GB each.
+fn prune_other_identities(base: &Path, open: &[String]) {
+    let identity = |name: &str| name.strip_suffix(MERGED_SUFFIX).unwrap_or(name).to_owned();
+    let now = std::time::SystemTime::now();
+    for name in open {
+        let _ = std::fs::File::open(base.join(name)).and_then(|dir| dir.set_modified(now));
+    }
+    let open: Vec<String> = open.iter().map(|name| identity(name)).collect();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    // Each other identity with its kind, its most recent use over its directories, and the directories.
+    let mut others: Vec<(String, usize, std::time::SystemTime, Vec<PathBuf>)> = Vec::new();
+    for entry in entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let id = identity(&name);
+        let Some(kind) = IDENTITY_KINDS.iter().position(|(prefix, _)| {
+            id.strip_prefix(prefix).is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) else {
+            continue;
+        };
+        if open.contains(&id) || (id != name && !id.starts_with("v2-")) {
+            continue;
+        }
+        let Ok(used) = entry.metadata().and_then(|meta| meta.modified()) else {
+            return;
+        };
+        match others.iter_mut().find(|other| other.0 == id) {
+            Some(other) => {
+                other.2 = other.2.max(used);
+                other.3.push(entry.path());
+            }
+            None => others.push((id, kind, used, vec![entry.path()])),
+        }
+    }
+    others.sort_by(|a, b| b.2.cmp(&a.2));
+    for (kind, (_, kept)) in IDENTITY_KINDS.iter().enumerate() {
+        for (_, _, _, dirs) in others.iter().filter(|other| other.1 == kind).skip(*kept) {
+            let Some(_leases) = dirs.iter().map(|dir| idle_directory(dir)).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            for dir in dirs {
+                match std::fs::remove_dir_all(dir) {
+                    Ok(()) => tracing::info!(dir = %dir.display(), "shader objects of another identity removed"),
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        tracing::warn!(%err, dir = %dir.display(), "shader objects of another identity not removed");
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn resolve_object_store_dir() -> PathBuf {
@@ -830,6 +951,53 @@ mod tests {
         let reader = scratch.store();
         let loaded = reader.load(&k);
         (loaded, reader.stats())
+    }
+
+    #[test]
+    fn pruning_removes_other_identities_past_the_most_recent_of_each_kind() {
+        let scratch = Scratch::new("prune");
+        let hours_ago = |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+        let age = |dir: &Path, hours: u64| std::fs::File::open(dir).unwrap().set_modified(hours_ago(hours)).unwrap();
+        let store = scratch.store();
+        let (k, merged) = (key(0x5a, 0x01), key(0x77, 0x01));
+        store.save(&k, b"radv-shader-binary-bytes").unwrap();
+        store.save_spirv(&k, b"spirv-bytes").unwrap();
+        store.save_merged(&k, &merged, 3).unwrap();
+        let open = store.dir_names();
+        for name in &open {
+            age(&scratch.0.join(name), 5);
+        }
+        // An identity's `-merged` directory goes with its store, and its most recent use counts for both.
+        let others = [
+            ("v2-aaaaaaaaaaaaaaaa", 1, true),
+            ("v2-aaaaaaaaaaaaaaaa-merged", 6, true),
+            ("spirv-v1-aaaaaaaaaaaaaaaa", 1, true),
+            ("v2-bbbbbbbbbbbbbbbb", 2, false),
+            ("v2-bbbbbbbbbbbbbbbb-merged", 2, false),
+            ("spirv-v1-bbbbbbbbbbbbbbbb", 2, false),
+            ("v1-cccccccccccccccc", 0, false),
+            ("unrelated", 9, true),
+        ];
+        for (name, hours, _) in others {
+            let dir = scratch.0.join(name);
+            std::fs::create_dir_all(dir.join("ab")).unwrap();
+            std::fs::write(dir.join("ab").join("entry.sobj"), b"x").unwrap();
+            age(&dir, hours);
+        }
+        std::fs::write(scratch.0.join("v2-a-file"), b"x").unwrap();
+
+        prune_other_identities(&scratch.0, &open);
+
+        for name in &open {
+            assert!(scratch.0.join(name).is_dir(), "the open store's {name}");
+        }
+        assert_eq!(store.load_merged(&k), Some((merged, 3)));
+        for (name, _, kept) in others {
+            assert_eq!(scratch.0.join(name).is_dir(), kept, "{name}");
+        }
+        assert!(scratch.0.join("v2-a-file").is_file());
+        let open_used = std::fs::metadata(store.root()).unwrap().modified().unwrap();
+        assert!(open_used > hours_ago(1), "the open store is marked used, so another identity's run keeps it");
     }
 
     #[test]

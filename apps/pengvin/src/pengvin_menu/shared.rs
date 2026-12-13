@@ -21,6 +21,7 @@ pub const UPSCALER: &str = "display.upscaler";
 pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
 pub const FRAME_GENERATION: &str = "display.frame_generation";
 pub const DLSS: &str = "display.dlss";
+pub const XEFG: &str = "display.xefg";
 pub const DLSS_GENERATION: &str = "display.dlss_frame_generation";
 pub const MULTIPLIER: &str = "display.dlss_frame_generation_frames";
 pub const HDR: &str = "display.hdr";
@@ -50,6 +51,7 @@ pub const KEYS: &[&str] = &[
     FRAME_GENERATION,
     DLSS,
     DLSS_GENERATION,
+    XEFG,
     MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,

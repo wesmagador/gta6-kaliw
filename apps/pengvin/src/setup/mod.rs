@@ -23,10 +23,11 @@ pub enum Step {
     Dlss,
     Dlssg,
     Xess,
+    Xefg,
 }
 
 impl Step {
-    const ALL: [Self; 5] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess];
+    const ALL: [Self; 6] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl Step {
             Self::Dlss => "dlss",
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
+            Self::Xefg => "xefg",
         }
     }
 
@@ -45,6 +47,7 @@ impl Step {
             Self::Dlss => "DLSS Preset M",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
+            Self::Xefg => "Intel XeFG",
         }
     }
 
@@ -59,6 +62,7 @@ impl Step {
                         && (upscaler != Upscaler::Xess || settings.live_upscaling()))
             }
             Self::Dlss => upscaler == Upscaler::Dlss,
+            Self::Xefg => display.xefg,
             Self::Xess => upscaler == Upscaler::Xess,
             Self::Dlssg => display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off,
         }
@@ -69,6 +73,7 @@ impl Step {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
             Self::Xess => Sdk::xess(settings).installed(),
+            Self::Xefg => Sdk::xefg(settings).installed(),
             Self::Dlss => nvidia::dlss_ready(&settings.paths.dlss()),
             Self::Dlssg => nvidia::dlssg_ready(&settings.paths.dlssg()),
         }
@@ -148,6 +153,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Mesa => mesa.plan()?,
                 Step::Fsr4 => Sdk::fsr4(settings).plan(),
                 Step::Xess => Sdk::xess(settings).plan(),
+                Step::Xefg => Sdk::xefg(settings).plan(),
                 _ if step.installed(settings) => "current".into(),
                 Step::Dlss => format!(
                     "would build d4r and prepare Preset M in {}",
@@ -189,6 +195,7 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
+            Step::Xefg => Sdk::xefg(settings).run(reporter)?,
             Step::Dlss => nvidia::dlss(&settings.paths.dlss(), reporter)?,
             Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), reporter)?,
         }
@@ -214,7 +221,7 @@ pub struct Status {
     pub place: PathBuf,
 }
 
-pub fn status(settings: &Settings, driver: &Driver) -> [Status; 5] {
+pub fn status(settings: &Settings, driver: &Driver) -> [Status; 6] {
     let mesa = mesa::Mesa::of(settings);
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
@@ -243,6 +250,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 5] {
         graphics(Step::Dlss, settings.paths.dlss()),
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),
+        graphics(Step::Xefg, settings.paths.xefg()),
     ]
 }
 

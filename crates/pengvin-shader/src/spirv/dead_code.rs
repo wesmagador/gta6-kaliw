@@ -158,7 +158,9 @@ fn dead_code_removal_keeps_physical_loads_helper_queries_group_ops_and_pointer_w
     b.glsl(float, GLSL_FREXP, &[x, exponent]);
     b.glsl(float, GLSL_F_ABS, &[x]);
     let sum = b.emit_res(OP_I_ADD, uint, &[scope, scope]);
-    b.emit_res(OP_I_MUL, uint, &[sum, sum]);
+    b.name(sum, "unused_sum");
+    let prod = b.emit_res(OP_I_MUL, uint, &[sum, sum]);
+    b.decorate(prod, DEC_NO_CONTRACTION, &[]);
     b.emit(OP_RETURN, &[]);
 
     let words = b.finish(label);
@@ -168,6 +170,8 @@ fn dead_code_removal_keeps_physical_loads_helper_queries_group_ops_and_pointer_w
         assert!(ops.iter().any(|&(_, code, _)| code == op), "dropped opcode {op}");
     }
     assert!(!ops.iter().any(|&(_, op, _)| matches!(op, OP_I_ADD | OP_I_MUL)));
+    assert!(!ops.iter().any(|&(at, op, _)| op == OP_NAME && words[at + 1] == sum));
+    assert!(!ops.iter().any(|&(at, op, _)| op == OP_DECORATE && words[at + 1] == prod));
     let glsl: Vec<_> = ops.iter()
         .filter(|&&(_, op, _)| op == OP_EXT_INST)
         .map(|&(at, _, _)| words[at + 4])

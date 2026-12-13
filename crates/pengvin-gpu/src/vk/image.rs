@@ -536,7 +536,7 @@ pub struct NativeImage {
     pub stencil_view: Option<VkImageView>,
     pub dsv_view: Option<VkImageView>,
 
-    storage_views: Mutex<HashMap<(u32, u32), VkImageView>>,
+    storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
     retile_views: Box<[std::sync::atomic::AtomicU64]>,
     paged: Option<Paged>,
     tally: Option<Tally>,
@@ -2492,6 +2492,14 @@ impl NativeImage {
     }
 
     pub fn storage_view(&self, mip: u32, layer: u32) -> Result<VkImageView, VkError> {
+        self.storage_view_as(mip, layer, self.format_info.storage_view_format)
+    }
+
+    pub(crate) fn typed_storage_view(&self) -> Result<VkImageView, VkError> {
+        self.storage_view_as(0, 0, self.format_info.vk_format)
+    }
+
+    fn storage_view_as(&self, mip: u32, layer: u32, view_fmt: VkFormat) -> Result<VkImageView, VkError> {
         if mip >= self.desc.mip_levels.max(1) {
             return Err(VkError::InvalidArgument(format!(
                 "mip {mip} out of range (mips={})",
@@ -2506,7 +2514,6 @@ impl NativeImage {
                 self.desc.array_layers
             )));
         }
-        let view_fmt = self.format_info.storage_view_format;
         if view_fmt == VK_FORMAT_UNDEFINED
             || (self.effective_usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0
         {
@@ -2516,7 +2523,7 @@ impl NativeImage {
             )));
         }
 
-        let key = (mip, eff_layer);
+        let key = (mip, eff_layer, view_fmt);
         {
             let cache = self.storage_views.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&view) = cache.get(&key) {
@@ -2524,6 +2531,11 @@ impl NativeImage {
             }
         }
 
+        if view_fmt == self.format_info.vk_format
+            && view_usage(self.ctx, view_fmt, VK_IMAGE_USAGE_STORAGE_BIT, self.linear) & VK_IMAGE_USAGE_STORAGE_BIT == 0
+        {
+            return Err(VkError::Unsupported(format!("no storage image support for format {view_fmt}")));
+        }
         let view_type = match self.desc.image_type {
             VK_IMAGE_TYPE_1D => VK_IMAGE_VIEW_TYPE_1D,
             VK_IMAGE_TYPE_3D => VK_IMAGE_VIEW_TYPE_3D,

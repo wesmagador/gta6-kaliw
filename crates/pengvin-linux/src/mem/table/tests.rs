@@ -717,6 +717,7 @@ fn reservations_in_a_hold_come_from_the_table() {
     assert_eq!((a, b), (lo + align, lo + 2 * align));
     let first = transact(|table| table.rows_over(a + K..b + PAGE).next()).unwrap();
     assert_eq!(first.range, b..b + PAGE);
+    assert!(transact(|table| table.rows_over(a + K..b).next()).is_none());
     assert_eq!(at(lo + K, K), Ok(lo + K));
     assert_eq!(at(a, K), Err(Refused::Taken));
     assert_eq!(at(b + K, K), Err(Refused::Taken));

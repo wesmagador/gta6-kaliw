@@ -15,6 +15,8 @@
 //! evaluation each, at k/N of the way). The first is presented at once; a pacing thread presents the others and
 //! then the real frame, each 1/N of the title's frame interval after the one before.
 
+pub mod xefg;
+
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -44,6 +46,8 @@ pub enum Mode {
     /// on an RX 9070 (plus the per-real-frame part, 1.3 ms in all at 1440p, 1.8 ms at 4K).
     Lite,
     Full,
+    #[serde(skip)]
+    Xefg,
 }
 
 pengvin_core::choices!(Mode {
@@ -120,6 +124,7 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let choice = match mode {
         Mode::Off => if amd { 2 } else { 1 },
+        Mode::Xefg => 0x32,
         Mode::Lite => 0x10 | shown.get() as usize,
         Mode::Full => 0x20 | shown.get() as usize,
     };
@@ -138,12 +143,17 @@ pub(crate) fn apply_switch() -> bool {
     LIVE.store(choice, Ordering::Release);
     super::framegen::switch(choice == 2);
     let new = (mode(), requested_frames());
+    if new.0.is_none() {
+        release_inputs();
+    }
     tracing::info!(?old, ?new, amd = choice == 2, "Frame generation switched at present");
     old != new
 }
 
 fn mode() -> Option<Mode> {
     match LIVE.load(Ordering::Acquire) {
+        0 if crate::settings::settings().xefg.as_ref().is_some_and(|a| a.enabled) => Some(Mode::Xefg),
+        0x32 => Some(Mode::Xefg),
         0 => crate::settings::settings().dlssg.as_ref().map(|a| a.mode).filter(|m| *m != Mode::Off),
         0x12..=0x16 => Some(Mode::Lite),
         0x22..=0x26 => Some(Mode::Full),
@@ -162,11 +172,21 @@ static DEVICE_READY: AtomicBool = AtomicBool::new(false);
 
 /// Asked for and not given up on: the instance takes the layer and the swapchain is made for it.
 pub fn wanted() -> bool {
-    mode().is_some() && !GAVE_UP.load(Ordering::Acquire)
+    match mode() {
+        Some(Mode::Xefg) => xefg::available(),
+        Some(_) => !GAVE_UP.load(Ordering::Acquire),
+        None => false,
+    }
 }
 
 pub(crate) fn give_up(why: &str) {
+    if mode() == Some(Mode::Xefg) { return xefg::failed(why); }
+    nv_unavailable(why);
+}
+
+pub(crate) fn nv_unavailable(why: &str) {
     if provisioned() && !GAVE_UP.swap(true, Ordering::AcqRel) {
+        release_inputs();
         tracing::error!(why, "NVIDIA frame generation: off for this run, frames are presented as the title renders them");
     }
 }
@@ -194,14 +214,14 @@ pub(crate) fn serving() -> bool {
 
 pub fn current() -> Option<(Mode, usize)> {
     let shown = PRESENTED.load(Ordering::Acquire);
-    if shown == 0 || !active() || crate::frame::samples_presents() {
+    if shown < 2 || !active() || crate::frame::samples_presents() {
         return None;
     }
     Some((mode()?, shown))
 }
 
 fn active() -> bool {
-    wanted() && DEVICE_READY.load(Ordering::Acquire)
+    wanted() && (mode() == Some(Mode::Xefg) || DEVICE_READY.load(Ordering::Acquire))
 }
 
 /// Generating frames: asked for, the device made for it, and not given up on.
@@ -230,13 +250,13 @@ pub(crate) fn instance_layer(lib: &VulkanLibrary) -> Option<&'static CStr> {
     }
     // SAFETY: the loader's global command, by its C signature.
     let Some(enumerate) = (unsafe { lib.load_instance_fn::<EnumerateLayers>(0, c"vkEnumerateInstanceLayerProperties") }) else {
-        give_up("the Vulkan loader has no vkEnumerateInstanceLayerProperties");
+        nv_unavailable("the Vulkan loader has no vkEnumerateInstanceLayerProperties");
         return None;
     };
     let mut count = 0u32;
     // SAFETY: a count query.
     if unsafe { enumerate(&mut count, std::ptr::null_mut()) } != VK_SUCCESS {
-        give_up("the Vulkan loader lists no layers");
+        nv_unavailable("the Vulkan loader lists no layers");
         return None;
     }
     // SAFETY: plain C structures, all zeroes valid.
@@ -244,14 +264,14 @@ pub(crate) fn instance_layer(lib: &VulkanLibrary) -> Option<&'static CStr> {
     // SAFETY: room for `count`.
     let res = unsafe { enumerate(&mut count, layers.as_mut_ptr()) };
     if res != VK_SUCCESS && res != VK_INCOMPLETE {
-        give_up("the Vulkan loader lists no layers");
+        nv_unavailable("the Vulkan loader lists no layers");
         return None;
     }
     layers.truncate(count as usize);
     // SAFETY: NUL-terminated names the loader wrote.
     let found = layers.iter().any(|l| unsafe { CStr::from_ptr(l.name.as_ptr()) } == LAYER);
     if !found {
-        give_up("the nvxrt layer (VK_LAYER_NVXRT_nvx) is not among the Vulkan layers: pengvin run adds deps/dlssg/nvxrt to VK_ADD_LAYER_PATH");
+        nv_unavailable("the nvxrt layer (VK_LAYER_NVXRT_nvx) is not among the Vulkan layers: pengvin run adds deps/dlssg/nvxrt to VK_ADD_LAYER_PATH");
         return None;
     }
     tracing::info!("NVIDIA frame generation: the instance is made with the nvxrt layer");
@@ -267,12 +287,13 @@ pub(crate) fn device_made(extensions_enabled: bool) {
         DEVICE_READY.store(true, Ordering::Release);
         tracing::info!("NVIDIA frame generation: the device is made with VK_NVX_binary_import and VK_NVX_image_view_handle");
     } else {
-        give_up("the device offers no VK_NVX_binary_import / VK_NVX_image_view_handle (the nvxrt layer is not in the instance)");
+        nv_unavailable("the device offers no VK_NVX_binary_import / VK_NVX_image_view_handle (the nvxrt layer is not in the instance)");
     }
 }
 
 /// Generated frames a title frame as asked for; the generator may give fewer ([`Generator::frames`]).
 pub(crate) fn requested_frames() -> usize {
+    if mode() == Some(Mode::Xefg) { return 1; }
     match LIVE.load(Ordering::Acquire) {
         0 => crate::settings::settings().dlssg.as_ref().map_or(1, |a| a.shown.get() as usize - 1),
         1 | 2 => 1,
@@ -618,8 +639,21 @@ fn device_uuid(ctx: &VkContext) -> [u8; 16] {
     id.device_uuid
 }
 
+pub fn needs_scalar_mma(gpu: super::host::MenuFacts) -> bool {
+    use super::host::Rdna;
+    gpu.radeon && matches!(gpu.rdna, Rdna::None | Rdna::Rdna2)
+}
+
 /// Loads the NVML stand-in and the library, and initialises NGX on PengVIn's device.
 fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
+    if needs_scalar_mma(ctx.host().menu)
+        && !std::env::var_os("NVXRT_CACHE")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .is_some_and(|cache| cache.join("scalar").join(ctx.host().card.device.to_string()).is_file())
+    {
+        return Err(format!("DLSS-G needs scalar kernels for {}; run pengvin setup dlssg", ctx.device_name));
+    }
     let nvml_path = folder.join(NVML);
     let nvml = open(&nvml_path).map_err(|e| format!("the NVML stand-in ({e}); cargo build -r -p pengvin-nvml makes it"))?;
     // SAFETY: the stand-in's setter, by its C signature.
@@ -687,6 +721,7 @@ struct OwnImage {
     format: VkFormat,
     size: [u32; 2],
     aspect: VkFlags,
+    layers: u32,
     /// Still in its first (undefined) layout: the next record moves it to GENERAL, where it stays.
     fresh: AtomicBool,
 }
@@ -697,16 +732,20 @@ unsafe impl Sync for OwnImage {}
 
 impl OwnImage {
     fn new(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, aspect: VkFlags, what: &str) -> Result<Self, String> {
+        Self::layers(ctx, size, format, usage, aspect, what, 1)
+    }
+
+    fn layers(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, aspect: VkFlags, what: &str, layers: u32) -> Result<Self, String> {
         let shared = ctx.shared_families.len() > 1;
         let info = VkImageCreateInfo {
             sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             pNext: std::ptr::null(),
-            flags: 0,
+            flags: if format == VK_FORMAT_R8G8_SINT { VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT } else { 0 },
             imageType: VK_IMAGE_TYPE_2D,
             format,
             extent: VkExtent3D { width: size[0], height: size[1], depth: 1 },
             mipLevels: 1,
-            arrayLayers: 1,
+            arrayLayers: layers,
             samples: VK_SAMPLE_COUNT_1_BIT,
             tiling: VK_IMAGE_TILING_OPTIMAL,
             usage: usage | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -721,7 +760,7 @@ impl OwnImage {
         if r != VK_SUCCESS {
             return Err(format!("{what}: vkCreateImage {r}"));
         }
-        let mut this = Self { ctx, image, memory: VK_NULL_HANDLE, view: VK_NULL_HANDLE, format, size, aspect, fresh: AtomicBool::new(true) };
+        let mut this = Self { ctx, image, memory: VK_NULL_HANDLE, view: VK_NULL_HANDLE, format, size, aspect, layers, fresh: AtomicBool::new(true) };
         let mut req = VkMemoryRequirements::default();
         // SAFETY: the image just made.
         unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut req) };
@@ -744,7 +783,7 @@ impl OwnImage {
             pNext: std::ptr::null(),
             flags: 0,
             image,
-            viewType: VK_IMAGE_VIEW_TYPE_2D,
+            viewType: if layers > 1 { VK_IMAGE_VIEW_TYPE_2D_ARRAY } else { VK_IMAGE_VIEW_TYPE_2D },
             format,
             components: VkComponentMapping::default(),
             subresourceRange: this.range(),
@@ -758,7 +797,7 @@ impl OwnImage {
     }
 
     fn range(&self) -> VkImageSubresourceRange {
-        VkImageSubresourceRange { aspectMask: self.aspect, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 }
+        VkImageSubresourceRange { aspectMask: self.aspect, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: self.layers }
     }
 
     fn resource(&self, read_write: bool) -> Resource {
@@ -1021,7 +1060,7 @@ impl<T> Ring<T> {
         for p in &mut self.frames {
             if p.awaiting_present == Some(queue) {
                 if p.title_frame != title_frame {
-                    once!(info, recorded = p.title_frame, title_frame, "NVIDIA frame generation: paired a recording with its queued present");
+                    once!(info, recorded = p.title_frame, title_frame, "Frame generation: paired a recording with its queued present");
                 }
                 p.awaiting_present = None;
                 p.title_frame = title_frame;
@@ -1042,6 +1081,15 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 static RING_STATE: Mutex<Ring<Inputs>> = Mutex::new(Ring::new());
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
 
+fn release_inputs() {
+    let old = {
+        let mut ring = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        RECORDING.store(false, Ordering::Release);
+        std::mem::replace(&mut *ring, Ring::new())
+    };
+    drop(old);
+}
+
 /// Copies the depth and motion vectors the title gave its upscaler into images of ours, in the title's command
 /// buffer right after the upscaling, for the present of this title frame. The images are the title's, in GENERAL.
 /// The copies run in the title's list, before the present that reads them waits for that frame's work.
@@ -1054,7 +1102,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
     };
     let _ = CTX.set(ctx);
     let (Some((depth_format, depth_aspect)), Some((motion_format, _))) = (input_format(&depth.description), input_format(&motion.description)) else {
-        once!(warn, depth = ?depth.description, motion = ?motion.description, "NVIDIA frame generation: the upscaler's depth or motion vectors are of a kind not copied; frames are not generated");
+        once!(warn, depth = ?depth.description, motion = ?motion.description, "Frame generation: the upscaler's depth or motion vectors are of a kind not copied; frames are not generated");
         return;
     };
     let depth_size = [depth.description[2], depth.description[3]];
@@ -1065,6 +1113,9 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
         return;
     }
     let mut ring = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !active() {
+        return;
+    }
     let lost = ring.lost;
     let made = ring.prepare(
         title_frame,
@@ -1074,18 +1125,19 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             let depth = OwnImage::new(ctx, depth_size, depth_format, usage, depth_aspect, "depth copy")?;
             let motion = OwnImage::new(ctx, motion_size, motion_format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "motion vector copy")?;
-            tracing::debug!(?depth_size, depth_format, ?motion_size, motion_format, "NVIDIA frame generation: copies of the upscaler's depth and motion vectors are made");
+            tracing::debug!(?depth_size, depth_format, ?motion_size, motion_format, "Frame generation: copies of the upscaler's depth and motion vectors are made");
             Ok(Inputs { depth, motion })
         },
         drop,
     );
     if ring.lost > lost {
         let lost = ring.lost;
-        once!(info, lost, "NVIDIA frame generation: a frame's inputs were needed again before its present took them; that present is shown as it is");
+        once!(info, lost, "Frame generation: a frame's inputs were needed again before its present took them; that present is shown as it is");
     }
     let inputs = match made {
         Ok(inputs) => inputs,
         Err(why) => {
+            drop(ring);
             give_up(&format!("an image of ours could not be made: {why}"));
             return;
         }
@@ -1102,7 +1154,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
     copy(ctx, cmd, depth.image, inputs.depth.image, depth_aspect, depth_size);
     copy(ctx, cmd, motion.image, inputs.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, motion_size);
     barrier(ctx, cmd, &[]);
-    once!(info, title_frame, ?values, "NVIDIA frame generation: the first title frame prepared");
+    once!(info, title_frame, ?values, "Frame generation: the first title frame prepared");
 }
 
 pub(crate) fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
@@ -1127,7 +1179,7 @@ pub(crate) fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
             && cmds.contains(&cmd)
             && crate::d3d12x::sync::turn(cmd) == turn
         {
-            once!(info, title_frame = frame.title_frame, turn, ?point, "NVIDIA frame generation: first producer submitted");
+            once!(info, title_frame = frame.title_frame, turn, ?point, "Frame generation: first producer submitted");
             frame.ready = Some(point);
             frame.producer = None;
         }
@@ -1140,7 +1192,7 @@ fn prepared(title_frame: u64) -> Option<(Arc<Inputs>, Prepare, (VkSemaphore, u64
     if !ring.frames.is_empty() && !ring.frames.iter().any(|f| f.title_frame == title_frame && f.ready.is_some()) {
         once!(info, title_frame, lost = ring.lost,
             pending = ?ring.frames.iter().map(|f| (f.title_frame, f.producer, f.ready)).collect::<Vec<_>>(),
-            "NVIDIA frame generation: no submitted inputs for this present");
+            "Frame generation: no submitted inputs for this present");
     }
     ring.take(title_frame)
 }
@@ -1434,7 +1486,7 @@ impl Pacer {
         if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR {
             self.stale.store(true, Ordering::Release);
         } else if r != VK_SUCCESS {
-            once!(warn, r, "NVIDIA frame generation: a paced present failed");
+            once!(warn, r, "Frame generation: a paced present failed");
         }
         r
     }
@@ -1461,7 +1513,8 @@ pub(crate) struct Generation {
 
 pub(crate) struct Generator {
     ctx: &'static VkContext,
-    library: &'static Library,
+    library: Option<&'static Library>,
+    xe: Option<xefg::Engine>,
     mode: Mode,
     feature: Option<Feature>,
     backbuffer: Option<OwnImage>,
@@ -1491,24 +1544,23 @@ impl Generator {
     /// The presenter's generator, when frame generation is on and its library loads; `slots`: the presenter's
     /// frames in flight.
     pub(crate) fn new(ctx: &'static VkContext, slots: usize) -> Option<Self> {
-        let asked = crate::settings::settings().dlssg.as_ref().filter(|_| active())?;
-        let mode = mode()?;
-        let library = match LIBRARY.get_or_init(|| load(ctx, &asked.folder)) {
-            Ok(l) => l,
-            Err(why) => {
-                give_up(&format!("NVIDIA's frame generation library could not be used: {why}"));
-                return None;
+        let mode = mode().filter(|_| active())?;
+        let library = if mode == Mode::Xefg {
+            None
+        } else {
+            let asked = crate::settings::settings().dlssg.as_ref()?;
+            match LIBRARY.get_or_init(|| load(ctx, &asked.folder)) {
+                Ok(l) => Some(l),
+                Err(why) => {
+                    nv_unavailable(why);
+                    return None;
+                }
             }
         };
         let requested = requested_frames();
-        // Without a reported maximum only one generated frame a title frame is known to work.
-        let frames = requested.min(library.multi_frame_max.map_or(1, |m| m.max(1) as usize));
-        if frames < requested {
-            tracing::warn!(requested_x = requested + 1, max = ?library.multi_frame_max, x = frames + 1,
-                "NVIDIA frame generation: the library generates fewer frames a title frame than display.dlss_frame_generation_frames asks");
-        }
-        tracing::info!(x = frames + 1, generated_a_title_frame = frames, ?mode, multi_frame_max = ?library.multi_frame_max,
-            "NVIDIA frame generation: frames shown a title frame");
+        let max = library.and_then(|l| l.multi_frame_max);
+        let frames = requested.min(max.map_or(1, |m| m.max(1) as usize));
+        tracing::info!(?mode, requested, generated = frames, "Frame generation enabled");
         let mut acquire = Vec::with_capacity(slots * frames);
         for _ in 0..slots * frames {
             match ctx.create_binary_semaphore() {
@@ -1533,6 +1585,7 @@ impl Generator {
             ctx,
             library,
             mode,
+            xe: None,
             feature: None,
             backbuffer: None,
             output: None,
@@ -1569,7 +1622,10 @@ impl Generator {
         (self.displayed != 0).then_some(self.displayed)
     }
 
-    /// Generated frames a title frame.
+    pub(crate) fn warming_up(&self, g: &Generation) -> bool {
+        self.mode == Mode::Xefg && g.reset
+    }
+
     pub(crate) fn frames(&self) -> usize {
         self.frames
     }
@@ -1593,7 +1649,7 @@ impl Generator {
             return None;
         }
         let Some((inputs, values, ready)) = prepared(title_frame) else {
-            once!(info, title_frame, "NVIDIA frame generation: a present with no prepared frame (no upscaling this frame); presented as it is");
+            once!(info, title_frame, "Frame generation: a present with no prepared frame (no upscaling this frame); presented as it is");
             self.last = None;
             return None;
         };
@@ -1603,14 +1659,20 @@ impl Generator {
             _ => VK_FORMAT_R8G8B8A8_UNORM,
         };
         let render = values.render;
-        if let Err(why) = self.ready(size, format, render) {
+        if self.mode == Mode::Xefg && (render.contains(&0) || (0..2).any(|i| render[i] > inputs.motion.size[i] || render[i] > inputs.depth.size[i])
+            || values.upscaler_flags & FFX_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 && render != size) {
+            once!(warn, ?render, motion = ?inputs.motion.size, depth = ?inputs.depth.size, "XeFG: incompatible motion and depth dimensions");
+            self.last = None;
+            return None;
+        }
+        if let Err(why) = self.ready(size, format, render, values.upscaler_flags) {
             give_up(&why);
             return None;
         }
         let previous = self.last.take();
         let before = previous.as_ref().filter(|(f, _)| f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
         let reset = before.is_none();
-        let camera = camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32);
+        let camera = if self.mode == Mode::Xefg { IDENTITY_CAMERA } else { camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32) };
         Some(Generation { ready, inputs, values, camera, reset })
     }
 
@@ -1619,9 +1681,10 @@ impl Generator {
         PRESENTED.store(values.map_or(0, |(_, shown)| shown), Ordering::Release);
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2]) -> Result<(), String> {
+    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32) -> Result<(), String> {
         let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, format)) && self.output.as_ref().is_some_and(|o| o.fits(size, format));
-        let feature_fits = self.feature.as_ref().is_some_and(|f| f.fits(size, format, render));
+        let feature_fits = self.feature.as_ref().is_some_and(|f| f.fits(size, format, render))
+            || self.xe.as_ref().is_some_and(|xe| xe.fits(render, flags));
         if images_fit && feature_fits {
             return Ok(());
         }
@@ -1638,7 +1701,12 @@ impl Generator {
             self.backbuffer = Some(OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy")?);
             self.output = Some(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame")?);
         }
-        self.feature = Some(Feature::create(self.ctx, self.library, self.mode, size, format, render)?);
+        if let Some(library) = self.library {
+            self.feature = Some(Feature::create(self.ctx, library, self.mode, size, format, render)?);
+        } else {
+            self.xe = None;
+            self.xe = Some(xefg::Engine::new(self.ctx, size, format, render, flags, self.in_flight.len())?);
+        }
         Ok(())
     }
 
@@ -1652,7 +1720,7 @@ impl Generator {
         compose: Option<&dyn Fn(usize, VkImageView)>,
     ) -> usize {
         let ctx = self.ctx;
-        let (Some(back), Some(out), Some(feature)) = (self.backbuffer.as_ref(), self.output.as_ref(), self.feature.as_mut()) else {
+        let (Some(back), Some(out)) = (self.backbuffer.as_mut(), self.output.as_ref()) else {
             return 0;
         };
         let size = back.size;
@@ -1667,6 +1735,53 @@ impl Generator {
         blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
         barrier(ctx, cmd, &[]);
 
+        let emit = |k: usize, image: VkImage, made: bool| {
+            barrier(ctx, cmd, &[]);
+            let source = if made { out } else { &*back };
+            if let Some(compose) = compose {
+                compose(k, source.view);
+            } else {
+                blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
+            }
+            barrier(ctx, cmd, &[]);
+        };
+        let made = if let Some(xe) = &mut self.xe {
+            if let Some(&image) = generated.first() {
+                let made = match xe.generate(cmd, &g, back, out) {
+                    Ok(()) => true,
+                    Err(why) => {
+                        xefg::failed(&why);
+                        false
+                    }
+                };
+                emit(0, image, made);
+                usize::from(made)
+            } else {
+                0
+            }
+        } else if let Some(feature) = &mut self.feature {
+            Self::evaluate(feature, cmd, &g, back, out, generated, emit)
+        } else {
+            return 0;
+        };
+        if let Some(compose) = compose {
+            compose(generated.len(), back.view);
+        } else {
+            let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
+            for &image in generated {
+                last.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
+            }
+            barrier(ctx, cmd, &last);
+        }
+        if let Some(xe) = &mut self.xe {
+            xe.remember(slot, &g, back);
+        }
+        self.in_flight[slot] = Some(g.inputs);
+        made
+    }
+
+    fn evaluate(feature: &mut Feature, cmd: VkCommandBuffer, g: &Generation, back: &OwnImage, out: &OwnImage, generated: &[VkImage], emit: impl Fn(usize, VkImage, bool)) -> usize {
+        let size = back.size;
         let v = &g.values;
         let flags = g.values.upscaler_flags;
         let mv_size = if flags & FFX_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 { size } else { v.render };
@@ -1732,35 +1847,16 @@ impl Generator {
         for (k, &image) in generated.iter().enumerate() {
             if k < made {
                 p.u32(c"DLSSG.MultiFrameIndex", k as u32 + 1);
-                // SAFETY: an evaluation on our feature, into the presenter's command buffer; the resources and
-                // matrices it names live through the call.
                 let code = unsafe { (feature.library.evaluate)(cmd, feature.handle, params_ptr, std::ptr::null()) };
                 if !ngx_ok(code) {
                     made = k;
-                    give_up(&format!("NVSDK_NGX_VULKAN_EvaluateFeature failed ({code:#x})"));
+                    nv_unavailable(&format!("NVSDK_NGX_VULKAN_EvaluateFeature failed ({code:#x})"));
                 } else if g.reset && k == 0 {
                     tracing::info!(values = ?g.values, camera = ?g.camera, frames = generated.len(), "NVIDIA frame generation: an evaluation from a reset (first, or after a frame without one)");
                 }
             }
-            barrier(ctx, cmd, &[]);
-            let source = if k < made { out } else { back };
-            if let Some(compose) = compose {
-                compose(k, source.view);
-            } else {
-                blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
-            }
-            barrier(ctx, cmd, &[]);
+            emit(k, image, k < made);
         }
-        if let Some(compose) = compose {
-            compose(generated.len(), back.view);
-        } else {
-            let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
-            for &image in generated {
-                last.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
-            }
-            barrier(ctx, cmd, &last);
-        }
-        self.in_flight[slot] = Some(g.inputs);
         made
     }
 
@@ -1777,14 +1873,17 @@ impl Generator {
         }
         // Shown frames are evenly spaced over the title's frame interval.
         self.batches += 1;
-        if self.batches == 1 {
-            tracing::info!(multiplier = generated.len() + 1, "NVIDIA frame generation: first paced batch");
+        if self.batches == 1 + u64::from(self.mode == Mode::Xefg) {
+            tracing::info!(mode = ?self.mode, multiplier = generated.len() + 1, "Frame generation: first paced batch");
         } else if self.batches == 30 {
-            tracing::info!(multiplier = generated.len() + 1, "NVIDIA frame generation: 30th paced batch");
+            tracing::info!(multiplier = generated.len() + 1, "Frame generation: 30th paced batch");
         }
         let step = Duration::from_secs_f64((self.interval / (generated.len() + 1) as f64).clamp(0.0, 0.05));
         let mut pending = self.pacer.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.pacer.present_all_now(&mut pending);
+        if generated.is_empty() {
+            return self.pacer.present(&Pending { timing, generated: false, swapchain, index: real.0, wait: real.1, due: now });
+        }
         let mut r = VK_SUCCESS;
         for (k, &(index, wait)) in generated.iter().enumerate() {
             let p = Pending { timing, generated: k < made, swapchain, index, wait, due: now + step * k as u32 };
@@ -2105,7 +2204,7 @@ mod tests {
         let ctx = VkContext::global().expect("VkContext::global");
         assert!(active(), "the nvxrt layer in the instance and the NVX extensions on the device");
         let mut g = Generator::new(ctx, 1).expect("the library loads and NGX initialises");
-        let most = g.library.multi_frame_max.map_or(1, |m| m as usize).clamp(1, 5);
+        let most = g.library.unwrap().multi_frame_max.map_or(1, |m| m as usize).clamp(1, 5);
         let (w, h, rw, rh) = (1280u32, 720u32, 640u32, 360u32);
         let transfer = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         let colour = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2170,7 +2269,7 @@ mod tests {
         for mode in [Mode::Full, Mode::Lite] {
             g.mode = mode;
             g.feature = None;
-            g.ready([w, h], VK_FORMAT_R8G8B8A8_UNORM, [rw, rh]).expect("the feature is made");
+            g.ready([w, h], VK_FORMAT_R8G8B8A8_UNORM, [rw, rh], 0).expect("the feature is made");
             for n in 1..=most {
                 for frame in 0..frames {
                     // SAFETY: the mapped staging buffer, which no submission reads now.

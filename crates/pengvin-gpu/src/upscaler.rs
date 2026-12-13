@@ -127,7 +127,8 @@ pub(crate) fn runs() -> Option<Runs> {
 /// machine-learned generation FSR 4 brings, "FSR 3.1.5" and "Optical flow" before it.
 pub(crate) fn frame_generation() -> Option<Runs> {
     if let Some((mode, shown)) = crate::vk::dlssg::current() {
-        return Some(Runs { name: format!("DLSS {mode:?}"), note: format!("{shown}×") });
+        let name = if mode == crate::vk::dlssg::Mode::Xefg { "XeFG".into() } else { format!("DLSS {mode:?}") };
+        return Some(Runs { name, note: format!("{shown}×") });
     }
     crate::vk::framegen::provider().map(|provider| describe_frame_generation(&provider))
 }

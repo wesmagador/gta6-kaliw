@@ -32,7 +32,7 @@ pub struct Loaded {
     pub entries: Vec<Entry>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
-    pub components: [Status; 5],
+    pub components: [Status; 6],
     pub last: Option<Last>,
 }
 
@@ -124,9 +124,9 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     let mut entries = resolved.entries();
     use pengvin_gpu::vk::dlssg::Mode;
     let display = &resolved.settings.display;
-    let generation_source = entries.iter().find(|e| e.key == "display.dlss_frame_generation").map(|e| e.source.clone());
+    let generation_source = entries.iter().find(|e| e.key == if display.xefg { "display.xefg" } else { "display.dlss_frame_generation" }).map(|e| e.source.clone());
     entries.retain(|entry| match entry.key.as_str() {
-        "input.style" | "display.dlss" | "display.dlss_frame_generation" => false,
+        "input.style" | "display.dlss" | "display.dlss_frame_generation" | "display.xefg" => false,
         "display.dlss_frame_generation_frames" => display.frame_generation || display.dlss_frame_generation != Mode::Off,
         _ => true,
     });
@@ -205,6 +205,8 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             }
             shared::FRAME_GENERATION => {
                 let mode = match display.dlss_frame_generation {
+                    _ if display.xefg => "xefg",
+                    Mode::Xefg => "xefg",
                     Mode::Full => "full",
                     Mode::Lite => "lite",
                     Mode::Off if display.frame_generation => "fsr",
@@ -213,15 +215,14 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.value = Some(mode.into());
                 entry.shape = Shape::Choice {
                     open: false,
-                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full")]
+                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full"), ("xefg","Intel XeFG 2×")]
                         .into_iter().filter(|(value, _)| fsr || *value == "off").map(|(value,label)| Choice::new(&value,label)).collect(),
                 };
-                if display.dlss_frame_generation != Mode::Off {
-                    if let Some(source) = &generation_source {
-                        entry.source = source.clone();
-                    }
+                if (display.xefg || display.dlss_frame_generation != Mode::Off) && let Some(source) = &generation_source {
+                    entry.source = source.clone();
                 }
                 entry.help = if !fsr { "Choose FSR, DLSS or XeSS upscaling." }
+                    else if display.xefg && !Step::Xefg.installed(&resolved.settings) { "Intel XeFG installs before launch." }
                     else if display.frame_generation && !fsr_path.join(FRAMEGEN_DLL).is_file() { "FSR frame generation installs before launch." }
                     else if display.dlss_frame_generation != Mode::Off && !Step::Dlssg.installed(&resolved.settings) { "DLSS Frame Generation installs before launch." }
                     else { "Independent of the upscaler. Disabled during benchmarks." };
@@ -559,6 +560,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
     ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers"]),
+    ("System", "Diagnostics", &["run.performance_history"]),
     ("System", "Hardware", &["title.console", "driver.vulkan", "title.affinity"]),
     ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
 ];
@@ -663,6 +665,7 @@ pub fn component(step: Step) -> Component {
         Step::Dlss => Component::Dlss,
         Step::Dlssg => Component::Dlssg,
         Step::Xess => Component::Xess,
+        Step::Xefg => Component::Xefg,
     }
 }
 
@@ -681,8 +684,29 @@ pub fn step(status: &Status) -> StepItem {
         title: s(title),
         state,
         meta: s(meta),
+        install_command: SharedString::default(),
         progress: 0.0,
     }
+}
+
+pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
+    step.state = StepState::Failed;
+    step.meta = match failure {
+        Failure::Packages(missing) => {
+            if let Some(command) = &missing.command {
+                step.install_command = s(command);
+            }
+            s(format!("Missing: {}", missing.names))
+        }
+        Failure::Requirement(_) if step.component == Component::Mesa => {
+            s("Couldn’t create the Python virtual environment. See the installation log.")
+        }
+        Failure::Requirement(reason) => s(reason),
+        Failure::Fetch(_) => s("Download failed"),
+        Failure::Build(_) => s("Build failed"),
+        Failure::Locked(_) => s("Installation already in progress"),
+        _ => s("Installation failed"),
+    };
 }
 
 pub fn running() -> String {

@@ -9,6 +9,7 @@ pub mod frame;
 pub mod host_rt;
 pub(crate) mod host_thread;
 pub mod hud;
+pub mod light;
 pub(crate) mod menu_overlay;
 pub mod object;
 pub mod pacing;

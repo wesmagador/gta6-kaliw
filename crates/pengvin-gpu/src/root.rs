@@ -592,23 +592,23 @@ unsafe fn serialize_versioned_bytes(desc: &VersionedDesc) -> Result<Vec<u8>, &'s
 }
 
 #[derive(Clone)]
-enum ParsedParam {
+pub(crate) enum ParsedParam {
     Table(Vec<DescriptorRange1>),
     Constants(RootConstants),
     Descriptor { kind: u32, desc: RootDescriptor1 },
 }
 
 #[derive(Clone)]
-struct ParsedParameter {
+pub(crate) struct ParsedParameter {
     visibility: u32,
-    body: ParsedParam,
+    pub(crate) body: ParsedParam,
 }
 
 #[derive(Clone)]
-struct ParsedRootSignature {
+pub(crate) struct ParsedRootSignature {
     version: u32,
-    parameters: Vec<ParsedParameter>,
-    samplers: Vec<StaticSamplerDesc1>,
+    pub(crate) parameters: Vec<ParsedParameter>,
+    pub(crate) samplers: Vec<StaticSamplerDesc1>,
     flags: u32,
 }
 
@@ -647,7 +647,7 @@ fn extract_rts0_strict(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
+pub(crate) fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
     let r = extract_rts0_strict(blob)?;
     if r.len() < 24 {
         return None;

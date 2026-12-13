@@ -81,6 +81,10 @@ impl Paths {
         self.deps.join("xess")
     }
 
+    pub fn xefg(&self) -> PathBuf {
+        self.deps.join("xefg")
+    }
+
     pub fn dlss(&self) -> PathBuf {
         self.deps.join("dlss")
     }
@@ -138,6 +142,8 @@ pengvin_core::section! {
         #[title = "Frame generation"]
         #[help = "Disabled during benchmarks."]
         pub frame_generation: bool = false,
+        #[title = "Intel XeFG"]
+        pub xefg: bool = false,
         #[title = "DLSS upscaling"]
         pub dlss: Dlss = Dlss::Off,
         #[title = "DLSS frame generation"]
@@ -189,10 +195,12 @@ impl Display {
 
     pub fn conflicts(&self) -> Vec<&'static str> {
         let mut found = Vec::new();
-        if (self.dlss != Dlss::Off || self.dlss_frame_generation != dlssg::Mode::Off) && self.fidelityfx().preset().is_none() {
+        if (self.xefg || self.dlss != Dlss::Off || self.dlss_frame_generation != dlssg::Mode::Off) && self.fidelityfx().preset().is_none() {
             found.push("Choose FSR, DLSS or XeSS to supply depth and motion vectors.");
         }
-        if self.dlss_frame_generation != dlssg::Mode::Off && self.frame_generation {
+        if self.xefg && (self.frame_generation || self.dlss_frame_generation != dlssg::Mode::Off) {
+            found.push("Choose only one frame generation provider.");
+        } else if self.dlss_frame_generation != dlssg::Mode::Off && self.frame_generation {
             found.push("Choose either DLSS or AMD frame generation.");
         }
         found
@@ -362,6 +370,9 @@ pengvin_core::section! {
         pub precompile: Precompile = Precompile::All,
         #[title = "Compile remaining shaders on exit"]
         pub rest: bool = false,
+        #[title = "Keep performance history"]
+        #[help = "Save the last 60 seconds on exit. Shift+F3 captures another 30 seconds during play."]
+        pub performance_history: bool = false,
         #[title = "Reserved RAM"]
         #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
@@ -918,7 +929,7 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
             && value.and_then(toml::Value::as_bool) == Some(true);
         set_in(&mut document, profile, key, if redundant { None } else { *value })?;
     }
-    if changes.iter().any(|(key, _)| *key == "display.upscaler" || *key == "display.dlss_frame_generation") {
+    if changes.iter().any(|(key, _)| matches!(*key, "display.upscaler" | "display.dlss_frame_generation" | "display.xefg")) {
         let layers = layer_of(&document.to_string())?;
         let mut display = Display::default();
         let mut origins = Origins::default();
@@ -927,6 +938,9 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
             display.apply(&layer.display, "display", &Source::File, &mut origins);
         }
         if display.fidelityfx().preset().is_none() {
+            if display.xefg {
+                set_in(&mut document, profile, "display.xefg", Some(&false.into()))?;
+            }
             if display.frame_generation {
                 set_in(&mut document, profile, "display.frame_generation", Some(&false.into()))?;
             }
@@ -1276,7 +1290,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         },
         pad_speaker_off: !s.audio.controller_speaker,
         frame_generation: amd_fg || (dlssg && s.dev.dlss_frame_generation_camera),
-        separate_ui: amd_fg || dlssg,
+        separate_ui: amd_fg || dlssg || s.prepare_xefg(),
         first_person: s.title.first_person,
         mod_menu: s.dev.mod_menu.clone(),
         benchmark_session: script.benchmark_session.clone(),
@@ -1304,6 +1318,10 @@ impl Settings {
 
     pub fn verified_xess(&self) -> bool {
         crate::setup::Step::Xess.installed(self)
+    }
+
+    fn prepare_xefg(&self) -> bool {
+        self.display.xefg || (self.live_upscaling() && crate::setup::Step::Xefg.installed(self))
     }
 
     pub fn prepare_dlssg(&self) -> bool {
@@ -1340,6 +1358,10 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         } else {
             Dlss::Off
         },
+        xefg: s.prepare_xefg().then(|| dlssg::xefg::Asked {
+            folder: s.paths.xefg(),
+            enabled: s.display.xefg,
+        }),
         dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
             mode: s.display.dlss_frame_generation,
             shown: s.display.dlss_frame_generation_frames,

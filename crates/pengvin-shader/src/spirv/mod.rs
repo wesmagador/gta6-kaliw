@@ -231,7 +231,12 @@ pub fn checked_pixel_splits(
 }
 
 pub fn pixel_reads(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
-    psin::reads(code, opts)
+    psin::reads(code, opts).map(|(mask, _)| mask)
+}
+
+/// A location mask alone cannot distinguish flat reads from interpolated ones.
+pub fn rect_interpolates_all(code: &[u8], opts: &ShaderOptions) -> bool {
+    psin::reads(code, opts).is_some_and(|(_, interpolated_only)| interpolated_only)
 }
 
 pub fn written_outputs(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {

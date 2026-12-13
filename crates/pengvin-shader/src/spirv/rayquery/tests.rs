@@ -725,6 +725,43 @@ fn a_bvh32_descriptor_merged_from_two_shifts_is_not_resolved() {
     assert_eq!(info.desc_at, None);
 }
 
+/// The third walk of CS_RTDistantLODLightShadow: the descriptor's second word is a constant made in the loop,
+/// and the title has reused the register of the shift's high word before the loop.
+#[test]
+fn a_bvh32_constant_second_word_does_not_read_the_shifts_high_register() {
+    let mut a = Gfx10Asm::new();
+    a.sop2(0x21, 6, 2, iconst(8), None); // s_lshr_b64 s[6:7], s[2:3], 8
+    a.sop1(0x03, 7, 11, None); // s_mov_b32 s7, s11
+    let hdr = a.pos();
+    a.vop1(0x01, 1, 6, None); // hdr: v_mov_b32 v1, s6
+    a.sop1(0x0b, 9, iconst(1), None); // s_brev_b32 s9, 1
+    a.vop1(0x01, 2, 9, None); // v_mov_b32 v2, s9
+    let latch = a.sopp(0x09, 0); // s_cbranch_execnz hdr
+    a.patch_branch(latch, hdr);
+    a.sopp(0x01, 0); // s_endpgm
+    let cfg = Cfg::build(&a.bytes(), false, 8).unwrap();
+    let ir = SsaProg::build(&cfg, false);
+    let (block, lo, hi) = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(b, blk)| {
+            let lo = blk.insts.iter().find(|i| i.name() == "v_mov_b32" && i.write(Reg::V(1)).is_some())?.read(Reg::S(6))?;
+            let hi = blk.insts.iter().find(|i| i.name() == "v_mov_b32" && i.write(Reg::V(2)).is_some())?.read(Reg::S(9))?;
+            Some((b, lo, hi))
+        })
+        .expect("the loop reads s6 and s9");
+    assert_eq!(ir.const_val(hi), Some(0x8000_0000));
+    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
+    assert!(info.base_lo_val.is_some());
+    assert_eq!(info.base_hi_val, None);
+
+    // a second word that is the shift's own high word still names it
+    let (ir, lo, hi, block, _) = bvh32_base_after_shifts(false);
+    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
+    assert!(info.base_hi_val.is_some());
+}
+
 fn root_param(root: crate::native::RootType, user_data: u8, sgprs: u32) -> crate::native::RootParam {
     crate::native::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: user_data + 1 }
 }

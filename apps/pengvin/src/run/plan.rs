@@ -55,12 +55,14 @@ impl GameDir {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Stamp(String);
+pub struct Stamp {
+    digest: String,
+    nvidia: bool,
+}
 
 impl Stamp {
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn inputs(&self, game: &Path) -> pengvin_gpu::d3d12x::precompile::Inputs {
+        pengvin_gpu::d3d12x::precompile::Inputs::new(&self.digest, self.nvidia.then_some(game))
     }
 }
 
@@ -231,7 +233,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> 
     if let Ok(bytes) = std::fs::read(&roots) {
         field(blake3::hash(&bytes).as_bytes());
     }
-    Ok(Stamp(hasher.finalize().to_hex().to_string()))
+    Ok(Stamp { digest: hasher.finalize().to_hex().to_string(), nvidia: driver.family == crate::settings::Family::Nvidia })
 }
 
 impl Plan {

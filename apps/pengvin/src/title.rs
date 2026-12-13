@@ -244,7 +244,7 @@ fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader
 
 pub enum Mode {
     Bind { imports: bool },
-    Execute { auto_pager: bool },
+    Execute { auto_pager: bool, play: bool },
 }
 
 fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
@@ -312,10 +312,11 @@ pub fn depth_of_field_active() -> bool {
 }
 
 fn finish_play() {
+    pengvin_gpu::light::flush();
     crate::pengvin_menu::config::flush_hud_press();
     let generated = pengvin_gpu::vk::dlssg::generated_frames();
-    if generated > 0 || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
-        tracing::info!(generated, "NVIDIA frame generation: generated frames accepted for presentation");
+    if generated > 0 || crate::settings::get().display.xefg || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
+        tracing::info!(generated, "Frame generation: generated frames accepted for presentation");
         crate::run::channel::play_frame_generation(generated > 0);
     }
 }
@@ -560,7 +561,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     if dev.lighting_first {
         unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
     }
-    let auto_pager = matches!(mode, Mode::Execute { auto_pager: true });
+    let auto_pager = matches!(mode, Mode::Execute { auto_pager: true, .. });
     if dev.nv05 && (gate_hooks.is_some() || (dev.pager_vram && !auto_pager)) {
         let mapped = Mapped { base, size };
         let switches = crate::stream_pager::ledger::Switches::of(dev);
@@ -628,8 +629,16 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
-    let ultrawide = crate::pengvin_menu::enabled()
-        && crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some());
+    let ultrawide = if crate::pengvin_menu::enabled() {
+        crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
+    } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
+        && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::three_by_two(size))
+    {
+        let native = fsr4.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
+        pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some())
+    } else {
+        false
+    };
     let applied_output = if ultrawide {
         output
     } else {
@@ -862,6 +871,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
     let marks = pengvin_gpu::start_marks();
+    if matches!(mode, Mode::Execute { play: true, .. }) {
+        crate::light::install(settings.run.performance_history);
+    }
     let main = std::thread::Builder::new()
         .name("title main".into())
         .stack_size(stack)

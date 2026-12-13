@@ -12,7 +12,7 @@ use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::slot_map::FastMap;
 use crate::d3d12x::textures::ImageViewKey;
 
-pub(crate) trait Card: Send + Sync + 'static {
+pub(crate) trait Card: Sized + Send + Sync + 'static {
     type Texture: Send + Sync + 'static;
     type View: Copy + Eq + Hash + Debug + Send + 'static;
 
@@ -47,8 +47,11 @@ pub(crate) trait Card: Send + Sync + 'static {
         texture: &Arc<Self::Texture>,
     ) -> usize;
     fn unregister(&self, handle: u64, view: Self::View);
-    fn begin(&self, _handle: u64, _since: u64) {}
-    fn end(&self, _handle: u64, _old_texture: Option<&Arc<Self::Texture>>) {}
+    fn begin(&self, _handle: u64) {}
+    fn end(&self, _handle: u64, _gone: &mut Gone<Self>) {}
+    fn pinned_handles(&self) -> Vec<u64> {
+        Vec::new()
+    }
     fn released(&self, _handle: u64) {}
     fn arm_counts(&self) -> Vec<(&'static str, u64)> {
         Vec::new()
@@ -121,14 +124,14 @@ struct Entry<C: Card> {
 
 pub(crate) struct Gone<C: Card> {
     card: Arc<C>,
-    views: SmallVec<[C::View; 1]>,
-    texture: Option<Arc<C::Texture>>,
-    since: u64,
+    pub(super) views: SmallVec<[C::View; 1]>,
+    pub(super) textures: SmallVec<[Arc<C::Texture>; 1]>,
+    pub(super) since: u64,
 }
 
 impl<C: Card> Gone<C> {
     fn is_empty(&self) -> bool {
-        self.views.is_empty() && self.texture.is_none()
+        self.views.is_empty() && self.textures.is_empty()
     }
 
     pub(crate) fn since(&self) -> u64 {
@@ -141,7 +144,7 @@ impl<C: Card> Drop for Gone<C> {
         for view in self.views.drain(..) {
             self.card.destroy(view);
         }
-        self.texture = None;
+        self.textures.clear();
     }
 }
 
@@ -203,7 +206,7 @@ impl<C: Card> HandleViews<C> {
         Gone {
             card: self.card.clone(),
             views: SmallVec::new(),
-            texture: None,
+            textures: SmallVec::new(),
             since,
         }
     }
@@ -239,17 +242,32 @@ impl<C: Card> HandleViews<C> {
                 self.count(RELEASED_UNSHOWN, 1);
             }
             gone.since = entry.since;
-            self.card.begin(handle, entry.since);
+            self.card.begin(handle);
             for (_, view) in entry.views {
                 self.card.unregister(handle, view);
                 gone.views.push(view);
             }
-            let old_texture = entry.shown.map(|(_, t)| t);
-            self.card.end(handle, old_texture.as_ref());
+            if let Some((_, old)) = entry.shown {
+                gone.textures.push(old);
+            }
+            self.card.end(handle, &mut gone);
             self.card.released(handle);
-            gone.texture = old_texture;
         }
         self.let_go(gone);
+    }
+
+    pub(crate) fn retry_pins(&self) {
+        for handle in self.card.pinned_handles() {
+            let mut gone = self.gone((self.clock)());
+            {
+                let handles = self.locked(handle);
+                self.card.end(handle, &mut gone);
+                if !handles.contains_key(&handle) {
+                    self.card.released(handle);
+                }
+            }
+            self.let_go(gone);
+        }
     }
 
     #[cfg(test)]
@@ -418,7 +436,7 @@ impl<C: Card> HandleViews<C> {
             gone.since = std::mem::replace(&mut entry.since, (self.clock)());
             let mut repointed = 0;
             let old_texture = entry.shown.as_ref().map(|(_, t)| t);
-            self.card.begin(handle, gone.since);
+            self.card.begin(handle);
             entry.views.retain_mut(|(key, view)| {
                 let old = *view;
                 gone.views.push(old);
@@ -435,14 +453,14 @@ impl<C: Card> HandleViews<C> {
                 }
             });
             gone.views.extend(self.card.unused_ready(texture));
-            self.card.end(handle, old_texture);
             self.count(REPOINTED, repointed as u64);
             if pending {
                 self.count(REPOINTED_PENDING, repointed as u64);
             }
             if let Some((_, old)) = entry.shown.replace((first, texture.clone())) {
-                gone.texture = Some(old);
+                gone.textures.push(old);
             }
+            self.card.end(handle, &mut gone);
             entry.waiting = None;
         }
         self.let_go(gone);
@@ -565,14 +583,14 @@ mod tests {
             self.slots.lock().unwrap().remove(&view);
         }
 
-        fn begin(&self, handle: u64, _since: u64) {
+        fn begin(&self, handle: u64) {
             let made = self.of.lock().unwrap().len();
             self.brackets.lock().unwrap().push((handle, None, made));
         }
 
-        fn end(&self, handle: u64, old_texture: Option<&Arc<Tex>>) {
+        fn end(&self, handle: u64, gone: &mut Gone<Self>) {
             let made = self.of.lock().unwrap().len();
-            let old = old_texture.map_or(0, |t| t.id);
+            let old = gone.textures.first().map_or(0, |t| t.id);
             self.brackets.lock().unwrap().push((handle, Some(old), made));
         }
 

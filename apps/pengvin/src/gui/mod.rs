@@ -1,5 +1,6 @@
 pub mod ask;
 mod bindings;
+mod captures;
 mod benchmark;
 mod details;
 mod logs;
@@ -85,7 +86,7 @@ struct State {
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
-    failed: Option<(Step, &'static str)>,
+    failed: Option<(Step, Failure)>,
     group: String,
     diagnostics: bool,
     /// The Settings search; while it holds a word, Settings lists the matching rows of every group.
@@ -116,6 +117,7 @@ struct App {
     update_timer: slint::Timer,
     settings: Rc<VecModel<SettingItem>>,
     bindings: RefCell<Option<bindings::Editor>>,
+    capture: RefCell<Option<Arc<crate::light::Capture>>>,
 }
 
 thread_local! {
@@ -176,6 +178,7 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.reading += 1;
             if state.snapshot.as_ref().is_some_and(|snapshot| snapshot.profile != state.profile) {
+                state.failed = None;
                 self.app().set_switching_profile(true);
             }
             (state.reading, state.config.clone(), state.profile.clone())
@@ -215,6 +218,7 @@ impl App {
             app.set_repair_key(s(snapshot.repair.as_ref().map_or("", |(key, _)| key)));
             app.set_profiles(view::model(view::profiles(snapshot)));
             app.set_checks(view::model(view::checks(snapshot)));
+            app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
             app.set_ready(snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.plan.is_ok()));
             app.set_headline(s(view::headline(snapshot)));
             let blocked = snapshot.loaded.as_ref().ok().and_then(|loaded| crate::benchmark::cli::blocker(&loaded.resolved.settings));
@@ -259,8 +263,7 @@ impl App {
                     step.meta = self.app().get_job();
                     step.progress = state.progress;
                 } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
-                    step.state = StepState::Failed;
-                    step.meta = s(why);
+                    view::setup_failure(&mut step, why);
                 }
                 step
             })
@@ -292,7 +295,7 @@ impl App {
                 item.unavailable = match entry.key.as_str() {
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
-                        && !display.frame_generation && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
+                        && !display.frame_generation && !display.xefg && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
                     "display.render_scale" => display.upscaler != pengvin_loader::resolution::Upscaler::Title,
                     "display.hdr_peak" | "display.hdr_paper_white" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
@@ -882,7 +885,7 @@ impl App {
                         app.set_message(s(match kind {
                             "game" => "Title files missing",
                             "driver" => "Vulkan driver unavailable",
-                            "requirement" => "Missing dependency",
+                            "requirement" => message.lines().next().unwrap_or(&message),
                             "build" => "Build failed",
                             "fetch" => "Download failed",
                             _ => &message,
@@ -912,14 +915,7 @@ impl App {
                 Done::SetUp(_, Err(_)) if stopped => state.output.line("cancelled"),
                 Done::SetUp(step, Err(failure)) => {
                     state.output.line(&format!("pengvin: {failure}"));
-                    let problem = match failure {
-                        Failure::Fetch(_) => "Download failed",
-                        Failure::Build(_) => "Build failed",
-                        Failure::Requirement(_) => "Missing dependency",
-                        Failure::Locked(_) => "Installation already in progress",
-                        _ => "Installation failed",
-                    };
-                    state.failed = Some((step, problem));
+                    state.failed = Some((step, failure));
                 }
                 Done::Updated(Ok(updated)) => {
                     state.notices.check = Check::Current;
@@ -959,6 +955,7 @@ impl App {
         self.show_output();
         self.fill_steps();
         self.fill_benchmarks();
+        if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing {
             let _ = slint::quit_event_loop();
         } else {
@@ -982,7 +979,8 @@ impl App {
                 let selected = value.and_then(toml::Value::as_str);
                 let amd = selected.map(|s| toml::Value::Boolean(s == "fsr"));
                 let dlss = selected.map(|s| toml::Value::from(if matches!(s,"full"|"lite") {s} else {"off"}));
-                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref())])
+                let intel = selected.map(|s| toml::Value::Boolean(s == "xefg"));
+                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref()), ("display.xefg", intel.as_ref())])
             }
             "display.upscaler" => {
                 let off = toml::Value::from("off");
@@ -1229,6 +1227,7 @@ impl App {
             me.app().set_page(page);
             match page {
                 Page::Logs => me.fill_logs(),
+                Page::Captures => me.fill_captures(false),
                 Page::Setup | Page::Updates => me.show_output(),
                 Page::Benchmark => {
                     me.fill_benchmarks();
@@ -1281,6 +1280,7 @@ impl App {
                 Component::Dlss => Step::Dlss,
                 Component::Dlssg => Step::Dlssg,
                 Component::Xess => Step::Xess,
+                Component::Xefg => Step::Xefg,
             }));
         });
         let me = self.clone();
@@ -1355,6 +1355,15 @@ impl App {
             me.fill_settings();
         });
         let me = self.clone();
+        app.on_open_capture(move |path| {
+            let file = if path.is_empty() { pengvin_gui::pick_file("Open performance capture") } else { Some(PathBuf::from(path.as_str())) };
+            if let Some(file) = file {
+                me.read_capture(file, false);
+            }
+        });
+        let me = self.clone();
+        app.on_export_capture(move || me.export_capture());
+        let me = self.clone();
         app.on_open_log(move |item| {
             {
                 let mut state = me.state.borrow_mut();
@@ -1396,12 +1405,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("profiles", Page::Profiles),
         ("settings", Page::Settings),
         ("logs", Page::Logs),
+        ("captures", Page::Captures),
         ("setup", Page::Setup),
         ("updates", Page::Updates),
         ("benchmark", Page::Benchmark),
     ];
     for (name, page) in pages {
         app.app().set_page(page);
+        if page == Page::Captures { app.fill_captures(true); }
         if page == Page::Benchmark {
             app.show_history(benchmark::history(&benchmark::folder()));
         }
@@ -1427,6 +1438,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
     };
     let app = Rc::new(App {
         bindings: RefCell::default(),
+        capture: RefCell::default(),
         ui,
         state: RefCell::new(State {
             config: None,

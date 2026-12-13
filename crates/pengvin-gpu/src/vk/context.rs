@@ -64,6 +64,7 @@ pub struct VkExtensions {
     pub shader_object: bool,
     pub mesh_shader: bool,
     pub push_descriptor: bool,
+    pub xefg: Option<[u32; 2]>,
     pub maintenance5: bool,
     pub swapchain: bool,
     pub present_wait: bool,
@@ -441,7 +442,7 @@ impl VkContext {
         let mut instance: VkInstance = 0;
         let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
         if res != VK_SUCCESS && dlssg_layer.is_some() {
-            super::dlssg::give_up(&format!("vkCreateInstance with nvxrt failed ({res})"));
+            super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
             inst_info.enabledLayerCount = 0;
             inst_info.ppEnabledLayerNames = std::ptr::null();
             instance = 0;
@@ -1013,6 +1014,9 @@ impl VkContext {
         en_vk13.pipelineCreationCacheControl = q_vk13.pipelineCreationCacheControl;
         en_vk13.privateData = q_vk13.privateData;
         en_vk13.shaderIntegerDotProduct = q_vk13.shaderIntegerDotProduct;
+        if crate::settings::settings().xefg.is_some() {
+            en_vk13.robustImageAccess = q_vk13.robustImageAccess;
+        }
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
         if pengvin_probe::attached() && avail_dev_exts.contains("VK_KHR_performance_query") {
@@ -1356,6 +1360,13 @@ impl VkContext {
             }
         }
 
+        if en_vk13.robustImageAccess != 0 && en_features.robustBufferAccess != 0 && exts.push_descriptor
+            && en_vk13.shaderIntegerDotProduct != 0 && en_features.shaderStorageImageExtendedFormats != 0
+            && props.limitsAndSparse[4] as u32 >= 204
+        {
+            exts.xefg = Some([props.vendorID, props.deviceID]);
+        }
+
         // NVIDIA's frame generation: the nvxrt layer answers these and takes them out before the driver sees them.
         let dlssg_extensions = super::dlssg::provisioned()
             && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains(e.to_str().unwrap_or_default()));
@@ -1412,7 +1423,7 @@ impl VkContext {
         let mut device: VkDevice = 0;
         let mut res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
         if res != VK_SUCCESS && dlssg_extensions {
-            super::dlssg::give_up(&format!("vkCreateDevice with NVX extensions failed ({res})"));
+            super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({res})"));
             dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
             device = 0;
             res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };

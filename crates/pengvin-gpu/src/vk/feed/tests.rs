@@ -2407,6 +2407,9 @@ fn changed_capped_matches_naive_scan_across_edge_cases_and_run_cap() {
     }
     many[124..133].fill(1);
     cases.push(many.clone());
+    let mut tail = many.clone();
+    tail[4000..4012].fill(1);
+    cases.push(tail);
     for pos in [144, 156, 168] {
         many[pos] = 1;
     }
@@ -2422,8 +2425,10 @@ fn changed_capped_matches_naive_scan_across_edge_cases_and_run_cap() {
     let mut runs = Vec::new();
     for (i, now) in cases.iter().enumerate() {
         for cap in [None, Some(MAX_PAGE_RUNS)] {
-            changed_capped(&was, now, cap, &mut runs);
-            assert_eq!(runs, naive(&was, now, cap), "case {i} cap={cap:?}");
+            for len in [P as usize, P as usize - 4] {
+                changed_capped(&was[..len], &now[..len], cap, &mut runs);
+                assert_eq!(runs, naive(&was[..len], &now[..len], cap), "case {i} len={len} cap={cap:?}");
+            }
         }
     }
 }

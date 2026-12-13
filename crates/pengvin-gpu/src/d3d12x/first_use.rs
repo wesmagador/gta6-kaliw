@@ -1054,7 +1054,7 @@ mod tests {
         let literals = dir.join("literal-samplers.bin");
         let seed = *blake3::hash(b"pass").as_bytes();
         let check = |first, all| {
-            let left = precompile::left(cache, "pass");
+            let left = precompile::left(cache, precompile::Inputs::new("pass", None));
             assert_eq!((left.first_uses, left.all), (first, all));
         };
         let finish = |descriptors, all| {

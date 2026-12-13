@@ -149,7 +149,7 @@ fn parse_output(text: &str) -> Option<Output> {
 }
 
 /// A mapping line for Linux (or for no platform): its GUID and mapping.
-fn parse_line(line: &str) -> Option<([u8; 16], Mapping)> {
+pub(super) fn parse_line(line: &str) -> Option<([u8; 16], Mapping)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -246,6 +246,20 @@ pub(super) fn numbering(key: impl Fn(u16) -> bool, abs: impl Fn(u16) -> Option<A
         .filter(|&c| abs(c).is_some())
         .collect();
     Numbering { buttons, hats, axes }
+}
+
+/// Evdev axis codes that `mapping` binds as whole stick axes (not triggers, hats, buttons, or split halves).
+pub(super) fn stick_axes<'a>(
+    mapping: &'a Mapping,
+    numbering: &'a Numbering,
+) -> impl Iterator<Item = u16> + 'a {
+    mapping.binds.iter().filter_map(|&(output, input)| match (output, input) {
+        (
+            Output::Axis { half: Half::Full, .. },
+            Input::Axis { index, half: Half::Full, .. },
+        ) => numbering.axes.get(index).copied(),
+        _ => None,
+    })
 }
 
 /// The pad's state through `mapping`: `held` reads a key code, `axis` an absolute axis from -1 to 1.

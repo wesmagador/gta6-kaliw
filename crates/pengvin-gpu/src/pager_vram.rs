@@ -4,7 +4,7 @@
 //! memory once, when the block is made or first holds placed chunks ([`bind`]), and kept so for as
 //! long as it holds them: the card reads its own memory at the title's B addresses, the title's
 //! CPU keeps its RAM at window A (`um::map_gpu_only_keep_cpu`). The card memory comes in slabs of
-//! [`SLAB`] bytes of resizable-BAR memory with a CPU mapping (`um::pager_memory`) and a
+//! up to [`SLAB`] bytes of resizable-BAR memory with a CPU mapping (`um::pager_memory`) and a
 //! buffer over it for copies; a block takes one [`BLOCK`] of a slab, aligned. [`unbind`] shows the
 //! card the RAM again and gives the block's card memory back once the submissions active then have
 //! finished, and the uploads staged before then are done.
@@ -40,10 +40,11 @@ use crate::um::PagerHeap;
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
 /// Card memory made at once.
-pub const SLAB: usize = 64 << 20;
+pub const SLAB: usize = 16 << 20;
+const SINGLE_BLOCK_LIMIT: u64 = 1024;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
-const SPARE_SLABS: u64 = 2;
-pub const SPARE_BLOCKS: usize = SPARE_SLABS as usize * BLOCKS_PER_SLAB as usize;
+const GROWTH: u64 = 64 << 20;
+pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
 
@@ -64,17 +65,16 @@ struct Budget {
 }
 
 impl Budget {
-    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, made: u64) {
-        let slab = SLAB as u64;
+    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64) {
         let cold = self.sampled.replace(now).is_none();
-        self.ceiling = made;
+        self.ceiling = issued;
         let (room, urgent) = heap.map_or((0, false), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
             } else {
                 heap.free.min(sample.vram_total.saturating_sub(sample.vram_used))
             };
-            (free.saturating_sub(heap.reserve) / slab, free < heap.headroom + slab)
+            (free.saturating_sub(heap.reserve), free < heap.headroom + GROWTH)
         });
         if sample.evicted_vram != 0 || urgent {
             self.pressure = Pressure::Drain;
@@ -82,7 +82,7 @@ impl Budget {
             return;
         }
         let restart = !cold && self.pressure != Pressure::Open;
-        if room == 0 || sample.gtt_deficit() != 0 || (restart && room <= SPARE_SLABS) {
+        if room < BLOCK as u64 || sample.gtt_deficit() != 0 || (restart && room / GROWTH <= 2) {
             self.pressure = Pressure::Tight;
             self.recovering = None;
             return;
@@ -98,11 +98,11 @@ impl Budget {
         if self.recovering.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3)) {
             self.recovering = None;
         }
-        self.ceiling += if self.recovering.is_some() { 1 } else { room };
+        self.ceiling += if self.recovering.is_some() { room.min(GROWTH) } else { room };
     }
 
-    fn admits(&self, issued: u64) -> bool {
-        issued < self.ceiling && self.sampled.is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    fn admits(&self, after: u64) -> bool {
+        after <= self.ceiling && self.sampled.is_some_and(|at| at.elapsed() < Duration::from_millis(500))
     }
 }
 
@@ -114,6 +114,7 @@ struct Grant {
 }
 
 struct Slab {
+    blocks: u32,
     memory: u64,
     cpu: usize,
     buffer: u64,
@@ -122,7 +123,7 @@ struct Slab {
     /// the CPU may make none, and only that block, since a copy never crosses a block's end.
     faulted: u32,
     /// Given back to the driver ([`release_free_slabs`]): its memory and buffer are gone and none
-    /// of its blocks is free, bound or retiring. Its id is never reused.
+    /// of its blocks is free, bound or retiring.
     gone: bool,
 }
 
@@ -255,6 +256,7 @@ pub struct Counts {
 #[derive(Default)]
 struct Store {
     budget: Budget,
+    issued: u64,
     allocating: u64,
     slabs: Vec<Slab>,
     /// Free blocks, by slab and index.
@@ -276,57 +278,70 @@ struct Store {
 }
 
 impl Store {
-    fn reserve_slab(&mut self) -> bool {
-        if !self.budget.admits(self.counts.slabs + self.allocating) {
-            return false;
-        }
-        self.allocating += 1;
-        true
+    fn next_slab(&self) -> Option<usize> {
+        let small = self.counts.slab_bytes + self.allocating < SINGLE_BLOCK_LIMIT * BLOCK as u64;
+        let bytes = if small { BLOCK } else { SLAB };
+        self.budget.admits(self.issued + self.allocating + bytes as u64).then_some(bytes)
     }
 
-    fn finish_slab(&mut self, slab: Option<Slab>) -> bool {
-        self.allocating -= 1;
+    fn reserve_slab(&mut self) -> Option<usize> {
+        let bytes = self.next_slab()?;
+        self.allocating += bytes as u64;
+        Some(bytes)
+    }
+
+    fn finish_slab(&mut self, bytes: usize, slab: Option<Slab>) -> bool {
+        self.allocating -= bytes as u64;
         if let Some(slab) = slab {
             self.add_slab(slab);
             true
         } else {
             self.counts.no_memory += 1;
-            self.budget.ceiling = self.counts.slabs;
+            self.budget.ceiling = self.issued;
             false
         }
     }
 
     fn add_slab(&mut self, slab: Slab) {
-        let id = self.slabs.len() as u32;
-        self.free.extend((0..BLOCKS_PER_SLAB).map(|i| (id, i)));
+        let blocks = slab.blocks;
+        let id = if let Some(i) = self.slabs.iter().position(|s| s.gone) {
+            self.slabs[i] = slab;
+            i as u32
+        } else {
+            self.slabs.push(slab);
+            (self.slabs.len() - 1) as u32
+        };
+        self.free.extend((0..blocks).map(|i| (id, i)));
         self.counts.slabs += 1;
-        self.counts.slab_bytes += SLAB as u64;
-        self.slabs.push(slab);
+        let bytes = u64::from(blocks) * BLOCK as u64;
+        self.counts.slab_bytes += bytes;
+        self.issued += bytes;
     }
 
-    /// A free block of the fullest slab that has one (fewest free blocks; the first made of
-    /// equals): binds pack into few slabs, so the blocks freed later leave whole slabs free to
-    /// give back ([`release_free_slabs`]). Taken from the lowest slab first, the free blocks
-    /// spread over every slab and few slabs ever went back.
     fn take(&mut self, pressure: Pressure) -> Option<Grant> {
         if pressure == Pressure::Drain {
             return None;
         }
-        let mut best: Option<(usize, u32)> = None;
+        let mut best = None;
         let mut free = self.free.iter().map(|&(slab, _)| slab).peekable();
         while let Some(slab) = free.next() {
             let mut n = 1;
             while free.next_if_eq(&slab).is_some() {
                 n += 1;
             }
-            if best.is_none_or(|(m, _)| n < m) {
-                best = Some((n, slab));
+            let empty = n == self.slabs[slab as usize].blocks;
+            if empty && pressure == Pressure::Tight {
+                continue;
+            }
+            let rank = (empty, n, slab);
+            if best.is_none_or(|current| rank < current) {
+                best = Some(rank);
+            }
+            if !empty && n == 1 {
+                break;
             }
         }
-        let (count, slab) = best?;
-        if pressure == Pressure::Tight && count == BLOCKS_PER_SLAB as usize {
-            return None;
-        }
+        let (_, _, slab) = best?;
         let &(slab, index) = self.free.range((slab, 0)..(slab + 1, 0)).next()?;
         self.free.remove(&(slab, index));
         Some(Grant { slab, index })
@@ -434,8 +449,6 @@ impl Store {
         let s = &mut self.slabs[slab as usize];
         if s.faulted & (1 << block) == 0 {
             let started = std::time::Instant::now();
-            // SAFETY: the slab's CPU mapping spans `SLAB` bytes from `cpu`, readable, and the
-            // block lies in it.
             let faults = unsafe { prefault(s.cpu + block as usize * BLOCK, BLOCK) };
             s.faulted |= 1 << block;
             self.counts.prefault_faults += faults;
@@ -533,10 +546,11 @@ fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
 }
 
 /// Makes a slab: card memory with a CPU mapping and a copy buffer over it.
-fn make_slab() -> Option<Slab> {
-    let (memory, cpu) = crate::um::pager_memory(SLAB)?;
-    match crate::um::keep_cpu_buffer(memory, SLAB as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-        Some(buffer) => Some(Slab { memory, cpu, buffer, faulted: 0, gone: false }),
+fn make_slab(bytes: usize) -> Option<Slab> {
+    let (memory, cpu) = crate::um::pager_memory(bytes)?;
+    let blocks = (bytes / BLOCK) as u32;
+    match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false }),
         None => {
             crate::um::free_card_memory_for_keep_cpu(memory);
             None
@@ -560,11 +574,11 @@ pub enum Bind {
 }
 
 pub fn refresh_budget() -> Pressure {
-    let made = store(|s| s.counts.slabs);
+    let issued = store(|s| s.issued);
     let sample = crate::d3d12x::slot_map::refresh_budget();
     let heap = crate::um::pager_heap();
     store(|s| {
-        s.budget.update(Instant::now(), sample, heap, made);
+        s.budget.update(Instant::now(), sample, heap, issued);
         s.budget.pressure
     })
 }
@@ -572,27 +586,34 @@ pub fn refresh_budget() -> Pressure {
 pub fn can_pregrow() -> bool {
     store(|s| {
         s.budget.pressure == Pressure::Open
-            && (!s.free.is_empty() || s.budget.admits(s.counts.slabs + s.allocating))
+            && (!s.free.is_empty() || s.next_slab().is_some())
     })
 }
 
 fn grant() -> Result<Grant, Bind> {
-    let taken = store(|s| {
-        if let Some(g) = s.take(s.budget.pressure) {
-            return Ok(Some(g));
-        }
-        if s.reserve_slab() {
-            return Ok(None);
-        }
-        s.counts.budget_skips += 1;
-        Err(Bind::Budget)
-    })?;
-    if let Some(g) = taken {
-        return Ok(g);
+    enum Source {
+        Free(Grant),
+        Grow(usize),
+        Budget,
     }
-    let slab = make_slab();
+    let source = store(|s| {
+        if let Some(g) = s.take(s.budget.pressure) {
+            Source::Free(g)
+        } else if let Some(bytes) = s.reserve_slab() {
+            Source::Grow(bytes)
+        } else {
+            s.counts.budget_skips += 1;
+            Source::Budget
+        }
+    });
+    let bytes = match source {
+        Source::Free(g) => return Ok(g),
+        Source::Grow(bytes) => bytes,
+        Source::Budget => return Err(Bind::Budget),
+    };
+    let slab = make_slab(bytes);
     store(|s| {
-        if !s.finish_slab(slab) {
+        if !s.finish_slab(bytes, slab) {
             return Err(Bind::NoMemory);
         }
         s.counts.slabs_made_in_bind += 1;
@@ -635,9 +656,12 @@ pub fn bind(b: usize) -> Bind {
 /// slabs made; stops at the first that could not be made.
 pub fn keep_free(blocks: usize) -> u64 {
     let mut made = 0;
-    while store(|s| s.free.len() < blocks && s.reserve_slab()) {
-        let slab = make_slab();
-        if !store(|s| s.finish_slab(slab)) {
+    while let Some(bytes) = store(|s| {
+        if s.free.len() >= blocks { return None; }
+        s.reserve_slab()
+    }) {
+        let slab = make_slab(bytes);
+        if !store(|s| s.finish_slab(bytes, slab)) {
             break;
         }
         made += 1;
@@ -646,25 +670,29 @@ pub fn keep_free(blocks: usize) -> u64 {
 }
 
 /// The slabs to give back: those every block of which is free (none bound, none retiring), from
-/// the last made, while at least `keep` free blocks stay. Taken out of the free list and marked
+/// the last slot, while at least `keep` free blocks stay. Taken out of the free list and marked
 /// gone; their memory and buffer are returned for the caller to free.
 fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for id in (0..s.slabs.len() as u32).rev() {
-        if out.len() == most || s.free.len() < keep + BLOCKS_PER_SLAB as usize {
+        if out.len() == most || s.free.len() <= keep {
             break;
         }
-        if s.slabs[id as usize].gone || s.free.range((id, 0)..(id + 1, 0)).count() != BLOCKS_PER_SLAB as usize {
+        let blocks = s.slabs[id as usize].blocks;
+        if s.slabs[id as usize].gone
+            || s.free.len() - keep < blocks as usize
+            || s.free.range((id, 0)..(id + 1, 0)).count() != blocks as usize
+        {
             continue;
         }
-        for i in 0..BLOCKS_PER_SLAB {
+        for i in 0..blocks {
             s.free.remove(&(id, i));
         }
         let slab = &mut s.slabs[id as usize];
         slab.gone = true;
         out.push((slab.memory, slab.buffer));
         s.counts.slabs_freed += 1;
-        s.counts.slab_bytes -= SLAB as u64;
+        s.counts.slab_bytes -= u64::from(blocks) * BLOCK as u64;
     }
     out
 }
@@ -1070,7 +1098,7 @@ mod tests {
 
     fn store_with(bound: &[usize]) -> Store {
         let mut s = Store::default();
-        s.add_slab(Slab { memory: 1, cpu: 0x7000_0000, buffer: 9, faulted: 0, gone: false });
+        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 1, cpu: 0x7000_0000, buffer: 9, faulted: 0, gone: false });
         for &b in bound {
             let g = s.take(Pressure::Open).unwrap();
             s.bound.insert(b, g);
@@ -1082,7 +1110,7 @@ mod tests {
     fn a_bind_takes_a_block_of_the_fullest_slab() {
         let mut s = Store::default();
         for m in 1..=3 {
-            s.add_slab(Slab { memory: m, cpu: 0x7000_0000, buffer: m + 100, faulted: 0, gone: false });
+            s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: m, cpu: 0x7000_0000, buffer: m + 100, faulted: 0, gone: false });
         }
         let per = BLOCKS_PER_SLAB;
         // Slab 1 with 2 blocks left, slab 2 with 1, slab 0 all free.
@@ -1103,7 +1131,7 @@ mod tests {
 
     #[test]
     fn only_slabs_with_every_block_free_go_back_and_the_kept_free_blocks_stay() {
-        let slab = |memory| Slab { memory, cpu: 0x7000_0000, buffer: memory + 100, faulted: 0, gone: false };
+        let slab = |memory| Slab { blocks: BLOCKS_PER_SLAB, memory, cpu: 0x7000_0000, buffer: memory + 100, faulted: 0, gone: false };
         let mut s = Store::default();
         for m in 1..=3 {
             s.add_slab(slab(m));
@@ -1140,7 +1168,7 @@ mod tests {
         // A second slab with a block bound: free blocks are then plenty to give a slab back, so only
         // the rule that a slab goes with every block free decides. Slab 0 lacks only the refused
         // block, whose redirect may still land under B, and stays.
-        s.add_slab(Slab { memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false });
+        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false });
         assert!(s.free.remove(&(1, 0)));
         s.after_bind(B + BLOCK, Grant { slab: 1, index: 0 }, true);
         assert!(take_free_slabs(&mut s, 0, 8).is_empty());

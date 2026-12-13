@@ -6,6 +6,7 @@ mod gui;
 mod heat_haze;
 mod input;
 mod inspect;
+mod light;
 mod install;
 mod mips;
 mod pengvin_menu;
@@ -61,6 +62,8 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
     Profiling(profiling::Cli),
+    #[command(about = "Read a .pvlight capture, or list local captures.")]
+    Light(light::Cli),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -257,6 +260,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             return Ok(installed(updated));
         }
         Command::Profiling(cli) => return profiling::run(cli),
+        Command::Light(cli) => light::read(cli)?,
         Command::Shaders { config, command } => {
             let command = match command {
                 ShadersCommand::Compile { first_uses } => run::Shaders::Compile { first_uses },
@@ -307,6 +311,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             pengvin_loader::route::on_end(route_ended);
             settings::install(&handoff.settings);
             settings::install_written(handoff.written.clone());
+            let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
             if let Some(benchmark) = handoff.benchmark {
                 let installed = run::channel::install_benchmark(
                     benchmark.origin_ns,
@@ -330,7 +335,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            title::run(&handoff.exe, title::Mode::Execute { auto_pager: handoff.auto_pager })?;
+            title::run(&handoff.exe, title::Mode::Execute { auto_pager: handoff.auto_pager, play })?;
         }
         Command::Step { handoff_fd, channel_fd } => {
             let handoff: run::precompile::StepHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;

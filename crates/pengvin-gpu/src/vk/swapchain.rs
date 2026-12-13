@@ -888,7 +888,7 @@ impl SwapchainPresenter {
     fn composition_query(
         &mut self,
         slot: usize,
-        attempt: &PresentAttempt,
+        attempt: Option<&PresentAttempt>,
     ) -> Option<Arc<CompositionQuery>> {
         let clock = self
             .composition_clock
@@ -901,11 +901,16 @@ impl SwapchainPresenter {
             *pool = clock.allocate_present(self.ctx);
         }
         let pool = pool.as_mut()?;
-        if Arc::get_mut(pool).is_none() {
+        if Arc::get_mut(pool).is_none() && let Some(attempt) = attempt {
             attempt.refresh_queries();
         }
         // The slot fence has already completed and exclusive ownership rules out a concurrent reader.
-        clock.reset_present(Arc::get_mut(pool)?, attempt.key());
+        let query = Arc::get_mut(pool)?;
+        if let Some(attempt) = attempt {
+            clock.reset_present(query, attempt.key());
+        } else {
+            clock.reset(query, crate::light::QUERY_EPOCH);
+        }
         Some(Arc::clone(pool))
     }
 
@@ -966,7 +971,9 @@ impl SwapchainPresenter {
         let acquire_sem = self.acquire_semaphores[slot];
         let cmd = self.cmd_buffers[slot];
 
+        let wait = crate::light::start();
         self.ctx.wait_fence(fence)?;
+        crate::light::Counter::Fence.since(wait);
 
         let layer = crate::hud::BenchmarkLayer::for_present();
         let allow_dlssg = self.framegen.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
@@ -985,6 +992,7 @@ impl SwapchainPresenter {
             None => self.ctx.dev.acquire_next_image_khr.unwrap(),
         };
         let mut image_index = 0u32;
+        let acquire = crate::light::start();
         let acq_res = {
             let _presenting = super::shown::presenting();
             unsafe {
@@ -1024,15 +1032,16 @@ impl SwapchainPresenter {
         } else if acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR {
             return Err(VkError::Vulkan("vkAcquireNextImageKHR", acq_res));
         }
+        crate::light::Counter::Acquire.since(acquire);
         let plan = crate::pacing::accept();
         let mut generated_images: Vec<u32> = Vec::new();
-        if let (Some(_), Some(dlssg)) = (&generation, &self.dlssg) {
+        if let (Some(g), Some(dlssg)) = (&generation, &self.dlssg) && !dlssg.warming_up(g) {
             let frames = dlssg.frames().min(self.acquirable);
             if frames < dlssg.frames() {
                 static TOLD: std::sync::Once = std::sync::Once::new();
                 TOLD.call_once(|| {
                     tracing::warn!(images = self.images.len(), acquirable = self.acquirable, generated = frames,
-                        "NVIDIA frame generation: the swapchain has too few images for every generated frame; fewer are shown");
+                        "Frame generation: the swapchain has too few images for every generated frame; fewer are shown");
                 });
             }
             for k in 0..frames {
@@ -1078,13 +1087,12 @@ impl SwapchainPresenter {
             (self.ctx.dev.begin_command_buffer)(cmd, &begin)
         })?;
         crate::vk::probe::began(cmd, 0);
-        let query = attempt.as_ref().and_then(|attempt| {
-            if self.framegen.is_none() && self.composer.is_some() {
-                self.composition_query(slot, attempt)
-            } else {
-                None
-            }
-        });
+        let benchmark = attempt.is_some() && self.framegen.is_none();
+        let query = if self.composer.is_some() && (benchmark || crate::light::sample_gpu(crate::light::Stage::Composition)) {
+            self.composition_query(slot, attempt.as_ref())
+        } else {
+            None
+        };
         if let Some(query) = &query {
             unsafe {
                 (self.ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, query.pool, 0);
@@ -1118,7 +1126,7 @@ impl SwapchainPresenter {
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
             let level = pengvin_core::hud::level();
-            if generation.is_some() && crate::hud::enabled(level) {
+            if generation.is_some() && (crate::hud::enabled(level) || crate::light::capturing()) {
                 dlssg_timing = self.present_timing.ok();
             }
             let picture = crate::hud::Picture {
@@ -1270,8 +1278,13 @@ impl SwapchainPresenter {
         self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
             .inspect_err(|_| self.hud.invalidate_upload())?;
 
+        if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
+            crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
+        }
         if recorded.is_some() {
+            let wait = crate::light::start();
             self.ctx.wait_fence(fence)?;
+            crate::light::Counter::Fence.since(wait);
         } else if let Some(dlssg) = &self.dlssg {
             self.needs_recreate |= dlssg.flush();
         }
@@ -1310,7 +1323,7 @@ impl SwapchainPresenter {
         let direct = recorded.is_none() && self.framegen.is_none();
         let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
             let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), dlssg_timing);
-            dlssg.recorded(title_frame, present_accepted(result).then_some((values, generated.len() + 1)));
+            dlssg.recorded(title_frame, present_accepted(result).then_some((values, made + 1)));
             result
         } else if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
@@ -1326,6 +1339,10 @@ impl SwapchainPresenter {
         };
         if present_accepted(pres_res) {
             crate::upscaler::rendered(direct);
+            if crate::light::enabled() {
+                crate::light::Counter::Present.add(handed.elapsed().as_nanos() as u64);
+                crate::light::rendered(self.extent.width, self.extent.height, hdr10);
+            }
         }
         super::anti_lag::present_done();
         let timed = match (present_id, &guard) {

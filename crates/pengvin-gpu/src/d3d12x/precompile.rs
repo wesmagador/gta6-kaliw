@@ -26,8 +26,25 @@ pub struct Left {
     pub poisoned: Option<String>,
 }
 
-pub fn left(cache: &Path, stamp: &str) -> Left {
-    let seed = *blake3::hash(stamp.as_bytes()).as_bytes();
+pub struct Inputs {
+    seed: [u8; 32],
+    bvh: Option<Vec<u8>>,
+}
+
+impl Inputs {
+    pub fn new(stamp: &str, nvidia_game: Option<&Path>) -> Self {
+        let bvh = nvidia_game.map(read_bvh);
+        let mut h = blake3::Hasher::new();
+        h.update(stamp.as_bytes());
+        if let Some(bytes) = &bvh {
+            h.update(bytes);
+        }
+        Self { seed: *h.finalize().as_bytes(), bvh }
+    }
+}
+
+pub fn left(cache: &Path, inputs: Inputs) -> Left {
+    let seed = inputs.seed;
     let dir = super::object_store::shaders_in(cache);
     Left {
         first_uses: !first_use::unchanged_in(cache, &seed),
@@ -80,6 +97,7 @@ enum Job {
     Merged(usize, bool),
     Use(usize),
     ComputeGuess(usize, u8),
+    Bvh(usize),
 }
 
 impl Job {
@@ -91,6 +109,7 @@ impl Job {
             Job::Use(i) => (3, i),
             Job::ComputeGuess(k, g) => (4 + g, k),
             Job::Merged(k, counted) => (7 + u8::from(counted), k),
+            Job::Bvh(k) => (9, k),
         };
         let mut out = [tag, 0, 0, 0, 0];
         out[1..].copy_from_slice(&(index as u32).to_le_bytes());
@@ -106,6 +125,7 @@ impl Job {
             3 => Some(Job::Use(index)),
             g @ 4..=6 => Some(Job::ComputeGuess(index, g - 4)),
             7 | 8 => Some(Job::Merged(index, bytes[0] == 8)),
+            9 if index < BVH.len() => Some(Job::Bvh(index)),
             _ => None,
         }
     }
@@ -955,9 +975,12 @@ fn estimate_compute(db: &Shipped, k: usize) -> JobComplexity {
             estimated_spirv_words: 0,
         };
     };
-    let mult = if compute_wave64(c.packet) { 4 } else { 2 };
-    let estimated_spirv_words = c.code.len().saturating_mul(mult);
-    let has_barrier = compiler::gfx10_has_barrier(c.code);
+    estimate_cs(c.code, compute_wave64(c.packet))
+}
+
+fn estimate_cs(code: &[u8], wave64: bool) -> JobComplexity {
+    let estimated_spirv_words = code.len().saturating_mul(if wave64 { 4 } else { 2 });
+    let has_barrier = compiler::gfx10_has_barrier(code);
     JobComplexity {
         weight: compiler::classify_estimated(estimated_spirv_words, has_barrier),
         estimated_spirv_words,
@@ -975,7 +998,7 @@ fn estimate_origin(
         return match job {
             Job::Graphics(k) => estimate_graphics(db, k),
             Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
-            Job::Use(_) => JobComplexity {
+            Job::Use(_) | Job::Bvh(_) => JobComplexity {
                 weight: JobWeight::Normal,
                 estimated_spirv_words: 0,
             },
@@ -1006,14 +1029,10 @@ fn estimate_origin(
     }
 }
 
-fn classify_job(
-    db: &Shipped,
-    by_source: &HashMap<[u8; 32], Job>,
-    uses: &[Use],
-    origins: &HashMap<[u8; 32], (u8, Vec<u8>)>,
-    job: Job,
-) -> JobComplexity {
+fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
+    let Programs { db, by_source, uses, origins, bvh, .. } = programs;
     match job {
+        Job::Bvh(k) => estimate_cs(&bvh[&k].code, bvh[&k].wave64),
         Job::Graphics(k) => estimate_graphics(db, k),
         Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
         Job::Use(i) => uses
@@ -1148,22 +1167,7 @@ fn graphics_info(
 
 fn compute_info(db: &Shipped, k: usize, counted: bool, buckets: PrecompileBuckets) -> JobMeta {
     match db.compute(k) {
-        Ok(c) if !c.code.is_empty() => {
-            let weight = if compute_wave64(c.packet) {
-                c.code.len().saturating_mul(buckets.wave64_compute_mult)
-            } else {
-                c.code.len()
-            };
-            JobMeta {
-                weight,
-                bucket: buckets.bucket(false, false, weight),
-                stages: [
-                    Some(StageKey::Compute(c.code.as_ptr() as usize, c.code.len(), counted)),
-                    None,
-                    None,
-                ],
-            }
-        }
+        Ok(c) if !c.code.is_empty() => cs_info(c.code, compute_wave64(c.packet), counted, buckets),
         _ => JobMeta {
             weight: 0,
             bucket: 0,
@@ -1172,7 +1176,17 @@ fn compute_info(db: &Shipped, k: usize, counted: bool, buckets: PrecompileBucket
     }
 }
 
+fn cs_info(code: &[u8], wave64: bool, counted: bool, buckets: PrecompileBuckets) -> JobMeta {
+    let weight = if wave64 { code.len().saturating_mul(buckets.wave64_compute_mult) } else { code.len() };
+    JobMeta {
+        weight,
+        bucket: buckets.bucket(false, false, weight),
+        stages: [Some(StageKey::Compute(code.as_ptr() as usize, code.len(), counted)), None, None],
+    }
+}
+
 struct ScheduleCtx<'a> {
+    bvh: &'a BTreeMap<usize, NativeProgram>,
     db: &'a Shipped,
     by_source: &'a HashMap<[u8; 32], Job>,
     uses: &'a [Use],
@@ -1193,7 +1207,7 @@ fn origin_info(
             Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => {
                 compute_info(ctx.db, k, use_kind == first_use::COUNTED, ctx.buckets)
             }
-            Job::Use(_) => return None,
+            Job::Use(_) | Job::Bvh(_) => return None,
         });
     }
     let (kind, payload) = ctx.origins.get(id)?;
@@ -1228,6 +1242,10 @@ fn job_schedule_info(ctx: &ScheduleCtx<'_>, job: Job) -> JobMeta {
         Job::Graphics(k) => graphics_info(ctx.db, k, ctx.buckets, None),
         Job::Compute(k, counted) | Job::Merged(k, counted) => compute_info(ctx.db, k, counted, ctx.buckets),
         Job::ComputeGuess(k, _) => compute_info(ctx.db, k, false, ctx.buckets),
+        Job::Bvh(k) => {
+            let cs = &ctx.bvh[&k];
+            cs_info(&cs.code, cs.wave64, BVH[k].1, ctx.buckets)
+        }
         Job::Use(i) => ctx
             .uses
             .get(i)
@@ -1346,6 +1364,9 @@ struct SchedulerState<T: Copy> {
     waiting_on: HashMap<StageKey, Vec<ScheduledItem<T>>>,
     mem_used_mb: usize,
     mem_budget_mb: usize,
+    tail_budget_mb: usize,
+    /// Bucket 0 jobs stay counted while parked on a stage or running.
+    small_remaining: usize,
     in_flight: usize,
     /// Counted from the pop, before they hold a permit.
     heavy_in_flight: usize,
@@ -1355,8 +1376,12 @@ struct SchedulerState<T: Copy> {
 
 impl<T: Copy> SchedulerState<T> {
     fn bucket_fits(&self, b: usize) -> bool {
-        self.in_flight == 0
-            || self.bucket_mb[b] <= self.mem_budget_mb.saturating_sub(self.mem_used_mb)
+        let budget = if self.small_remaining == 0 {
+            self.tail_budget_mb
+        } else {
+            self.mem_budget_mb
+        };
+        self.in_flight == 0 || self.bucket_mb[b] <= budget.saturating_sub(self.mem_used_mb)
     }
 
     fn count_heavy(&mut self, charge: u64) {
@@ -1381,6 +1406,7 @@ struct Dispatched<T: Copy> {
     item: ScheduledItem<T>,
     locked_stages: [Option<StageKey>; 3],
     charged_mb: usize,
+    small: bool,
     heavy: Option<u64>,
 }
 
@@ -1398,6 +1424,7 @@ impl<T: Copy> Scheduler<T> {
         items: &[(u8, T)],
         bucket_mb: [usize; 3],
         mem_budget_mb: usize,
+        tail_budget_mb: usize,
         mut describe: impl FnMut(T) -> JobMeta,
         kind: impl Fn(T) -> Kind,
     ) -> Self {
@@ -1410,6 +1437,8 @@ impl<T: Copy> Scheduler<T> {
             waiting_on: HashMap::new(),
             mem_used_mb: 0,
             mem_budget_mb,
+            tail_budget_mb,
+            small_remaining: 0,
             in_flight: 0,
             heavy_in_flight: 0,
             heavy_bytes: 0,
@@ -1427,6 +1456,7 @@ impl<T: Copy> Scheduler<T> {
                 seq,
                 job,
             };
+            state.small_remaining += usize::from(bucket == 0);
             Self::push(&mut state, bucket, item);
         }
         Self {
@@ -1564,6 +1594,7 @@ impl<T: Copy> Scheduler<T> {
                 item,
                 locked_stages,
                 charged_mb,
+                small: b == 0,
                 heavy,
             }));
         }
@@ -1599,35 +1630,25 @@ impl<T: Copy> Scheduler<T> {
             return true;
         }
         Self::push(state, usize::from(d.item.bucket), d.item);
-        self.release(state, d.locked_stages, d.charged_mb, None, false);
+        state.small_remaining += usize::from(d.item.bucket == 0);
+        self.release(state, d, false);
         self.cv.notify_all();
         false
     }
 
-    fn finish(
-        &self,
-        locked_stages: [Option<StageKey>; 3],
-        charged_mb: usize,
-        heavy: Option<u64>,
-        warmed: bool,
-    ) {
+    fn finish(&self, d: &Dispatched<T>, warmed: bool) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.release(&mut s, locked_stages, charged_mb, heavy, warmed);
+        self.release(&mut s, d, warmed);
     }
 
-    fn release(
-        &self,
-        state: &mut SchedulerState<T>,
-        locked_stages: [Option<StageKey>; 3],
-        charged_mb: usize,
-        heavy: Option<u64>,
-        warmed: bool,
-    ) {
+    fn release(&self, state: &mut SchedulerState<T>, d: &Dispatched<T>, warmed: bool) {
+        let locked_stages = d.locked_stages;
+        state.small_remaining -= usize::from(d.small);
         state.in_flight = state.in_flight.saturating_sub(1);
-        if let Some(charge) = heavy {
+        if let Some(charge) = d.heavy {
             state.uncount_heavy(charge);
         }
-        state.mem_used_mb = state.mem_used_mb.saturating_sub(charged_mb);
+        state.mem_used_mb = state.mem_used_mb.saturating_sub(d.charged_mb);
         if warmed {
             state.warm_stages.extend(locked_stages.into_iter().flatten());
         }
@@ -1638,6 +1659,7 @@ impl<T: Copy> Scheduler<T> {
                 unlocked += waiters.len();
                 for mut w in waiters {
                     let bucket = if w.all_warm(&state.warm_stages) {
+                        state.small_remaining += usize::from(w.bucket != 0);
                         if matches!(w.kind, Kind::Heavy(_)) {
                             w.kind = Kind::Unprobed;
                         }
@@ -1649,10 +1671,12 @@ impl<T: Copy> Scheduler<T> {
                 }
             }
         }
-        let can_wake_mem = charged_mb > 0
+        let reserve_freed =
+            d.small && state.small_remaining == 0 && state.tail_budget_mb > state.mem_budget_mb;
+        let can_wake_mem = (d.charged_mb > 0 || reserve_freed)
             && (state.heaps[1..].iter().flatten().any(|h| !h.is_empty())
                 || state.heavy[1..].iter().any(|h| !h.is_empty()));
-        if unlocked > 1 || can_wake_mem || heavy.is_some() || state.in_flight == 0 {
+        if unlocked > 1 || can_wake_mem || d.heavy.is_some() || state.in_flight == 0 {
             self.cv.notify_all();
         } else if unlocked == 1 {
             self.cv.notify_one();
@@ -1696,6 +1720,7 @@ impl WorkQueue {
 
 /// What a job is prepared from.
 struct Programs {
+    bvh: BTreeMap<usize, NativeProgram>,
     db: Shipped,
     roots: HashMap<[u8; 32], Option<u32>>,
     by_source: HashMap<[u8; 32], Job>,
@@ -2200,8 +2225,72 @@ pub struct OutsidePrograms {
     pub embedded_containers: usize,
 }
 
+const BVH_FILE: &str = "XboxBvhBuilder.dll";
+
+// BLAKE3 of each complete DXBC container and the dispatch mode seen in all ten NVIDIA traces.
+// The HASH part alone can survive a change to the native program.
+const BVH: &[(&str, bool)] = &[
+    ("14394a322f6dd5c2e2714b27fac2118f3a122bf9252e1c38fff36ccdb7284178", false),
+    ("162216b9cfd91aaffa47e390958fd299ecbc154b965632a08da6a29842399ebe", false),
+    ("190fbf0ebe040169fd3f8c6149fea5b40cc7b4a505ce4773b6a784982691ab36", false),
+    ("198f6dfd2b81bcea7015d1d7606047dc0f8f44f024d0450146b60d661db49b30", false),
+    ("28918b7150a7aad583605d88eeb89181aada834a36e8864d7140fa9556afd9e0", true),
+    ("35e51bb27a4632942a92569b250cf70eab7b01b7b234e59cd7a29ffdc6e06438", false),
+    ("3b90165a77d95cdff2246325555a2f32d5c1fa18e0d227d9e9745a11bf25e4fb", false),
+    ("3cea4534bbc15632f9c1be77271980d2f2325fe049ca449764a39e04e60ebc74", false),
+    ("3df629ffc3d0a2a691eea5111e0fcdd9fea9a72d381a79d9608da39b57dc28a3", false),
+    ("4b5aedc0e96b077079d47e1ac3aaba9acb9829b3fd6e538cac7c566eb389971d", false),
+    ("4ddd6f9702fab2a72a3e45a6cff86e440ec525fb2c36d8d63c3740366c5488ae", true),
+    ("5062bc7a48e842f8e10098683fffd04b8e51a09900e7fdf9ce957c58a88ab441", true),
+    ("5279ae36796c31fcee2449432489eb2c245b81cb81dbf2ebc53a7808d5b6ed17", false),
+    ("5552dac6a2b7a1fde2b70ca2477d749fbde1c4bc129e6a77aa81eda3c0a005a9", false),
+    ("5c09eb42b7a3c362c359e417ba4a9f9cd47c7c0ff5d13762699368b1625f519c", false),
+    ("5e19e7c728d956dfa6137c74085e59d067fa832c745549ec2077f98d67fe9d60", false),
+    ("5e68767498c57eb6820bec6824e0c96519260bc2519f78cb2db0f121b979b283", false),
+    ("6f6a359d1166bb27e44f59863da988210ffa24bfa0e537f39b176071fbd7f31d", false),
+    ("7bb5b1b91d283a28a2e695661f7149a348a6331c75ba031f6a05f72e00edb858", false),
+    ("894c91654720595fdfa99a00f22aa4c73c6acd5b33fc1f20366318474b4409c4", false),
+    ("9205d2655bf8cc88dbac82dc3ae884680d9d489fc7ae8fcc6d3d7ddff6316bd9", false),
+    ("a197f50cd84815413cb22f4812646b20846cb3a112238b9f9cc43e30448d675f", false),
+    ("a63e2dfc25ba3155919dacb9d593a13a57989253cca92ad5aa204c5d91689831", false),
+    ("bb55c842c391589f4f482e15ea6dfd8c68e13d22fd6c19914c528b95dd3c47f1", false),
+    ("c42a31951201f9a08e5df50087bf3ac556a036e6bbbdebd08c897d58d533f4de", false),
+    ("c85822de2e41cfaad86f1dbcb5d974f6ffb19ad8eba79e91382367150d6ee827", false),
+    ("caa78b8ca62bc3d68d8de4d3fe00f4219786282c01abaac51621a12b38c61eca", true),
+    ("cb9647e77864cb3a7bacf4c69eda2b42631bd32492358401aebaad046e1475e0", false),
+    ("e63d22c4def9ba6a73c143ccdc4a8564c23970cede3563f86bf3675d348e60a5", false),
+    ("e95858837a9aa22d7068f34d2a3ffa419c3a062f6f978fda8a5c63964733c5af", false),
+    ("f28a33a89eaa2caabd5fc78df9bd645d830e5a24c40b48da455567ea47af8918", false),
+    ("f6e47efa50226beb5574b5038367bffebcb40affe88b4c787e78fcb77b1a60c9", false),
+    ("f6eb6498409ca97484810c07765626e95e706379caf4653d5988366f9f357a9b", false),
+    ("f94e5d8bf4e1cf058c3ca859957e3c23113c178320408020208614eca9941291", false),
+    ("ffd93c8a029ff016e8fdc8ef435bb2fc122c0200bbd65ac9c8c11cc35a203f2a", false),
+];
+
+fn read_bvh(game: &Path) -> Vec<u8> {
+    std::fs::read(game.join(BVH_FILE)).unwrap_or_default()
+}
+
+fn bvh_index(container: &[u8]) -> Option<usize> {
+    let hash = blake3::hash(container).to_hex();
+    BVH.iter().position(|&(source, _)| source == hash.as_str())
+}
+
+fn bvh_programs(bytes: &[u8]) -> BTreeMap<usize, NativeProgram> {
+    let mut programs = BTreeMap::new();
+    super::shipped::visit_embedded(bytes, |_, container| {
+        if let Some(k) = bvh_index(container)
+            && let Ok(pso) = pipeline::plain_compute(container, false)
+            && let Some(cs) = pso.compute_program()
+        {
+            programs.insert(k, cs);
+        }
+    });
+    programs
+}
+
 pub const EMBEDDED: [&str; 3] =
-    ["XboxBvhBuilder.dll", "game_scarlett_master.exe", "amd_fidelityfx_upscaler_xbox.dll"];
+    [BVH_FILE, "game_scarlett_master.exe", "amd_fidelityfx_upscaler_xbox.dll"];
 
 pub fn outside_programs(game: &Path, journal: &Path) -> Result<OutsidePrograms, String> {
     let db = Shipped::open(game)?;
@@ -2370,6 +2459,7 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
                 .map(|cs| Ready::Compute(Box::new(cs), false))
                 .ok().ok_or(Skip::WrongGuess)
         }
+        Job::Bvh(k) => Ok(Ready::Compute(Box::new(programs.bvh[&k].clone()), BVH[k].1)),
         Job::Use(i) => {
             let u = &programs.uses[i];
             let id = u.origin.as_ref().ok_or(Skip::Unreplayable)?;
@@ -2392,9 +2482,8 @@ fn shipped_compute(programs: &Programs, k: usize) -> Option<NativeProgram> {
 }
 
 /// Groups the wave32 compute jobs whose programs share their options and differ in few enough
-/// instructions to merge: per group's first job, the group. Every other job of a group is left
-/// out of `jobs`, its program built with the first's.
-fn near_identical_groups(programs: &Programs, jobs: &mut Vec<Job>) -> HashMap<(usize, bool), Vec<usize>> {
+/// instructions to merge: per group's first job, the group.
+fn near_identical_groups(programs: &Programs, jobs: &[Job]) -> HashMap<(usize, bool), Vec<usize>> {
     use pengvin_shader::merge;
     // Only NVIDIA's compiler builds a merged program faster than its members one by one. On RADV
     // the merged programs cost more than they save: a cold precompile on an RX 7900 XT took
@@ -2402,39 +2491,81 @@ fn near_identical_groups(programs: &Programs, jobs: &mut Vec<Job>) -> HashMap<(u
     if !super::backend::shader_target().nvidia_shapes {
         return HashMap::new();
     }
-    type Member = (usize, Vec<u8>, NativeProgram);
-    let mut buckets: HashMap<([u8; 32], bool), Vec<Vec<Member>>> = HashMap::new();
-    let mut groups: HashMap<(usize, bool), Vec<usize>> = HashMap::new();
+    struct Group {
+        leader: merge::Candidate,
+        members: Vec<(usize, NativeProgram)>,
+    }
+    let mut buckets: HashMap<_, Vec<_>> = HashMap::new();
     for job in jobs.iter() {
         let &Job::Compute(k, counted) = job else { continue };
         let Some(cs) = shipped_compute(programs, k).filter(|cs| !cs.wave64) else { continue };
-        let code = cs.patched_code();
-        let bucket = buckets.entry((pipeline::compute_options_key(&cs, counted), counted)).or_default();
-        let joins = bucket.iter_mut().find(|g| {
-            g.len() < merge::MAX_PROGRAMS
-                && merge::near_identical(&g[0].1, &code)
-                && pipeline::merges(&g.iter().map(|(_, _, cs)| cs).chain([&cs]).collect::<Vec<_>>(), counted)
-        });
-        match joins {
-            Some(g) => g.push((k, code, cs)),
-            None => bucket.push(vec![(k, code, cs)]),
-        }
+        buckets.entry((pipeline::compute_options_key(&cs, counted), counted)).or_default().push((k, cs));
     }
-    for ((_, counted), bucket) in buckets {
-        for g in bucket.into_iter().filter(|g| g.len() > 1) {
-            groups.insert((g[0].0, counted), g.into_iter().map(|(k, _, _)| k).collect());
+    // Only the order within a bucket affects which leader takes a job.
+    let mut buckets: Vec<_> = buckets.into_iter().filter(|(_, jobs)| jobs.len() > 1).collect();
+    buckets.sort_by_cached_key(|(_, jobs)| jobs.iter().map(|(_, cs)| cs.code.len()).sum::<usize>());
+    let parallel = buckets.len() > 1 && compiler::workers() > 1;
+    let queue = Mutex::new(buckets);
+    let work = || {
+        let mut groups = HashMap::new();
+        loop {
+            let Some(((_, counted), jobs)) = queue.lock().unwrap().pop() else { break };
+            let mut bucket: Vec<Group> = Vec::new();
+            for (k, cs) in jobs {
+                let Some(candidate) = merge::Candidate::new(cs.patched_code()) else { continue };
+                let joins = bucket.iter_mut().find(|g| {
+                    g.members.len() < merge::MAX_PROGRAMS
+                        && g.leader.near_identical(&candidate)
+                        && pipeline::merges(&g.members.iter().map(|(_, cs)| cs).chain([&cs]).collect::<Vec<_>>(), counted)
+                });
+                match joins {
+                    Some(g) => g.members.push((k, cs)),
+                    None => bucket.push(Group { leader: candidate, members: vec![(k, cs)] }),
+                }
+            }
+            for g in bucket.into_iter().filter(|g| g.members.len() > 1) {
+                groups.insert((g.members[0].0, counted), g.members.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+            }
         }
+        groups
+    };
+    // Limit memory for simultaneous merge checks to two workers, including the caller.
+    if parallel {
+        std::thread::scope(|scope| {
+            let other = scope.spawn(work);
+            let mut groups = work();
+            groups.extend(other.join().unwrap());
+            groups
+        })
+    } else {
+        work()
+    }
+}
+
+/// Keep each group's first job and return the surviving first-use prefix length.
+fn merge_jobs(jobs: &mut Vec<Job>, groups: &HashMap<(usize, bool), Vec<usize>>, first_use_count: usize) -> usize {
+    if groups.is_empty() {
+        return first_use_count;
     }
     let left_out: HashSet<(usize, bool)> =
         groups.iter().flat_map(|(&(_, counted), g)| g[1..].iter().map(move |&k| (k, counted))).collect();
+    let mut index = 0;
+    let mut priority = first_use_count;
     jobs.retain_mut(|job| {
+        index += 1;
         let Job::Compute(k, counted) = *job else { return true };
+        if left_out.contains(&(k, counted)) {
+            if index <= first_use_count {
+                priority -= 1;
+            }
+            return false;
+        }
         if groups.contains_key(&(k, counted)) {
             *job = Job::Merged(k, counted);
         }
-        !left_out.contains(&(k, counted))
+        true
     });
-    groups
+    priority
 }
 
 /// Each program of a merged group, its group's build job.
@@ -2575,9 +2706,7 @@ struct FinishGuard<'a, T: Copy> {
 impl<T: Copy> Drop for FinishGuard<'_, T> {
     fn drop(&mut self) {
         if !self.given_back {
-            let d = &self.d;
-            self.sched
-                .finish(d.locked_stages, d.charged_mb, d.heavy, self.warmed);
+            self.sched.finish(&self.d, self.warmed);
         }
     }
 }
@@ -2831,6 +2960,7 @@ fn describe(uses: &[Use], origins: &HashMap<[u8; 32], (u8, Vec<u8>)>, job: Job) 
         ),
         Job::Merged(k, false) => format!("merged compute group starting at pipeline {k}"),
         Job::Merged(k, true) => format!("merged compute group starting at pipeline {k}, counted dispatch"),
+        Job::Bvh(k) => format!("compute pipeline {} of {BVH_FILE}, counted={}", BVH[k].0, BVH[k].1),
         Job::Compute(k, false) => format!("compute pipeline {k} of shaders.rpf"),
         Job::Compute(k, true) => format!("compute pipeline {k} of shaders.rpf, counted dispatch"),
         Job::Use(i) => {
@@ -2851,27 +2981,43 @@ fn plan_jobs(
     uses: &[Use],
     by_source: &HashMap<[u8; 32], Job>,
     origins: &HashMap<[u8; 32], (u8, Vec<u8>)>,
+    bvh: &BTreeMap<usize, NativeProgram>,
     first_uses_only: bool,
 ) -> (Vec<Job>, Vec<Option<Job>>, usize) {
     let mut jobs = Vec::with_capacity(by_source.len() + uses.len());
     let mut queued = HashSet::new();
     let mut push = |job: Job, jobs: &mut Vec<Job>| {
-        if queued.insert(job.encode()) {
+        if queued.insert(job) {
             jobs.push(job);
         }
     };
     let mut use_jobs = Vec::with_capacity(uses.len());
     for (i, u) in uses.iter().enumerate() {
-        let known = u.origin.is_some_and(|o| by_source.contains_key(&o) || origins.contains_key(&o));
-        let job = known.then(|| match (u.origin.and_then(|o| by_source.get(&o).copied()), u.kind) {
-            (Some(Job::Compute(k, _)), first_use::COMPUTE) => Job::Compute(k, false),
-            (Some(Job::Compute(k, _)), first_use::COUNTED) => Job::Compute(k, true),
-            _ => Job::Use(i),
+        let job = u.origin.and_then(|id| {
+            let compute = matches!(u.kind, first_use::COMPUTE | first_use::COUNTED);
+            let counted = u.kind == first_use::COUNTED;
+            if let Some(source) = by_source.get(&id) {
+                return Some(match *source {
+                    Job::Compute(k, _) if compute => Job::Compute(k, counted),
+                    _ => Job::Use(i),
+                });
+            }
+            let (kind, payload) = origins.get(&id)?;
+            if compute && *kind == first_use::PLAIN_COMPUTE && !bvh.is_empty()
+                && let Some(k) = pipeline::recorded_compute_container(payload).and_then(bvh_index)
+                && bvh.contains_key(&k) && BVH[k].1 == counted
+            {
+                return Some(Job::Bvh(k));
+            }
+            Some(Job::Use(i))
         });
         if let Some(job) = job {
             push(job, &mut jobs);
         }
         use_jobs.push(job);
+    }
+    for &k in bvh.keys() {
+        push(Job::Bvh(k), &mut jobs);
     }
     let ordered_by_first_use = jobs.len();
     let mut rest: Vec<Job> = if first_uses_only { Vec::new() } else { by_source.values().copied().collect() };
@@ -2880,6 +3026,7 @@ fn plan_jobs(
         Job::Graphics(k) => (1, k),
         Job::Use(i) => (2, i),
         Job::ComputeGuess(k, _) => (3, k),
+        Job::Bvh(k) => (4, k),
     });
     for job in rest {
         push(job, &mut jobs);
@@ -3261,7 +3408,7 @@ fn workers(memory: Option<u64>) -> usize {
 
 pub fn run(
     game: &Path,
-    stamp: &str,
+    inputs: Inputs,
     died: Option<&Died>,
     memory: Option<u64>,
     first_uses_only: bool,
@@ -3269,7 +3416,7 @@ pub fn run(
     mut progress: impl FnMut(&Progress),
 ) -> Result<Report, String> {
     let t0 = Instant::now();
-    let stamp = *blake3::hash(stamp.as_bytes()).as_bytes();
+    let stamp = inputs.seed;
     let cache = &crate::settings::settings().cache;
     if first_uses_only && died.is_none() && first_use::unchanged_in(cache, &stamp) {
         return Ok(Report {
@@ -3359,19 +3506,26 @@ pub fn run(
     }
     report.distinct_entries = by_source.len();
 
-    let (mut jobs, use_jobs, ordered_by_first_use) = plan_jobs(&uses, &by_source, &origins, first_uses_only);
+    let bvh = if let Some(bytes) = inputs.bvh.filter(|_| translation_target().nvidia_shapes) {
+        let programs = bvh_programs(&bytes);
+        note(&format!("{BVH_FILE}: {} of {} observed compute stages available", programs.len(), BVH.len()));
+        programs
+    } else {
+        BTreeMap::new()
+    };
+    let (mut jobs, use_jobs, ordered_by_first_use) = plan_jobs(&uses, &by_source, &origins, &bvh, first_uses_only);
     if !first_uses_only {
         jobs.extend(guesses);
     }
-    report.ordered_by_first_use = ordered_by_first_use;
 
     let pool_workers = super::compiler::workers().max(1);
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
-    let mut programs = Programs { db, roots, by_source, uses, origins, merged: HashMap::new() };
+    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new() };
     let grouping = Instant::now();
-    programs.merged = near_identical_groups(&programs, &mut jobs);
+    programs.merged = near_identical_groups(&programs, &jobs);
+    report.ordered_by_first_use = merge_jobs(&mut jobs, &programs.merged, ordered_by_first_use);
     let merged_away: usize = programs.merged.values().map(|g| g.len() - 1).sum();
     if merged_away != 0 {
         note(&format!(
@@ -3386,8 +3540,8 @@ pub fn run(
         .into_iter()
         .enumerate()
         .map(|(idx, job)| {
-            let tier = u8::from(idx >= ordered_by_first_use);
-            let complexity = classify_job(&programs.db, &programs.by_source, &programs.uses, &programs.origins, job);
+            let tier = u8::from(idx >= report.ordered_by_first_use);
+            let complexity = classify_job(&programs, job);
             (tier, job, complexity)
         })
         .collect();
@@ -3415,6 +3569,7 @@ pub fn run(
             let heavy_jobs = items.iter().filter(|(_, (_, _, heavy))| *heavy).count();
             let mem_budget_mb = buckets.budget_mb(memory, pool_workers);
             let sched_ctx = ScheduleCtx {
+                bvh: &programs.bvh,
                 db: &programs.db,
                 by_source: &programs.by_source,
                 uses: &programs.uses,
@@ -3430,6 +3585,7 @@ pub fn run(
                 &items,
                 buckets.bucket_mb,
                 mem_budget_mb,
+                buckets.budget_mb(memory, 0),
                 |(job, _, _)| described(job).0,
                 |(job, _, _)| described(job).1,
             )));
@@ -3442,6 +3598,7 @@ pub fn run(
                 .count();
             let mem_budget_mb = buckets.budget_mb(memory, pool_workers);
             let sched_ctx = ScheduleCtx {
+                bvh: &programs.bvh,
                 db: &programs.db,
                 by_source: &programs.by_source,
                 uses: &programs.uses,
@@ -3460,6 +3617,7 @@ pub fn run(
             let queue = WorkQueue::Bucketed(Box::new(Scheduler::new(
                 &bucketed_items,
                 buckets.bucket_mb,
+                mem_budget_mb,
                 mem_budget_mb,
                 |(job, _, _)| job_schedule_info(&sched_ctx, job),
                 |(_, _, heavy)| if heavy { Kind::Unprobed } else { Kind::Light },
@@ -3596,9 +3754,7 @@ pub fn run(
     let mut run_serial = |job, total| {
         let one = Arc::clone(&shared);
         let before = shared.counts.done.load(Ordering::Relaxed);
-        let estimated_words =
-            classify_job(&shared.programs.db, &shared.programs.by_source, &shared.programs.uses, &shared.programs.origins, job)
-                .estimated_spirv_words;
+        let estimated_words = classify_job(&shared.programs, job).estimated_spirv_words;
         super::compiler::submit(move || build_or_fail(&one, job, estimated_words));
         wait(&shared, total, &|p| p.done > before);
     };
@@ -3760,7 +3916,7 @@ impl std::str::FromStr for Alone {
 /// `spirv` keeps the merged module, translated again once the build's memory is noted.
 fn alone_merged(db: Shipped, which: &Alone, spirv: Option<&Path>, mut note: impl FnMut(&str)) -> Result<(), String> {
     let roots = first_use::roots();
-    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
+    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
     let indices: Vec<usize> = std::iter::once(which.index).chain(which.merged_with.iter().copied()).collect();
     let members: Vec<NativeProgram> = indices
         .iter()
@@ -3931,6 +4087,7 @@ pub fn translation_requests(
 
 fn stable_job_id(uses: &[Use], job: Job) -> String {
     match job {
+        Job::Bvh(k) => format!("bvh:{}:counted={}", BVH[k].0, BVH[k].1),
         Job::Graphics(k) => format!("shipped:graphics:{k}"),
         Job::Compute(k, false) => format!("shipped:compute:{k}"),
         Job::Compute(k, true) => format!("shipped:compute:{k}:counted"),
@@ -4004,8 +4161,9 @@ pub fn translation_requests_named(
             by_source.entry(*s).or_insert(Job::Graphics(k));
         }
     }
-    let (jobs, _, _) = plan_jobs(&uses, &by_source, &origins, first_uses_only);
-    let programs = Programs { db, roots, by_source, uses, origins, merged: HashMap::new() };
+    let bvh = if translation_target().nvidia_shapes { bvh_programs(&read_bvh(game)) } else { BTreeMap::new() };
+    let (jobs, _, _) = plan_jobs(&uses, &by_source, &origins, &bvh, first_uses_only);
+    let programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new() };
     let mut made = HashSet::new();
     for (place, &job) in jobs.iter().enumerate() {
         let Ok(ready) = prepare(&programs, job) else {
@@ -4047,7 +4205,7 @@ pub fn translation_requests_asked(
 ) -> Result<Vec<(String, &'static str)>, String> {
     let db = Shipped::open(game)?;
     let roots = first_use::roots();
-    let programs = Programs { db, roots, by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
+    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new() };
     let jobs = graphics.iter().map(|&k| Job::Graphics(k)).chain(compute.iter().map(|&k| Job::Compute(k, false)));
     let mut unprepared = Vec::new();
     for job in jobs {
@@ -4338,7 +4496,7 @@ pub fn merges(game: &Path, target: &str, mut note: impl FnMut(&str)) -> Result<V
     let db = Shipped::open(game)?;
     let roots = first_use::roots();
     let (_, compute) = sources(&db);
-    let mut jobs: Vec<Job> = compute
+    let jobs: Vec<Job> = compute
         .iter()
         .enumerate()
         .filter(|(_, s)| s.as_ref().is_ok_and(|s| roots.contains_key(s)))
@@ -4347,13 +4505,14 @@ pub fn merges(game: &Path, target: &str, mut note: impl FnMut(&str)) -> Result<V
     let programs = Programs {
         db,
         roots,
+        bvh: BTreeMap::new(),
         by_source: HashMap::new(),
         uses: Vec::new(),
         origins: HashMap::new(),
         merged: HashMap::new(),
     };
     let before = jobs.len();
-    let mut groups: Vec<Vec<usize>> = near_identical_groups(&programs, &mut jobs).into_values().collect();
+    let mut groups: Vec<Vec<usize>> = near_identical_groups(&programs, &jobs).into_values().collect();
     groups.sort();
     note(&format!("{before} compute programs with a recorded root; {} groups hold {}", groups.len(), groups.iter().map(Vec::len).sum::<usize>()));
     let words = |translate: &mut dyn FnMut(&mut pipeline::EachTranslation<'_>)| {
@@ -4684,6 +4843,21 @@ mod stable_id_tests {
     use super::*;
 
     #[test]
+    fn replacing_the_builder_invalidates_nvidia_completion_even_at_the_same_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let objects = super::super::object_store::objects_in(game);
+        std::fs::create_dir(&objects).unwrap();
+        let inputs = || Inputs::new("stamp", Some(game));
+        std::fs::write(game.join(BVH_FILE), [1]).unwrap();
+        first_use::keep_stamp(game, COMPLETE, &inputs().seed, Some(crate::vk::host::Descriptors::Native)).unwrap();
+        assert!(!left(game, inputs()).all);
+
+        std::fs::write(game.join(BVH_FILE), [2]).unwrap();
+        assert!(left(game, inputs()).all);
+    }
+
+    #[test]
     fn stable_job_id_ignores_journal_position_and_distinguishes_targets() {
         let origin = [0x42; 32];
         let other_origin = [0x99; 32];
@@ -4738,36 +4912,115 @@ mod stable_id_tests {
     }
 
     #[test]
+    fn scheduler_releases_the_small_reserve_only_after_the_last_small_job_finishes() {
+        let policy = crate::vk::host::CompilePolicy::bounded();
+        let buckets = policy.precompile_buckets.unwrap();
+        let memory = 6 << 30;
+        let sem = HeavySemaphore::new(8);
+        let admission = compiler::heavy_permits_for_step(memory, policy, 8);
+        sem.set_admission(admission, || Some(0));
+        let shared = Some(StageKey::Spirv([1; 32]));
+        let sched = Scheduler::new(
+            &[
+                (0, (2, shared)),
+                (0, (2, None)),
+                (0, (1, None)),
+                (0, (1, None)),
+                (0, (0, shared)),
+            ],
+            buckets.bucket_mb,
+            buckets.budget_mb(Some(memory), 8),
+            buckets.budget_mb(Some(memory), 0),
+            |(bucket, stage)| JobMeta {
+                weight: usize::from(bucket),
+                bucket,
+                stages: [stage, None, None],
+            },
+            |(bucket, _)| match bucket {
+                0 => Kind::Unprobed,
+                1 => Kind::Heavy(1024 << 20),
+                _ => Kind::Heavy(2500 << 20),
+            },
+        );
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let Next::Item(first) = next() else { panic!() };
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&first, true);
+
+        let Next::Item(large) = next() else { panic!() };
+        let Next::Item(mut probe) = next() else { panic!() };
+        assert_eq!(probe.item.bucket, 0);
+        sem.set_admission(admission, || Some(2 << 30));
+        assert!(!sched.settle(&mut probe, Some(64 << 20), &sem));
+        sem.set_admission(admission, || Some(0));
+        let Next::Item(small) = next() else { panic!() };
+        assert_eq!(small.item.bucket, 0);
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&small, true);
+
+        sem.set_admission(admission, || Some(1 << 30));
+        assert!(matches!(next(), Next::WaitForHeavy));
+        sem.set_admission(admission, || Some(0));
+        let Next::Item(medium) = next() else { panic!() };
+        assert_eq!(medium.item.bucket, 1);
+        assert!(matches!(next(), Next::Wait));
+        sched.finish(&medium, true);
+        sched.finish(&large, true);
+    }
+
+    #[test]
     fn scheduler_serializes_shared_spirv_stages_and_downgrades_warm_heavy_waiters() {
         let sk = [0xaa; 32];
-        let sem = HeavySemaphore::new(1);
-        let items = vec![(0u8, 1usize), (0u8, 2usize)];
+        let sem = HeavySemaphore::new(2);
+        let items = [(0, 1), (0, 2), (0, 3), (0, 4)];
         let sched = Scheduler::new(
             &items,
             [64, 800, 1600],
+            1664,
             3200,
-            |_| JobMeta {
+            |id| JobMeta {
                 weight: 500_000,
                 bucket: 2,
-                stages: [Some(StageKey::Spirv(sk)), Some(StageKey::Spirv([0xbb; 32])), None],
+                stages: if id <= 3 {
+                    [Some(StageKey::Spirv(sk)), Some(StageKey::Spirv([0xbb; 32])), None]
+                } else {
+                    [None; 3]
+                },
             },
             |id| if id == 1 { Kind::Unprobed } else { Kind::Heavy(1 << 30) },
         );
-        // First job locks the shared SPIR-V stage.
-        let first = sched.pop(&sem).expect("first job dispatches");
+        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
+        let Next::Item(first) = next() else { panic!() };
         assert_eq!(first.item.job, 1);
-        // Second job shares the same SPIR-V stage: it must park in waiting_on instead of running concurrently.
-        let mut state = sched.state.lock().unwrap();
-        assert!(matches!(sched.next(&mut state, &sem), Next::Wait));
-        assert_eq!(state.waiting_on.get(&StageKey::Spirv(sk)).map(Vec::len), Some(1));
-        drop(state);
-        // Finishing first job warms sk and wakes the heavy waiter into bucket 0 as Unprobed so it re-checks compiled_words.
-        sched.finish(first.locked_stages, first.charged_mb, first.heavy, true);
-        let second = sched.pop(&sem).expect("second job wakes after first warms sk");
+        let Next::Item(independent) = next() else { panic!() };
+        assert_eq!(independent.item.job, 4);
+        sched.finish(&first, true);
+
+        let Next::Item(mut second) = next() else { panic!() };
         assert_eq!(second.item.job, 2);
-        assert_eq!(second.charged_mb, 0, "warmed shared SPIR-V stage must charge 0 bucket MB");
-        assert_eq!(second.item.kind, Kind::Unprobed, "warmed heavy waiter must re-probe as Unprobed");
-        sched.finish(second.locked_stages, second.charged_mb, second.heavy, true);
+        assert_eq!(second.charged_mb, 0);
+        assert_eq!(second.item.kind, Kind::Unprobed);
+        sem.set_admission(compiler::HeavyAdmission::Fixed(1), || None);
+        assert!(!sched.settle(&mut second, Some(1 << 30), &sem));
+        sem.set_admission(compiler::HeavyAdmission::Fixed(2), || None);
+        let Next::Item(third) = next() else { panic!() };
+        assert_eq!(third.item.job, 3);
+
+        std::thread::scope(|scope| {
+            let mut state = sched.state.lock().unwrap();
+            assert!(matches!(sched.next(&mut state, &sem), Next::Wait));
+            scope.spawn(|| sched.finish(&third, true));
+            loop {
+                let (guard, timeout) = sched.cv.wait_timeout(state, Duration::from_secs(2)).unwrap();
+                assert!(!timeout.timed_out());
+                state = guard;
+                match sched.next(&mut state, &sem) {
+                    Next::Wait => continue,
+                    Next::Item(_) => break,
+                    _ => panic!("expected the requeued job after the warm waiter finished"),
+                }
+            }
+        });
     }
 
     #[test]
@@ -4808,6 +5061,24 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(text.parse::<Alone>().ok(), want, "{text}");
         }
+    }
+
+    #[test]
+    fn merging_across_the_first_use_cutoff_preserves_priority() {
+        let groups = HashMap::from([((4, false), vec![4, 9, 12])]);
+        let mut jobs = vec![
+            Job::Compute(4, false),
+            Job::Use(0),
+            Job::Compute(9, true),
+            Job::Compute(9, false),
+            Job::Compute(12, false),
+            Job::Graphics(2),
+        ];
+
+        let priority = merge_jobs(&mut jobs, &groups, 4);
+
+        assert_eq!(&jobs[..priority], &[Job::Merged(4, false), Job::Use(0), Job::Compute(9, true)]);
+        assert_eq!(&jobs[priority..], &[Job::Graphics(2)]);
     }
 
     #[test]

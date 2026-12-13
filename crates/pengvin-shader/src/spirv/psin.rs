@@ -90,7 +90,7 @@ impl PsPlan {
     }
 }
 
-pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<[u64; 4]> {
+pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4], bool)> {
     let cfg = Cfg::build(code, opts.wave64, opts.vgprs).ok()?;
     let rounds = (opts.target.fragment_barycentric
         && cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == Some("v_interp_p2_f16")))
@@ -108,6 +108,7 @@ pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<[u64; 4]
     .ok()?;
     let cntl = opts.ps_input_cntl.as_slice();
     let mut mask = [0u64; 4];
+    let mut interpolated_only = true;
     for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
         let name = inst.name().unwrap_or("");
         if inst.encoding != crate::gfx10::Encoding::Vintrp && !name.starts_with("v_interp_") {
@@ -121,14 +122,19 @@ pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<[u64; 4]
         let Operand::Attr { index, high, chan } = attr else {
             return None;
         };
-        let location = match plan.read_at(inst.offset, index)? {
+        let read = plan.read_at(inst.offset, index)?;
+        interpolated_only &= matches!(
+            read,
+            Read::Attr(AttrMode::Interpolated(_)) | Read::Split { mode: AttrMode::Interpolated(_), .. } | Read::Halves { .. }
+        );
+        let location = match read {
             Read::Attr(mode) => plan.attr_location(cntl, index, mode),
             Read::Split { key, primary, .. } => plan.split_location(cntl, index, key, primary)?,
             Read::Halves { set, primary } => plan.half_locations(cntl, index, set, primary)?[usize::from(high)],
         };
         mask[usize::from(chan & 3)] |= 1u64.checked_shl(location)?;
     }
-    Some(mask)
+    Some((mask, interpolated_only))
 }
 
 #[derive(Debug, Default, Clone)]

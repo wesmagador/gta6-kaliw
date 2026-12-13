@@ -18,8 +18,6 @@ const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.id
 const MAX_FACT: usize = 120;
 const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
-/// The mode the loader falls back to when the configuration asks for none.
-const TITLE_4K: (u32, u32) = (3840, 2160);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -29,6 +27,8 @@ pub(crate) enum MenuGraphics {
         aspect: i32,
         fov_scale: f32,
         hud_scale: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimap_zoom: Option<i32>,
         gamma: Option<f32>,
         taa: Option<i32>,
         motion_blur: Option<bool>,
@@ -52,6 +52,8 @@ impl MenuGraphics {
             aspect: boot.map_or_else(config::aspect_ratio, |b| b.aspect),
             fov_scale: config::fov_scale(),
             hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
+            minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != config::DEFAULT_MINIMAP_ZOOM)
+                .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
             taa: (fields & config::TAA != 0).then(config::taa_mode),
             motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
@@ -400,6 +402,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
             Rule::OptionalNumber
         }
         "display.dlss" => Rule::Choice(&["off", "m"]),
+        "display.xefg" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" => Rule::Unsigned,
         "dev.dlss_frame_generation_camera" => Rule::Bool,
@@ -721,7 +724,7 @@ fn output_extent(settings: &Settings) -> Option<[u32; 2]> {
     let (width, height) = match settings.display.output {
         Some(Output::Size(width, height)) => (width, height),
         Some(Output::Monitor) => pengvin_win32::window::screen_size()?,
-        None => TITLE_4K,
+        None => pengvin_loader::resolution::automatic_output().unwrap_or_else(pengvin_loader::resolution::default_output),
     };
     Some([width, height])
 }
@@ -763,6 +766,9 @@ fn upscaler_name(upscaler: Upscaler, fidelityfx: Option<Fsr4Preset>) -> String {
 pub(crate) fn frame_generation(settings: &Settings) -> bool {
     if settings.display.fidelityfx().preset().is_none() {
         return false;
+    }
+    if settings.display.xefg {
+        return crate::setup::Step::Xefg.installed(settings);
     }
     if settings.display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
         return pengvin_gpu::vk::dlssg::library_in(&settings.paths.dlssg()).is_some();

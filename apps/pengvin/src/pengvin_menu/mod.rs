@@ -120,8 +120,9 @@ pub fn prepare_boot_output(data_dir: &Path) {
     let aspect_idx = config::aspect_ratio();
     let res_preset = config::output_res_preset();
     let aspect_override = config::aspect_ratio_value(aspect_idx);
-    // With no display.output and the aspect on Auto the title keeps its own modes: no size is forced on it.
-    let sized = display.output.is_some() || aspect_override.is_some();
+    let sized = display.output.is_some()
+        || aspect_override.is_some()
+        || pengvin_loader::resolution::three_by_two((base_w, base_h));
     let (mut rx, mut ry) = if let Some(ar) = aspect_override {
         let cur_ar = (base_w as f32) / (base_h as f32);
         if (cur_ar - ar).abs() < 0.06 {

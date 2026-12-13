@@ -3219,12 +3219,13 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "libc",
+ "libdeflater",
  "memchr",
  "pengvin-core",
  "pengvin-game",
@@ -3252,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "tempfile",
@@ -3264,11 +3265,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "pengvin-game"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "memchr",
@@ -3279,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "libc",
@@ -3294,6 +3295,7 @@ dependencies = [
  "pengvin-win32",
  "resvg",
  "serde",
+ "sha2",
  "smallvec",
  "tempfile",
  "tracing",
@@ -3302,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fontique",
  "png",
@@ -3313,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-hle"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "libdeflater",
@@ -3336,14 +3338,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-kernel"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengvin-linux"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gimli",
  "libc",
@@ -3353,7 +3355,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-loader"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3374,11 +3376,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-nvml"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "pengvin-pe"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -3386,11 +3388,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-probe"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "pengvin-profile"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gimli",
  "iced-x86",
@@ -3406,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-shader"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pengvin-core",
  "thiserror 2.0.21",
@@ -3415,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "pengvin-core",
@@ -3830,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",

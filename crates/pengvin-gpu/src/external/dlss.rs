@@ -428,7 +428,7 @@ impl Upscaler {
         // FidelityFX and the engine agree on both conventions (checked on d4r-m with a synthetic scene): a render
         // pixel's centre samples the scene at centre - jitter, and a vector points from the pixel to its place in the
         // previous frame. So the title's jitter and motion scale go through unchanged.
-        let raw = RawFrame {
+        let mut raw = RawFrame {
             color: image(&u.color, "colour", |f, _| match f {
                 FFX_R16G16B16A16_FLOAT => Some(VK_R16G16B16A16_SFLOAT),
                 FFX_R11G11B10_FLOAT => Some(VK_B10G11R11_UFLOAT),
@@ -452,6 +452,7 @@ impl Upscaler {
             depth_inverted: (frame.context_flags & FFX_DEPTH_INVERTED != 0).into(),
             display_motion: 0,
         };
+        raw.output.view = u.output_view;
         let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
         // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
@@ -492,8 +493,6 @@ fn depth_format(ffx: u32, usage: u32) -> Option<u32> {
     }
 }
 
-/// The engine copies inputs into planes of its own and blits its result (no borrowed views): `TRANSFER_SRC` and
-/// `TRANSFER_DST` usage, which every image of the title's has.
 fn image(
     i: &Image,
     what: &str,

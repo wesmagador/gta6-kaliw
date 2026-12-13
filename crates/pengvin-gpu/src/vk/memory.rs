@@ -454,6 +454,7 @@ struct Kind {
     next: u64,
     taken: u64,
     spare: u64,
+    quiet_for: Duration,
     pace: Option<(Instant, u64)>,
     grow_cost: Duration,
     refused: Option<(u64, Instant, u64)>,
@@ -828,7 +829,12 @@ impl Kind {
     }
 
     fn spare_wanted(&self, low_water: u64) -> u64 {
-        self.spare.max(low_water)
+        self.spare.max(if self.quiet_for >= GIVE_EVERY { low_water / 2 } else { low_water })
+    }
+
+    fn reserve(&self, pool: &super::host::PoolPolicy, limit: u64) -> u64 {
+        let floor = if self.quiet_for >= GIVE_EVERY { pool.low_water } else { pool.spare };
+        self.spare.max(floor).min(limit)
     }
 
     fn resident_free(&self) -> u64 {
@@ -949,19 +955,29 @@ impl Kind {
         self.grow_cost = took.max((self.grow_cost * 3 + took) / 4);
     }
 
-    fn pace(&mut self, most_spare: u64) {
+    fn pace(&mut self, most_spare: u64, quiet_below: u64) {
         let now = Instant::now();
         let Some((since, taken)) = self.pace else {
             self.pace = Some((now, self.taken));
             return;
         };
         let elapsed = now.duration_since(since);
+        let bytes = self.taken - taken;
+        let busy = self.wanted || self.growing != 0 || bytes >= quiet_below;
+        if busy {
+            self.quiet_for = Duration::ZERO;
+        }
         if elapsed < TEND_EVERY {
             return;
         }
-        let rate = (self.taken - taken) as f64 / elapsed.as_secs_f64();
+        let rate = bytes as f64 / elapsed.as_secs_f64();
         let lead = (rate * (self.grow_cost + TEND_EVERY).as_secs_f64()) as u64;
         self.spare = if lead > self.spare { lead } else { (self.spare + lead) / 2 }.min(most_spare);
+        if self.spare >= quiet_below {
+            self.quiet_for = Duration::ZERO;
+        } else if !busy {
+            self.quiet_for += elapsed;
+        }
         self.pace = Some((now, self.taken));
     }
 
@@ -2072,7 +2088,7 @@ pub fn tell(when: &str) {
             used_mb = k.used >> 20,
             free_mb = (k.capacity - k.used) >> 20,
             resident_free_mb = k.resident_free() >> 20,
-            reserve_mb = pool.spare.max(k.spare_wanted(pool.low_water)).min(heap.spare_limit(kind as u32)) >> 20,
+            reserve_mb = k.reserve(&pool, heap.spare_limit(kind as u32)) >> 20,
             paced_spare_mb = k.spare >> 20,
             empty_blocks = empty,
             blocks_draining,
@@ -2186,8 +2202,9 @@ impl Heap {
 
     fn spare_limit(&self, kind: u32) -> u64 {
         let pool = self.ctx.host().pool;
-        if crate::um::tight()
-            && (kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind))
+        let unified = kind == self.pages || self.title == Some(kind);
+        if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
+            || (crate::um::tight() && (unified || device_local(self.ctx, kind)))
         {
             pool.most_spare.min(pool.block)
         } else {
@@ -2531,18 +2548,21 @@ impl Heap {
             return;
         }
         let pool = self.ctx.host().pool;
-        let runs = {
+        let (keep, runs) = {
             let mut k = locked(lock);
             if k.scanned.is_some_and(|at| at.elapsed() < GIVE_EVERY) {
                 return;
             }
             k.scanned = Some(Instant::now());
-            let keep = pool.spare.max(k.spare_wanted(pool.low_water)).min(self.spare_limit(self.pages));
-            k.idle_runs(GIVE_MOST, keep)
+            let keep = k.reserve(&pool, self.spare_limit(self.pages));
+            (keep, k.idle_runs(GIVE_MOST, keep))
         };
         let since = |at: Option<Instant>| at.map_or(0, |at| at.elapsed().as_micros() as u64);
         for (block, offset, len) in runs {
             let mut k = locked(lock);
+            if k.wanted || k.resident_free() < keep + len {
+                break;
+            }
             let mut held = pengvin_probe::ON.then(Instant::now);
             let (pool, leaving) = k.leave(block, offset, len);
             drop(k);
@@ -2614,14 +2634,13 @@ impl Heap {
                 if k.capacity == 0 && !k.wanted {
                     continue;
                 }
-                let limit = if low && (self.title == Some(kind) || kind == self.pages) {
-                    pool.block
-                } else {
-                    self.spare_limit(kind)
-                };
-                k.pace(limit);
+                let limit = self.spare_limit(kind);
+                let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
+                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                k.pace(limit, quiet_below);
                 let want = k.spare_wanted(pool.low_water).min(limit);
-                let gone = k.surplus(pool.spare.max(want).min(limit), pressure_high);
+                let keep = k.reserve(&pool, limit);
+                let gone = k.surplus(keep, pressure_high);
                 let ahead = k.ahead(block_size);
                 let blocks = if !pressure_high && (k.wanted || k.spare > pool.low_water) && ahead < want {
                     (want - ahead).div_ceil(block_size)

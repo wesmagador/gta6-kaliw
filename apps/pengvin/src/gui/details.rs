@@ -253,6 +253,12 @@ fn band_rank(len: usize, share: f64) -> usize {
     (share * len.saturating_sub(1) as f64).floor() as usize
 }
 
+pub(super) fn capture_graph(intervals: impl Iterator<Item=(u64,u64)>, max: f64, p99: Option<f64>) -> Graph {
+    let frames: Vec<_> = intervals.map(|(at,us)| Frame { at_ns: at.saturating_mul(1000), frame_ns: us.saturating_mul(1000) }).collect();
+    let Some((first, last)) = frames.first().zip(frames.last()) else { return Graph::default(); };
+    graph(&frames, first.at_ns.saturating_sub(first.frame_ns), last.at_ns, max, p99, None)
+}
+
 fn graph(
     frames: &[Frame],
     start_ns: u64,

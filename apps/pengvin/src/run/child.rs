@@ -277,7 +277,7 @@ fn supervise<H: Serialize>(
                     heard_message(&message, lost);
                     match message {
                         Message::Progress(progress) => reporter.event(Event::Shaders(progress)),
-                        Message::BenchmarkRun { .. } => {}
+                        Message::BenchmarkRun { .. } | Message::Performance { .. } => {}
                         other => heard.push(other),
                     }
                 });

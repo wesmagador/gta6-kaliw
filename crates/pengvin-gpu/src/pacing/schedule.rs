@@ -107,6 +107,10 @@ impl Schedule {
         }
     }
 
+    pub(crate) fn aim_enabled(&self) -> bool {
+        self.aim_enabled
+    }
+
     /// n when n refreshes are `interval` within a sixteenth of a refresh on a fixed refresh, and not shorter than it
     /// beyond rounding (a thousandth): the interval is the title's step floor, and a faster cadence runs its time fast.
     fn locked_refreshes(&self, interval: u64) -> u64 {

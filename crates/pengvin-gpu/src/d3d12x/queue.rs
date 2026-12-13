@@ -1,5 +1,5 @@
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
@@ -177,7 +177,7 @@ impl Mark {
     }
 }
 
-static MARKED: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+static MARKED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 pub(crate) fn marked(cmd: VkCommandBuffer, at: u64, value: u64, wide: bool) {
     {
         let mut cells = MARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -781,6 +781,7 @@ fn drain(mut order: OrderGuard) {
                     Op::Present(planes, title_frame, timing, token, plan) => {
                         let timing = timing.map(|call| {
                             let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
+                            crate::light::Counter::Queue.add(hold_ns);
                             (call, hold_ns)
                         });
                         order = unlocked(order, key, || {
@@ -1063,6 +1064,11 @@ fn released_inner(start: u64, len: u64) {
         return;
     }
     let end = start.saturating_add(len);
+    MARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extract_if(start.saturating_sub(3)..end, |_| true)
+        .for_each(drop);
     PUBLISHED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1627,7 +1633,7 @@ extern "win64" fn present(
         let waits = q.drain_waits();
         // Authorised on the title's thread: held here, it runs no frame ahead.
         let plan = crate::pacing::policy().authorize(token);
-        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued), token, Some(plan)));
+        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light), token, Some(plan)));
         return S_OK;
     }
     // Nothing made to hand over: its present is done all the same, so that its flip wait ends.

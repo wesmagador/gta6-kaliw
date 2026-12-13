@@ -167,6 +167,8 @@ fn token_for_vk(vk: u32) -> Option<&'static str> {
         0x7c => "<LMB>",
         0x7d => "<RMB>",
         0x7e => "<MMB>",
+        0x7f => "Mouse4",
+        0x80 => "Mouse5",
         0x26 => "<UP>",
         0x28 => "<DOWN>",
         0x25 => "<LEFT>",
@@ -362,6 +364,8 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "<LMB>",
     "<RMB>",
     "<MMB>",
+    "Mouse4",
+    "Mouse5",
     "<MOUSE>",
     "WASD",
     "<UP>",
@@ -468,7 +472,9 @@ fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
     Some(match vk {
         0x41..=0x5a => LETTERS[(vk - 0x41) as usize],
         0x30..=0x39 => DIGITS[(vk - 0x30) as usize],
-        // F13–F15 (0x7c–0x7e) are the mouse buttons in the native input, not keys.
+        // F13–F17 (0x7c–0x80) are the mouse buttons in the native input, not keys.
+        0x7f => "Mouse4",
+        0x80 => "Mouse5",
         0x70..=0x7b => FKEYS[(vk - 0x70) as usize],
         0x60..=0x69 => NUMPAD[(vk - 0x60) as usize],
         0x6a => "Num *",

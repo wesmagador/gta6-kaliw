@@ -4,9 +4,11 @@ use std::process::Command;
 
 use pengvin_gpu::external::dlss::ENGINE;
 use pengvin_gpu::vk::dlssg::{self, NVML};
+use pengvin_gpu::vk::host::MenuFacts;
 
 use super::sdk::{fetch, verified};
 use super::tool::{self, tool};
+use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
@@ -19,6 +21,7 @@ const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0
 const FG: &str = "libnvidia-ngx-dlssg.so";
 const FG_HASH: &str = "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7";
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
+const SCALAR_MMA: &str = include_str!("../../../../patches/dlssg-amd-scalar-mma.patch");
 const BUILD: &[tool::Need] = &[
     tool("curl", "curl", "curl", "curl"),
     tool("tar", "tar", "tar", "tar"),
@@ -26,7 +29,8 @@ const BUILD: &[tool::Need] = &[
     tool("g++", "gcc", "gcc-c++", "g++"),
     tool("python3", "python", "python3", "python3"),
     tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
-    tool::module("vulkan", "vulkan-devel", "vulkan-loader-devel", "libvulkan-dev"),
+    tool::module("vulkan", "vulkan-icd-loader", "vulkan-loader-devel", "libvulkan-dev"),
+    tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
 
 fn binary(path: &Path) -> bool {
@@ -111,12 +115,41 @@ fn kernels(cache: &Path) -> bool {
         })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Mma {
+    matrix: bool,
+    scalar: std::collections::BTreeSet<u32>,
+}
+
+impl Mma {
+    fn of(gpus: &[Gpu]) -> Self {
+        let mut matrix = gpus.is_empty();
+        let mut scalar = std::collections::BTreeSet::new();
+        for gpu in gpus {
+            let id = gpu.device_id().unwrap_or_default();
+            if dlssg::needs_scalar_mma(MenuFacts::resolve(gpu.vendor, id, "")) {
+                scalar.insert(id);
+            } else {
+                matrix = true;
+            }
+        }
+        Self { matrix, scalar }
+    }
+
+    fn installed(&self, cache: &Path) -> bool {
+        let scalar = cache.join("scalar");
+        (!self.matrix || kernels(cache))
+            && (self.scalar.is_empty()
+                || (self.scalar.iter().all(|id| scalar.join(id.to_string()).is_file()) && kernels(&scalar)))
+    }
+}
+
 pub fn dlssg_ready(dir: &Path) -> bool {
     dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG_HASH))
+        && Mma::of(&gpus()).installed(&cache(dir))
         && binary(&dir.join(NVML))
         && binary(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
         && dir.join("nvxrt/nvxrt_layer.json").is_file()
-        && kernels(&cache(dir))
         && receipt_matches(dir)
 }
 
@@ -397,6 +430,10 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             tool("rustc", "rust", "rust", "rustc"),
         ],
     )?;
+    let mma = Mma::of(&gpus());
+    if !mma.scalar.is_empty() {
+        tool::require("DLSS Frame Generation", &[tool("patch", "patch", "patch", "patch")])?;
+    }
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");
@@ -422,6 +459,18 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         "source",
         reporter,
     )?;
+    if !mma.scalar.is_empty() {
+        let patch = work.join("scalar-mma.patch");
+        fs::write(&patch, SCALAR_MMA).at(patch.display())?;
+        run(
+            Command::new("patch")
+                .args(["--batch", "--fuzz=0", "-p1", "-s", "-d"])
+                .arg(&src)
+                .arg("-i")
+                .arg(&patch),
+            reporter,
+        )?;
+    }
     reporter.installing("Building the DLSS-G Vulkan layer…");
     fs::write(work.join("nvml.rs"), SHIM).at("nvml.rs")?;
     run(
@@ -444,16 +493,74 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         fs::rename(src.join("nvxrt/build").join(name), layer.join(name)).at(name)?;
     }
     reporter.installing("Compiling DLSS-G kernels…");
-    run(
-        Command::new("bash")
-            .arg(src.join("tools/dlssg-setup"))
+    let cache = stage.join("cache");
+    let translate = |target: &Path| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(src.join("tools/dlssg-setup"))
             .arg(stage.join(FG))
-            .arg(stage.join("cache"))
-            .env_remove("NVXRT_T1_DIR"),
-        reporter,
-    )?;
+            .arg(target)
+            .env_remove("PTXC_SCALAR_MMA")
+            .env_remove("NVXRT_T1_DIR");
+        cmd
+    };
+    if mma.matrix {
+        run(&mut translate(&cache), reporter)?;
+    }
+    if !mma.scalar.is_empty() {
+        let scalar = cache.join("scalar");
+        run(
+            translate(&scalar).env("PTXC_SCALAR_MMA", "1").env("NVXRT_T1_DIR", work.join("no-t1")),
+            reporter,
+        )?;
+        for device in mma.scalar {
+            let marker = scalar.join(device.to_string());
+            fs::write(&marker, []).at(marker.display())?;
+        }
+    }
     if !dlssg_ready(&stage) {
         return Err(Failure::Build("DLSS Frame Generation verification failed".into()));
     }
     publish(&stage, dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{Gpu, Mma};
+    use crate::run::driver::AMD;
+
+    fn gpu(vendor: u32, device: &str, boot: bool, memory: u64) -> Gpu {
+        Gpu {
+            sysfs: PathBuf::new(),
+            vendor,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot,
+            memory,
+        }
+    }
+
+    #[test]
+    fn dlssg_prepares_kernels_for_every_selectable_gpu() {
+        let rx6950 = |boot| gpu(AMD, "0x73a5", boot, 16 << 30);
+        let rx7900 = |boot| gpu(AMD, "0x744c", boot, 24 << 30);
+        let rx9070 = |boot| gpu(AMD, "0x7550", boot, 16 << 30);
+        let rdna2_igpu = gpu(AMD, "0x164e", false, 512 << 20);
+        let rdna3_igpu = gpu(AMD, "0x15bf", false, 512 << 20);
+        let rtx4090 = |boot| gpu(0x10de, "0x2684", boot, 24 << 30);
+        let cases: [(_, _, _, &[u32]); 7] = [
+            ("RDNA 2 card", vec![rx6950(true)], false, &[0x73a5]),
+            ("RDNA 2 card, RDNA 3 iGPU", vec![rdna3_igpu.clone(), rx6950(true)], true, &[0x73a5]),
+            ("RDNA 2 card, no boot flag", vec![rdna3_igpu, rx6950(false)], true, &[0x73a5]),
+            ("RDNA 3 card, RDNA 2 iGPU", vec![rdna2_igpu.clone(), rx7900(true)], true, &[0x164e]),
+            ("RDNA 4 card", vec![rx9070(true)], true, &[]),
+            ("NVIDIA boot, RDNA 2 iGPU", vec![rdna2_igpu, rtx4090(true)], true, &[0x164e]),
+            ("no GPU found", vec![], true, &[]),
+        ];
+        for (what, gpus, matrix, scalar) in cases {
+            let want = Mma { matrix, scalar: scalar.iter().copied().collect() };
+            assert_eq!(Mma::of(&gpus), want, "{what}");
+        }
+    }
 }

@@ -621,7 +621,7 @@ impl Teleport {
         }
         let active = w.teleport_active();
         let p = w.coords(w.player());
-        let there = (p[0] - self.to[0]).hypot(p[1] - self.to[1]) <= ARRIVE_M;
+        let there = at_destination(p, self.to);
         // Under way, the player is at the place for a few ticks and then put back: only an ended teleport, or one at the cap, arrives.
         if active && self.waited < TELEPORT_MAX_TICKS {
             return Arrival::Under;
@@ -655,7 +655,7 @@ enum Phase {
     Wait { since: Option<Instant>, ticks: u32 },
     BenchmarkStart { since: Instant },
     CaptureLook { since: Instant },
-    Teleport(Teleport),
+    Teleport { trip: Teleport, loading_since: Option<Instant> },
     Load { since: Instant },
     Fly(Flying),
     Results,
@@ -1347,19 +1347,36 @@ fn benchmark_start(area: &Area) -> Option<([f32; 3], Pose)> {
     (player[..2] == camera.at[..2]).then_some((player, camera))
 }
 
+fn at_destination(p: [f32; 3], to: [f32; 3]) -> bool {
+    (p[0] - to[0]).hypot(p[1] - to[1]) <= ARRIVE_M
+}
+
+#[derive(Debug, PartialEq)]
+enum Warmup {
+    Loading,
+    Displaced,
+    Ready([f32; 3]),
+}
+
 fn warmup_streaming(
     ped_exists: bool,
     in_menu: bool,
     elapsed: Duration,
-    collision_ready: impl FnOnce() -> bool,
-) -> Result<bool, &'static str> {
+    destination: [f32; 3],
+    loaded_position: impl FnOnce() -> Option<[f32; 3]>,
+) -> Result<Warmup, &'static str> {
     if in_menu || !ped_exists {
         return Err("the player left gameplay while loading the warmup");
     }
     if elapsed >= BENCHMARK_BOOT_LIMIT {
         return Err("warmup collision streaming timed out");
     }
-    Ok(collision_ready())
+    // The title can restore the save position after acknowledging the teleport.
+    Ok(match loaded_position() {
+        None => Warmup::Loading,
+        Some(p) if at_destination(p, destination) => Warmup::Ready(p),
+        Some(_) => Warmup::Displaced,
+    })
 }
 
 enum BenchmarkEnd {
@@ -1984,7 +2001,7 @@ impl Flight {
                             "benchmark startup: the player camera snapshot is unavailable"
                         );
                     }
-                    self.teleport_to_start(frame, n);
+                    self.teleport_to_start(frame, n, None);
                 } else if since.elapsed() >= BENCHMARK_BOOT_LIMIT {
                     tracing::error!(
                         "benchmark startup: timed out waiting for gameplay or a new frontend state"
@@ -2002,11 +2019,11 @@ impl Flight {
                 }
                 if let Some(look) = crate::turn::take_player_look_snapshot() {
                     self.return_to.as_mut().expect("a saved player").look = Some(look);
-                    self.teleport_to_start(frame, n);
+                    self.teleport_to_start(frame, n, None);
                 } else if since.elapsed() >= CAMERA_EXCHANGE_LIMIT {
                     crate::turn::cancel_player_look_exchange();
                     tracing::warn!("benchmark startup: the player camera snapshot timed out");
-                    self.teleport_to_start(frame, n);
+                    self.teleport_to_start(frame, n, None);
                 }
             }
             Phase::Wait { since, ticks } => {
@@ -2029,10 +2046,20 @@ impl Flight {
                     to[2],
                     stamp(frame)
                 );
-                self.phase = Phase::Teleport(Teleport::start(n, to));
+                self.phase = Phase::Teleport {
+                    trip: Teleport::start(n, to),
+                    loading_since: None,
+                };
             }
-            Phase::Teleport(tp) => {
-                if self.benchmark.is_some() && (in_menu || !ped_exists) {
+            Phase::Teleport {
+                trip: tp,
+                loading_since,
+            } => {
+                let expired = loading_since.is_some_and(|since| since.elapsed() >= BENCHMARK_BOOT_LIMIT);
+                if self.benchmark.is_some() && (in_menu || !ped_exists || expired) {
+                    if expired {
+                        tracing::error!("benchmark warmup collision streaming timed out during teleport retry");
+                    }
                     if n.teleport_active() {
                         n.stop_teleport();
                     }
@@ -2077,7 +2104,7 @@ impl Flight {
                             );
                             n.request_collision(tp.to);
                             self.phase = Phase::Load {
-                                since: Instant::now(),
+                                since: loading_since.unwrap_or_else(Instant::now),
                             };
                         } else {
                             return self.begin_flight(frame, n, &title);
@@ -2086,18 +2113,25 @@ impl Flight {
                 }
             }
             Phase::Load { since } => {
-                match warmup_streaming(ped_exists, in_menu, since.elapsed(), || {
-                    collision_loaded(n, n.player())
+                let to = self.areas[0].player.expect("a certified warmup start");
+                match warmup_streaming(ped_exists, in_menu, since.elapsed(), to, || {
+                    let ped = n.player();
+                    collision_loaded(n, ped).then(|| n.coords(ped))
                 }) {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(Warmup::Loading) => {}
+                    Ok(Warmup::Displaced) => {
+                        let started = *since;
+                        tracing::warn!("benchmark player moved during streaming, retrying the warmup teleport");
+                        self.teleport_to_start(frame, n, Some(started));
+                    }
+                    Ok(Warmup::Ready(position)) => {
                         let benchmark = self.benchmark.as_ref().expect("benchmark streaming phase");
                         tracing::info!(
                             event = "benchmark_streaming_ready",
                             run_id = %benchmark.run_id,
                             at_ns = benchmark.hooks.now(),
                             frame,
-                            player_xyz = ?n.coords(n.player()),
+                            player_xyz = ?position,
                             readiness_signal = "HAS_COLLISION_LOADED_AROUND_ENTITY",
                             collision_loaded = true,
                             "benchmark warmup collision is ready"
@@ -2415,7 +2449,7 @@ impl Flight {
         None
     }
 
-    fn teleport_to_start(&mut self, frame: u32, n: &Natives<'_>) {
+    fn teleport_to_start(&mut self, frame: u32, n: &Natives<'_>, loading_since: Option<Instant>) {
         let (to, warmup) = benchmark_start(&self.areas[0]).expect("a certified warmup start");
         let heading = warmup.heading.to_radians();
         let benchmark = self.benchmark.as_ref().expect("a benchmark teleport");
@@ -2429,7 +2463,10 @@ impl Flight {
             heading_rad = heading,
             "benchmark requested teleport to the warmup start"
         );
-        self.phase = Phase::Teleport(Teleport::with_heading(n, to, heading));
+        self.phase = Phase::Teleport {
+            trip: Teleport::with_heading(n, to, heading),
+            loading_since,
+        };
     }
 
     fn finish_restore(&mut self, camera_restored: bool) {
@@ -2675,11 +2712,15 @@ mod tests {
     #[test]
     fn warmup_requires_collision_readiness_while_gameplay_is_available() {
         let now = Duration::ZERO;
-        assert_eq!(warmup_streaming(true, false, now, || false), Ok(false));
-        assert_eq!(warmup_streaming(true, false, now, || true), Ok(true));
-        assert!(warmup_streaming(false, false, now, || unreachable!()).is_err());
-        assert!(warmup_streaming(true, true, now, || unreachable!()).is_err());
-        assert!(warmup_streaming(true, false, BENCHMARK_BOOT_LIMIT, || unreachable!()).is_err());
+        let to = [275.57, 211.60, 2.36];
+        let saved = [-2352.71, -5522.37, 7.05];
+        let landed = [275.6, 211.6, 3.4];
+        assert_eq!(warmup_streaming(true, false, now, to, || None), Ok(Warmup::Loading));
+        assert_eq!(warmup_streaming(true, false, now, to, || Some(saved)), Ok(Warmup::Displaced));
+        assert_eq!(warmup_streaming(true, false, now, to, || Some(landed)), Ok(Warmup::Ready(landed)));
+        assert!(warmup_streaming(false, false, now, to, || unreachable!()).is_err());
+        assert!(warmup_streaming(true, true, now, to, || unreachable!()).is_err());
+        assert!(warmup_streaming(true, false, BENCHMARK_BOOT_LIMIT, to, || unreachable!()).is_err());
     }
 
     #[test]

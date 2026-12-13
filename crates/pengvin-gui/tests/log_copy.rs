@@ -8,7 +8,7 @@ const OUTPUT: &str = "2026-12-10T19:09:12.000000Z INFO setup: first step\nsecond
 // On the Setup page of a 1280 x 800 window, its log shown: the header's Show log, the pane's Copy, the word
 // "second" on the output's second line, a point in the text that a long output fills, and a spot on the page
 // outside the pane.
-const SHOW_LOG: (f32, f32) = (1080.0, 107.0);
+const SHOW_LOG: (f32, f32) = (1080.0, 117.0);
 const COPY: (f32, f32) = (1185.0, 186.0);
 const SECOND: (f32, f32) = (630.0, 252.0);
 const MIDDLE: (f32, f32) = (630.0, 500.0);

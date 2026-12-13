@@ -2262,6 +2262,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         entries = object_store.entry_count(),
         "shader object store opened (#1701 D33)"
     );
+    object_store.prune_other_identities();
 
     let timestamp_period = f64::from(f32::from_bits(props.limitsAndSparse[TIMESTAMP_PERIOD] as u32));
     let mut family_count = 0u32;
@@ -2945,25 +2946,29 @@ impl VkBackend {
         let queue = queue_handle.lock();
         let mut timed_batches;
         let command_infos;
+        use crate::light::Stage;
+        let mut light = None;
+        let graphics = lane == super::sync::GRAPHICS;
+        let stage = if graphics { Stage::GraphicsBatch } else { Stage::ComputeBatch };
         let submission = if let Some(title) = title_timing
-            && let Some(mark) = title.mark
             && batches[title.index].command_buffer_info_count != 0
+            && (title.mark.is_some() || (title.completion.is_some() && crate::light::sample_gpu(stage)))
         {
-            let graphics = lane == super::sync::GRAPHICS;
             if let Some((markers, query)) = title
                 .completion
-                .and_then(|point| self.submission_markers(lane, point, mark.epoch))
+                .and_then(|point| self.submission_markers(lane, point, title.mark.map_or(crate::light::QUERY_EPOCH, |m| m.epoch)))
             {
                 timed_batches = batches.to_vec();
                 command_infos = title.timestamp_commands(batches, markers);
                 title.install(&mut timed_batches, &command_infos);
-                if crate::frame::record_title_submission(mark, graphics, Some(query)) {
-                    &timed_batches
+                if let Some(mark) = title.mark {
+                    if crate::frame::record_title_submission(mark, graphics, Some(query)) { &timed_batches } else { batches }
                 } else {
-                    batches
+                    light = Some(query);
+                    &timed_batches
                 }
             } else {
-                crate::frame::record_title_submission(mark, graphics, None);
+                if let Some(mark) = title.mark { crate::frame::record_title_submission(mark, graphics, None); }
                 batches
             }
         } else {
@@ -2993,6 +2998,9 @@ impl VkBackend {
                 )
             }
         };
+        if res == VK_SUCCESS && let Some(query) = light {
+            crate::light::query(stage, query);
+        }
         let handle = *queue;
         if res == VK_SUCCESS && crate::vk::probe::on() {
             for batch in batches {

@@ -78,6 +78,17 @@ pub fn started() -> bool {
     FRONT.get().is_some()
 }
 
+pub(crate) fn retry_pins() {
+    if let Some(front) = front() {
+        front.retry_pins();
+    }
+}
+
+pub(crate) fn footprint() -> Option<(crate::vk::texture_heap::Stats, u64)> {
+    let front = front()?;
+    Some((front.heap_stats(), front.model().read_bytes()))
+}
+
 pub(crate) fn trim_heap(heap: u32, urgent: bool) -> bool {
     front().is_some_and(|front| front.trim_heap(heap, urgent))
 }
@@ -900,6 +911,8 @@ pub(crate) trait Facade: Send + Sync {
     fn first_shows(&self, shows: Shows) -> (Shows, Shows);
     fn note(&self, what: Note);
     fn stats(&self) -> Stats;
+    fn retry_pins(&self);
+    fn heap_stats(&self) -> crate::vk::texture_heap::Stats;
     fn trim_heap(&self, heap: u32, urgent: bool) -> bool;
 }
 
@@ -976,8 +989,18 @@ impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
     fn stats(&self) -> Stats {
         Front::stats(self)
     }
+    fn retry_pins(&self) {
+        self.views.retry_pins();
+    }
+    fn heap_stats(&self) -> crate::vk::texture_heap::Stats {
+        self.hosts.heap().stats()
+    }
     fn trim_heap(&self, heap: u32, urgent: bool) -> bool {
-        self.hosts.heap().trim_one(heap, urgent)
+        let mut freed = 0;
+        while freed < 64 << 20 && self.hosts.heap().trim_one(heap, urgent) {
+            freed += crate::vk::texture_heap::BLOCK;
+        }
+        freed != 0
     }
 }
 

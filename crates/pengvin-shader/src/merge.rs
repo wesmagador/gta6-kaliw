@@ -195,6 +195,35 @@ pub fn edit_limit(len: usize) -> usize {
     len * 2 / 25 + 16
 }
 
+/// Patched code and its instruction counts for repeated comparisons with group leaders.
+pub struct Candidate {
+    code: Vec<u8>,
+    len: usize,
+    counts: [u32; 256],
+}
+
+impl Candidate {
+    pub fn new(code: Vec<u8>) -> Option<Self> {
+        let insts = gfx10::decode(&code).ok()?;
+        let mut counts = [0; 256];
+        for inst in &insts {
+            let hash = key(inst).into_iter().fold(0u32, |h, w| (h ^ w).wrapping_mul(0x9E37_79B1));
+            counts[(hash >> 24) as usize] += 1;
+        }
+        Some(Self { code, len: insts.len(), counts })
+    }
+
+    pub fn near_identical(&self, other: &Self) -> bool {
+        let limit = edit_limit(self.len.max(other.len));
+        if self.len.abs_diff(other.len) > limit {
+            return false;
+        }
+        // Each insertion or deletion changes one count by one. Collisions can only lower the bound.
+        let distance: usize = self.counts.iter().zip(&other.counts).map(|(a, b)| a.abs_diff(*b) as usize).sum();
+        distance <= limit && near_identical(&self.code, &other.code)
+    }
+}
+
 /// Whether `a` and `b` differ in few enough instructions to merge.
 pub fn near_identical(a: &[u8], b: &[u8]) -> bool {
     let (Ok(x), Ok(y)) = (gfx10::decode(a), gfx10::decode(b)) else {
@@ -215,7 +244,7 @@ pub fn near_identical(a: &[u8], b: &[u8]) -> bool {
     if count.values().map(|c| c.unsigned_abs()).sum::<usize>() > limit {
         return false;
     }
-    align(&kx, &ky, limit).is_some()
+    middle_snake(&kx, &ky, limit).is_some()
 }
 
 struct Slot {
@@ -488,6 +517,28 @@ mod tests {
 
     fn names(code: &[u8]) -> Vec<String> {
         gfx10::decode(code).unwrap().iter().map(|i| i.name().unwrap_or("?").to_string()).collect()
+    }
+
+    #[test]
+    fn grouping_ignores_branch_offsets_at_the_edit_limit() {
+        let short = Candidate::new(program(&[branch_over(0)])).unwrap();
+        let mut longer = vec![branch_over(17)];
+        longer.extend(vec![nop(); 17]);
+        let long = Candidate::new(program(&longer)).unwrap();
+
+        assert!(short.near_identical(&long));
+        assert!(long.near_identical(&short));
+    }
+
+    #[test]
+    fn equal_instruction_counts_do_not_guarantee_a_match() {
+        let mut a = vec![nop(); 9];
+        a.extend(vec![valu("v_add_nc_u32", 1, 1, 2); 9]);
+        let first = Candidate::new(program(&a)).unwrap();
+        a.reverse();
+        let second = Candidate::new(program(&a)).unwrap();
+
+        assert!(!first.near_identical(&second));
     }
 
     #[test]

@@ -118,6 +118,11 @@ pub fn level() -> Level {
 
 /// Told each level F3 steps to outside a benchmark flight, to save it (`display.perf_hud`).
 static ON_PRESS: OnceLock<fn(Level)> = OnceLock::new();
+static ON_CAPTURE: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_capture(capture: fn()) {
+    let _ = ON_CAPTURE.set(capture);
+}
 
 pub fn on_press(keep: fn(Level)) {
     let _ = ON_PRESS.set(keep);
@@ -130,6 +135,12 @@ pub fn poll_keys(down: &[u8]) {
 fn poll(down: &[u8], keep: Option<fn(Level)>) {
     let is_down = down.contains(&F3);
     if !WAS_DOWN.swap(is_down, Ordering::Relaxed) && is_down {
+        if down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1))
+            && let Some(capture) = ON_CAPTURE.get()
+        {
+            capture();
+            return;
+        }
         let (now, players) = change(|level| Level::ALL[(level as usize + 1) % Level::ALL.len()]);
         tracing::info!(level = ?now, "performance HUD");
         if players && let Some(keep) = keep {

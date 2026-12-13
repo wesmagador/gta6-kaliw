@@ -403,16 +403,23 @@ pub(crate) fn program_names(game: &Path) -> Result<Vec<(u64, String)>, String> {
 pub(crate) fn embedded_hashes(file: &Path) -> Vec<[u8; 16]> {
     let Ok(bytes) = fs::read(file) else { return Vec::new() };
     let mut found = Vec::new();
+    visit_embedded(&bytes, |c, _| {
+        if let Some(hash) = c.part(pengvin_shader::FourCC(*b"HASH")).and_then(|p| p.data.get(4..20)) {
+            found.extend(<[u8; 16]>::try_from(hash));
+        }
+    });
+    found
+}
+
+pub(crate) fn visit_embedded(bytes: &[u8], mut visit: impl FnMut(&pengvin_shader::Container<'_>, &[u8])) {
     let mut from = 0;
     while let Some(k) = bytes.get(from..).and_then(|rest| rest.windows(4).position(|w| w == b"DXBC")) {
         let at = from + k;
         from = at + 4;
         let Ok(c) = pengvin_shader::Container::parse(&bytes[at..]) else { continue };
-        if let Some(hash) = c.part(pengvin_shader::FourCC(*b"HASH")).and_then(|p| p.data.get(4..20)) {
-            found.extend(<[u8; 16]>::try_from(hash));
-        }
+        let size = u32_at(bytes, at + 24) as usize;
+        visit(&c, &bytes[at..at + size]);
     }
-    found
 }
 
 impl Graphics<'_> {

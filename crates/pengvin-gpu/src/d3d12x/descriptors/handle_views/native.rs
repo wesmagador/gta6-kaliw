@@ -53,7 +53,6 @@ const SWEEPS: usize = 2;
 type Holders = SmallVec<[u64; 4]>;
 
 struct Show {
-    since: u64,
     by_words: Option<FastMap<[u32; 8], Holders>>,
     moved: SmallVec<[Moved; 1]>,
 }
@@ -66,35 +65,9 @@ struct Moved {
 }
 
 struct Pin {
-    handle: u64,
     moved: Moved,
     texture: Option<Arc<HostTexture>>,
     since: u64,
-    destroyed: bool,
-}
-
-pub(crate) struct Unpinned {
-    ctx: &'static VkContext,
-    view: Option<VkImageView>,
-    texture: Option<Arc<HostTexture>>,
-    since: u64,
-}
-
-impl Unpinned {
-    pub(crate) fn since(&self) -> u64 {
-        self.since
-    }
-}
-
-impl Drop for Unpinned {
-    fn drop(&mut self) {
-        if let Some(view) = self.view.take() {
-            // SAFETY: a view made here, which no slot holds and no list reads any more.
-            unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
-        }
-        // the texture goes after its view
-        self.texture = None;
-    }
 }
 
 pub(crate) struct NativeViews {
@@ -103,8 +76,7 @@ pub(crate) struct NativeViews {
     host_gfx: HostGfx,
     placeholders: Mutex<Placeholders>,
     shows: Mutex<FastMap<u64, Show>>,
-    pins: Mutex<Vec<Pin>>,
-    retire: Box<dyn Fn(Unpinned) + Send + Sync>,
+    pins: Mutex<FastMap<u64, Vec<Pin>>>,
     counts: [AtomicU64; COUNTS],
     #[cfg(test)]
     after_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -115,8 +87,6 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NativeViews {
-    /// What a pin lets go is dropped at once: [`HandleViews::native_after_lists`] retires it after
-    /// the lists.
     pub(crate) fn new(
         ctx: &'static VkContext,
         native: &'static NativeDescriptors,
@@ -128,8 +98,7 @@ impl NativeViews {
             host_gfx,
             placeholders: Mutex::new(Placeholders::default()),
             shows: Mutex::new(FastMap::default()),
-            pins: Mutex::new(Vec::new()),
-            retire: Box::new(drop),
+            pins: Mutex::new(FastMap::default()),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             after_read: Mutex::new(None),
@@ -211,11 +180,6 @@ impl NativeViews {
         if let Some(show) = locked(&self.shows).get_mut(&handle) {
             show.moved.push(moved);
         }
-        for pin in locked(&self.pins).iter_mut() {
-            if pin.handle == handle && pin.moved.now.is_some_and(|(w, _)| w.slot == moved.words) {
-                pin.moved.now = moved.now;
-            }
-        }
     }
 
     fn rewrite(
@@ -258,7 +222,11 @@ impl NativeViews {
     fn sweep(&self, handle: u64, targets: &[Moved]) -> HashSet<[u32; 8]> {
         for sweep in 0..=SWEEPS {
             self.drain();
-            let found: SmallVec<[(u64, &Moved); 4]> = crate::d3d12x::slot_map::held_by(handle)
+            let (holders, complete) = crate::d3d12x::slot_map::read_holders(handle);
+            if !complete {
+                return targets.iter().map(|m| m.words).collect();
+            }
+            let found: SmallVec<[(u64, &Moved); 4]> = holders
                 .into_iter()
                 .filter_map(|(at, held)| {
                     let target = targets.iter().find(|m| m.words == held)?;
@@ -371,65 +339,79 @@ impl Card for NativeViews {
         self.moved(handle, Moved { view: view.view, words: was, now: None });
     }
 
-    fn begin(&self, handle: u64, since: u64) {
+    fn begin(&self, handle: u64) {
         locked(&self.shows).insert(
             handle,
             Show {
-                since,
                 by_words: None,
                 moved: SmallVec::new(),
             },
         );
     }
 
-    fn end(&self, handle: u64, old_texture: Option<&Arc<HostTexture>>) {
-        let show = locked(&self.shows).remove(&handle);
-        let since = show.as_ref().map_or(0, |s| s.since);
-        let mut targets = show.map(|s| s.moved).unwrap_or_default();
-        let moved_count = targets.len();
-        targets.extend(locked(&self.pins).iter().filter(|p| p.handle == handle).map(|p| p.moved));
+    fn end(&self, handle: u64, gone: &mut Gone<Self>) {
+        let mut targets = locked(&self.shows)
+            .remove(&handle)
+            .map(|show| show.moved)
+            .unwrap_or_default();
+        let mut pins = locked(&self.pins).remove(&handle).unwrap_or_default();
+        let moved = targets.len();
+        for pin in &mut pins {
+            if let Some((words, _)) = pin.moved.now
+                && let Some(next) = targets[..moved].iter().find(|m| m.words == words.slot)
+            {
+                pin.moved.now = next.now;
+            }
+            targets.push(pin.moved);
+        }
         if targets.is_empty() {
             return;
         }
         let left = self.sweep(handle, &targets);
-        let (moved, pinned) = targets.split_at(moved_count);
-        if left.is_empty() && pinned.is_empty() {
-            return;
-        }
-        let unpinned: SmallVec<[Pin; 1]> = {
-            let mut pins = locked(&self.pins);
-            let gone = pins
-                .extract_if(.., |p| p.handle == handle && !left.contains(&p.moved.words))
-                .collect();
-            for m in moved.iter().filter(|m| left.contains(&m.words)) {
-                if !pinned.iter().any(|p| p.words == m.words) {
-                    self.count(PINNED, 1);
-                    pins.push(Pin {
-                        handle,
-                        moved: *m,
-                        texture: old_texture.cloned(),
-                        destroyed: false,
-                        since,
-                    });
+        if !left.is_empty() {
+            gone.views.retain(|view| {
+                let Some(&target) = targets[..moved].iter().find(|m| m.view == view.view) else {
+                    return true;
+                };
+                if !left.contains(&target.words) {
+                    return true;
                 }
-            }
-            gone
-        };
-        for pin in unpinned {
-            self.count(UNPINNED, 1);
-            if pin.destroyed {
-                locked(&self.placeholders).given_back(pin.moved.view);
-            }
-            (self.retire)(Unpinned {
-                ctx: self.ctx,
-                view: pin.destroyed.then_some(pin.moved.view),
-                texture: pin.texture,
-                since: pin.since,
+                self.count(PINNED, 1);
+                pins.push(Pin {
+                    moved: target,
+                    texture: gone.textures.first().cloned(),
+                    since: gone.since,
+                });
+                false
             });
+        }
+        for pin in pins.extract_if(.., |pin| !left.contains(&pin.moved.words)) {
+            self.count(UNPINNED, 1);
+            gone.since = gone.since.min(pin.since);
+            gone.views.push(PreparedView {
+                view: pin.moved.view,
+                words: Some(pin.moved.words),
+            });
+            if let Some(texture) = pin.texture {
+                gone.textures.push(texture);
+            }
+        }
+        if !pins.is_empty() {
+            locked(&self.pins).insert(handle, pins);
         }
     }
 
+    fn pinned_handles(&self) -> Vec<u64> {
+        locked(&self.pins).keys().copied().collect()
+    }
+
     fn released(&self, handle: u64) {
+        if let Some(pins) = locked(&self.pins).get_mut(&handle) {
+            for pin in pins {
+                pin.moved.now = None;
+            }
+            return;
+        }
         let id = crate::d3d12x::slot_map::handle_image(handle);
         crate::d3d12x::release_slots::forget(&[id]);
     }
@@ -448,16 +430,8 @@ impl Card for NativeViews {
         ]
     }
 
-    /// Not a pinned view (destroyed with its pin), nor the shared zero view.
     fn destroy(&self, prepared: PreparedView) {
         let view = prepared.view;
-        if let Some(pin) = locked(&self.pins)
-            .iter_mut()
-            .find(|p| p.moved.view == view)
-        {
-            pin.destroyed = true;
-            return;
-        }
         {
             let mut placeholders = locked(&self.placeholders);
             if placeholders.shared.contains(&view) {
@@ -471,13 +445,9 @@ impl Card for NativeViews {
 }
 
 impl HandleViews<NativeViews> {
-    /// Retired only after every command buffer open then, or closed since its views began to be made ([`Gone::since`], [`Unpinned::since`]), has retired.
+    /// Retired only after every command buffer open then, or closed since its views began to be made ([`Gone::since`]), has retired.
     /// Not since 0: a list the title closed once and keeps would hold every view and texture let go after it was opened.
-    pub(crate) fn native_after_lists(mut card: NativeViews) -> Self {
-        card.retire = Box::new(|unpinned| {
-            let since = unpinned.since();
-            crate::d3d12x::sync::retire_since(unpinned, since)
-        });
+    pub(crate) fn native_after_lists(card: NativeViews) -> Self {
         Self::new(card, |gone: Gone<NativeViews>| {
             let since = gone.since();
             crate::d3d12x::sync::retire_since(gone, since)

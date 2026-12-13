@@ -286,6 +286,13 @@ pub fn attach() -> Result<Option<String>, String> {
             Err(why) => tracing::warn!(%why, "XeSS unavailable for this run"),
         }
     }
+    if let Some(fg) = &pengvin_gpu::settings::settings().xefg {
+        match xess::attach_fg(&fg.folder) {
+            Ok(()) => what.push_str(", Intel XeFG available on Vulkan"),
+            Err(why) if fg.enabled => return Err(why),
+            Err(why) => tracing::warn!(%why, "XeFG unavailable for this run"),
+        }
+    }
     serve_framegen(dir, &mut what)?;
     Ok(Some(what))
 }

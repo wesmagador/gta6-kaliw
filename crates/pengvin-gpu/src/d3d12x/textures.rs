@@ -1752,7 +1752,6 @@ fn extend_pending_retiles(notices: impl IntoIterator<Item = (u64, u64, u64)>) {
         PENDING_RETILES_ANY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
-static PAGE_OWNERS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 static ALIAS_FIND_WOULD_REFUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALIAS_FIND_MISSING_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALIAS_FIND_MISSING_COLOR_RT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5471,13 +5470,10 @@ pub fn landed_unchanged(at: u64, len: u64) {
     }
 }
 
-pub fn page_landed(number: u64, shown: &[(usize, usize)]) -> [u64; 2] {
-    let mut guard = PAGE_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let owners = guard.get_or_insert_with(HashMap::new);
+pub fn page_landed(_number: u64, shown: &[(usize, usize)]) -> [u64; 2] {
     let mut counts = [0, 0];
     for &(at, len) in shown {
         let va = at as u64;
-        owners.insert(number, va);
         let [marked, queued] = notify_mapped(va, len.max(PAGE as usize) as u64);
         counts[0] += marked;
         counts[1] += queued;

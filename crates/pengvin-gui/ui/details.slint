@@ -7,7 +7,7 @@ export struct RunFact { label: string, value: string }
 export struct FrameBand { x: float, mean: float, low: float, high: float, peak: float }
 
 // One figure: label above, value large; the headline figure in the accent colour.
-component StatTile inherits Card {
+export component StatTile inherits Card {
     in property <RunStat> stat;
     height: 96px;
     // Equal shares of the row whatever the label length.
@@ -19,7 +19,8 @@ component StatTile inherits Card {
     }
 }
 
-component FrametimeGraph inherits Card {
+export component FrametimeGraph inherits Card {
+    in property <float> trigger: -1;
     in property <[FrameBand]> bands;
     in property <string> note;
     in property <string> max-label;
@@ -56,6 +57,7 @@ component FrametimeGraph inherits Card {
                     height: 2px;
                     background: Ink.accent;
                 }
+                if root.trigger >= 0: Rectangle { x: plot.width * root.trigger; width: 2px; height: parent.height; background: Ink.text; }
             }
             MonoText { x: 0; y: 0; width: root.axis - Ink.space-3; text: root.max-label; color: Ink.muted; horizontal-alignment: right; }
             MonoText { x: 0; y: chart.height - self.preferred-height; width: root.axis - Ink.space-3; text: "0 ms"; color: Ink.muted; horizontal-alignment: right; }
@@ -77,13 +79,14 @@ component FrametimeGraph inherits Card {
                     height: max(1px, strip.height * b.peak);
                     background: b.peak == 1 ? Ink.accent : Ink.muted;
                 }
+                if root.trigger >= 0: Rectangle { x: strip.width * root.trigger; width: 2px; height: parent.height; background: Ink.text; }
             }
         }
     }
 }
 
 // Label and value rows under a section title, for figures and for facts.
-component FactsCard inherits Card {
+export component FactsCard inherits Card {
     in property <string> title;
     in property <[RunFact]> facts;
     VerticalLayout {

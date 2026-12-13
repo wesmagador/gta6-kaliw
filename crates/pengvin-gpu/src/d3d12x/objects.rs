@@ -335,6 +335,11 @@ impl Registry {
         self.objects.len()
     }
 
+    pub(crate) fn has_stage(&self, key: &[u8; 32]) -> bool {
+        let slots = self.objects.slots.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(slots.get(key), Some(Slot::Made(object)) if object.strong_count() != 0)
+    }
+
     fn compiled(self: &Arc<Self>, shader: VkShaderEXT, spirv_key: Option<[u8; 32]>) -> Arc<Compiled> {
         Arc::new(Compiled { shader, spirv_key, serial: SERIAL.fetch_add(1, Ordering::Relaxed), registry: self.clone() })
     }

@@ -340,8 +340,8 @@ impl Policy {
         token
     }
 
-    /// WaitFrameEventX's display flip: until the present of `token` was handed over, then until every present
-    /// authorised before is settled on the screen (at most [`UNSHOWN_MOST_NS`]), then to the next present's deadline
+    /// WaitFrameEventX's display flip: until the present of `token` was handed over, then, with presents synced to the
+    /// screen, until every present authorised before is settled on it (at most [`UNSHOWN_MOST_NS`]), then to the next present's deadline
     /// (within the title's timeout), then until the card is done with it (`reached`, given the time left). An unknown
     /// or zero token ends at once; a poll times out at once.
     pub(crate) fn flip(&self, token: u64, timeout_ms: u32, flags: u32, reached: impl FnOnce((u64, u64), Option<u64>) -> bool) -> HRESULT {
@@ -369,7 +369,8 @@ impl Policy {
         };
         // Then until every present authorised before is settled on the screen: no frame is queued behind one not shown.
         let until = std::time::Instant::now() + std::time::Duration::from_nanos(UNSHOWN_MOST_NS);
-        while st.unshown > 0 {
+        let display = if st.unshown > 0 && st.schedule.aim_enabled() { crate::light::start() } else { None };
+        while st.unshown > 0 && st.schedule.aim_enabled() {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
@@ -381,13 +382,17 @@ impl Policy {
         // alone, 101 ms from its frame's beginning to the first pixel against 68).
         let due = st.due();
         drop(st);
+        crate::light::Counter::DisplayWait.since(display);
         let until = deadline.map_or(due, |d| due.min(d));
         if !poll && until > self.clock.now() {
             self.clock.sleep_until(until);
         }
         let Some(point) = point else { return S_OK };
         let left = if poll { Some(0) } else { deadline.map(|d| d.saturating_sub(self.clock.now())) };
-        if reached(point, left) { S_OK } else { TIMEOUT }
+        let wait = if poll { None } else { crate::light::start() };
+        let ready = reached(point, left);
+        crate::light::Counter::FlipWait.since(wait);
+        if ready { S_OK } else { TIMEOUT }
     }
 
     /// PresentX's present of `token`: sleeps to its deadline, the cadence after the present before or the screen's
@@ -421,10 +426,13 @@ impl Policy {
         let arrived = self.clock.now();
         let deadline = due;
         if arrived < deadline {
+            let start = crate::light::start();
             self.clock.sleep_until(deadline);
+            crate::light::Counter::Limiter.since(start);
         }
         let mut st = self.state();
         if sim_wake != 0 && arrived >= sim_wake {
+            crate::light::Counter::Work.add(arrived - sim_wake);
             st.record_work(arrived - sim_wake);
         }
         let at = arrived.max(deadline);
@@ -611,11 +619,17 @@ pub fn frame_trace_mark(frame: u64, phase: u8) {
     if phase != PACE_WAIT || frame == u64::MAX {
         return;
     }
+    let start = crate::light::start();
+    if start.is_some() { crate::light::simulation(); }
     match frame_start_running() {
-        FrameStart::AntiLag => policy().anti_lag_input(frame),
+        FrameStart::AntiLag => {
+            policy().anti_lag_input(frame);
+            crate::light::Counter::AntiLag.since(start);
+        }
         FrameStart::PresentTimed => {
             crate::vk::anti_lag::leave();
             policy().pace_sim_origin(frame);
+            crate::light::Counter::Limiter.since(start);
         }
         FrameStart::Off => crate::vk::anti_lag::leave(),
     }

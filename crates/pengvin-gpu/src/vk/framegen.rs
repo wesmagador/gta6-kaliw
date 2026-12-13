@@ -144,6 +144,8 @@ fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
     }
 }
 
+pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
+
 pub(crate) fn state() -> (FrameGen, u64) {
     let state = state_of(switched_on(), can_stand(), crate::frame::samples_presents(), holds_queue());
     (state, COUNTS.generated.load(Ordering::Relaxed))

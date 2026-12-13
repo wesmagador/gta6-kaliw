@@ -2,7 +2,7 @@
 //! before anything reads it. Registers are function variables stored at every write, so a register
 //! written twice in a block is stored twice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::ops::*;
 
@@ -25,7 +25,8 @@ pub(super) fn drop_overwritten_stores(
     if dead.is_empty() {
         return;
     }
-    let dead: HashSet<usize> = dead.into_iter().collect();
+    dead.sort_unstable();
+    let mut dead = dead.into_iter().peekable();
     let mut out = Vec::with_capacity(words.len());
     let mut out_owners = owners.as_ref().map(|o| Vec::with_capacity(o.len()));
     let mut at = 0;
@@ -34,7 +35,7 @@ pub(super) fn drop_overwritten_stores(
     at += 5;
     while at < words.len() {
         let len = (words[at] >> 16) as usize;
-        if !dead.contains(&at) {
+        if dead.next_if_eq(&at).is_none() {
             out.extend_from_slice(&words[at..at + len]);
             if let (Some(dst), Some(src)) = (out_owners.as_mut(), owners.as_ref()) {
                 dst.push(src[k]);
@@ -71,18 +72,32 @@ fn instructions(words: &[u32], from: usize, to: usize) -> impl Iterator<Item = (
 fn overwritten_in(words: &[u32], from: usize, to: usize, dead: &mut Vec<usize>) {
     // Function variables whose id is used only as the pointer of a load or a store: nothing else
     // reaches their memory (no access chain, no call argument, no copy).
-    let mut vars: HashSet<u32> = instructions(words, from, to)
-        .filter(|&(_, op, a)| op == OP_VARIABLE && a[2] == SC_FUNCTION)
-        .map(|(_, _, a)| a[1])
-        .collect();
+    let mut vars = Vec::new();
+    for (_, op, a) in instructions(words, from, to) {
+        if op == OP_VARIABLE && a[2] == SC_FUNCTION {
+            let id = a[1] as usize;
+            if id >= vars.len() {
+                vars.resize(id + 1, false);
+            }
+            vars[id] = true;
+        }
+    }
+    if vars.is_empty() {
+        return;
+    }
+    let mut escape = |id: u32| {
+        if let Some(var) = vars.get_mut(id as usize) {
+            *var = false;
+        }
+    };
     for (_, op, a) in instructions(words, from, to) {
         if op == OP_SWITCH {
             // OpSwitch selector default [literal target]...
-            for id in a.iter().take(2) {
-                vars.remove(id);
+            for &id in a.iter().take(2) {
+                escape(id);
             }
             for pair in a.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
-                vars.remove(&pair[1]);
+                escape(pair[1]);
             }
             continue;
         }
@@ -120,8 +135,8 @@ fn overwritten_in(words: &[u32], from: usize, to: usize, dead: &mut Vec<usize>) 
             | OP_IMAGE_DREF_GATHER => (&a[..a.len().min(5)], a.get(6..).unwrap_or(&[])),
             _ => (a, &a[..0]),
         };
-        for id in before.iter().chain(after) {
-            vars.remove(id);
+        for &id in before.iter().chain(after) {
+            escape(id);
         }
     }
     // The last store to each variable in the current block, not read since.
@@ -132,7 +147,7 @@ fn overwritten_in(words: &[u32], from: usize, to: usize, dead: &mut Vec<usize>) 
             OP_LOAD => {
                 pending.remove(&a[2]);
             }
-            OP_STORE if vars.contains(&a[0]) => {
+            OP_STORE if vars.get(a[0] as usize) == Some(&true) => {
                 if let Some(earlier) = pending.insert(a[0], at) {
                     dead.push(earlier);
                 }
@@ -227,5 +242,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn removes_stores_overwritten_in_reverse_order() {
+        let (x, y, a, b) = (10, 11, 20, 21);
+        let mut words = vec![0x0723_0203, 0x0001_0600, 0, 40, 0];
+        words.extend(inst(OP_FUNCTION, &[1, 30, 0, 31]));
+        words.extend(inst(OP_LABEL, &[32]));
+        words.extend(inst(OP_VARIABLE, &[2, x, SC_FUNCTION]));
+        words.extend(inst(OP_VARIABLE, &[2, y, SC_FUNCTION]));
+        let mut expected = words.clone();
+        words.extend(inst(OP_STORE, &[x, a]));
+        words.extend(inst(OP_STORE, &[y, a]));
+        let tail = [
+            inst(OP_STORE, &[y, b]),
+            inst(OP_STORE, &[x, b]),
+            inst(OP_RETURN_VALUE, &[b]),
+            inst(OP_FUNCTION_END, &[]),
+        ];
+        words.extend(tail.iter().flatten());
+        expected.extend(tail.iter().flatten());
+
+        drop_overwritten_stores(&mut words, None);
+
+        assert_eq!(words, expected);
     }
 }

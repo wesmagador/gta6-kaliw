@@ -127,6 +127,7 @@ mod rva {
 const HUD_SIZE_OFFSET: usize = 0x20;
 const HUD_MEM: usize = 0x2000;
 const PAGES_MEM: usize = 0x10_0000;
+pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static LIVE_UI_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -788,7 +789,7 @@ pub fn apply_boot_patches(
     if let Some(px) = pool_px {
         if let Some(pages_addr) = alloc_near_image(base, PAGES_MEM) {
             let pages_rva = pages_addr.wrapping_sub(base);
-            let pages = (0x2c60u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
+            let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
             let mut c = vec![0x90; 7];
             c.push(0xbe);
             c.extend(pages.to_le_bytes());
@@ -989,6 +990,10 @@ pub fn apply_boot_patches(
         }
     }
 
+    if resolution::three_by_two((rx, ry)) && let Some(scale) = resolution::asked_render_scale() {
+        let site = &resolution::OWN_SCALE;
+        patches.push((site.at, site.bytes.to_vec(), resolution::own_scale_code(scale)));
+    }
     let output = if separate {
         resolution::output_overlay_code(Some((rx, ry)), ui_size_at)
     } else {

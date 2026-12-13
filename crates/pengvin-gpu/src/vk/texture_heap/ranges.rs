@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BLOCK: u64 = 64 << 20;
+pub const BLOCK: u64 = 16 << 20;
 
 pub const SMALL_MOST: u64 = 128 << 10;
 
@@ -55,6 +55,12 @@ pub struct Stats {
     pub own_bytes: u64,
 }
 
+struct Gap {
+    start: u64,
+    len: u64,
+    at: u64,
+}
+
 struct Block {
     key: Key,
     retired: bool,
@@ -86,11 +92,20 @@ impl Block {
         self.by_size.remove(&(len, start));
     }
 
-    fn take(&mut self, size: u64, align: u64) -> Option<u64> {
-        let (start, len, at) = self.by_size.range((size, 0)..).find_map(|&(len, start)| {
+    fn gap(&self, size: u64, align: u64) -> Option<Gap> {
+        self.by_size.range((size, 0)..).find_map(|&(len, start)| {
             let at = start.next_multiple_of(align);
-            (at + size <= start + len).then_some((start, len, at))
-        })?;
+            (at + size <= start + len).then_some(Gap { start, len, at })
+        })
+    }
+
+    fn take(&mut self, size: u64, align: u64) -> Option<u64> {
+        let gap = self.gap(size, align)?;
+        Some(self.occupy(gap, size))
+    }
+
+    fn occupy(&mut self, gap: Gap, size: u64) -> u64 {
+        let Gap { start, len, at } = gap;
         self.remove(start, len);
         if at > start {
             self.insert(start, at - start);
@@ -100,7 +115,7 @@ impl Block {
             self.insert(end, start + len - end);
         }
         self.used += size;
-        Some(at)
+        at
     }
 }
 
@@ -181,31 +196,33 @@ impl Ranges {
             class: Class::of(size),
         };
         let align = align.max(1);
-        let mut empty = None;
-        for (block, b) in self.blocks.iter_mut().enumerate() {
-            if b.key.memory_type != memory_type || b.retired {
+        let mut best = None;
+        let mut fullest = 0;
+        for (block, b) in self.blocks.iter().enumerate() {
+            if b.retired || b.key.memory_type != memory_type || self.block - b.used < size {
                 continue;
             }
-            if pack && b.used == 0 {
-                empty.get_or_insert(block);
-            } else if b.key == key
-                && let Some(offset) = b.take(size, align)
-            {
-                return Fit::Placed(Place {
-                    block,
-                    offset,
-                    size,
-                });
+            if b.key.class != key.class && !(pack && b.used == 0) {
+                continue;
+            }
+            if best.is_some() && b.used <= fullest {
+                continue;
+            }
+            if let Some(gap) = b.gap(size, align) {
+                best = Some((block, gap));
+                fullest = b.used;
+                if !pack || fullest + size == self.block {
+                    break;
+                }
             }
         }
-        let Some(block) = empty else {
+        let Some((block, gap)) = best else {
             return Fit::NewBlock(key);
         };
-        self.blocks[block].key = key;
-        Fit::Placed(
-            self.take_in(block, size, align)
-                .expect("an empty block fits the range"),
-        )
+        let b = &mut self.blocks[block];
+        b.key = key;
+        let offset = b.occupy(gap, size);
+        Fit::Placed(Place { block, offset, size })
     }
 
     pub fn add_block(&mut self, key: Key) -> usize {

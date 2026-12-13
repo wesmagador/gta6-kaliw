@@ -98,18 +98,40 @@ fn check(name: &str, code: i32) -> Result<(), String> {
     }
 }
 
-pub(super) fn attach() -> Result<String, String> {
-    let (dir, preset) = REQUEST.get().ok_or("XeSS was not requested")?;
-    let resolver = compat::Compat(crate::HleResolver::new(crate::HostPolicy::none()));
-    let (base, modules) = unsafe { pengvin_loader::load_late(DLL, dir, &|_| false, &resolver) }
+pub(super) fn attach_fg(dir: &Path) -> Result<(), String> {
+    use pengvin_gpu::vk::dlssg::xefg;
+    let ctx = VkContext::global().map_err(|e| e.to_string())?;
+    if ctx.extensions.xefg.is_none() || ctx.dev.cmd_push_descriptor_set_khr.is_none() {
+        return Err("XeFG requires robust access, integer dot products, push descriptors and 204 bytes of push constants".into());
+    }
+    let programs = std::fs::read(dir.join(xefg::ARCHIVE)).map_err(|e| format!("XeFG shaders: {e}"))?;
+    let base = load_intel(dir, xefg::DLL, true)?;
+    unsafe { xefg::install(base, &programs) }
+}
+
+fn load_intel(dir: &Path, dll: &str, fg: bool) -> Result<usize, String> {
+    let resolver = compat::Compat {
+        hle: crate::HleResolver::new(crate::HostPolicy::none()),
+        frame_generation: fg,
+    };
+    let (base, modules) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver) }
         .map_err(|e| e.to_string())?
-        .ok_or("missing libxess.dll")?;
+        .ok_or_else(|| format!("missing {dll}"))?;
+    if fg && !modules.iter().any(|m| m.base == base && m.name.eq_ignore_ascii_case(dll)) {
+        return Err(format!("{dll} already loaded outside the XeFG loader"));
+    }
     for module in modules {
         if !module.bound.missing.is_empty() {
-            return Err(format!("XeSS: missing imports {:?}", module.bound.missing));
+            return Err(format!("{dll}: missing imports {:?}", module.bound.missing));
         }
     }
-    crate::runtime::set_image_path(base, &dir.join(DLL));
+    crate::runtime::set_image_path(base, &dir.join(dll));
+    Ok(base)
+}
+
+pub(super) fn attach() -> Result<String, String> {
+    let (dir, preset) = REQUEST.get().ok_or("XeSS was not requested")?;
+    let base = load_intel(dir, DLL, false)?;
     let load = |name: &str| {
         pengvin_loader::proc_address(base, name, &|_, _| None)
             .ok_or_else(|| format!("{DLL} has no {name}"))

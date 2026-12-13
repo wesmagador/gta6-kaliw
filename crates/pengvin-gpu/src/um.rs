@@ -395,6 +395,19 @@ impl Requested {
         if end == at {
             return;
         }
+        self.forget(at..end);
+        self.0.insert(
+            at,
+            AskedRange {
+                len,
+                combined,
+                heap,
+            },
+        );
+    }
+
+    fn forget(&mut self, range: std::ops::Range<usize>) {
+        let (at, end) = (range.start, range.end);
         let over: Vec<(usize, AskedRange)> = self
             .0
             .range(..end)
@@ -412,7 +425,6 @@ impl Requested {
                 self.0.insert(end, AskedRange { len: kept_end - end, ..was });
             }
         }
-        self.0.insert(at, AskedRange { len, combined, heap });
     }
 
     pub(crate) fn combined(&self) -> Vec<(u64, u64)> {
@@ -436,6 +448,15 @@ static ASKED: Mutex<Requested> = Mutex::new(Requested(BTreeMap::new()));
 
 pub fn asked(at: usize, len: usize, combined: bool, heap: bool) {
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).ask(at, len, combined, heap);
+}
+
+pub fn forget_asked(range: std::ops::Range<usize>) {
+    if !range.is_empty() {
+        ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(range);
+    }
 }
 
 pub(crate) fn asked_combined() -> Vec<(u64, u64)> {
@@ -1238,6 +1259,15 @@ impl Um {
     }
 
     fn memory_of(&self, bytes: u64, memory_type: u32, site: crate::footprint::Site) -> Option<(u64, usize)> {
+        let (memory, window) = self.mapped_memory(bytes, memory_type, site)?;
+        if !self.stored(memory, bytes, Some(memory_type) == self.vram) {
+            unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) };
+            return None;
+        }
+        Some((memory, window))
+    }
+
+    fn mapped_memory(&self, bytes: u64, memory_type: u32, site: crate::footprint::Site) -> Option<(u64, usize)> {
         use crate::vk::ffi::*;
         let export = VkExportMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -1272,10 +1302,6 @@ impl Um {
                 result = mapped,
                 "unified memory: the driver's memory not mapped"
             );
-            unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) };
-            return None;
-        }
-        if !self.stored(memory, bytes, Some(memory_type) == self.vram) {
             unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) };
             return None;
         }
@@ -2323,7 +2349,7 @@ pub(crate) fn pager_memory(bytes: usize) -> Option<(u64, usize)> {
     if room.free.saturating_sub(room.reserve) < bytes as u64 {
         return None;
     }
-    um.memory_of(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
+    um.mapped_memory(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
 }
 
 /// Device-local, exportable, mapped memory from the host-visible card type (resizable BAR): `(VkDeviceMemory, CPU address)`.
@@ -3772,7 +3798,7 @@ impl Um {
         let headroom = ctx.heap_headroom(heap);
         let physical = crate::d3d12x::slot_map::refresh_budget();
         if budget != 0
-            && (tight() || free < 2 * headroom || physical.vram_low())
+            && (tight() || free < 2 * headroom || physical.vram_low() || tick().is_multiple_of(10))
             && crate::d3d12x::streamed::trim_heap(heap, free < headroom)
         {
             let (budget, usage) = ctx.heap_budget(heap)?;

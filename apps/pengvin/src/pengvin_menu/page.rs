@@ -150,6 +150,8 @@ const H_OPT_PERF_ALPHA: u32 = 0x5056_0217;
 const H_DESC_PERF_ALPHA: u32 = 0x5056_0218;
 const H_OPT_PERF_BACKGROUND: u32 = 0x5056_0219;
 const H_DESC_PERF_BACKGROUND: u32 = 0x5056_021a;
+const H_OPT_MINIMAP_ZOOM: u32 = 0x5056_021b;
+const H_DESC_MINIMAP_ZOOM: u32 = 0x5056_021c;
 
 const H_OPT_UPS_ACTIVE: u32 = 0x5056_0301;
 const H_DESC_UPS_ACTIVE: u32 = 0x5056_0302;
@@ -229,6 +231,9 @@ const H_OPT_ABOUT_GPU: u32 = 0x5056_0605;
 const H_DESC_ABOUT_GPU: u32 = 0x5056_0606;
 const H_OPT_ABOUT_TITLE: u32 = 0x5056_0607;
 const H_DESC_ABOUT_TITLE: u32 = 0x5056_0608;
+const H_OPT_CAPTURE: u32 = 0x5056_060d;
+const H_END_CAPTURE: u32 = 0x5056_060e;
+const H_DESC_CAPTURE: u32 = 0x5056_060f;
 const H_OPT_DIAG: u32 = 0x5056_0609;
 const H_DESC_DIAG: u32 = 0x5056_060a;
 const H_OPT_RUN_BENCHMARK: u32 = 0x5056_060b;
@@ -251,6 +256,7 @@ const H_DIS_PERF_HUD_NO_PANEL: u32 = 0x5056_0713;
 pub const ACT_SAVE_NOW: u32 = 0x5056_a001;
 pub const ACT_RESET_DEFAULTS: u32 = 0x5056_a002;
 pub const ACT_LOG_DIAG: u32 = 0x5056_a003;
+const ACT_CAPTURE: u32 = 0x5056_a006;
 const ACT_RUN_BENCHMARK: u32 = 0x5056_a005;
 
 const ABOUT: [(u32, u32); 4] = [
@@ -317,6 +323,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_FOV, b"Higher values show more of the scene.\0"),
     (H_OPT_HUD, b"HUD and Minimap Size\0"),
     (H_DESC_HUD, b"Resizes the HUD and minimap.\0"),
+    (H_OPT_MINIMAP_ZOOM, b"Minimap Zoom\0"),
+    (H_DESC_MINIMAP_ZOOM, b"Lower levels show more of the area. Level 5 keeps the original zoom.\0"),
 
     (H_OPT_UPS_ACTIVE, b"Upscaling Method\0"),
     (H_DESC_UPS_ACTIVE, b"\0"),
@@ -392,6 +400,9 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_ABOUT_BUILD, b"Build\0"),
     (H_OPT_ABOUT_TITLE, b"Console\0"),
     (H_OPT_ABOUT_GPU, b"Graphics Device\0"),
+    (H_OPT_CAPTURE, b"Capture Performance\0"),
+    (H_END_CAPTURE, b"Finish Capture\0"),
+    (H_DESC_CAPTURE, b"Records up to 30 seconds. Shift+F3 starts or stops a capture during play.\0"),
     (H_OPT_DIAG, b"Save Diagnostics\0"),
     (H_DESC_DIAG, b"Writes system and settings details to pengvin-menu.log.\0"),
 
@@ -401,7 +412,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_NEED_MBLUR, b"Requires Motion Blur.\0"),
     (H_DIS_BUILTIN_FIXED, b"Requires upscaling.\0"),
     (H_DIS_FG_OFF, b"Requires Frame Generation.\0"),
-    (H_DIS_FSR3_2X_ONLY, b"AMD FSR 3 only supports 2x.\0"),
+    (H_DIS_FSR3_2X_ONLY, b"This provider adds one frame per rendered frame.\0"),
     (H_DIS_UPS_OFF, b"Requires upscaling.\0"),
     (H_DIS_FRAME_GEN, b"Choose FSR, DLSS or XeSS upscaling.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Controlled by the upscaler.\0"),
@@ -446,13 +457,14 @@ static LBL_WIN_MODE: [&[u8]; 2] = [
     b"Fullscreen   1\0",
     b"Windowed   2\0",
 ];
-static LBL_ASPECT_RATIO: [&[u8]; 6] = [
+static LBL_ASPECT_RATIO: [&[u8]; config::ASPECTS.len()] = [
     b"Auto   1\0",
     b"16:9   2\0",
     b"16:10   3\0",
     b"21:9   4\0",
     b"32:9   5\0",
     b"4:3   6\0",
+    b"3:2   7\0",
 ];
 fn quality_labels() -> &'static [&'static [u8]] {
     use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
@@ -1150,6 +1162,10 @@ fn handle_action_hash(h: u32) -> bool {
             super::log("[PengVIn] Reset PengVIn defaults on close");
             true
         }
+        ACT_CAPTURE => {
+            pengvin_gpu::light::toggle();
+            true
+        }
         ACT_LOG_DIAG => {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let opens = PAGE_OPEN_COUNT.load(Ordering::Relaxed);
@@ -1298,6 +1314,7 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
         let val = match item.setting_id {
             SID_WIN_MODE => draft::window_mode(),
             SID_ASPECT_RATIO => draft::aspect_ratio(),
+            SID_MINIMAP_ZOOM => draft::minimap_zoom(),
             SID_OUT_RES => draft::output_res_preset(),
             SID_UPS_ACTIVE => upscaler_compact_idx(draft::upscaler_backend()),
             SID_UPS_QUAL => draft::quality(),
@@ -1430,6 +1447,10 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         SID_ASPECT_RATIO => {
             draft::set_aspect_ratio(v);
             super::log(&format!("[PengVIn] Setting changed: Aspect Ratio = {}", config::aspect_ratio_name(v)));
+        }
+        SID_MINIMAP_ZOOM => {
+            draft::set_minimap_zoom(v);
+            super::log(&format!("[PengVIn] Setting changed: Minimap Zoom = {v}"));
         }
         SID_OUT_RES => {
             if config::output_res_value(v).is_some() {
@@ -1840,7 +1861,7 @@ fn sync_dependent_rows_in_place() {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let (disabled, reason, new_max) = match fg_model {
                         0 => (true, H_DIS_FG_OFF, 2),
-                        1 => (true, H_DIS_FSR3_2X_ONLY, 0),
+                        1 | 4 => (true, H_DIS_FSR3_2X_ONLY, 0),
                         _ => (false, 0, 4),
                     };
                     item.hdr.state = u8::from(disabled);
@@ -1975,6 +1996,7 @@ static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 
 fn live_state() -> u32 {
     1 | ((draft::window_mode() as u32) << 1)
+        | (u32::from(pengvin_gpu::light::capturing()) << 5)
         | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
         | (u32::from(config::frame_generation()) << 3)
         | (u32::from(draft::display_changed() || draft::picked_view_distance()) << 4)
@@ -2062,7 +2084,7 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 }
 
 pub(super) fn queue_native_action(hash: u32) -> bool {
-    if !matches!(hash, ACT_RUN_BENCHMARK | ACT_SAVE_NOW | ACT_RESET_DEFAULTS | ACT_LOG_DIAG)
+    if !matches!(hash, ACT_RUN_BENCHMARK | ACT_SAVE_NOW | ACT_RESET_DEFAULTS | ACT_LOG_DIAG | ACT_CAPTURE)
     {
         return false;
     }
@@ -2413,7 +2435,7 @@ fn shared_key(hash: u32) -> Option<&'static str> {
 fn pinned_note(hash: u32) -> Option<&'static str> {
     let key = shared_key(hash)?;
     let pinned = config::pinned(key)
-        || (hash == H_DESC_FG_BACKEND && config::pinned(shared::DLSS_GENERATION))
+        || (hash == H_DESC_FG_BACKEND && (config::pinned(shared::DLSS_GENERATION) || config::pinned(shared::XEFG)))
         || (hash == H_DESC_UPS_ACTIVE && config::pinned(shared::DLSS));
     pinned.then_some("Launch options override saved settings.")
 }
@@ -2589,7 +2611,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let win_val = draft::window_mode().min(1);
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_DISPLAY, sort_order: 100 });
                 push_item_to_section(base, s1, new_int_item(1000, H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, draft::aspect_ratio(), 0, 5, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, draft::aspect_ratio(), 0, config::LAST_ASPECT, 1, false, 0));
                 push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, draft::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
                 push_item_to_section(base, s1, new_float_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
                 push_item_to_section(base, s1, new_bool_item(970, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, draft::vsync_enabled(), false, 0));
@@ -2599,6 +2621,9 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let s2 = get_sec(items, &SectionKey { hash: H_SEC_CAMERA_HUD, sort_order: 90 });
                 push_item_to_section(base, s2, new_float_item(1000, H_OPT_FOV, H_DESC_FOV, SID_FOV, draft::fov_scale(), 0.5, 2.0, 0.05, false, 0));
                 push_item_to_section(base, s2, new_float_item(990, H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
+                if super::hook::minimap_zoom_available() {
+                    push_item_to_section(base, s2, new_int_item(980, H_OPT_MINIMAP_ZOOM, H_DESC_MINIMAP_ZOOM, SID_MINIMAP_ZOOM, draft::minimap_zoom(), 1, 10, 1, false, 0));
+                }
 
                 let s3 = get_sec(items, &SectionKey { hash: H_SEC_PERF_HUD, sort_order: 85 });
                 let off = !draft::perf_hud_shown();
@@ -2625,8 +2650,8 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, s1, new_int_item(988, H_OPT_FG_BACKEND, H_DESC_FG_BACKEND, SID_FG_BACKEND,
                     fg_backend_compact_idx(fg), 0, cc.fg_backends.len() as i32 - 1, 1, disabled, H_DIS_FRAME_GEN));
                 push_item_to_section(base, s1, new_int_item(987, H_OPT_FG_MODE, H_DESC_FG_MODE, SID_FG_MODE,
-                    draft::multiplier(), 0, if fg >= 2 { 4 } else { 0 }, 1, fg < 2,
-                    if fg == 1 { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
+                    draft::multiplier(), 0, if matches!(fg, 2 | 3) { 4 } else { 0 }, 1, !matches!(fg, 2 | 3),
+                    if matches!(fg, 1 | 4) { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
                 push_item_to_section(base, s1, new_int_item(985, H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_POSTFX, sort_order: 90 });
@@ -2643,6 +2668,10 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let diagnostics = get_sec(items, &SectionKey { hash: H_SEC_RUNTIME, sort_order: 100 });
                 push_item_to_section(base, diagnostics, new_bool_item(1000, H_OPT_VERBOSE, H_DESC_VERBOSE, SID_VERBOSE, draft::verbose_logging(), false, 0));
                 push_item_to_section(base, diagnostics, new_action_item(990, H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None));
+                if pengvin_gpu::light::available() {
+                    let title = if pengvin_gpu::light::capturing() { H_END_CAPTURE } else { H_OPT_CAPTURE };
+                    push_item_to_section(base, diagnostics, new_action_item(980, title, H_DESC_CAPTURE, ACT_CAPTURE, None));
+                }
                 let about = get_sec(items, &SectionKey { hash: H_SEC_ABOUT, sort_order: 90 });
                 for (index, (title, desc)) in ABOUT.into_iter().enumerate() {
                     push_item_to_section(base, about, new_action_item(1000 - 10 * index as u32, title, desc, 0, Some(desc)));

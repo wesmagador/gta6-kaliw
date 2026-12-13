@@ -125,6 +125,8 @@ pub struct Args {
     json: bool,
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "normal", help = "Record a profile. =full adds hardware counters and alternates stamped and bare frames; deep frames disturb timing.")]
     profiling: Option<Capture>,
+    #[arg(long, help = "Keep 60 seconds of performance history. Shift+F3 captures another 30 seconds.")]
+    light: bool,
     /// Arguments for the title, after `--`.
     #[arg(last = true)]
     title_args: Vec<String>,
@@ -191,6 +193,11 @@ pub fn run(args: Args) -> ExitCode {
     if let Some(scene) = &args.scene {
         // First, so that --set and the rest still change what it sets.
         asked.flags.insert(0, scene::flag(scene));
+    }
+    if args.light {
+        let mut layer = SettingsLayer::default();
+        layer.run.performance_history = Some(true);
+        asked.flags.insert(0, Flag { name: "--light".to_owned(), layer });
     }
     let profiling = args.profiling.is_some();
     if matches!(args.profiling, Some(Capture::Full)) {
@@ -294,6 +301,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         None => None,
     };
     let title_pid = std::sync::atomic::AtomicU32::new(0);
+    let history = std::sync::Mutex::new(crate::light::History::new(&run, plan.settings.run.performance_history));
     let result = child::watched_with_messages(
         &spec,
         reporter,
@@ -310,11 +318,14 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
             recording.watch(pid);
         },
         &|message, lost| {
-            if let Some(benchmark) = &benchmark {
+            if let Message::Performance { batch } = message {
+                history.lock().unwrap_or_else(|e| e.into_inner()).receive(batch, reporter);
+            } else if let Some(benchmark) = &benchmark {
                 benchmark.heard(message, lost);
             }
         },
     );
+    history.into_inner().unwrap_or_else(|e| e.into_inner()).finish(reporter);
     if let Some(benchmark) = benchmark {
         benchmark.finish(&result);
     }

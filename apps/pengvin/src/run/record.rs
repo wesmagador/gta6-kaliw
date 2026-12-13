@@ -488,6 +488,36 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_channel_faults_mark_device_loss_only_for_the_titles_process_and_card() {
+        // Arrange: Xid 13 and 43 were added by fd9d71a11. Xid 45 is a nonfatal control.
+        let gpus = vec!["0000:01:00".to_owned()];
+        for number in [13, 43, 45] {
+            for (pci, pid, attributed) in [
+                ("0000:01:00", "3367555", true),
+                ("0000:01:00", "9999", false),
+                ("0000:02:00", "3367555", false),
+                ("0000:01:00", "'<unknown>'", false),
+            ] {
+                let line = format!(
+                    "Dec 12 20:00:00 host kernel: NVRM: Xid (PCI:{pci}): {number}, pid={pid}, name=pengvin, channel 0x00000001\n"
+                );
+
+                // Act: classify the parsed kernel report as a completed run would.
+                let report = parse_kernel(&line, Some(3367555), &gpus);
+                let actual = outcome(Exit::Code(0), false, false, &report, None);
+
+                // Assert: an unrelated or unattributed fault cannot turn a clean exit into device loss.
+                let expected = if attributed && number != 45 {
+                    Outcome::DeviceLost
+                } else {
+                    Outcome::Exited
+                };
+                assert_eq!(actual, expected, "Xid {number}, PCI {pci}, PID {pid}");
+            }
+        }
+    }
+
+    #[test]
     fn xid_optional_fields_parse() {
         let parsed = parse_xid("NVRM: Xid 79").unwrap();
         assert_eq!(parsed.number, 79);

@@ -2810,6 +2810,7 @@ fn make_graphics(
     });
     let mut made = Vec::with_capacity(plan.len());
     for planned in &plan {
+        let skipped_pixel = std::cell::Cell::new(None);
         let refused: RefCell<Option<StageRefusal>> = RefCell::new(None);
         let _making = pengvin_probe::span!("pipeline: a graphics stage is made");
         let started = std::time::Instant::now();
@@ -2819,16 +2820,40 @@ fn make_graphics(
             &|key| vk.stored_object(key),
             &|sk| vk.stored_object_by_spirv(sk),
             &|| {
-            match planned_spirv(staged, planned.source) {
-                Ok(spirv) => spirv,
-                Err(why) => {
-                    *refused.borrow_mut() = Some(why);
-                    Arc::new(Err(String::new()))
+                let mut source = planned.source;
+                if let Source::Rect { pixel: Some(at), vertex } = source
+                    && let Some(pixel) = plan.iter().find(|p| p.source == Source::Title(at))
+                {
+                    // The hint can go stale. The pixel stage still has to load or build its object.
+                    let key = pixel.input.key();
+                    let (_, code, opts) = &staged[at];
+                    if (objects::Registry::global().has_stage(&key) || vk.object_is_stored(&key))
+                        && pengvin_shader::spirv::rect_interpolates_all(code, &backend::shader_options(opts, false))
+                    {
+                        skipped_pixel.set(Some(at));
+                        source = Source::Rect { vertex, pixel: None };
+                    }
                 }
-            }
-        });
+                match planned_spirv(staged, source) {
+                    Ok(spirv) => spirv,
+                    Err(why) => {
+                        *refused.borrow_mut() = Some(why);
+                        Arc::new(Err(String::new()))
+                    }
+                }
+            },
+        );
         let took = started.elapsed();
-        let (object, how) = match (object, refused.into_inner()) {
+        let mut refused = refused.into_inner();
+        // Keep the original refusal order: vertex translation, pixel translation, then geometry.
+        if object.is_err()
+            && let Some(at) = skipped_pixel.get()
+            && !matches!(refused, Some(StageRefusal::Translation(..)))
+            && let Err(why) = planned_spirv(staged, Source::Title(at))
+        {
+            refused = Some(why);
+        }
+        let (object, how) = match (object, refused) {
             (Ok(object), _) => {
                 if object.1 == Made::DeltaBinary {
                     vk.record_delta_hit();
@@ -3138,7 +3163,7 @@ fn plain_graphics<'a>(
     graphics_from_containers([vs, ps, ds, hs, gs, None], &layout, FixedState::from_plain(desc), for_title)
 }
 
-fn plain_compute(container: &[u8], compact: bool) -> Result<PipelineState, String> {
+pub(crate) fn plain_compute(container: &[u8], compact: bool) -> Result<PipelineState, String> {
     let progs = container_programs(container)?;
     let cs = pick(&progs, &[HwStage::Cs]).ok_or_else(|| "missing CS stage".to_string())?;
     Ok(build_compute_pso(cs, compact))
@@ -3322,6 +3347,11 @@ fn origin_pieces(payload: &[u8]) -> Option<(&[u8], HashMap<usize, &[u8]>)> {
         at += 8 + size;
     }
     (at == payload.len()).then_some((desc, pieces))
+}
+
+pub(crate) fn recorded_compute_container(payload: &[u8]) -> Option<&[u8]> {
+    let (_, pieces) = origin_pieces(payload)?;
+    pieces.get(&PLAIN_COMPUTE_STAGE).copied()
 }
 
 pub(crate) fn recorded_source_hashes(payload: &[u8]) -> Option<(Vec<[u8; 16]>, usize)> {

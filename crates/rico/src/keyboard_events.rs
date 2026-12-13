@@ -2209,7 +2209,19 @@ fn binding_records(deep: &[(u32, Vec<u32>)]) -> Vec<(u32, u32, u32)> {
     }
     by_action
         .iter()
-        .flat_map(|(a, keys)| keys.iter().rev().map(move |vk| (*a, DEEP_MARK | vk, 0)))
+        .flat_map(|(a, keys)| keys.iter().map(move |vk| (*a, DEEP_MARK | vk, 0)))
+        .collect()
+}
+
+fn primary_keys_snapshot() -> Vec<(u32, u32)> {
+    BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter_map(|(id, keys)| {
+            keys.first()
+                .map(|&vk| (*id, ((vk & 0xff) << 16) | DEEP_LOW))
+        })
         .collect()
 }
 
@@ -3055,6 +3067,12 @@ unsafe fn add_to(action: usize) {
         // SAFETY: the title's action and binding, on its thread, before its activation.
         unsafe { add_own_binding(base, action, entry, code, like) };
     }
+    if let Some(&(primary, _, _)) = deep.first() {
+        let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
+        let pad_first = PAD_FIRST.load(Ordering::Relaxed);
+        // SAFETY: `action` and its binding list, on the title's thread under `REORDER`.
+        unsafe { order_action_bindings(action, pad_first, Some(primary)) };
+    }
     if !plain {
         return;
     }
@@ -3350,14 +3368,6 @@ unsafe fn add_own_binding(
         std::mem::transmute::<usize, unsafe extern "win64" fn(usize, usize)>(base + ADD_BINDING)(
             action, made,
         );
-        let n = read32(action + 4) as usize;
-        let list = read(action + 8);
-        let no_swap = PAD_FIRST.load(Ordering::Relaxed);
-        if !no_swap && n >= 2 && read(list + 8 * (n - 1)) == made {
-            let first = read(list);
-            std::ptr::write_volatile(list as *mut usize, made);
-            std::ptr::write_volatile((list + 8 * (n - 1)) as *mut usize, first);
-        }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 600 {
             tracing::info!(target: "keyboard_events", action = format_args!("{:#010x}", read32(action + 0x128)), code = format_args!("{code:#x}"), bindings = read32(action + 4), "deep bind: binding of its own added");
@@ -3515,29 +3525,53 @@ pub(crate) fn action_of_descriptor(desc: usize) -> Option<(u32, usize)> {
     Some((read32(action + 0x128), action))
 }
 
-fn set_order(pad_first: bool) {
-    let base = IMAGE.load(Ordering::Relaxed);
-    if base == 0 || DEEP.get().is_none() {
-        PAD_FIRST.store(pad_first, Ordering::Relaxed);
-        return;
+fn is_deep_key_code(code: u32) -> bool {
+    code >> 16 != 0 && code & 0xffff == DEEP_LOW
+}
+
+fn is_pad_code(code: u32) -> bool {
+    code >> 16 == 0 && code & 0xf000 == 0x3000
+}
+
+/// Picks which binding belongs at `list[0]` for `pad_first`, or `None` if `list[0]` is already
+/// right. When keys lead, an action's primary key from the binds file takes precedence over any
+/// secondary or conditional key that may sit earlier in the list.
+fn preferred_front_index(codes: &[u32], pad_first: bool, primary_key: Option<u32>) -> Option<usize> {
+    if codes.len() < 2 {
+        return None;
     }
-    let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
-    if PAD_FIRST.swap(pad_first, Ordering::Relaxed) == pad_first {
-        return;
-    }
-    // SAFETY: the title's action array and binding lists, read and reordered as add_own_binding
-    // does, on the title's input thread.
-    let moved = unsafe { reorder(base, pad_first) };
-    tracing::info!(target: "keyboard_events", pad_first, moved, "deep binds: first bindings follow the device in use");
+    let want = if pad_first {
+        codes
+            .iter()
+            .any(|&c| is_deep_key_code(c))
+            .then(|| codes.iter().position(|&c| is_pad_code(c)))
+            .flatten()
+    } else {
+        primary_key
+            .and_then(|pk| codes.iter().position(|&c| c == pk))
+            .or_else(|| {
+                codes
+                    .iter()
+                    .any(|&c| is_pad_code(c))
+                    .then(|| codes.iter().position(|&c| is_deep_key_code(c)))
+                    .flatten()
+            })
+    };
+    want.filter(|&k| k != 0)
 }
 
 /// # Safety
-/// The title's actions; on its input thread.
-unsafe fn reorder(base: usize, pad_first: bool) -> usize {
+/// `action` is one of the title's input actions with a readable binding list, under `REORDER`.
+unsafe fn order_action_bindings(action: usize, pad_first: bool, primary_key: Option<u32>) -> bool {
     // SAFETY: as the caller's.
     unsafe {
         let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
         let read = |at: usize| std::ptr::read_volatile(at as *const usize);
+        let n = read32(action + 4) as usize;
+        let list = read(action + 8);
+        if !(2..=64).contains(&n) || list == 0 {
+            return false;
+        }
         let first_code = |binding: usize| -> u32 {
             if binding == 0 {
                 return 0;
@@ -3548,8 +3582,42 @@ unsafe fn reorder(base: usize, pad_first: bool) -> usize {
             }
             read32(read(desc + 8))
         };
-        let is_key = |code: u32| code >> 16 != 0 && code & 0xffff == DEEP_LOW;
-        let is_pad = |code: u32| code >> 16 == 0 && code & 0xf000 == 0x3000;
+        let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
+        let Some(k) = preferred_front_index(&codes, pad_first, primary_key) else {
+            return false;
+        };
+        let a = read(list);
+        let b = read(list + 8 * k);
+        std::ptr::write_volatile(list as *mut usize, b);
+        std::ptr::write_volatile((list + 8 * k) as *mut usize, a);
+        true
+    }
+}
+
+fn set_order(pad_first: bool) {
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 || DEEP.get().is_none() {
+        PAD_FIRST.store(pad_first, Ordering::Relaxed);
+        return;
+    }
+    let primaries = primary_keys_snapshot();
+    let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
+    if PAD_FIRST.swap(pad_first, Ordering::Relaxed) == pad_first {
+        return;
+    }
+    // SAFETY: the title's action array and binding lists, read and reordered as add_own_binding
+    // does, on the title's input thread.
+    let moved = unsafe { reorder(base, pad_first, &primaries) };
+    tracing::info!(target: "keyboard_events", pad_first, moved, "deep binds: first bindings follow the device in use");
+}
+
+/// # Safety
+/// The title's actions; on its input thread under `REORDER`.
+unsafe fn reorder(base: usize, pad_first: bool, primaries: &[(u32, u32)]) -> usize {
+    // SAFETY: as the caller's.
+    unsafe {
+        let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
+        let read = |at: usize| std::ptr::read_volatile(at as *const usize);
         let array = read(base + ACTION_ARRAY);
         let count = read32(base + ACTION_COUNT) as usize;
         if array == 0 {
@@ -3558,31 +3626,12 @@ unsafe fn reorder(base: usize, pad_first: bool) -> usize {
         let mut moved = 0;
         for i in 0..count {
             let action = array + i * 0x160;
-            let n = read32(action + 4) as usize;
-            let list = read(action + 8);
-            if !(2..=64).contains(&n) || list == 0 {
-                continue;
-            }
-            let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
-            let (want, other) = if pad_first {
-                (
-                    codes.iter().position(|&c| is_pad(c)),
-                    codes.iter().any(|&c| is_key(c)),
-                )
-            } else {
-                (
-                    codes.iter().position(|&c| is_key(c)),
-                    codes.iter().any(|&c| is_pad(c)),
-                )
-            };
-            if let Some(k) = want
-                && other
-                && k != 0
-            {
-                let a = read(list);
-                let b = read(list + 8 * k);
-                std::ptr::write_volatile(list as *mut usize, b);
-                std::ptr::write_volatile((list + 8 * k) as *mut usize, a);
+            let id = read32(action + 0x128);
+            let primary = primaries
+                .iter()
+                .find(|&&(a, _)| a == id)
+                .map(|&(_, code)| code);
+            if order_action_bindings(action, pad_first, primary) {
                 moved += 1;
             }
         }
@@ -4012,6 +4061,74 @@ mod tests {
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0)));
         assert!(slow.may_move(0x57, &[0x3011], &[0x3000], at(0) + BOUNCE));
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0) + BOUNCE * 2), "a slow change is not a bounce");
+    }
+
+    #[test]
+    fn reorder_promotes_primary_key_ahead_of_secondary_bindings() {
+        let pad_rt = 0x300c;
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let emote_e = 0x8c << 16 | DEEP_LOW;
+        let cases = [
+            (
+                "pad first at activation leaves stand-in ahead; keys-first still promotes primary",
+                &[pad_rt, emote_e, left_click] as &[u32],
+                false,
+                Some(left_click),
+                Some(2),
+            ),
+            (
+                "stand-in already first; keys-first promotes primary",
+                &[emote_e, pad_rt, left_click],
+                false,
+                Some(left_click),
+                Some(2),
+            ),
+            (
+                "primary already first; no swap",
+                &[left_click, pad_rt, emote_e],
+                false,
+                Some(left_click),
+                None,
+            ),
+            (
+                "pad-first promotes pad binding even when secondary key sits earlier",
+                &[emote_e, pad_rt, left_click],
+                true,
+                Some(left_click),
+                Some(1),
+            ),
+            (
+                "multi-key action with no pad binding still puts primary first",
+                &[emote_e, left_click],
+                false,
+                Some(left_click),
+                Some(1),
+            ),
+            (
+                "home-key action without BY_ACTION entry falls back to first deep key",
+                &[pad_rt, left_click],
+                false,
+                None,
+                Some(1),
+            ),
+            (
+                "pad-only action is left alone",
+                &[pad_rt, 0x300b],
+                false,
+                None,
+                None,
+            ),
+            (
+                "single binding cannot swap",
+                &[pad_rt],
+                false,
+                Some(left_click),
+                None,
+            ),
+        ];
+        for (case, codes, pad_first, primary, want) in cases {
+            assert_eq!(preferred_front_index(codes, pad_first, primary), want, "{case}");
+        }
     }
 
     #[test]

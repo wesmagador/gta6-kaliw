@@ -2410,13 +2410,18 @@ impl SlotMap {
     }
 
     fn held_by_impl(&self, id: u64) -> HeldSlots {
+        self.read_holders(id).0
+    }
+
+    fn read_holders(&self, id: u64) -> (HeldSlots, bool) {
+        let mut complete = true;
         let index = crate::d3d12x::streamed_textures::handles::index_of(id);
         let mut out = HeldSlots::new();
         let mut asked = 0u64;
         loop {
             let mut ask = self.holder_shards.of(index) & !asked;
             if ask == 0 {
-                return out;
+                return (out, complete);
             }
             asked |= ask;
             while ask != 0 {
@@ -2436,6 +2441,7 @@ impl SlotMap {
                     if crate::d3d12x::crumbs::peek(at, &mut bytes) {
                         out.push((at, words_of(&bytes)));
                     } else {
+                        complete = false;
                         self.note_unknown_slot(unknown_slots, at);
                     }
                 }
@@ -3682,12 +3688,21 @@ impl SlotMap {
             let mut shard = self.lock_slot(s_idx);
             if shard.unknown_slots.contains(&at) {
                 deltas.clear();
-                let (ok, _) =
-                    self.observe_locked(&mut shard, at, &mut deltas);
-                self.apply_count_deltas(&mut deltas);
+                let (ok, _) = self.observe_locked(&mut shard, at, &mut deltas);
+                if !ok
+                    && shard.outside.contains_key(&at)
+                    && pengvin_linux::mem::SPACE.contains(&(at as usize))
+                    && pengvin_linux::mem::reservation(at as usize).is_none()
+                {
+                    let old = shard.remove_outside(at);
+                    self.apply_count_delta(old, None, true);
+                    self.clear_unknown(&mut shard, at);
+                } else {
+                    self.apply_count_deltas(&mut deltas);
+                    complete &= ok;
+                }
                 self.bump_view_gen(s_idx);
                 shard.mark_written(at);
-                complete &= ok;
             }
         }
         let us = start.elapsed().as_micros() as u64;
@@ -3786,6 +3801,10 @@ pub(crate) fn rewrite_handle_slot(
         )
     });
     map().rewrite_impl(at, id, old, now, store)
+}
+
+pub(crate) fn read_holders(handle: u64) -> (HeldSlots, bool) {
+    map().read_holders(handle_image(handle))
 }
 
 pub(crate) fn held_by(handle: u64) -> HeldSlots {
@@ -4007,6 +4026,7 @@ fn looks() {
             due = Instant::now() + EVERY;
         }
         if now >= pass_due {
+            crate::d3d12x::streamed::retry_pins();
             if rules() {
                 crate::d3d12x::textures::residency_pass();
             }

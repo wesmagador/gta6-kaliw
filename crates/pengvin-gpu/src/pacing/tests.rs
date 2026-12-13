@@ -185,6 +185,20 @@ fn a_flip_wait_waits_until_every_present_authorised_before_it_is_settled_on_the_
 }
 
 #[test]
+fn without_vsync_a_flip_wait_does_not_wait_for_presents_before_it_to_settle_on_the_screen() {
+    let (policy, _) = policy_at(1_000 * MS);
+    policy.set_aim(false);
+    let token = policy.origin(0, POLL, || 5);
+    policy.present_done(token, true, None);
+    policy.authorize(0);
+    let (told, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| told.send(policy.flip(token, INFINITE, 0, |_, _| true)).unwrap());
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_millis(200)), Ok(S_OK), "a present not settled does not hold it");
+    });
+}
+
+#[test]
 fn a_flip_wait_holds_to_the_next_present_s_deadline_within_the_title_s_timeout() {
     // (case, the title's timeout in ms, the hold's end after the present before)
     let cases = [("no timeout: the deadline", INFINITE, THIRTY), ("a timeout before it: the timeout", 5, 5 * MS), ("a poll: no hold", 0, 0)];

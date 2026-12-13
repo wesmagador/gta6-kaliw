@@ -112,6 +112,7 @@ rows! {
     SID_GAMMA = 5: gamma, set_gamma, f32, super::DEFAULT_GAMMA;
     SID_FOV = 6: fov_scale, set_fov_scale, f32, super::DEFAULT_FOV_SCALE;
     SID_HUD = 7: hud_scale, set_hud_scale, f32, super::DEFAULT_HUD_SCALE;
+    SID_MINIMAP_ZOOM = 9: minimap_zoom, set_minimap_zoom, i32, super::DEFAULT_MINIMAP_ZOOM;
     SID_PERF_HUD = 59: perf_hud, set_perf_hud, i32, shared::perf_hud_index(display().perf_hud) => super::reset_perf_hud();
     SID_PERF_CORNER = 60: perf_hud_corner, set_perf_hud_corner, i32, shared::perf_hud_corner_index(display().perf_hud_corner) => super::reset_perf_hud_look(shared::PERF_HUD_CORNER);
     SID_PERF_SCALE = 61: perf_hud_scale, set_perf_hud_scale, f32, display().perf_hud_scale => super::reset_perf_hud_look(shared::PERF_HUD_SCALE);
@@ -150,8 +151,7 @@ rows! {
 }
 
 fn inherited_generation() -> i32 {
-    let backend =
-        super::generation_backend(display().dlss_frame_generation, display().frame_generation);
+    let backend = if display().xefg { 4 } else { super::generation_backend(display().dlss_frame_generation, display().frame_generation) };
     if gpu_caps::supported_fg_backends().contains(&backend) {
         backend
     } else {
@@ -168,7 +168,7 @@ pub fn generation() -> i32 {
 }
 
 pub fn multiplier() -> i32 {
-    if generation() < 2 {
+    if !matches!(generation(), 2 | 3) {
         return 0;
     }
     if matches!(read(|d| d.frame_gen_mode), Edit::Keep) {

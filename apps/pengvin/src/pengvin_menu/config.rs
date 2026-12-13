@@ -14,8 +14,9 @@ use super::shared::{self, Rows};
 pub(super) mod draft;
 
 // Window mode, output size, frame rate, VSync, upscaler and quality are config.toml's: see `shared`.
-pub const DEFAULT_ASPECT_RATIO: i32 = 0;      // 0=Auto (Monitor), 1=16:9, 2=16:10, 3=21:9, 4=32:9
+pub const DEFAULT_ASPECT_RATIO: i32 = 0;
 pub const DEFAULT_GAMMA: f32 = 15.0;          // 0..=30
+pub const DEFAULT_MINIMAP_ZOOM: i32 = 5;
 
 pub const DEFAULT_FOV_SCALE: f32 = 1.0;       // 0.50..=2.00
 pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
@@ -98,6 +99,7 @@ static GAMMA_BITS: AtomicU32 = AtomicU32::new(0x4170_0000);
 
 static FOV_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HUD_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static MINIMAP_ZOOM: AtomicI32 = AtomicI32::new(DEFAULT_MINIMAP_ZOOM);
 
 static UPSCALER_BACKEND: AtomicI32 = AtomicI32::new(6);
 static UPSCALER_QUALITY: AtomicI32 = AtomicI32::new(2);
@@ -307,29 +309,29 @@ pub fn set_window_mode(v: i32) {
     super::display::apply_live(c);
 }
 
-pub fn aspect_ratio() -> i32 { ASPECT_RATIO.load(Ordering::Relaxed).clamp(0, 5) }
+pub const ASPECTS: &[(&str, Option<f32>)] = &[
+    ("Auto", None),
+    ("16:9", Some(16.0 / 9.0)),
+    ("16:10", Some(16.0 / 10.0)),
+    ("21:9", Some(21.0 / 9.0)),
+    ("32:9", Some(32.0 / 9.0)),
+    ("4:3", Some(4.0 / 3.0)),
+    ("3:2", Some(3.0 / 2.0)),
+];
+pub const LAST_ASPECT: i32 = ASPECTS.len() as i32 - 1;
+
+pub fn aspect_ratio() -> i32 { ASPECT_RATIO.load(Ordering::Relaxed) }
 pub fn set_aspect_ratio(v: i32) {
-    ASPECT_RATIO.store(v.clamp(0, 5), Ordering::SeqCst);
+    ASPECT_RATIO.store(v.clamp(0, LAST_ASPECT), Ordering::SeqCst);
 }
 pub fn aspect_ratio_name(v: i32) -> &'static str {
-    match v {
-        1 => "16:9",
-        2 => "16:10",
-        3 => "21:9",
-        4 => "32:9",
-        5 => "4:3",
+    match ASPECTS.get(v as usize) {
+        Some(&(name, Some(_))) => name,
         _ => "Auto (Monitor)",
     }
 }
 pub fn aspect_ratio_value(v: i32) -> Option<f32> {
-    match v {
-        1 => Some(16.0 / 9.0),
-        2 => Some(16.0 / 10.0),
-        3 => Some(21.0 / 9.0),
-        4 => Some(32.0 / 9.0),
-        5 => Some(4.0 / 3.0),
-        _ => None,
-    }
+    ASPECTS.get(v as usize)?.1
 }
 
 pub fn output_res_preset() -> i32 { OUTPUT_RES.load(Ordering::Relaxed).clamp(0, output_res_last()) }
@@ -392,6 +394,9 @@ pub fn set_hud_scale(v: f32) {
         super::ultrawide::apply_hud_scale(snapped);
     }
 }
+
+pub fn minimap_zoom() -> i32 { MINIMAP_ZOOM.load(Ordering::Relaxed) }
+pub fn set_minimap_zoom(level: i32) { MINIMAP_ZOOM.store(level.clamp(1, 10), Ordering::Relaxed); }
 
 pub fn upscaler_backend() -> i32 { UPSCALER_BACKEND.load(Ordering::Relaxed).clamp(0, 6) }
 pub fn set_upscaler_backend(v: i32) {
@@ -477,11 +482,12 @@ fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
         Mode::Off => shared::fg_backend_of(amd),
         Mode::Lite => 2,
         Mode::Full => 3,
+        Mode::Xefg => 4,
     }
 }
 
 fn seed_generation(display: &crate::settings::Display) {
-    let backend = generation_backend(display.dlss_frame_generation, display.frame_generation);
+    let backend = if display.xefg { 4 } else { generation_backend(display.dlss_frame_generation, display.frame_generation) };
     FG_BACKEND.store(backend, Ordering::SeqCst);
     FG_MODE.store(display.dlss_frame_generation_frames.get() as i32 - 2, Ordering::SeqCst);
 }
@@ -506,6 +512,7 @@ fn apply_generation() {
     let mode = match backend {
         2 => Mode::Lite,
         3 => Mode::Full,
+        4 => Mode::Xefg,
         _ => Mode::Off,
     };
     if let Ok(shown) = Shown::new(frame_gen_mode() as u32 + 2) {
@@ -515,10 +522,10 @@ fn apply_generation() {
 
 fn selected_multiplier() -> i32 { FG_MODE.load(Ordering::Relaxed).clamp(0, 4) }
 pub fn frame_gen_mode() -> i32 {
-    if frame_gen_backend() < 2 { 0 } else { selected_multiplier() }
+    if !matches!(frame_gen_backend(), 2 | 3) { 0 } else { selected_multiplier() }
 }
 pub fn set_frame_gen_mode(v: i32) {
-    if frame_gen_backend() < 2 { return; }
+    if !matches!(frame_gen_backend(), 2 | 3) { return; }
     let index = v.clamp(0, 4);
     FG_MODE.store(index, Ordering::SeqCst);
     queue(shared::MULTIPLIER, Some(index + 2));
@@ -527,20 +534,21 @@ pub fn frame_gen_mode_name(v: i32) -> &'static str {
     match v { 1 => "3x", 2 => "4x", 3 => "5x", 4 => "6x", _ => "2x" }
 }
 
-pub fn frame_gen_backend() -> i32 { FG_BACKEND.load(Ordering::Relaxed).clamp(0, 3) }
+pub fn frame_gen_backend() -> i32 { FG_BACKEND.load(Ordering::Relaxed).clamp(0, 4) }
 fn supports_generation(backend: i32) -> bool {
     use super::gpu_caps::UpscalerBackend;
     !matches!(UpscalerBackend::from_i32(backend), UpscalerBackend::Native | UpscalerBackend::BuiltIn)
 }
 
 pub fn set_frame_gen_backend(v: i32) {
-    let v = if supports_generation(upscaler_backend()) { v.clamp(0, 3) } else { 0 };
+    let v = if supports_generation(upscaler_backend()) { v.clamp(0, 4) } else { 0 };
     FG_BACKEND.store(v, Ordering::SeqCst);
     queue(shared::FRAME_GENERATION, Some(shared::frame_generation_of(v).unwrap_or(false)));
+    queue(shared::XEFG, Some(v == 4));
     queue(shared::DLSS_GENERATION, Some(match v {2 => "lite", 3 => "full", _ => "off"}));
 }
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
-    match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", _ => "Off" }
+    match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", 4 => "XeFG", _ => "Off" }
 }
 
 pub fn reflex_mode() -> i32 { REFLEX_MODE.load(Ordering::Relaxed).clamp(0, 2) }
@@ -881,6 +889,7 @@ pub fn load() {
     }
     let legacy = text.starts_with("// PengVIn native pause-menu options.") && text.contains("log_forwarders = ");
     let mut fields = 0;
+    let mut zoom = DEFAULT_MINIMAP_ZOOM;
     for (k, v) in entries(&text) {
         match k {
             "red_background_tint" => if let Some(b) = parse_bool(v) { RED_BG_TINT.store(b, Ordering::SeqCst); },
@@ -890,7 +899,8 @@ pub fn load() {
             "icon_color" => if let Ok(i) = v.parse::<i32>() { ICON_COLOR.store(i.clamp(0, 3), Ordering::SeqCst); },
             "icon_size_preset" => if let Ok(i) = v.parse::<i32>() { ICON_SIZE_PRESET.store(i.clamp(0, 2), Ordering::SeqCst); },
             "icon_opacity" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { ICON_OPACITY_BITS.store(f.clamp(0.2, 1.0).to_bits(), Ordering::SeqCst); },
-            "aspect_ratio" => if let Ok(i) = v.parse::<i32>() { ASPECT_RATIO.store(i.clamp(0, 5), Ordering::SeqCst); },
+            "aspect_ratio" => if let Ok(i) = v.parse::<i32>() { set_aspect_ratio(i); },
+            "minimap_zoom" => zoom = v.parse().unwrap_or(DEFAULT_MINIMAP_ZOOM),
             "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); fields |= GAMMA; },
             "fov_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { FOV_SCALE_BITS.store(f.clamp(0.5, 2.0).to_bits(), Ordering::SeqCst); },
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
@@ -917,6 +927,7 @@ pub fn load() {
         if motion_blur_scale() == DEFAULT_MOTION_BLUR_SCALE { fields &= !BLUR_SCALE; }
     }
     OVERRIDES.store(fields, Ordering::Release);
+    set_minimap_zoom(zoom);
     super::icon::mark_style_dirty();
     super::log(&format!("config: loaded {} -> {}", path.display(), summary()));
 }
@@ -951,6 +962,7 @@ fn format_ini() -> String {
          \n\
          // Display & Window\n\
          aspect_ratio = {}\n\
+         minimap_zoom = {}\n\
          \n\
          // Ultrawide (VI-Ultrawide)\n\
          fov_scale = {:.2}\n\
@@ -978,6 +990,7 @@ fn format_ini() -> String {
          icon_size_preset = {}\n\
          icon_opacity = {:.1}\n",
         aspect_ratio(),
+        minimap_zoom(),
         fov_scale(),
         hud_scale(),
         dlss_preset(),
@@ -1264,6 +1277,7 @@ fn reset_frame_generation() {
     }
     queue::<u32>(shared::MULTIPLIER, None);
     queue::<bool>(shared::DLSS_GENERATION, None);
+    queue::<bool>(shared::XEFG, None);
     queue::<bool>(shared::FRAME_GENERATION, None);
     reconcile_with_gpu_caps();
 }

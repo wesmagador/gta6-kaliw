@@ -91,6 +91,8 @@ pub trait Title {
         None
     }
     fn cpu(&self) -> Vec<View>;
+    /// Equal `Some` generations must identify the same card views for this feed.
+    /// `None` disables caching.
     fn card_generation(&self) -> Option<u64> {
         None
     }

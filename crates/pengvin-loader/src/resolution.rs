@@ -50,6 +50,7 @@ pengvin_core::choices!(open Output {
     Output::Size(1920, 1080) => "1920 × 1080",
     Output::Size(2560, 1440) => "2560 × 1440",
     Output::Size(3840, 2160) => "3840 × 2160",
+    Output::Size(3840, 2560) => "3840 × 2560",
     Output::Size(2560, 1080) => "2560 × 1080",
     Output::Size(3440, 1440) => "3440 × 1440",
     Output::Size(5120, 1440) => "5120 × 1440",
@@ -96,10 +97,15 @@ fn monitor() -> Option<(u32, u32)> {
 }
 
 pub fn asked_output() -> Option<(u32, u32)> {
-    match crate::settings::settings().output? {
-        Output::Size(width, height) => Some((width, height)),
-        Output::Monitor => monitor(),
+    match crate::settings::settings().output {
+        Some(Output::Size(width, height)) => Some((width, height)),
+        Some(Output::Monitor) => monitor(),
+        None => automatic_output(),
     }
+}
+
+pub fn automatic_output() -> Option<(u32, u32)> {
+    pengvin_win32::window::screen_size().filter(|&size| three_by_two(size))
 }
 
 pub fn output() -> (u32, u32) {
@@ -111,10 +117,14 @@ pub fn default_output() -> (u32, u32) {
     FOUR_K
 }
 
-pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160) or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
+pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160), a 3:2 size (even, 1280 to 3840 wide, e.g. 3840x2560), or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
 
 pub fn supported(size: (u32, u32)) -> bool {
-    MODES.contains(&size) || wide(size)
+    MODES.contains(&size) || three_by_two(size) || wide(size)
+}
+
+pub fn three_by_two((width, height): (u32, u32)) -> bool {
+    (1280..=3840).contains(&width) && width.is_multiple_of(2) && u64::from(width) * 2 == u64::from(height) * 3
 }
 
 /// Wider than 16:9 by more than 1% (21:9, 32:9); the title lays its UI out at 3840x2160 for it and the host keeps the UI at 16:9, centred.

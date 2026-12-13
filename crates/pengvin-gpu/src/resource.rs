@@ -1,5 +1,6 @@
 
 use std::alloc::Layout;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -889,10 +890,17 @@ pub(crate) extern "win64" fn create_committed3(
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
 
-/// A handle is an index plus one; a removed pool leaves `None`.
-static PAGE_POOLS: pengvin_probe::Mutex<Vec<Option<(u64, u32)>>> = pengvin_probe::Mutex::new(Vec::new());
+struct PagePools {
+    last: usize,
+    live: BTreeSet<usize>,
+}
 
-fn page_pools() -> pengvin_probe::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+static PAGE_POOLS: pengvin_probe::Mutex<PagePools> = pengvin_probe::Mutex::new(PagePools {
+    last: 0,
+    live: BTreeSet::new(),
+});
+
+fn page_pools() -> pengvin_probe::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -907,19 +915,21 @@ pub(crate) extern "win64" fn register_page_pool(
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
     let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    let Some(handle) = pools.last.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    pools.last = handle;
+    pools.live.insert(handle);
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
 pub(crate) extern "win64" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().live.remove(&handle) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 

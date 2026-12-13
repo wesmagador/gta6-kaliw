@@ -1,23 +1,23 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ScrollView, ListView } from "std-widgets.slint";
-import { BenchmarkDetailsPage, RunStat, RunFact, FrameBand } from "details.slint";
+import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
 export { Ink, Theme, Locale, RunStat, RunFact, FrameBand }
 export { AskWindow } from "ask.slint";
 
-export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings }
+export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
 export enum UpdateStage { sync, verify, build, install }
 export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4, dlss, dlssg, xess }
+export enum Component { mesa, fsr4, dlss, dlssg, xess, xefg }
 export enum SettingKind { toggle, choice, text, path, bindings }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
 export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction }
-export struct StepItem { component: Component, title: string, state: StepState, meta: string, progress: float }
+export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
 export struct SettingItem { key: string, section: string, title: string, help: string, kind: SettingKind, on: bool, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 export struct Override { key: string, title: string, value: string }
@@ -124,6 +124,22 @@ export global App {
     in property <string> benchmark-detail-peak;
     in property <[RunFact]> benchmark-detail-system;
     in property <[RunFact]> benchmark-detail-settings;
+    in property <bool> performance-history;
+    in property <[LogItem]> captures;
+    in property <string> capture-path;
+    in property <string> capture-title;
+    in property <string> capture-evidence;
+    in property <string> capture-confidence;
+    in property <[RunStat]> capture-stats;
+    in property <[RunFact]> capture-facts;
+    in property <[RunFact]> capture-settings;
+    in property <[FrameBand]> capture-bands;
+    in property <string> capture-duration;
+    in property <float> capture-trigger;
+    in property <string> capture-max;
+    in property <string> capture-peak;
+    callback open-capture(string);
+    callback export-capture();
     in property <string> log-text;
     in property <string> log-status;
     // Changes when log-text comes from another log, search or level, rather than from the same one growing.
@@ -973,12 +989,35 @@ component SettingsPage inherits Rectangle {
     }
 }
 
+component InstallCommand inherits Rectangle {
+    in property <string> command;
+    property <bool> copied;
+    border-radius: Ink.control-radius;
+    background: Ink.well;
+    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-1; spacing: Ink.space-2;
+        padding-top: Ink.space-1; padding-bottom: Ink.space-1;
+        line := TextInput {
+            text: root.command; read-only: true; single-line: false; wrap: word-wrap;
+            font-family: Ink.mono-family; font-size: Ink.mono-size; color: Ink.text;
+            horizontal-stretch: 1; vertical-alignment: center; text-cursor-width: 0px; min-height: self.preferred-height;
+            selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+        }
+        VerticalLayout { alignment: center;
+            Action {
+                label: root.copied ? "Copied" : "Copy command"; icon: root.copied ? "check" : "copy";
+                kind: ActionKind.quiet; target-height: 32px;
+                activate => { line.select-all(); line.copy(); line.clear-selection(); root.copied = true; }
+            }
+        }
+    }
+}
+
 component StepRow inherits Rectangle {
     in property <StepItem> item;
-    in property <bool> divider: true;
     property <bool> running: item.state == StepState.running;
     property <bool> quiet: item.state == StepState.needed || item.state == StepState.skipped || item.state == StepState.optional;
-    min-height: Ink.row-height-help;
     HorizontalLayout {
         padding-top: Ink.space-4; padding-bottom: Ink.space-4; spacing: Ink.space-4;
         VerticalLayout { alignment: center; Icon {
@@ -987,16 +1026,19 @@ component StepRow inherits Rectangle {
         VerticalLayout {
             alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
             Text { text: root.item.title; color: root.quiet ? Ink.muted : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
-            Caption { text: root.item.meta; }
+            Caption { text: root.item.meta; min-height: self.preferred-height; }
             if root.running && root.item.progress > 0: VerticalLayout { padding-top: Ink.space-1;
                 Rectangle { height: Ink.space-1; border-radius: self.height / 2; background: Ink.control; clip: true;
                     Rectangle { x: 0; width: parent.width * root.item.progress; border-radius: parent.height / 2; background: Ink.accent; } } }
         }
         VerticalLayout { alignment: center;
-            Action { label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install"; icon: "download"; enabled: App.free; activate => { App.setup(root.item.component); } }
+            Action {
+                label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
+                icon: root.item.state == StepState.failed ? "refresh" : "download";
+                enabled: App.free; activate => { App.setup(root.item.component); }
+            }
         }
     }
-    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
 // What a job prints, or a log: a dark well that follows the end. The text and its name select with the mouse for
@@ -1115,7 +1157,10 @@ component ToolPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
         PageHeader { title: root.title;
-            if root.log-name != "" && App.output != "": TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+            if App.page == Page.logs: Action { label: "Performance captures"; icon: "activity"; activate => { App.navigate(Page.captures); } }
+            if root.log-name != "" && App.output != "": VerticalLayout { alignment: center;
+                TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+            }
             Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
         }
         HorizontalLayout {
@@ -1131,12 +1176,24 @@ component SetupPage inherits Rectangle {
         title: "Setup";
         log-name: App.output-name.starts-with("pengvin setup") ? "Installation log" : "";
         VerticalLayout {
-            horizontal-stretch: 1; spacing: Ink.space-5; alignment: start;
-            Card { VerticalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
-                for step[i] in App.steps: StepRow { item: step; divider: i < App.steps.length - 1; } } }
-            HorizontalLayout { alignment: start;
-                if App.activity == Activity.setting-up: StopAction {}
+            horizontal-stretch: 1; spacing: Ink.space-5;
+            ScrollView {
+                content-width: self.visible-width; vertical-stretch: 1;
+                VerticalLayout { alignment: start;
+                    Card { VerticalLayout {
+                        padding-left: Ink.space-5; padding-right: Ink.space-5;
+                        for step[i] in App.steps: VerticalLayout {
+                            if i > 0: Rectangle { height: 1px; background: Ink.line-soft; }
+                            StepRow { item: step; }
+                            if step.install-command != "": VerticalLayout {
+                                padding-bottom: Ink.space-4;
+                                InstallCommand { command: step.install-command; }
+                            }
+                        }
+                    } }
+                }
             }
+            if App.activity == Activity.setting-up: HorizontalLayout { alignment: start; StopAction {} }
         }
     }
 }
@@ -1303,6 +1360,71 @@ component UpdatesPage inherits Rectangle {
     }
 }
 
+component CapturesPage inherits Rectangle {
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
+        spacing: Ink.space-5;
+        PageHeader { title: "Performance captures";
+            Action { label: "Open capture"; icon: "folder"; activate => { App.open-capture(""); } }
+            Action { label: "Export"; icon: "download"; enabled: App.capture-stats.length > 0; activate => { App.export-capture(); } }
+            Action { label: "Diagnostics"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.logs); } }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-5;
+            VerticalLayout { width: Ink.rail-width + Ink.space-5; spacing: Ink.space-4;
+                Card { vertical-stretch: 0; VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3; alignment: start;
+                    HorizontalLayout { spacing: Ink.space-2;
+                        SectionTitle { text: "Keep last minute"; horizontal-stretch: 1; vertical-alignment: center; }
+                        Toggle { label: "Keep last minute"; enabled: App.free; checked: App.performance-history; toggled(on) => { App.set-switch("run.performance_history", on); } }
+                    }
+                    Caption { text: "Save the last 60 seconds on exit and include them in manual captures."; }
+                    Rectangle { height: 1px; background: Ink.line-soft; }
+                    MonoText { text: "Shift+F3"; color: Ink.text; }
+                    Caption { text: "Start a 30-second capture during play. Press again to finish early."; }
+                } }
+                Card { vertical-stretch: 1;
+                    VerticalLayout { padding: Ink.space-2; spacing: Ink.space-1;
+                        ScrollView { vertical-stretch: 1; min-height: 100px;
+                            VerticalLayout { alignment: start; spacing: Ink.space-1;
+                                for item in App.captures: RailItem {
+                                    title: item.name; detail: item.when; icon: "activity";
+                                    selected: item.path == App.capture-path;
+                                    activate => { App.open-capture(item.path); }
+                                }
+                            }
+                        }
+                        if App.activity == Activity.playing: Action { label: "Refresh"; kind: ActionKind.quiet; activate => { App.navigate(Page.captures); } }
+                    }
+                }
+            }
+            ScrollView { horizontal-stretch: 1; content-width: self.visible-width;
+                content-height: max(contents.preferred-height, self.visible-height);
+                contents := VerticalLayout { width: parent.width; spacing: Ink.space-4; alignment: start;
+                    Card { VerticalLayout { padding: Ink.space-5; spacing: Ink.space-2;
+                        HorizontalLayout { spacing: Ink.space-2;
+                            SectionTitle { text: App.capture-title; horizontal-stretch: 1; }
+                            if App.capture-confidence != "": Caption { text: App.capture-confidence; }
+                        }
+                        if App.capture-evidence != "": Caption { text: App.capture-evidence; }
+                    } }
+                    if App.capture-stats.length > 0: HorizontalLayout { spacing: Ink.space-3;
+                        for stat in App.capture-stats: StatTile { stat: stat; horizontal-stretch: 1; }
+                    }
+                    if App.capture-bands.length > 0: FrametimeGraph {
+                        bands: App.capture-bands; trigger: App.capture-trigger; note: App.capture-duration; max-label: App.capture-max; peak-label: App.capture-peak;
+                    }
+                    if App.capture-facts.length > 0: HorizontalLayout { spacing: Ink.space-4;
+                        FactsCard { title: "Performance"; facts: App.capture-facts; horizontal-stretch: 1; }
+                        VerticalLayout { horizontal-stretch: 1; alignment: start;
+                            FactsCard { title: "System and display"; facts: App.capture-settings; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component LogsPage inherits Rectangle {
     ToolPage {
         title: "Diagnostics";
@@ -1374,7 +1496,9 @@ component BenchmarkPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
         PageHeader { title: "Benchmark";
-            if App.output != "" && App.output-name == "pengvin benchmark": TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+            if App.output != "" && App.output-name == "pengvin benchmark": VerticalLayout { alignment: center;
+                TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+            }
             Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
             if !App.benchmarking: Action { label: "Run benchmark"; icon: "play"; kind: ActionKind.primary; enabled: App.free && App.ready && App.benchmark-blocker == ""; activate => { App.benchmark(); } }
             if App.benchmarking: StopAction {}
@@ -1469,6 +1593,7 @@ export component AppWindow inherits Window {
             if App.page == Page.bindings: PageIn { BindingsPage {} }
             if App.page == Page.settings: PageIn { SettingsPage {} }
             if App.page == Page.logs: PageIn { LogsPage {} }
+            if App.page == Page.captures: PageIn { CapturesPage {} }
             if App.page == Page.setup: PageIn { SetupPage {} }
             if App.page == Page.updates: PageIn { UpdatesPage {} }
             if App.page == Page.benchmark: PageIn { BenchmarkPage {} }
