@@ -40,10 +40,9 @@ use crate::um::PagerHeap;
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
 /// Card memory made at once.
-pub const SLAB: usize = 16 << 20;
-const SINGLE_BLOCK_LIMIT: u64 = 1024;
+pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
-const GROWTH: u64 = 64 << 20;
+const GROWTH: u64 = SLAB as u64;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
@@ -279,9 +278,10 @@ struct Store {
 
 impl Store {
     fn next_slab(&self) -> Option<usize> {
-        let small = self.counts.slab_bytes + self.allocating < SINGLE_BLOCK_LIMIT * BLOCK as u64;
-        let bytes = if small { BLOCK } else { SLAB };
-        self.budget.admits(self.issued + self.allocating + bytes as u64).then_some(bytes)
+        let issued = self.issued + self.allocating;
+        let room = self.budget.ceiling.saturating_sub(issued);
+        let bytes = (room.min(SLAB as u64) as usize / BLOCK) * BLOCK;
+        (bytes != 0 && self.budget.admits(issued + bytes as u64)).then_some(bytes)
     }
 
     fn reserve_slab(&mut self) -> Option<usize> {
