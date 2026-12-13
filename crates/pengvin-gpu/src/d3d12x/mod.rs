@@ -5,6 +5,7 @@ pub(crate) mod barriers;
 pub(crate) mod bindless_split;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+pub(crate) mod marks;
 pub(crate) mod capture;
 pub(crate) mod compiler;
 pub(crate) mod crumbs;
@@ -49,7 +50,7 @@ pub use compiler::{drain_pool, set_pool_workers};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
-    compile_dump_pso_radv, set_translate_only,
+    compile_dump_pso_radv, measure_compute_object, set_translate_only,
     compile_shipped_compute_indices_radv, create_dump_pso,
 };
 

@@ -4439,6 +4439,19 @@ pub fn compile_dump_pso_radv(
 }
 
 fn compile_dump_object(vk: &backend::VkBackend, words: &[u32], stage: u32, link: objects::Link, wave64: bool) -> Result<Option<IsaStats>, String> {
+    with_dump_object(vk, words, stage, link, wave64, |shader| {
+        Ok(vk.shader_object_binary(shader).ok().and_then(|blob| IsaStats::of_radv_blob(&blob)))
+    })
+}
+
+fn with_dump_object<T>(
+    vk: &backend::VkBackend,
+    words: &[u32],
+    stage: u32,
+    link: objects::Link,
+    wave64: bool,
+    inspect: impl FnOnce(crate::vk::ffi::VkShaderEXT) -> Result<T, String>,
+) -> Result<T, String> {
     let subgroups = vk.shader_object_subgroups(stage, wave64);
     let shader = vk.create_shader_object(&ShaderObjectDesc {
         stage,
@@ -4447,9 +4460,35 @@ fn compile_dump_object(vk: &backend::VkBackend, words: &[u32], stage: u32, link:
         required_subgroup_size: subgroups.required_size,
         code: ShaderCode::Spirv(words),
     })?;
-    let isa = vk.shader_object_binary(shader).ok().and_then(|blob| IsaStats::of_radv_blob(&blob));
+    let result = inspect(shader);
     vk.destroy_shader_object(shader);
-    Ok(isa)
+    result
+}
+
+/// Measure one compute module from `translation_dump --target nvidia` after installing a private cache.
+pub fn measure_compute_object(words: &[u32]) -> Result<(), String> {
+    let ctx = crate::vk::VkContext::global().map_err(|e| format!("no Vulkan device: {e}"))?;
+    if ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY {
+        return Err(format!("expected the NVIDIA driver, got {}", ctx.device_name));
+    }
+    println!("device={} words={}", ctx.device_name, words.len());
+    backend::ready()?;
+    let vk = backend::get().expect("backend ready");
+    // NVIDIA runs both wave sizes in 32-lane subgroups.
+    let (result, (create, _)) = backend::time_job(|| {
+        with_dump_object(vk, words, VK_SHADER_STAGE_COMPUTE_BIT, objects::Link::default(), false, |shader| {
+            let start = std::time::Instant::now();
+            let binary = vk.shader_object_binary(shader)?;
+            Ok((binary.len(), start.elapsed()))
+        })
+    });
+    let (bytes, extract) = result?;
+    println!(
+        "create_ms={:.3} extract_ms={:.3} binary_bytes={bytes}",
+        create.as_secs_f64() * 1e3,
+        extract.as_secs_f64() * 1e3,
+    );
+    Ok(())
 }
 
 fn compile_dump_compute(

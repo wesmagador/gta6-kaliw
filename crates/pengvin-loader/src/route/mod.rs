@@ -169,6 +169,12 @@ pub fn lost(why: impl fmt::Display) {
     ended(End::Lost(why.to_string()));
 }
 
+static GRAPHICS_STAMP: OnceLock<fn() -> String> = OnceLock::new();
+
+pub fn set_graphics_stamp(stamp: fn() -> String) {
+    let _ = GRAPHICS_STAMP.set(stamp);
+}
+
 static COUNTERS: OnceLock<fn() -> (u64, u64)> = OnceLock::new();
 static STRETCH_END: OnceLock<fn()> = OnceLock::new();
 
@@ -195,5 +201,6 @@ pub(crate) fn stamp(frame: u32) -> String {
         let (presents, unshown) = counters();
         format!(" presents={presents} unshown={unshown}")
     });
-    format!("frame={frame} pms={}{counted}", crate::script_hook::process_ms())
+    let graphics = GRAPHICS_STAMP.get().map_or_else(String::new, |stamp| stamp());
+    format!("frame={frame} pms={}{counted}{graphics}", crate::script_hook::process_ms())
 }

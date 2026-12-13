@@ -221,6 +221,13 @@ pub fn remap_channels_f32(
     frames
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpatialPass {
+    Quiet,
+    Audible,
+    PendingSilence,
+}
+
 pub struct PcmRing {
     data: Vec<f32>,
     channels: usize,
@@ -238,6 +245,7 @@ pub struct PcmRing {
     /// title, told the queue is that much emptier, keeps writing as it would.
     reserve_frames: usize,
     primed: bool,
+    spatial_pass: SpatialPass,
 }
 
 impl PcmRing {
@@ -263,6 +271,7 @@ impl PcmRing {
             underruns: 0,
             reserve_frames,
             primed: reserve_frames == 0,
+            spatial_pass: SpatialPass::Quiet,
         }
     }
 
@@ -335,6 +344,25 @@ impl PcmRing {
         self.len_frames = 0;
         self.cycle_extra = 0;
         self.primed = self.reserve_frames == 0;
+        self.spatial_pass = SpatialPass::Quiet;
+    }
+
+    fn spatial_periods(&mut self, silent: bool) -> usize {
+        if !silent {
+            self.spatial_pass = SpatialPass::Audible;
+            return 1;
+        }
+        if self.spatial_pass == SpatialPass::Audible
+            && self.primed
+            && self.len_frames >= self.period_frames
+            && self.visible_write_frames() >= 2 * self.period_frames
+        {
+            self.spatial_pass = SpatialPass::PendingSilence;
+            return 0;
+        }
+        let pending = self.spatial_pass == SpatialPass::PendingSilence;
+        self.spatial_pass = SpatialPass::Quiet;
+        if pending { 2 } else { 1 }
     }
 
     pub fn write_frames(&mut self, samples: &[f32]) -> usize {
@@ -1390,13 +1418,28 @@ impl AudioSink {
     }
 
     pub fn write_f32(&self, interleaved: &[f32]) -> usize {
+        let spatial = self.shared.source == "spatial";
+        let native = self.native.is_some() && !pw_native::native_failed();
+        let check_silence = spatial
+            && native
+            && self.spec.reserve_frames > 0
+            && interleaved.len() == self.spec.period_frames as usize * usize::from(self.spec.channels);
+        let silent = check_silence && interleaved.iter().all(|&sample| sample == 0.0);
         let mut ring = self.shared.ring.lock().unwrap_or_else(|e| e.into_inner());
-        let written = ring.write_frames(interleaved);
-        let refill = written > 0
+        let copies = if check_silence {
+            ring.spatial_periods(silent)
+        } else {
+            1
+        };
+        let mut written = 0;
+        for _ in 0..copies {
+            written = ring.write_frames(interleaved);
+        }
+        let refill = spatial
+            && !native
+            && written > 0
             && ring.primed
-            && ring.len_frames < ring.reserve_frames
-            && self.shared.source == "spatial"
-            && (self.native.is_none() || pw_native::native_failed());
+            && ring.len_frames < ring.reserve_frames;
         drop(ring);
         if refill && self.shared.wakes() {
             let callback = self.shared.period_callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1405,7 +1448,10 @@ impl AudioSink {
             }
         }
         if written > 0 {
-            super::capture::played(self, self.spec, &interleaved[..written * usize::from(self.spec.channels)]);
+            let samples = &interleaved[..written * usize::from(self.spec.channels)];
+            for _ in 0..copies {
+                super::capture::played(self, self.spec, samples);
+            }
         }
         written
     }

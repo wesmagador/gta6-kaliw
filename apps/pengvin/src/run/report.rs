@@ -102,6 +102,7 @@ impl Event {
 }
 
 pub enum Said {
+    Installing(String),
     Event(Event),
     Output(Vec<u8>),
 }
@@ -158,6 +159,13 @@ impl Reporter {
 
     pub fn listens(&self) -> bool {
         matches!(self.sink, Sink::Listener(_))
+    }
+
+    pub fn installing(&self, stage: &str) {
+        match &self.sink {
+            Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
+            _ => self.note(stage),
+        }
     }
 
     pub fn note(&self, text: &str) {

@@ -224,7 +224,11 @@ names! {
     PresentStep {
         Asked = "asked by the title",
         Handed = "handed to the window system",
-        Shown = "on screen",
+        Unconfirmed = "display unconfirmed",
+        Shown = "first pixel confirmed",
+        Unseen = "no first pixel reported",
+        Late = "display wait timed out",
+        Lost = "display feedback lost",
     }
     Counted {
         PixelInvocations = "pixel shader invocations",
@@ -607,6 +611,19 @@ pub const fn card_at(slot: usize) -> u32 {
 }
 
 const _: () = assert!(CARD.len() <= 64 && Counted::NAMES.len() <= 64);
+
+impl PresentStep {
+    pub fn outcome(self) -> Option<&'static str> {
+        match self {
+            Self::Asked | Self::Handed => None,
+            Self::Unconfirmed => Some("unconfirmed"),
+            Self::Shown => Some("shown"),
+            Self::Unseen => Some("unseen"),
+            Self::Late => Some("late"),
+            Self::Lost => Some("lost"),
+        }
+    }
+}
 
 impl Counted {
     pub fn summed(self) -> bool {

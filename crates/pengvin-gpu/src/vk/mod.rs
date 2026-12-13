@@ -4,6 +4,7 @@ pub mod arena;
 pub mod compose;
 pub mod context;
 pub mod descriptors;
+pub mod dlssg;
 pub(crate) mod directory;
 pub mod feed;
 pub mod ffi;

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use pengvin_linux::{clock, futex};
 
-use super::{AudioSpec, SharedState, apply_volume_and_mute, mix_add_f32};
+use super::{AudioSpec, SharedState, SpatialPass, apply_volume_and_mute, mix_add_f32};
 
 const PW_DIRECTION_OUTPUT: c_int = 1;
 const PW_ID_ANY: u32 = 0xffff_ffff;
@@ -67,8 +67,9 @@ pub(super) struct Pacer {
     period_frames: u64,
     period: Duration,
     next: Duration,
+    retry_deadline: Duration,
     notified: u64,
-    last_request: (u64, u64),
+    last_request: (u64, u64, SpatialPass),
 }
 
 impl Pacer {
@@ -77,8 +78,9 @@ impl Pacer {
             period_frames: u64::from(spec.period_frames),
             period: spec.period_duration(),
             next: Duration::ZERO,
+            retry_deadline: Duration::ZERO,
             notified: 0,
-            last_request: (0, 0),
+            last_request: (0, 0, SpatialPass::Quiet),
         }
     }
 
@@ -89,18 +91,28 @@ impl Pacer {
         let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
         let drained = shared.pw_drained_frames.load(Ordering::Acquire);
         let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
-        let written = ring.frames_written();
+        let pass = ring.spatial_pass;
+        let progress = (drained, ring.frames_written(), pass);
         let padding = ring.available_read_frames() as u64;
         let capacity = ring.queue_limit() as u64;
         let reserve = ring.reserve_frames as u64;
         let refill = reserve > 0 && padding < reserve + cycle.saturating_sub(self.period_frames);
         drop(ring);
-        if (drained, written) == self.last_request {
+        if progress == self.last_request {
             return false;
         }
         if capacity.saturating_sub(padding) < self.period_frames {
             self.notified = drained;
             return false;
+        }
+        if pass == SpatialPass::PendingSilence && now < self.retry_deadline && cycle > 0 {
+            let available = padding + drained.saturating_sub(self.last_request.0);
+            let through_retry = (self.period_frames * 3 / 2).div_ceil(cycle) * cycle;
+            let through_next = (self.period_frames * 5 / 2).div_ceil(cycle) * cycle;
+            if available >= through_retry && available + self.period_frames >= through_next {
+                self.next = self.retry_deadline;
+                return false;
+            }
         }
         if drained.saturating_sub(self.notified) >= self.period_frames {
             self.notified =
@@ -110,7 +122,8 @@ impl Pacer {
         } else {
             return false;
         }
-        self.last_request = (drained, written);
+        self.last_request = progress;
+        self.retry_deadline = now + self.period * 3 / 2;
         let earliest = now + self.period * 9 / 10;
         self.next = if refill { earliest } else { (self.next + self.period).max(earliest) };
         true
@@ -415,7 +428,11 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         let Some(mut ring) = try_lock_rt(&sink.ring) else {
             continue;
         };
-        let read = ring.read_cycle(&mut scratch[..samples]);
+        let priming = sink.source == "spatial"
+            && !ring.primed
+            && frames < ring.period_frames
+            && ring.available_read_frames() < ring.reserve_frames + ring.period_frames;
+        let read = if priming { 0 } else { ring.read_cycle(&mut scratch[..samples]) };
         sink.pw_last_cycle_frames
             .store(frames as u32, Ordering::Release);
         sink.pw_drained_frames.fetch_add(frames as u64, Ordering::Release);

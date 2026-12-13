@@ -404,13 +404,13 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
 
     if level == Level::Ultra {
         section(&mut c, &mut y, "UPSCALING");
-        amount(&mut c, &mut y, "FSR configured", stats.upscaler_configured, "", TEXT);
+        amount(&mut c, &mut y, "Upscaler preset", stats.upscaler_configured, "", TEXT);
         let active = match (stats.upscaler_active, &stats.upscaler) {
             (Some(true), Some(run)) => run.note.clone(),
             (Some(false), _) => "Idle".into(),
             _ => "-".into(),
         };
-        amount(&mut c, &mut y, "FSR active", &active, "", TEXT);
+        amount(&mut c, &mut y, "Upscaler active", &active, "", TEXT);
         let dimensions = match (stats.upscaler_active, &stats.upscaler) {
             (Some(true), Some(run)) if run.render.0 > 0 && run.output.1 > 0 => {
                 let ((w, h), (ow, oh)) = (run.render, run.output);
@@ -420,7 +420,7 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         };
         amount(&mut c, &mut y, "Render to output", &dimensions, "", TEXT);
         let provider = c.fit_text(Font::Value, stats.upscaler.as_ref().map_or("-", |run| run.name.as_str()), iw / 2);
-        amount(&mut c, &mut y, "FSR provider", &provider, "", TEXT);
+        amount(&mut c, &mut y, "Upscaler provider", &provider, "", TEXT);
         amount(&mut c, &mut y, "Frame gen configured", if stats.framegen_configured { "On" } else { "Off" }, "", TEXT);
         let generation = match (stats.framegen, stats.framegen_active) {
             (Some((FrameGen::Off, _)), _) => "Off",

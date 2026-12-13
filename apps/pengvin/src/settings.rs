@@ -7,6 +7,8 @@ use pengvin_core::config::{Entry, Installed, Origins, Section, Source};
 use pengvin_core::hud::{Corner, Level};
 use pengvin_core::paths::{self, Place};
 use pengvin_gpu::console::Console;
+use pengvin_gpu::external::dlss::{self, Dlss};
+use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
 use pengvin_gpu::settings::{CardDetail, DiscardPoison, DiscardZero, FrameStart, KeptMb, MipBias, TargetsOnCard};
 use pengvin_gpu::topology::Affinity;
@@ -75,6 +77,18 @@ impl Paths {
         self.radv().join("share/vulkan/icd.d/radeon_icd.x86_64.json")
     }
 
+    pub fn xess(&self) -> PathBuf {
+        self.deps.join("xess")
+    }
+
+    pub fn dlss(&self) -> PathBuf {
+        self.deps.join("dlss")
+    }
+
+    pub fn dlssg(&self) -> PathBuf {
+        self.deps.join("dlssg")
+    }
+
     pub fn fsr4(&self) -> PathBuf {
         self.deps.join("fsr4")
     }
@@ -115,7 +129,7 @@ pengvin_core::section! {
         #[title = "Render scale"]
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
-        #[title = "Upscaling"]
+        #[title = "Upscaler"]
         #[help = "Restart required."]
         pub upscaler: Upscaler = Upscaler::Title,
         #[title = "Quality preset"]
@@ -124,11 +138,20 @@ pengvin_core::section! {
         #[title = "Frame generation"]
         #[help = "Disabled during benchmarks."]
         pub frame_generation: bool = false,
+        #[title = "DLSS upscaling"]
+        pub dlss: Dlss = Dlss::Off,
+        #[title = "DLSS frame generation"]
+        pub dlss_frame_generation: dlssg::Mode = dlssg::Mode::Off,
+        #[title = "Frames per rendered frame"]
+        pub dlss_frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
         #[help = "Also controls the screen colour gradient."]
         pub vignette: bool = true,
         #[title = "Depth of field"]
         #[help = "Restart required."]
         pub depth_of_field: bool = true,
+        #[title = "Heat haze"]
+        #[help = "Controls the atmospheric distortion caused by hot air."]
+        pub heat_haze: bool = true,
         #[title = "MangoHud"]
         pub hud: bool = false,
         #[title = "MangoHud config"]
@@ -160,6 +183,21 @@ pengvin_core::section! {
 }
 
 impl Display {
+    pub fn selected_upscaler(&self) -> Upscaler {
+        if self.upscaler == Upscaler::Fsr4 && self.dlss == Dlss::M { Upscaler::Dlss } else { self.upscaler }
+    }
+
+    pub fn conflicts(&self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if (self.dlss != Dlss::Off || self.dlss_frame_generation != dlssg::Mode::Off) && self.fidelityfx().preset().is_none() {
+            found.push("Choose FSR, DLSS or XeSS to supply depth and motion vectors.");
+        }
+        if self.dlss_frame_generation != dlssg::Mode::Off && self.frame_generation {
+            found.push("Choose either DLSS or AMD frame generation.");
+        }
+        found
+    }
+
     /// FidelityFX's preset when the upscaler is FSR 4 or FSR 3.1.
     pub fn fidelityfx(&self) -> Fsr4 {
         self.upscaler.fidelityfx(self.upscaler_quality)
@@ -437,6 +475,8 @@ pengvin_core::bounded!(
 
 pengvin_core::section! {
     pub struct Dev / DevLayer for diagnostics {
+        #[help = "Logs GPU calls that may be stalled. Disable markers to run a benchmark."]
+        pub marks: bool = false,
         #[title = "Diagnostics tab in the pause menu"]
         #[help = "The tab holds verbose logging, a diagnostics log and About."]
         pub menu_diagnostics: bool = false,
@@ -480,6 +520,9 @@ pengvin_core::section! {
         pub discard_poison: DiscardPoison = DiscardPoison::None,
         #[help = "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames, and by texture class every 4096."]
         pub discard_tally: bool = false,
+        #[title = "DLSS frame generation camera"]
+        #[help = "Sends the camera position and orientation on each script tick."]
+        pub dlss_frame_generation_camera: bool = true,
         #[help = "NV05: the title's streaming pager replaced by ours (the retail build only)."]
         pub nv05: bool = true,
         #[help = "The title's pool-2 GPU heap only reserved, and backed by the card chunk by chunk (the retail build only)."]
@@ -874,9 +917,26 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
     fold_kept(&mut document);
     for (key, value) in changes {
         let redundant = profile.is_none()
-            && matches!(*key, "display.vignette" | "display.depth_of_field")
+            && matches!(*key, "display.vignette" | "display.depth_of_field" | "display.heat_haze")
             && value.and_then(toml::Value::as_bool) == Some(true);
         set_in(&mut document, profile, key, if redundant { None } else { *value })?;
+    }
+    if changes.iter().any(|(key, _)| *key == "display.upscaler" || *key == "display.dlss_frame_generation") {
+        let layers = layer_of(&document.to_string())?;
+        let mut display = Display::default();
+        let mut origins = Origins::default();
+        display.apply(&layers.display, "display", &Source::File, &mut origins);
+        if let Some(layer) = profile.and_then(|name| layers.profile.get(name)) {
+            display.apply(&layer.display, "display", &Source::File, &mut origins);
+        }
+        if display.fidelityfx().preset().is_none() {
+            if display.frame_generation {
+                set_in(&mut document, profile, "display.frame_generation", Some(&false.into()))?;
+            }
+            if display.dlss_frame_generation != dlssg::Mode::Off {
+                set_in(&mut document, profile, "display.dlss_frame_generation", Some(&"off".into()))?;
+            }
+        }
     }
     Ok(document.to_string())
 }
@@ -1215,7 +1275,9 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             pengvin_loader::recording_threads::AsyncCompute::Off
         },
         pad_speaker_off: !s.audio.controller_speaker,
-        frame_generation: s.display.frame_generation,
+        frame_generation: s.display.frame_generation
+            || (s.prepare_dlssg() && s.dev.dlss_frame_generation_camera)
+            || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file()),
         first_person: s.title.first_person,
         mod_menu: s.dev.mod_menu.clone(),
         benchmark_session: script.benchmark_session.clone(),
@@ -1234,6 +1296,66 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
     };
     (loader, fly)
+}
+
+impl Settings {
+    pub fn live_upscaling(&self) -> bool {
+        self.title.menu && self.display.fidelityfx().preset().is_some()
+    }
+
+    pub fn verified_xess(&self) -> bool {
+        crate::setup::Step::Xess.installed(self)
+    }
+
+    pub fn prepare_dlssg(&self) -> bool {
+        if self.display.dlss_frame_generation != dlssg::Mode::Off {
+            return true;
+        }
+        self.live_upscaling() && crate::setup::Step::Dlssg.installed(self)
+    }
+}
+
+fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
+    pengvin_gpu::settings::Settings {
+        cache: s.paths.cache.clone(),
+        splash: s.title.splash,
+        vsync: s.display.vsync,
+        hdr: pengvin_gpu::settings::Hdr {
+            on: s.display.hdr,
+            peak: s.display.hdr_peak,
+            paper_white: s.display.hdr_paper_white,
+            ui_white: s.display.hdr_ui_white,
+        },
+        present_limit: s.dev.present_limit,
+        kept_mb: s.dev.kept_mb,
+        portable: s.dev.portable,
+        arena: s.dev.arena,
+        affinity: s.title.affinity,
+        world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
+        card_detail: s.profiling.gpu,
+        deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
+        dlss: if s.display.selected_upscaler() == Upscaler::Dlss
+            || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file())
+        {
+            Dlss::M
+        } else {
+            Dlss::Off
+        },
+        dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
+            mode: s.display.dlss_frame_generation,
+            shown: s.display.dlss_frame_generation_frames,
+            folder: s.paths.dlssg(),
+        }),
+        frame_start: s.display.frame_start,
+        targets_on_card: s.dev.targets_on_card,
+        mip_bias: s.dev.mip_bias,
+        discard: pengvin_gpu::settings::Discard {
+            zero: s.dev.discard_zero,
+            poison: s.dev.discard_poison.clone(),
+            tally: s.dev.discard_tally,
+        },
+        marks: s.dev.marks,
+    }
 }
 
 pub fn install(settings: &Settings) {
@@ -1255,37 +1377,12 @@ pub fn install(settings: &Settings) {
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
     crate::mips::set_lod_scale(s.dev.lod_scale.map(|scale| scale.get()));
-    pengvin_gpu::settings::install(pengvin_gpu::settings::Settings {
-        cache: s.paths.cache.clone(),
-        splash: s.title.splash,
-        vsync: s.display.vsync,
-        hdr: pengvin_gpu::settings::Hdr {
-            on: s.display.hdr,
-            peak: s.display.hdr_peak,
-            paper_white: s.display.hdr_paper_white,
-            ui_white: s.display.hdr_ui_white,
-        },
-        present_limit: s.dev.present_limit,
-        kept_mb: s.dev.kept_mb,
-        portable: s.dev.portable,
-        arena: s.dev.arena,
-        affinity: s.title.affinity,
-        world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
-        card_detail: s.profiling.gpu,
-        deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
-        frame_start: s.display.frame_start,
-        targets_on_card: s.dev.targets_on_card,
-        mip_bias: s.dev.mip_bias,
-        discard: pengvin_gpu::settings::Discard {
-            zero: s.dev.discard_zero,
-            poison: s.dev.discard_poison.clone(),
-            tally: s.dev.discard_tally,
-        },
-    });
+    pengvin_gpu::settings::install(gpu_settings(&s));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         text_entry: crate::gui::ask::from_the_title,
         frame_generation: s.display.frame_generation,
+        dlss: (s.display.selected_upscaler() == Upscaler::Dlss).then(|| dlss::Files::in_folder(&s.paths.dlss())),
         mute: s.audio.mute,
         speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
@@ -1319,6 +1416,34 @@ pub fn install(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_keys_that_need_another_conflict_without_it() {
+        let quality = Upscaler::Fsr4;
+        let (off, lite) = (dlssg::Mode::Off, dlssg::Mode::Lite);
+        let cases = [
+            ("all off", Dlss::Off, Upscaler::Title, off, false, 0),
+            ("dlss with fsr4", Dlss::M, quality, off, false, 0),
+            ("dlss without fsr4", Dlss::M, Upscaler::Title, off, false, 1),
+            ("nvidia's frame generation with fsr4", Dlss::M, quality, lite, false, 0),
+            ("nvidia's frame generation without fsr4", Dlss::Off, Upscaler::Title, lite, false, 1),
+            ("both frame generations", Dlss::Off, quality, lite, true, 1),
+            ("amd's frame generation alone", Dlss::Off, quality, off, true, 0),
+        ];
+        for (name, dlss, upscaler, dlss_frame_generation, frame_generation, conflicts) in cases {
+            let display = Display { dlss, upscaler, dlss_frame_generation, frame_generation, ..Display::default() };
+            assert_eq!(display.conflicts().len(), conflicts, "case {name}");
+        }
+    }
+
+    #[test]
+    fn frames_shown_a_title_frame_take_two_to_six() {
+        for (value, ok) in [("1", false), ("2", true), ("4", true), ("6", true), ("7", false)] {
+            let mut layer = SettingsLayer::default();
+            let set = Settings::set(&mut layer, "display.dlss_frame_generation_frames", value);
+            assert_eq!(set.is_ok(), ok, "{value}");
+        }
+    }
 
     #[test]
     fn the_pager_keys_are_refused_without_the_key_they_build_on() {
@@ -1557,6 +1682,22 @@ mod tests {
     }
 
     #[test]
+    fn heat_haze_defaults_on_and_a_profile_can_override_an_inherited_off() {
+        let text = "[display]\nheat_haze = false\n\n[profile.p.display]\nvsync = true\n";
+        let key = crate::pengvin_menu::shared::HEAT_HAZE;
+        let on = [(key, Some(&toml::Value::Boolean(true)))];
+
+        let profile = edited(text, Some("p"), &on).unwrap();
+        let reset = edited(&profile, Some("p"), &[(key, None)]).unwrap();
+        let top = edited(text, None, &on).unwrap();
+
+        assert!(resolved(&profile, Some("p"), &[]).settings.display.heat_haze);
+        assert!(!resolved(&reset, Some("p"), &[]).settings.display.heat_haze);
+        assert!(top.parse::<toml::Table>().unwrap()["display"].get("heat_haze").is_none());
+        assert!(resolved(&top, None, &[]).settings.display.heat_haze, "removing the override restores the title's heat haze");
+    }
+
+    #[test]
     fn off_renders_at_the_output_size_whatever_render_scale_says() {
         let half = Some(RenderScale::new(0.5).expect("a scale"));
         let full = Some(RenderScale::new(1.0).expect("a scale"));
@@ -1689,5 +1830,23 @@ mod tests {
         let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.upscaler, Upscaler::Title);
+    }
+
+    #[test]
+    fn dev_marks_defaults_off_and_parses_via_set_flag() {
+        let defaults = Settings::default();
+        assert!(!defaults.dev.marks);
+        assert!(!gpu_settings(&defaults).marks);
+
+        let flag = Flag::set("dev.marks=true").expect("dev.marks flag parses");
+        let mut settings = Settings::default();
+        let mut origins = Origins::default();
+        settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
+        assert!(settings.dev.marks);
+
+        let child: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(child.dev.marks);
+        assert!(gpu_settings(&child).marks);
     }
 }

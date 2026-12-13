@@ -4,6 +4,7 @@ use crate::d3d12x::backend::{
     VkDrawIndirect2Info, VkDrawIndirectCount2Info, VkStridedDeviceAddressRange,
 };
 use crate::d3d12x::indirect;
+use crate::d3d12x::marks::{self, Kind};
 
 #[derive(Clone, Copy)]
 pub(super) enum DrawCall {
@@ -32,20 +33,35 @@ impl DrawCall {
     }
 }
 
-pub(super) fn emit(vk: &backend::VkBackend, cmd: VkCommandBuffer, call: DrawCall) -> bool {
+pub(super) fn emit(
+    vk: &backend::VkBackend,
+    cmd: VkCommandBuffer,
+    call: DrawCall,
+    programs: Option<[u32; 4]>,
+    root_args: Option<&[u32; marks::COMPUTE_ROOT_WORDS]>,
+) -> bool {
+    let begin = |kind, groups, extra| {
+        programs.map_or(0, |ids| marks::begin(cmd, ids, kind, groups, extra, root_args))
+    };
     unsafe {
         match call {
             DrawCall::Vertices { count, instances, first, first_instance } => {
+                let mark = begin(Kind::Draw, [count, instances, 0], 0);
                 (vk.fns.cmd_draw)(cmd, count, instances, first, first_instance);
+                marks::end(cmd, mark);
             }
             DrawCall::Indexed { count, instances, first, base_vertex, first_instance } => {
+                let mark = begin(Kind::Indexed, [count, instances, 0], 0);
                 (vk.fns.cmd_draw_indexed)(cmd, count, instances, first, base_vertex, first_instance);
+                marks::end(cmd, mark);
             }
             DrawCall::Mesh([x, y, z]) => {
                 let Some(f) = vk.fns.cmd_draw_mesh_tasks_ext else {
                     return false;
                 };
+                let mark = begin(Kind::Mesh, [x, y, z], 0);
                 f(cmd, x, y, z);
+                marks::end(cmd, mark);
             }
             DrawCall::Indirect { kind, range, count, max } => {
                 let (plain, counted) = match kind {
@@ -55,6 +71,7 @@ pub(super) fn emit(vk: &backend::VkBackend, cmd: VkCommandBuffer, call: DrawCall
                     }
                     _ => (vk.fns.cmd_draw_mesh_tasks_indirect2, vk.fns.cmd_draw_mesh_tasks_indirect_count2),
                 };
+                let args = range.address;
                 let has_count = count.address != 0;
                 let range = VkStridedDeviceAddressRange { address: crate::um::to_gpu_va(range.address), ..range };
                 if has_count {
@@ -70,7 +87,9 @@ pub(super) fn emit(vk: &backend::VkBackend, cmd: VkCommandBuffer, call: DrawCall
                         count_flags: backend::TITLE_ADDRESS,
                         max_draw_count: max,
                     };
+                    let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
                     f(cmd, &info);
+                    marks::end(cmd, mark);
                 } else {
                     let Some(f) = plain else {
                         return false;
@@ -82,10 +101,16 @@ pub(super) fn emit(vk: &backend::VkBackend, cmd: VkCommandBuffer, call: DrawCall
                         flags: backend::TITLE_ADDRESS,
                         draw_count: max,
                     };
+                    let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
                     f(cmd, &info);
+                    marks::end(cmd, mark);
                 }
             }
-            DrawCall::Dispatch([x, y, z]) => (vk.fns.cmd_dispatch)(cmd, x, y, z),
+            DrawCall::Dispatch([x, y, z]) => {
+                let mark = begin(Kind::Dispatch, [x, y, z], 0);
+                (vk.fns.cmd_dispatch)(cmd, x, y, z);
+                marks::end(cmd, mark);
+            }
             DrawCall::DispatchIndirect { va, stride, count } => {
                 let mut info = VkDispatchIndirect2Info {
                     s_type: VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
@@ -93,8 +118,10 @@ pub(super) fn emit(vk: &backend::VkBackend, cmd: VkCommandBuffer, call: DrawCall
                     range: VkDeviceAddressRange { address: crate::um::to_gpu_va(va), size: 12 },
                     flags: backend::TITLE_ADDRESS,
                 };
-                for _ in 0..count {
+                for i in 0..count {
+                    let mark = begin(Kind::IndirectDispatch, [0, 0, 0], va + stride * u64::from(i));
                     (vk.fns.cmd_dispatch_indirect2)(cmd, &info);
+                    marks::end(cmd, mark);
                     info.range.address += stride;
                 }
             }

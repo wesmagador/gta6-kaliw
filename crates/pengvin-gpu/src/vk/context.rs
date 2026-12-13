@@ -59,6 +59,7 @@ struct VkPhysicalDeviceShaderObjectPropertiesEXT {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VkExtensions {
     pub descriptor_buffer: bool,
+    pub mutable_descriptor_type: bool,
     pub extended_dynamic_state3: bool,
     pub shader_object: bool,
     pub mesh_shader: bool,
@@ -93,6 +94,7 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
+    pub dlss_dot2: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
@@ -420,18 +422,27 @@ impl VkContext {
             engineVersion: 1,
             apiVersion: requested_api,
         };
-        let inst_info = VkInstanceCreateInfo {
+        // NVIDIA's frame generation runs its kernels through the nvxrt layer, taken only when it is asked for.
+        let dlssg_layer = super::dlssg::instance_layer(&lib).map(CStr::as_ptr);
+        let mut inst_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
             pApplicationInfo: &app_info,
-            enabledLayerCount: 0,
-            ppEnabledLayerNames: std::ptr::null(),
+            enabledLayerCount: u32::from(dlssg_layer.is_some()),
+            ppEnabledLayerNames: dlssg_layer.as_ref().map_or(std::ptr::null(), |l| l as *const *const c_char),
             enabledExtensionCount: enabled_inst_exts.len() as u32,
             ppEnabledExtensionNames: enabled_inst_exts.as_ptr(),
         };
         let mut instance: VkInstance = 0;
-        let res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+        let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+        if res != VK_SUCCESS && dlssg_layer.is_some() {
+            super::dlssg::give_up(&format!("vkCreateInstance with nvxrt failed ({res})"));
+            inst_info.enabledLayerCount = 0;
+            inst_info.ppEnabledLayerNames = std::ptr::null();
+            instance = 0;
+            res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+        }
         VkError::check("vkCreateInstance", res)?;
 
         let inst = VkInstanceFns::load(&lib, instance).map_err(VkError::Loader)?;
@@ -557,6 +568,12 @@ impl VkContext {
         let mut q_vk13: VkPhysicalDeviceVulkan13Features = unsafe { std::mem::zeroed() };
         q_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
 
+        let mut mutable = VkPhysicalDeviceOneFeature {
+            sType: 1_000_351_000,
+            pNext: std::ptr::null_mut(),
+            enabled: 0,
+            second: 0,
+        };
         let mut q_desc_buf: VkPhysicalDeviceDescriptorBufferFeaturesEXT =
             unsafe { std::mem::zeroed() };
         q_desc_buf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
@@ -708,6 +725,9 @@ impl VkContext {
                 next_ptr = (&raw mut $st).cast();
             };
         }
+        if crate::external::xess::offered() && avail_dev_exts.contains("VK_EXT_mutable_descriptor_type") {
+            chain!(mutable);
+        }
         if avail_dev_exts.contains("VK_EXT_memory_priority") {
             chain!(q_mem_priority);
         }
@@ -731,6 +751,15 @@ impl VkContext {
         }
         if avail_dev_exts.contains("VK_KHR_compute_shader_derivatives") {
             chain!(q_derivatives);
+        }
+        let mut q_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
+            ..Default::default()
+        };
+        if crate::settings::settings().dlss == crate::external::dlss::Dlss::M
+            && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product")
+        {
+            chain!(q_dot2);
         }
         let fp8_exts = crate::external::fp8_wanted()
             && avail_dev_exts.contains("VK_KHR_cooperative_matrix") && avail_dev_exts.contains("VK_EXT_shader_float8");
@@ -1086,6 +1115,27 @@ impl VkContext {
             };
         }
 
+        if crate::external::xess::requested() {
+            if mutable.enabled == 0 {
+                return Err(VkError::Unsupported("XeSS requires VK_EXT_mutable_descriptor_type".into()));
+            }
+            for (name, enabled) in [
+                ("shaderInt8", en_vk12.shaderInt8),
+                ("scalarBlockLayout", en_vk12.scalarBlockLayout),
+                ("shaderIntegerDotProduct", en_vk13.shaderIntegerDotProduct),
+            ] {
+                if enabled == 0 {
+                    return Err(VkError::Unsupported(format!("XeSS requires {name}")));
+                }
+            }
+        }
+        if crate::external::xess::offered() && mutable.enabled != 0
+            && en_vk12.shaderInt8 != 0 && en_vk12.scalarBlockLayout != 0 && en_vk13.shaderIntegerDotProduct != 0
+        {
+            exts.mutable_descriptor_type = true;
+            enabled_dev_exts.push(c"VK_EXT_mutable_descriptor_type".as_ptr());
+            chain_en!(mutable);
+        }
         if avail_dev_exts.contains("VK_EXT_descriptor_buffer") && q_desc_buf.descriptorBuffer != 0 {
             enabled_dev_exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
             exts.descriptor_buffer = true;
@@ -1186,6 +1236,24 @@ impl VkContext {
             exts.compute_derivative_groups = [q_derivatives.second != 0, q_derivatives.enabled != 0];
             chain_en!(en_derivatives);
         }
+        // Preset M's dot2 stages accumulate f16 pairs in f32 and use packed int8 products.
+        let mut en_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
+            sType: q_dot2.sType,
+            shaderMixedFloatDotProductFloat16AccFloat32: VK_TRUE,
+            ..Default::default()
+        };
+        if q_dot2.shaderMixedFloatDotProductFloat16AccFloat32 != 0
+            && en_vk13.shaderIntegerDotProduct != 0
+            && en_vk12.shaderFloat16 != 0
+            && en_vk12.shaderInt8 != 0
+            && en_features.shaderInt16 != 0
+            && en_vk11.storageBuffer16BitAccess != 0
+            && en_features.shaderStorageImageExtendedFormats != 0
+        {
+            enabled_dev_exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
+            chain_en!(en_dot2);
+            exts.dlss_dot2 = true;
+        }
         if fp8 {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
@@ -1284,6 +1352,13 @@ impl VkContext {
             }
         }
 
+        // NVIDIA's frame generation: the nvxrt layer answers these and takes them out before the driver sees them.
+        let dlssg_extensions = super::dlssg::provisioned()
+            && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains(e.to_str().unwrap_or_default()));
+        if dlssg_extensions {
+            enabled_dev_exts.extend(super::dlssg::EXTENSIONS.iter().map(|e| e.as_ptr()));
+        }
+
         chain_en!(en_vk13);
         chain_en!(en_vk12);
         chain_en!(en_vk11);
@@ -1317,7 +1392,7 @@ impl VkContext {
             })
             .collect();
 
-        let dev_info = VkDeviceCreateInfo {
+        let mut dev_info = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             pNext: (&raw const en_features2).cast(),
             flags: 0,
@@ -1331,11 +1406,18 @@ impl VkContext {
         };
 
         let mut device: VkDevice = 0;
-        let res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
+        let mut res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
+        if res != VK_SUCCESS && dlssg_extensions {
+            super::dlssg::give_up(&format!("vkCreateDevice with NVX extensions failed ({res})"));
+            dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
+            device = 0;
+            res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
+        }
         if res != VK_SUCCESS {
             unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             return Err(VkError::Vulkan("vkCreateDevice", res));
         }
+        super::dlssg::device_made(dlssg_extensions);
 
         let dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|e| {
             unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };

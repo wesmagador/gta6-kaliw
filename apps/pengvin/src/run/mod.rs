@@ -231,7 +231,7 @@ pub fn play(profile: Option<String>, reporter: &Reporter) -> ExitCode {
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
-    let session = match Session::open(asked, command) {
+    let session = match Session::open(asked, command, Some(reporter)) {
         Ok(session) => session,
         Err(failures) => return refused(reporter, &failures),
     };
@@ -532,7 +532,7 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         Ok(asked) => asked,
         Err(failure) => return refused(&reporter, &[failure]),
     };
-    let session = match Session::open(&asked, "pengvin shaders") {
+    let session = match Session::open(&asked, "pengvin shaders", None) {
         Ok(session) => session,
         Err(failures) => return refused(&reporter, &failures),
     };

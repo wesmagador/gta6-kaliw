@@ -159,9 +159,12 @@ macro_rules! def_vk_thunks {
         }
 
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
-            DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the DLL's own present, forwarded as the plain thunk would.
-            unsafe { wrappers::vkQueuePresentKHR(queue, info) }
+            let result = unsafe { wrappers::vkQueuePresentKHR(queue, info) };
+            if matches!(result, 0 | 1_000_001_003) { // VK_SUCCESS or VK_SUBOPTIMAL_KHR
+                DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            result
         }
 
         unsafe extern "win64" fn memory_props(phys: usize, pProps: *mut c_void) {
@@ -498,7 +501,7 @@ fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties)
     }
 }
 
-/// How many times a PE DLL (AMD's frame generation) has called `vkQueuePresentKHR` through its thunk: with
+/// Successful and suboptimal PE DLL calls to `vkQueuePresentKHR` through its thunk: with
 /// frame generation, the frames shown, generated ones included. PengVIn's own presents do not pass here.
 pub fn dll_presents() -> u64 {
     DLL_PRESENTS.load(Ordering::Relaxed)

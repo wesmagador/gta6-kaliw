@@ -225,6 +225,9 @@ pub(crate) fn built_as(number: i32) -> i32 {
 
 const PLAYSTATION_BASE: u32 = 400;
 static PLAYSTATION_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
+/// The Nintendo Switch pictures of the title's pad pictures: their letters at the buttons' places.
+const NINTENDO_BASE: u32 = 500;
+static NINTENDO_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 pub(crate) const LIVE_BASE: u32 = 1000;
 
 static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
@@ -297,9 +300,20 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
     // the source's first active action that has one, which may drive another action.
     let vk = action::source_action(code, a, b)
         .and_then(crate::keyboard_events::own_key_of)
-        .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative))?;
+        .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative));
+    let Some(vk) = vk else {
+        // The mouse is the right stick: a right-stick prompt no key drives shows the mouse.
+        return mouse_cap_for(code);
+    };
     let cap = cap_token_for_vk(vk).map(key_cap_number)?;
     (cap >= 0).then_some(cap)
+}
+
+/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn.
+fn mouse_cap_for(code: u32) -> Option<i32> {
+    matches!(code, 0x3012 | 0x3013)
+        .then(|| key_cap_number("<MOUSE>"))
+        .filter(|&cap| cap >= 0)
 }
 
 /// picture `number` stands for, as its icon function takes them: the inverse of its tables
@@ -324,7 +338,16 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     }
     let sony = crate::keyboard_events::playstation()
         && PLAYSTATION_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
-    Some((if sony { PLAYSTATION_BASE } else { CONTROLLER_BASE } + n) as i32)
+    let nintendo = crate::keyboard_events::nintendo()
+        && NINTENDO_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
+    let base = if sony {
+        PLAYSTATION_BASE
+    } else if nintendo {
+        NINTENDO_BASE
+    } else {
+        CONTROLLER_BASE
+    };
+    Some((base + n) as i32)
 }
 pub(crate) const KEY_CAPS: &[&str] = &[
     "<SPACE>",
@@ -527,6 +550,11 @@ fn meaning(number: u32) -> Option<Meaning> {
 
 static ART_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ART_KEYS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
+
+/// The cap picture key `vk` is shown with, when one is drawn.
+pub(crate) fn key_cap_for_vk(vk: u32) -> Option<i32> {
+    cap_token_for_vk(vk).map(key_cap_number).filter(|&n| n >= 0)
+}
 
 pub(crate) fn key_cap_number(token: &str) -> i32 {
     let Some(at) = KEY_CAPS.iter().position(|t| *t == token) else {
@@ -1186,6 +1214,28 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         });
         sony.push(number);
     }
+    let mut switch = Vec::new();
+    for number in playstation::PICTURES {
+        let has_class = classes
+            .iter()
+            .any(|(_, name)| icon_number(name) == Some(number));
+        let Some(layers) = playstation::nintendo_art(number, text).filter(|_| has_class) else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        for (colour, contours) in layers {
+            let id = alloc()?;
+            shapes.push(gfx::shape(id, colour, &contours).ok_or("a shape could not be written")?);
+            ids.push(id);
+        }
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", NINTENDO_BASE + number),
+            sprite: alloc()?,
+            shapes: ids,
+            live: false,
+        });
+        switch.push(number);
+    }
     let mut live = Vec::new();
     if live_on {
         live.extend(
@@ -1224,6 +1274,9 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     }
     if let Ok(mut held) = PLAYSTATION_DRAWN.write() {
         *held = sony;
+    }
+    if let Ok(mut held) = NINTENDO_DRAWN.write() {
+        *held = switch;
     }
     key_art.sort_unstable();
     if let Ok(mut held) = KEY_ART.write() {

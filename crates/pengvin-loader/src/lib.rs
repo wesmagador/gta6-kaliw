@@ -36,6 +36,7 @@ pub mod prepare;
 #[allow(dead_code)]
 pub mod recording_threads;
 pub mod relocate;
+pub mod render_phases;
 pub mod replay;
 pub mod resolution;
 pub mod ultrawide;

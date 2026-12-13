@@ -3046,6 +3046,7 @@ fn submit_inner(
         });
     }
     let sent = (lane_sem, value);
+    crate::vk::dlssg::submitted(cmds, sent);
     let second = {
         let mut points = SENT.lock().unwrap_or_else(|e| e.into_inner());
         record_points(&mut points, cmds, lane, value)

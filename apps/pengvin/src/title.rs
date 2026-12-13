@@ -311,6 +311,15 @@ pub fn depth_of_field_active() -> bool {
     DEPTH_OF_FIELD_DISABLED.get().is_none()
 }
 
+fn finish_play() {
+    crate::pengvin_menu::config::flush_hud_press();
+    let generated = pengvin_gpu::vk::dlssg::generated_frames();
+    if generated > 0 || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
+        tracing::info!(generated, "NVIDIA frame generation: generated frames accepted for presentation");
+        crate::run::channel::play_frame_generation(generated > 0);
+    }
+}
+
 pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     use pengvin_hle::{HleResolver, HostPolicy};
 
@@ -363,9 +372,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::hold_instance(&temp.with_file_name("instance.lock"))
             .map_err(anyhow::Error::msg)?;
-        pengvin_win32::psm::after_suspend(|| {
-            crate::pengvin_menu::config::flush_hud_press();
-        });
+        pengvin_win32::psm::after_suspend(finish_play);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
     }
     if execute && let Some(set) = &crate::settings::get().dev.title_set {
@@ -378,10 +385,30 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     println!("console        {}", pengvin_hle::console::current().name());
 
+    let settings = crate::settings::get();
+    let display = &settings.display;
+    let xess = execute && display.upscaler == pengvin_loader::resolution::Upscaler::Xess;
+    let shared = execute && settings.live_upscaling()
+        && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
+    if shared {
+        pengvin_hle::modules::fidelityfx::enable_switching(
+            display.selected_upscaler(), display.upscaler_quality,
+            pengvin_gpu::external::dlss::Files::in_folder(&settings.paths.dlss()),
+            settings.verified_xess().then(|| settings.paths.xess()),
+        ).map_err(anyhow::Error::msg)?;
+    }
+    let fsr4 = if xess && !shared {
+        pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
+            .map_err(anyhow::Error::msg)?;
+        Some(display.upscaler_quality)
+    } else if execute {
+        fsr4_asked()
+    } else {
+        None
+    };
     if execute && crate::pengvin_menu::enabled() {
         crate::pengvin_menu::prepare_boot_output(&saves);
     }
-    let fsr4 = if execute { fsr4_asked() } else { None };
     if execute {
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
@@ -494,18 +521,22 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let size = title.main.info.size_of_image as usize;
     let mut mips_hooks = None;
     let mut vignette = None;
+    let mut heat_haze = None;
     let mut depth_of_field = None;
     let mut slot2_hooks = None;
     let mut frame_trace = None;
+    let mut render_phases_hook = None;
     let gate_hooks = if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
         let mapped = Mapped { base, size };
         let hooks = pengvin_game::hooks::for_build(&hash, &mapped)
             .map_err(|refused| anyhow::anyhow!("the hook table does not fit the mapped image: {refused}"))?;
         mips_hooks = hooks.mips.as_ref();
         vignette = hooks.vignette;
+        heat_haze = hooks.heat_haze;
         depth_of_field = hooks.depth_of_field;
         slot2_hooks = hooks.slot2.as_ref();
         frame_trace = hooks.frame_trace;
+        render_phases_hook = hooks.render_phases;
         Some((
             hooks
                 .gate_store
@@ -597,16 +628,19 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
-    let applied_output = if crate::pengvin_menu::enabled()
-        && crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
-    {
+    let ultrawide = crate::pengvin_menu::enabled()
+        && crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some());
+    let applied_output = if ultrawide {
         output
     } else {
         unsafe { pengvin_loader::resolution::apply_asked(base, size, output) }
     };
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
     let fsr4_applied = fsr4
-        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_fsr4(base, size, preset) });
+        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_upscaler(base, size, preset, display.selected_upscaler(), shared) });
+    if xess && !fsr4_applied {
+        anyhow::bail!("XeSS: could not enable the title upscaler interface");
+    }
     if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::install(base, &saves);
     }
@@ -658,7 +692,11 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let asked_scale = crate::settings::get().display.render_scale.map(|s| s.get());
     // A preset that did not apply leaves the title's own upscaler in charge of the render size.
     let active_fsr4 = fsr4.filter(|_| fsr4_applied);
-    let render = boot_render_size(output, active_fsr4, menu_scale, asked_scale);
+    let render = if shared && fsr4_applied {
+        Some(output)
+    } else {
+        boot_render_size(output, active_fsr4, menu_scale, asked_scale)
+    };
     // Frame generation rides on the FSR 4 patch: a requested preset that did not apply never
     // generates frames, whatever the settings and the DLL say.
     let frame_generation =
@@ -670,7 +708,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         frame_generation,
     );
     // SAFETY: the image stays mapped and nothing of it has run yet.
-    unsafe { pengvin_loader::pool_sizes::apply(base, size, render) };
+    if !ultrawide {
+        unsafe { pengvin_loader::pool_sizes::apply(base, size, render) };
+    }
     pengvin_gpu::set_table_drain(
         pengvin_loader::table_copies::drain_now,
         pengvin_loader::table_copies::issued,
@@ -736,6 +776,17 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         Some(Err(refused)) => println!("vignette       stays on: {refused}"),
         None => println!("vignette       stays on: turning it off needs the retail build"),
     }
+    // SAFETY: the retail hook table was checked above, before starting title threads.
+    match heat_haze.map(|hook| unsafe { crate::heat_haze::place(base, hook) }) {
+        Some(Ok(())) => {
+            crate::heat_haze::set(display.heat_haze);
+            if !display.heat_haze {
+                println!("heat haze      off");
+            }
+        }
+        Some(Err(refused)) => println!("heat haze      toggle unavailable: {refused}"),
+        None => println!("heat haze      toggle needs the retail build"),
+    }
     if !display.depth_of_field {
         const NO_STORE: [u8; 6] = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00];
         let left_out = depth_of_field.map(|hook| unsafe {
@@ -762,6 +813,37 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             None => println!("slot2          dev.slot2_demand needs the retail build: left as it is"),
         }
     }
+    if dev.marks {
+        match render_phases_hook {
+            Some(phases) => {
+                let mapped = Mapped { base, size };
+                if let Err(why) = phases.verify(&mapped) {
+                    tracing::warn!(%why, "render phases: prologue mismatch; marks will report phase=\"none\"");
+                } else {
+                    // SAFETY: the retail image is mapped, `phases.verify` matched `phases.invoke`
+                    // bytes above, phase records passed to `frame_render_phase_invoke` are
+                    // readable through `phases.id + 4`, and no title thread runs yet.
+                    match unsafe {
+                        pengvin_loader::render_phases::install(
+                            base,
+                            phases.invoke.rva,
+                            phases.invoke.entry,
+                            phases.invoke.rip_relative,
+                            phases.id,
+                            phases.names,
+                        )
+                    } {
+                        Ok(()) => println!("render phases  hooked ({} labels)", phases.names.len()),
+                        Err(why @ pengvin_loader::render_phases::InstallError::WrittenButUnprotected(_)) => {
+                            tracing::warn!(%why, "render phases: detour is active and the title's code page stays writable for this run; phase tracking stays enabled");
+                        }
+                        Err(why) => tracing::warn!(%why, "render phases: detour refused; marks will report phase=\"none\""),
+                    }
+                }
+            }
+            None => tracing::warn!(%hash, "render phases: no hook table for this build; marks will report phase=\"none\""),
+        }
+    }
     stop_at_a_lost_wake();
     let mut line = format!("\"{}\"", exe.file_name().unwrap_or_default().to_string_lossy());
     for arg in pengvin_hle::runtime::title_args() {
@@ -779,6 +861,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let accounts = pengvin_gpu::start_memory_accounts()
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
+    let marks = pengvin_gpu::start_marks();
     let main = std::thread::Builder::new()
         .name("title main".into())
         .stack_size(stack)
@@ -807,8 +890,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     pengvin_loader::module_attached(*dll_base);
                     println!("attached       {name}");
                 }
-                if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("fsr4: {why}"))? {
-                    println!("fsr4: {what}");
+                if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {
+                    println!("upscaler: {what}");
                 }
                 pengvin_loader::run_module_tls_callbacks(base, pengvin_loader::DLL_PROCESS_ATTACH);
                 pengvin_loader::module_attached(base);
@@ -844,8 +927,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             }
         }
     };
-    crate::pengvin_menu::config::flush_hud_press();
+    finish_play();
     crate::stream_pager::startup::seal_for_exit();
+    drop(marks);
     drop(accounts);
     drop(title);
     println!("title exited with {code}");

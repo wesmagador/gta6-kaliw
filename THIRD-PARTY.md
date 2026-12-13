@@ -270,6 +270,22 @@ from the first vertex instead of computing them, and keeps a triangle with no co
 (the second triangle empty); integer and non-`vec4` outputs and merged clip and cull rows, which
 our translator never writes, are not taken.
 
+The retail render-phase hook in `crates/pengvin-game/src/hooks/render_phases.rs`,
+`crates/pengvin-game/src/hooks/table.rs` (`render_phases`), and
+`crates/pengvin-loader/src/render_phases.rs` (`frame_render_phase_invoke` at RVA `0x43C_3890` with
+its 7-byte prologue, the 32-bit phase id at offset `0x1C`, the 49 phase labels, and the
+thread-local active-phase detour) is adapted from upstream `larpcity/larp` (formerly
+`gamingwithhomie/larp`, <https://github.com/larpcity/larp>, GPL-3.0-or-later,
+`crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs` at revision `f7a5e70`, which builds on
+the initial import `85b5b41` / `1c2a608` and adds phase labels 36, 67, and 78 by
+`laranjeirajulianoo`).
+
+Modified for PengVIn (2026-12-12): enabled only under `dev.marks` rather than `larp_tracy::ON` or
+`LARP_CARD_TIMES`; verified through `RenderPhases::verify` apart from `Hooks::verify`; uses
+`extern "win64"`, an RAII `Scope` drop guard so nested scopes and unwinds restore the previous
+phase, binary search over the static label table instead of leaking 256 formatted strings, and an
+explicit `InstallError::WrittenButUnprotected` error when page reprotection fails after the write.
+
 ## larp-villain
 
 `crates/pengvin-loader/src/first_person.rs` (first person as the View button's fourth step, by the
@@ -451,3 +467,18 @@ Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 (<https://github.com/JetBrains/JetBrainsMono>, release 2.304), both under the SIL Open Font License 1.1. Their
 licence texts are next to the fonts, in `crates/pengvin-gui/assets/fonts/inter/OFL.txt` and
 `crates/pengvin-gui/assets/fonts/jetbrains-mono/OFL.txt`.
+
+## SDL game controller mappings
+
+`config/gamecontrollerdb.txt` is the Linux lines of the community SDL game controller database
+(<https://github.com/mdqinc/SDL_GameControllerDB>, `gamecontrollerdb.txt`, zlib), read by
+`crates/pengvin-hle/src/modules/gameinput/sdl_map.rs` for pads on hid-generic. Its licence is at the head of the file.
+
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+
+`crates/pengvin-hle/src/modules/gameinput/sdl_map.rs` also carries the vendor and product ids SDL's controller list
+(`src/joystick/controller_list.h`, <https://github.com/libsdl-org/SDL>, zlib) types as PlayStation controllers, for
+those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follows SDL's
+`src/joystick/linux/SDL_sysjoystick.c`.
+
+Copyright (C) Valve Corporation

@@ -118,6 +118,11 @@ const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2;
 const RADIAL_SLOT_NEXT: u32 = 0xe71f_89b8; // INPUT_RADIAL_MENU_SLOT_NAV_NEXT
 const RADIAL_SLOT_PREV: u32 = 0x93d6_723f; // INPUT_RADIAL_MENU_SLOT_NAV_PREV
 const SELECT_NEXT_WHEEL: u32 = 0x77e5_6fb3;
+/// The weapon wheel's own Weapons / Items tab action (unnamed, the pad's RB there): on only while a weapon wheel shows,
+/// the one in a vehicle too, where the radial slot actions stay off.
+const WEAPON_WHEEL_TAB: u32 = 0x7bf4_4e8b;
+/// INPUT_VEH_CAR_AIM (the pad's LB in a car).
+const VEH_CAR_AIM: u32 = 0x6777_b840;
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1;
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3;
 const SELECT_ITEM_WHEEL: u32 = 0x1f6d_95e5;
@@ -843,7 +848,8 @@ fn watch_menus(base: usize) {
         }
         let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
             || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr));
+            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
+            || action_active(find_action(base, WEAPON_WHEEL_TAB, &mut 0));
         let navs: Vec<u32> = MENU_ACTIONS
             .iter()
             .zip(menu_ptrs.iter_mut())
@@ -1138,6 +1144,7 @@ fn press_again(base: usize, veh: bool) {
         let Some((id, sources)) = resolve_active_sources(base, play) else {
             continue;
         };
+        let sources = signed(key, id, sources);
         if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL)
             || (is_radio(id) && veh)
         {
@@ -1605,6 +1612,7 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
         s.split(',')
             .map(str::trim)
             .filter(|a| !a.is_empty())
+            .map(|a| a.strip_prefix('-').unwrap_or(a))
             .map(|a| match a.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
                 None => joaat(a),
@@ -1622,6 +1630,43 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
             (!play.is_empty() || !menu.is_empty()).then_some((key, play, menu))
         })
         .collect()
+}
+
+/// The (key, action) pairs of a native keys text written "-ACTION": the key drives that axis action
+/// on its negative half (W and A on the movement axes, whose pad binding is the whole stick).
+fn negated_axes(text: &str) -> Vec<(u32, u32)> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .filter_map(|l| {
+            let (key, actions) = l.split_once('=')?;
+            Some((key_code(key)?, actions))
+        })
+        .flat_map(|(key, actions)| {
+            actions
+                .split([',', '|'])
+                .filter_map(|a| a.trim().strip_prefix('-'))
+                .map(|a| match a.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+                    None => joaat(a),
+                })
+                .filter(|&id| id != 0)
+                .map(move |id| (key, id))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+static NEGATED: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+
+/// `sources` of action `id` as key `vk` sends them: an axis the native keys negate for that key
+/// pushed the other way.
+fn signed(vk: u32, id: u32, mut sources: Vec<(u32, bool, f32)>) -> Vec<(u32, bool, f32)> {
+    if NEGATED.get().is_some_and(|n| n.contains(&(vk, id))) {
+        for s in sources.iter_mut().filter(|s| s.1) {
+            s.2 = -s.2;
+        }
+    }
+    sources
 }
 
 fn is_axis(source: u32) -> bool {
@@ -1807,6 +1852,30 @@ fn radio_tap_source(base: usize, key: u32) -> u32 {
 /// The pad's d-pad left (the title's picture table +0x619d170: 0x3003 is its left arrow).
 const DPAD_LEFT: u32 = 0x3003;
 
+/// The yaw actions of planes and helicopters (the rudder).
+const YAW_ACTIONS: [u32; 4] = [
+    joaat("INPUT_VEH_PLANE_YAW_LEFT"),
+    joaat("INPUT_VEH_FLY_YAW_LEFT"),
+    joaat("INPUT_VEH_PLANE_YAW_RIGHT"),
+    joaat("INPUT_VEH_FLY_YAW_RIGHT"),
+];
+
+/// Whether `key` is bound to a yaw action that is on: in a plane Z is the rudder, not the radio
+/// (the radio key's press went to [`RadioZ`] in every vehicle, and Z never yawed a plane).
+fn yaw_key(base: usize, key: u32) -> bool {
+    if base == 0 {
+        return false;
+    }
+    let ids: Vec<u32> = BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(id, keys)| YAW_ACTIONS.contains(id) && keys.contains(&key))
+        .map(|(id, _)| *id)
+        .collect();
+    ids.into_iter().any(|id| action_active(find_action(base, id, &mut 0)))
+}
+
 /// Whether the key's event is a radio key's in a vehicle ([`RadioZ`]), and so not its deep binds':
 /// on foot, and in menus, the key does its binds.
 fn radio_key(key: u32, kind: u32) -> bool {
@@ -1824,7 +1893,7 @@ fn radio_key(key: u32, kind: u32) -> bool {
     let base = IMAGE.load(Ordering::Relaxed);
     let veh = IN_VEHICLE.load(Ordering::Relaxed);
     let menu = IN_MENU.load(Ordering::Relaxed);
-    if !veh || menu {
+    if !veh || menu || yaw_key(base, key) {
         return z.holds(key);
     }
     let tap = radio_tap_source(base, key);
@@ -2252,22 +2321,177 @@ pub(crate) fn wheel_style_prompt_key(vk: u32) -> Option<u32> {
 const WHEEL_STYLE_UP: u32 = 0xcb73_efb9;
 const WHEEL_STYLE_DOWN: u32 = 0x5726_0f88;
 
-const STAND_INS: usize = 24;
+const STAND_INS: usize = 32;
+
+/// Key codes past the first 24 stand-ins: reserved or unassigned ones no keyboard sends, none in
+/// the gamepad range 0xc3..=0xda.
+const MORE_STAND_INS: [u32; 8] = [0x0a, 0x0b, 0x0e, 0x0f, 0x5e, 0xb8, 0xb9, 0xe8];
 
 /// The stand-in key code for the `n`th conditional or own-input binding: 0x88..=0x8f, then
-/// 0x97..=0x9f, then 0x3a..=0x40 (key codes no keyboard sends).
+/// 0x97..=0x9f, then 0x3a..=0x40, then [`MORE_STAND_INS`] (key codes no keyboard sends).
 const fn stand_in_code(n: u32) -> u32 {
     if n < 8 {
         0x88 + n
     } else if n < 17 {
         0x97 + n - 8
-    } else {
+    } else if n < 24 {
         0x3a + n - 17
+    } else {
+        MORE_STAND_INS[(n - 24) as usize]
     }
 }
 /// Its open and closed states have the same actions on, so no action of the title's tells them apart.
 static LEGEND_OPEN: AtomicBool = AtomicBool::new(false);
 const LEGEND_OPEN_ID: u32 = joaat("RICO_LEGEND_OPEN");
+
+/// On while a prompt on screen shows the Esc key, for any action but the pause: the pause lines
+/// give way to it ("Esc ... unless RICO_ESC_PROMPT"), and Esc does that prompt's action instead
+/// ([`prompt_button`]). Several of these exits are holds (a shop's "Esc (hold)", a kettlebell
+/// put down), which a pause on the press never lets through, and no action of the title's tells
+/// these screens from play: their back actions are on in all of play too.
+const ESC_PROMPT_ID: u32 = joaat("RICO_ESC_PROMPT");
+const ESC: u32 = 0x1b;
+/// A prompt's live icon asks for its picture every frame it is drawn ([`note_shown_picture`]); one
+/// not asked for this long has gone.
+const PROMPT_GONE_MS: u64 = 250;
+/// Each key cap a live icon showed: (cap, the picture it was made with, when, `rotate_ms`). The
+/// picture is the key's own cap, or a pad button's picture shown as that key (a prompt of an action
+/// with no key, showing the key of another action on its button).
+static SHOWN: pengvin_probe::Mutex<Vec<(i32, u32, u64)>> = pengvin_probe::Mutex::new(Vec::new());
+/// The pause actions: a prompt for one of them is Esc's pause, not something to give way to.
+const PAUSES: [u32; 4] = [
+    joaat("INPUT_FRONTEND_PAUSE"),
+    joaat("INPUT_FRONTEND_PAUSE_ALTERNATE"),
+    joaat("INPUT_SCRIPT_PAUSE"),
+    joaat("INPUT_SCRIPT_PAUSE_ALTERNATE"),
+];
+/// Marks a key's entry in [`HELD`] for its prompt's button, apart from its own sources.
+const PROMPT_MARK: u32 = 0x4000_0000;
+
+/// A live icon asked for `picture` and is shown as `shown` (`classes::live_answer`).
+pub(crate) fn note_shown_picture(picture: u32, shown: i32) {
+    if pad_first() || !u32::try_from(shown).is_ok_and(crate::prompts::is_key_cap) {
+        return;
+    }
+    let now = rotate_ms();
+    let mut kept = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(k) = kept.iter_mut().find(|k| k.0 == shown) {
+        (k.1, k.2) = (picture, now);
+    } else if kept.len() < 128 {
+        kept.push((shown, picture, now));
+    }
+}
+
+/// A prompt on screen showing a key: the action it is for and that action's pad button, when known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyPrompt {
+    action: Option<u32>,
+    source: Option<u32>,
+}
+
+/// The prompt on screen that shows key `vk`, if one does.
+fn prompt_showing(vk: u32) -> Option<KeyPrompt> {
+    let cap = crate::prompts::key_cap_for_vk(vk)?;
+    let (_, picture, at) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|k| k.0 == cap).copied()?;
+    if rotate_ms().saturating_sub(at) > PROMPT_GONE_MS {
+        return None;
+    }
+    if crate::prompts::is_key_cap(picture) {
+        let object = crate::prompts::action::cap_action(picture);
+        Some(KeyPrompt {
+            // SAFETY: an action of the title's array (cap_action checked its id), read only.
+            action: object.map(|o| unsafe { std::ptr::read_volatile((o + 0x128) as *const u32) }),
+            source: object.and_then(first_pad_source),
+        })
+    } else {
+        let (code, a, b) = crate::prompts::pad_source_of_picture(i32::try_from(picture).ok()?)?;
+        Some(KeyPrompt {
+            action: crate::prompts::action::source_action(code, a, b),
+            source: Some(code),
+        })
+    }
+}
+
+fn esc_prompt() -> Option<KeyPrompt> {
+    prompt_showing(ESC).filter(|&p| obeys_esc_prompt(p))
+}
+
+/// A prompt showing Esc is followed unless it is the pause's own (its action a pause, or the pad's
+/// Menu / View button).
+fn obeys_esc_prompt(prompt: KeyPrompt) -> bool {
+    !prompt.action.is_some_and(|id| PAUSES.contains(&id)) && !matches!(prompt.source, Some(0x300e | 0x300f))
+}
+
+/// Whether the binds give key `vk` action `id` (a conditional line too).
+fn key_drives(vk: u32, id: u32) -> bool {
+    let keys = BY_ACTION
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(a, _)| *a == id)
+        .map(|(_, keys)| keys.clone())
+        .unwrap_or_default();
+    keys.into_iter().any(|k| real_key(k) == vk)
+}
+
+/// Whether key `vk` does something now: an action the binds give it is active, through a line whose
+/// condition lets it through.
+fn key_busy(base: usize, vk: u32) -> bool {
+    if base == 0 {
+        return true;
+    }
+    let by_action = BY_ACTION.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    by_action.iter().any(|(id, keys)| {
+        keys.iter().any(|&k| real_key(k) == vk && key_live(base, &conds, k)) && cond_active(base, *id)
+    })
+}
+
+/// The pad button a key holds for a prompt that shows it: the prompt's action's button, when the
+/// binds do not give the key that action (with both, the action would be done twice at the press).
+fn prompt_source(prompt: KeyPrompt, drives: impl Fn(u32) -> bool) -> Option<u32> {
+    if prompt.action.is_some_and(drives) {
+        return None;
+    }
+    prompt.source.filter(|s| (0x3000..=0x300d).contains(s))
+}
+
+/// A key of the binds pressed or released while a prompt shows it: the prompt's button is held for
+/// as long as the key is, so the key shown does what the prompt says, as the button would. Esc does
+/// it always (its pause gives way, `RICO_ESC_PROMPT`); another key only while none of its own
+/// actions is active, so it never does two things at once.
+fn prompt_button(me: &Relay, key: u32, kind: u32) {
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    if kind == 11 {
+        apply_release(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), PROMPT_MARK | key, send);
+        return;
+    }
+    let prompt = if key == ESC { esc_prompt() } else { prompt_showing(key) };
+    if key != ESC && prompt.is_none() {
+        return;
+    }
+    let wanted = prompt.and_then(|p| prompt_source(p, |id| key_drives(key, id)));
+    let busy = key != ESC && wanted.is_some() && key_busy(IMAGE.load(Ordering::Relaxed), key);
+    let source = wanted.filter(|_| !busy);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 400 {
+        tracing::info!(
+            target: "keyboard_events",
+            key = format_args!("{key:#x}"),
+            prompt = prompt.is_some(),
+            action = ?prompt.and_then(|p| p.action).map(|id| format!("{id:08x}")),
+            prompt_source = ?prompt.and_then(|p| p.source).map(|s| format!("{s:#x}")),
+            busy,
+            sent = ?source.map(|s| format!("{s:#x}")),
+            "key pressed: a prompt on screen shows it (Esc then not the pause)"
+        );
+    }
+    if let Some(source) = source {
+        apply_press_many(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), PROMPT_MARK | key, &[(source, false, 1.0)], send);
+    }
+}
 
 fn cond_blocked(base: usize, cond: &[u64; 4]) -> Vec<u64> {
     cond.iter()
@@ -2348,13 +2572,22 @@ fn bound_key(key: u32, kind: u32) -> bool {
 /// On foot INPUT_MOVE_LR, the `unless` of the menu up / down keys, stays active with the wheel open.
 /// It is on from the press of the wheel's key, a frame or two before the wheel shows.
 const WHEEL_OPEN_ID: u32 = joaat("RICO_WEAPON_WHEEL_OPEN");
+/// The radio wheel held open by a key ([`radio_wheel_held`]): its tab actions are on in play too
+/// (one of them is INPUT_COVER_AIM), so a key for its tab is gated on the wheel being open.
+const RADIO_WHEEL_OPEN_ID: u32 = joaat("RICO_RADIO_WHEEL_OPEN");
 
 fn cond_active(base: usize, id: u32) -> bool {
     if id == LEGEND_OPEN_ID {
         return LEGEND_OPEN.load(Ordering::Relaxed);
     }
+    if id == ESC_PROMPT_ID {
+        return esc_prompt().is_some();
+    }
     if id == WHEEL_OPEN_ID {
         return weapon_wheel_open();
+    }
+    if id == RADIO_WHEEL_OPEN_ID {
+        return radio_wheel_held();
     }
     let mut c = 0;
     action_active(find_action(base, id, &mut c))
@@ -2520,6 +2753,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 hold_stick(me, base, stand_in, false);
             }
         }
+        prompt_button(me, key, kind);
         if kind == 7 && IN_MAP.load(Ordering::Relaxed) {
             match key {
                 0x09 => {
@@ -2648,12 +2882,21 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if let Some((id, sources)) = resolve_active_sources(base, &actions) {
+                let sources = signed(key, id, sources);
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
                     set_in_wheel(true);
                     WEAPON_WHEEL.store(id == OPEN_WHEEL_ACTION, Ordering::Relaxed);
                     WHEEL_OPENED.store(true, Ordering::Relaxed);
+                } else if id == VEH_CAR_AIM && in_veh {
+                    // The car's aim is the pad's LB: with no gun ready it brings up the weapon picker, a wheel
+                    // the mouse must point at. Its own actions say when it shows (`radial`); the hold never
+                    // says so itself (a long delay), so aiming with a gun ready keeps the mouse on the aim.
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                    WEAPON_WHEEL.store(true, Ordering::Relaxed);
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::from_secs(86_400)));
                 } else if is_radio(id) && in_veh {
                     WHEEL_OPENED.store(true, Ordering::Relaxed);
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
@@ -3132,9 +3375,18 @@ pub fn keys_used() {
     }
 }
 
-pub fn pad_used(playstation: bool) {
-    if PLAYSTATION.swap(playstation, Ordering::Relaxed) != playstation {
-        tracing::info!(target: "keyboard_events", playstation, "prompts: the controller in use changed kind");
+/// Which pad's labels the prompts show: its face buttons' names and places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PadKind {
+    Xbox = 0,
+    PlayStation = 1,
+    Nintendo = 2,
+}
+
+pub fn pad_used(kind: PadKind) {
+    if PAD_KIND.swap(kind as u8, Ordering::Relaxed) != kind as u8 {
+        tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }
     if !PAD_FIRST.load(Ordering::Relaxed) {
         set_order(true);
@@ -3142,10 +3394,14 @@ pub fn pad_used(playstation: bool) {
     claim_pad_device();
 }
 
-static PLAYSTATION: AtomicBool = AtomicBool::new(false);
+static PAD_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(PadKind::Xbox as u8);
 
 pub fn playstation() -> bool {
-    PLAYSTATION.load(Ordering::Relaxed)
+    PAD_KIND.load(Ordering::Relaxed) == PadKind::PlayStation as u8
+}
+
+pub fn nintendo() -> bool {
+    PAD_KIND.load(Ordering::Relaxed) == PadKind::Nintendo as u8
 }
 
 pub(crate) fn pad_source_of_key(vk: u32) -> Option<u32> {
@@ -3409,8 +3665,9 @@ pub const DEFAULT_KEY_BINDS: &str = include_str!("../../../config/key-binds.rdr2
 
 pub fn start(base: usize) {
     IMAGE.store(base, Ordering::Relaxed);
-    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) =
-        parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+    const NATIVE_KEYS: &str = include_str!("../../../config/native-keys.default.txt");
+    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) = parse_native_keys(NATIVE_KEYS);
+    let _ = NEGATED.set(negated_axes(NATIVE_KEYS));
     let _ = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Io,
         "menu watch",
@@ -3696,6 +3953,19 @@ mod tests {
     }
 
     #[test]
+    fn a_native_keys_minus_is_the_axis_negative_half_for_that_key() {
+        let text = "W = INPUT_MOVE_UP_ONLY, -INPUT_MOVE_UD | -0x1234\nS = INPUT_MOVE_UD\n";
+        let map = parse_native_keys(text);
+        assert_eq!(map[0].1, vec![joaat("INPUT_MOVE_UP_ONLY"), joaat("INPUT_MOVE_UD")]);
+        assert_eq!(map[0].2, vec![0x1234]);
+        assert_eq!(negated_axes(text), vec![(0x57, joaat("INPUT_MOVE_UD")), (0x57, 0x1234)]);
+        let _ = NEGATED.set(negated_axes(text));
+        let stick = vec![(0x3011, true, 1.0), (0x3006, false, 1.0)];
+        assert_eq!(signed(0x57, joaat("INPUT_MOVE_UD"), stick.clone()), vec![(0x3011, true, -1.0), (0x3006, false, 1.0)]);
+        assert_eq!(signed(0x53, joaat("INPUT_MOVE_UD"), stick.clone()), stick);
+    }
+
+    #[test]
     fn native_keys_lines_take_names_and_hex_ids() {
         let map = parse_native_keys("RightClick = INPUT_AIM, 0x51104035 | INPUT_FRONTEND_CANCEL\nF5 = 0xzz\n");
         assert_eq!(map[0].1, vec![joaat("INPUT_AIM"), 0x5110_4035]);
@@ -3737,5 +4007,27 @@ mod tests {
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0)));
         assert!(slow.may_move(0x57, &[0x3011], &[0x3000], at(0) + BOUNCE));
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0) + BOUNCE * 2), "a slow change is not a bounce");
+    }
+
+    #[test]
+    fn a_key_follows_a_prompt_that_shows_it_and_holds_its_button_only_when_the_binds_miss_its_action() {
+        let back = joaat("INPUT_GAME_MENU_CANCEL");
+        let exit = joaat("INPUT_CURSOR_CANCEL_HOLD");
+        let pause = joaat("INPUT_FRONTEND_PAUSE");
+        let drives = |id: u32| id == back;
+        let p = |action: Option<u32>, source: Option<u32>| KeyPrompt { action, source };
+        let cases = [
+            ("action Esc does: the press is enough", p(Some(back), Some(0x3005)), true, None),
+            ("action Esc misses: its button", p(Some(exit), Some(0x3005)), true, Some(0x3005)),
+            ("action unknown, a pad picture: its button", p(None, Some(0x3005)), true, Some(0x3005)),
+            ("action unknown, no button: only no pause", p(None, None), true, None),
+            ("the pause's own prompt", p(Some(pause), Some(0x300f)), false, None),
+            ("the Menu button's prompt", p(None, Some(0x300f)), false, None),
+            ("a stick is no button", p(Some(exit), Some(0x3010)), true, None),
+        ];
+        for (name, prompt, obeyed, sent) in cases {
+            assert_eq!(obeys_esc_prompt(prompt), obeyed, "{name}");
+            assert_eq!(prompt_source(prompt, drives), sent, "{name}");
+        }
     }
 }

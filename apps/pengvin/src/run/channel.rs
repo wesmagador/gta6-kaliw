@@ -227,6 +227,7 @@ struct Producer {
     boundaries: Vec<SegmentBoundary>,
     focus_losses: Vec<FocusLoss>,
     measured: bool,
+    upscaling: Option<(pengvin_gpu::upscaler::Dispatch, u64)>,
     next_memory: Instant,
     sampling: bool,
     /// Whether frame generation served the title when sampling stopped: it may resume after.
@@ -343,7 +344,7 @@ pub(crate) fn benchmark_display(
     let Some(sink) = SINK.get() else {
         return;
     };
-    let upscaler = if let Some(("fsr3" | "fsr4", quality)) = upscaler.split_once(':') {
+    let upscaler = if let Some((_, quality)) = upscaler.split_once(':') {
         sink.state().fidelityfx = Some((output, render, quality.to_owned()));
         String::new()
     } else {
@@ -365,6 +366,12 @@ pub(crate) fn benchmark_frame_generation(active: bool) {
         return;
     };
     sink.channel.send(&Message::BenchmarkFrameGeneration { active });
+}
+
+pub(crate) fn play_frame_generation(active: bool) {
+    if SINK.get().is_some_and(|sink| sink.interactive && !sink.pump_started.is_completed()) {
+        benchmark_frame_generation(active);
+    }
 }
 
 fn prepare_benchmark() -> Result<(), String> {
@@ -438,6 +445,7 @@ impl Producer {
             boundaries: Vec::new(),
             focus_losses: Vec::new(),
             measured: false,
+            upscaling: None,
             next_memory: Instant::now(),
             no_present_progress: false,
             unsent: Vec::new(),
@@ -673,12 +681,23 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
     let Some(run) = run.as_mut().filter(|run| run.id == run_id) else {
         return;
     };
-    if matches!(event, BenchmarkSessionEvent::MeasureOpened)
+    if matches!(event, BenchmarkSessionEvent::MeasureOpened | BenchmarkSessionEvent::MeasureClosed)
         && let Some((output, render, quality)) = fidelityfx
     {
-        let upscaler = match pengvin_gpu::upscaler::provider_major() {
-            Some(major @ (3 | 4)) => format!("fsr{major}:{quality}"),
-            _ => String::new(),
+        use pengvin_gpu::upscaler::Provider;
+        let active = pengvin_gpu::upscaler::dispatch();
+        let dispatches = pengvin_gpu::external::upscaler_dispatches();
+        if matches!(event, BenchmarkSessionEvent::MeasureOpened) {
+            run.upscaling = Some((active, dispatches));
+        }
+        let confirmed = run.upscaling.is_some_and(|(provider, start)| provider == active && dispatches > start);
+        let upscaler = match active.provider() {
+            _ if !confirmed => String::new(),
+            Provider::Fsr3 => format!("fsr3:{quality}"),
+            Provider::Fsr4 => format!("fsr4:{quality}"),
+            Provider::Dlss => format!("dlss_m:{quality}"),
+            Provider::Xess => format!("xess:{quality}"),
+            Provider::Unknown => String::new(),
         };
         run.unsent.push(Message::BenchmarkDisplay {
             output: *output,

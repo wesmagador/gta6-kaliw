@@ -32,7 +32,7 @@ pub struct Loaded {
     pub entries: Vec<Entry>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
-    pub components: [Status; 2],
+    pub components: [Status; 5],
     pub last: Option<Last>,
 }
 
@@ -122,8 +122,14 @@ impl Snapshot {
 
 fn entries(resolved: &Resolved) -> Vec<Entry> {
     let mut entries = resolved.entries();
-    entries.retain(|entry| entry.key != "input.style");
+    use pengvin_gpu::vk::dlssg::Mode;
     let display = &resolved.settings.display;
+    let generation_source = entries.iter().find(|e| e.key == "display.dlss_frame_generation").map(|e| e.source.clone());
+    entries.retain(|entry| match entry.key.as_str() {
+        "input.style" | "display.dlss" | "display.dlss_frame_generation" => false,
+        "display.dlss_frame_generation_frames" => display.frame_generation || display.dlss_frame_generation != Mode::Off,
+        _ => true,
+    });
     let fsr = display.fidelityfx().preset().is_some();
     let fsr_path = resolved.settings.paths.fsr4();
     for entry in &mut entries {
@@ -132,7 +138,8 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             "audio.speakers" => "General",
             "title.skip_bink" | "title.splash" | "title.menu" | "run.precompile" | "run.rest" => "General",
             "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
-            | "display.vignette" | "display.depth_of_field" => "Graphics",
+            | "display.dlss" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
+            | "display.vignette" | "display.depth_of_field" | "display.heat_haze" => "Graphics",
             _ if matches!(entry.group, "Run" | "Title" | "Driver") => "System",
             _ => entry.group,
         };
@@ -164,10 +171,25 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 }
                 entry.shape = Shape::Choice { options, open: true };
             }
-            shared::UPSCALER if fsr && !fsr_path.join(DLL).is_file() => {
-                entry.help = "FSR files missing. Install them in Setup.";
+            shared::UPSCALER => {
+                let selected = display.selected_upscaler();
+                entry.value = Some(Choice::new(&selected, "").value);
+                entry.help = match selected {
+                    Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
+                    Upscaler::Xess => "Intel XeSS on Vulkan.",
+                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "First launch builds Preset M. Up to 1.9 GB to download.",
+                    Upscaler::Dlss => "Preset M uses FP8 when available.",
+                    _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
+                    _ => "",
+                };
             }
             shared::UPSCALER_QUALITY => {
+                match display.selected_upscaler() {
+                    Upscaler::Xess => entry.title = "XeSS quality".into(),
+                    Upscaler::Dlss => entry.title = "DLSS quality".into(),
+                    Upscaler::Fsr3 | Upscaler::Fsr4 => entry.title = "FSR quality".into(),
+                    _ => {}
+                }
                 if display.upscaler == Upscaler::Title {
                     entry.shape = Fsr4Preset::choices(display.upscaler);
                     if display.upscaler_quality == Fsr4Preset::UltraPerformance {
@@ -181,12 +203,38 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                     _ => "",
                 };
             }
-            shared::FRAME_GENERATION if !fsr => {
-                entry.help = "Requires AMD FSR.";
-                entry.value = Some(toml::Value::Boolean(false));
+            shared::FRAME_GENERATION => {
+                let mode = match display.dlss_frame_generation {
+                    Mode::Full => "full",
+                    Mode::Lite => "lite",
+                    Mode::Off if display.frame_generation => "fsr",
+                    Mode::Off => "off",
+                };
+                entry.value = Some(mode.into());
+                entry.shape = Shape::Choice {
+                    open: false,
+                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full")]
+                        .into_iter().filter(|(value, _)| fsr || *value == "off").map(|(value,label)| Choice::new(&value,label)).collect(),
+                };
+                if display.dlss_frame_generation != Mode::Off {
+                    if let Some(source) = &generation_source {
+                        entry.source = source.clone();
+                    }
+                }
+                entry.help = if !fsr { "Choose FSR, DLSS or XeSS upscaling." }
+                    else if display.frame_generation && !fsr_path.join(FRAMEGEN_DLL).is_file() { "FSR frame generation installs before launch." }
+                    else if display.dlss_frame_generation != Mode::Off && !Step::Dlssg.installed(&resolved.settings) { "DLSS Frame Generation installs before launch." }
+                    else { "Independent of the upscaler. Disabled during benchmarks." };
             }
-            shared::FRAME_GENERATION if display.frame_generation && !fsr_path.join(FRAMEGEN_DLL).is_file() => {
-                entry.help = "Frame generation files missing. Install them in Setup.";
+            "display.dlss_frame_generation_frames" => {
+                entry.title = "Multiplier".into();
+                let labels = ["2×","3×","4×","5×","6×"];
+                let count = if display.frame_generation { 1 } else { labels.len() };
+                if display.frame_generation { entry.value = Some(2.into()); }
+                entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
+                    .map(|(i,label)| Choice::new(&(i+2),label)).collect() };
+                entry.help = if display.frame_generation { "FSR adds one frame per rendered frame." }
+                    else { "Includes the rendered frame. Limited by the driver and swapchain." };
             }
             _ => {}
         }
@@ -370,7 +418,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Mesa(_) => ("Vulkan driver", "Patched RADV needs an update.", CheckAction::Setup),
-            Note::Fsr(_) => ("AMD FSR", "FSR files missing.", CheckAction::Setup),
+            Note::Graphics(step, _) => (step.title(), "Installs before launch.", CheckAction::Setup),
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
             Note::Settings(message) => ("Settings", message.as_str(), CheckAction::None),
@@ -506,8 +554,8 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_paper_white", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.frame_generation", "display.render_scale"]),
-    ("Graphics", "Effects", &["display.vignette", "display.depth_of_field"]),
+    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale"]),
+    ("Graphics", "Effects", &["display.vignette", "display.depth_of_field", "display.heat_haze"]),
     ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
     ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers"]),
@@ -612,21 +660,21 @@ pub fn component(step: Step) -> Component {
     match step {
         Step::Mesa => Component::Mesa,
         Step::Fsr4 => Component::Fsr4,
+        Step::Dlss => Component::Dlss,
+        Step::Dlssg => Component::Dlssg,
+        Step::Xess => Component::Xess,
     }
 }
 
 pub fn step(status: &Status) -> StepItem {
-    let title = match status.step {
-        Step::Mesa => "Patched RADV",
-        Step::Fsr4 => "AMD FSR",
-    };
+    let title = status.step.title();
     let (state, meta) = match (status.step, &status.state) {
         (_, Kept::Current) => (StepState::Done, short(&status.place)),
         (_, Kept::Stale) => (StepState::Needed, "Update required".to_owned()),
         (Step::Mesa, Kept::Missing) => (StepState::Needed, "Required for this profile".to_owned()),
         (Step::Mesa, Kept::Unused) => (StepState::Skipped, "Not used by this profile".to_owned()),
-        (Step::Fsr4, Kept::Missing) => (StepState::Needed, "Installation incomplete".to_owned()),
-        (Step::Fsr4, Kept::Unused) => (StepState::Optional, "Optional".to_owned()),
+        (_, Kept::Missing) => (StepState::Needed, "Installs before launch".to_owned()),
+        (_, Kept::Unused) => (StepState::Optional, "Optional".to_owned()),
     };
     StepItem {
         component: component(status.step),

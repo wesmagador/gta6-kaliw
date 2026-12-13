@@ -78,7 +78,7 @@ fn update(ctx: &VkContext, stage: u32, frame: u64) {
     static OFF: AtomicBool = AtomicBool::new(false);
     // AMD's frame generation presents through its own swapchain, which RADV's pacer cannot see. Once it gives
     // up, PengVIn's swapchain presents again and the next update turns Anti-Lag back on.
-    let generating = super::framegen::holds_queue();
+    let generating = super::framegen::holds_queue() || super::dlssg::generating();
     if OFF.swap(generating, Ordering::Relaxed) && generating {
         return;
     }
@@ -103,7 +103,7 @@ fn update(ctx: &VkContext, stage: u32, frame: u64) {
     unsafe { update(ctx.device, &data) };
     let was_on = PACING.swap(!generating, Ordering::Relaxed);
     if generating {
-        tracing::warn!("AMD Anti-Lag 2 off: frame generation presents through AMD's swapchain");
+        tracing::warn!("AMD Anti-Lag 2 off: frame generation controls presentation");
     } else if !was_on {
         tracing::info!("AMD Anti-Lag 2 on (display.frame_start)");
     }

@@ -607,6 +607,12 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: Vec<Pending>) {
                 mappings.unapplied.insert(mappings.asked);
             }
         }
+        // Preserve the boundary at enqueue, even if a worker delays submission.
+        match &p.op {
+            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
+            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
+            _ => {}
+        }
         p.after = p.barrier.map_or(mappings.asked, |n| n - 1);
         if let Op::Present(_, _, Some(timing), _, _) = &mut p.op {
             timing.queued_at_ns = crate::frame::monotonic_ns();

@@ -1104,6 +1104,20 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES
     VkStructureType = 1_000_203_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: VkStructureType = 1_000_201_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: VkStructureType = 1_000_506_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE: VkStructureType =
+    1_000_673_000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub shaderMixedFloatDotProductFloat16AccFloat32: VkBool32,
+    pub shaderMixedFloatDotProductFloat16AccFloat16: VkBool32,
+    pub shaderMixedFloatDotProductBFloat16Acc: VkBool32,
+    pub shaderMixedFloatDotProductFloat8AccFloat32: VkBool32,
+}
+
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT: VkStructureType = 1_000_567_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR: VkStructureType =
     1_000_527_000;

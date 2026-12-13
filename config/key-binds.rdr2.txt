@@ -43,9 +43,10 @@ PAD_VIEW = F1
 
 # --- Common ----------------------------------------------------------------------------
 # Esc (and P): the pause menu (map, save game...); in menus Esc goes back / closes them.
-# Esc pauses only while INPUT_FRONTEND_CANCEL is on: in play and in the pause menu it is, in the
-# wardrobe (and screens like it) it is not, and there Esc is the held Exit (INPUT_GAME_MENU_CANCEL),
-# which the pause would take over. P always pauses.
+# Esc pauses while the pause action is on (P always pauses). It is on as soon as a save has loaded,
+# while INPUT_FRONTEND_CANCEL stays off for about 11 s more. In the wardrobe (and screens like it)
+# Esc is the held Exit (INPUT_GAME_MENU_CANCEL), which the pause would take over: those screens show
+# Esc on their exit prompt, and the pause gives way to it (RICO_ESC_PROMPT, below).
 # With the phone in hand INPUT_FRONTEND_CANCEL stays on, and Esc opened the pause menu with the
 # phone still up (2026-12-10 23:42:17). The phone holds INPUT_GAME_MENU_CANCEL exclusive every
 # frame (with its accept, option and tab actions; RICO_LISTEN watch 2026-12-11 00:56 to 01:03, and
@@ -56,11 +57,13 @@ PAD_VIEW = F1
 # it is on Esc is that and not the pause. 0x514cdf47, the other action on B in a call, does not
 # tell: it is on in play and in menus (off with the phone in hand, 00:56), and as an `unless` here
 # it blocked all 17 of those presses.
-INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
-INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_CANCEL unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
-# In a vehicle INPUT_FRONTEND_CANCEL is off, so Esc pauses there on INPUT_VEH_ACCELERATE instead.
-INPUT_FRONTEND_PAUSE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
-INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff
+# RICO_ESC_PROMPT is on while a prompt on screen shows Esc (a shop's or the wardrobe's exit, the
+# phone's back, a kettlebell's put down): there Esc does that prompt's action and does not pause.
+INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+# In a vehicle Esc pauses on INPUT_VEH_ACCELERATE too.
+INPUT_FRONTEND_PAUSE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
+INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_VEH_ACCELERATE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
 # A prompt shows the FIRST key written for its action (all of an action's lines together).
 # Back / exit / close in every menu, on the map, in photo mode and in script menus: Esc only.
 # Each of these actions is bound here and nowhere else.
@@ -375,7 +378,9 @@ INPUT_FRONTEND_RDOWN = Enter
 INPUT_SCRIPT_RDOWN = Enter
 INPUT_SKIP_CUTSCENE = Enter
 INPUT_SKIP_SEQUENCE = Enter
-INPUT_MINIGAME_ACTION = Enter
+# The minigames' action (the bench press's extra effort): Space first, so its prompt shows Space
+# (Space already does it through the native keys); Enter still does it.
+INPUT_MINIGAME_ACTION = Space, Enter
 # Phone calls: decline / hang up (the two unnamed actions on B during a call), accept on Enter.
 # Esc first, as the phone's back is: with Backspace alone, Esc was tried on a call before the
 # Backspace its prompt showed (2026-12-11 01:06).
@@ -430,8 +435,9 @@ INPUT_SCRIPT_RT = LeftClick
 
 # --- Actions prompts are made for, named by the title's icon-list maker ------------------------
 # Each prompt shows the key below for an action of the prompt's button that no key drove.
-# R1 on the radio wheel (its tab to the right), shown as R:
-0x16f0c00f = R
+# R1 on the radio wheel (its tab to the right), shown as R. The action is INPUT_COVER_AIM, which
+# is on in play too: without the condition, R entered cover when it reloaded while crouched.
+0x16f0c00f = R if RICO_RADIO_WHEEL_OPEN
 # R2 at DANCE and the other prompts of R2 made while the keyboard was in use, shown as left click:
 0x17da4117 = LeftClick
 # Circle at a car's prompt, shown as Backspace:

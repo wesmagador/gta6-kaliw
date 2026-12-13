@@ -1457,6 +1457,81 @@ const INIT_ONCE_PENDING: usize = 1;
 const INIT_ONCE_PENDING_WAITERS: usize = 2;
 const INIT_ONCE_COMPLETE: usize = 3;
 
+unsafe extern "win64" fn InitOnceBeginInitialize(
+    InitOnce: *mut INIT_ONCE,
+    flags: u32,
+    pending: *mut BOOL,
+    Context: *mut *mut c_void,
+) -> BOOL {
+    if InitOnce.is_null() || pending.is_null() || flags > 1 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let word = unsafe { &*(InitOnce as *const AtomicUsize) };
+    let low32 = unsafe { &*(InitOnce as *const AtomicU32) };
+
+    loop {
+        let state = word.load(Ordering::Acquire);
+        if (state & 3) == INIT_ONCE_COMPLETE {
+            if !Context.is_null() {
+                // SAFETY: caller guarantees `Context` is writable.
+                unsafe { Context.write_unaligned((state & !3) as *mut c_void) };
+            }
+            unsafe { pending.write(FALSE) };
+            return TRUE;
+        }
+
+        if flags == 1 {
+            return FALSE;
+        }
+        if state == INIT_ONCE_UNINIT
+            && word
+                .compare_exchange(
+                    INIT_ONCE_UNINIT,
+                    INIT_ONCE_PENDING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            unsafe { pending.write(TRUE) };
+            return TRUE;
+        }
+        if state == INIT_ONCE_PENDING {
+            let _ = word.compare_exchange(
+                INIT_ONCE_PENDING,
+                INIT_ONCE_PENDING_WAITERS,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        let _ = futex::wait(low32, INIT_ONCE_PENDING_WAITERS as u32, Deadline::Never);
+    }
+}
+
+unsafe extern "win64" fn InitOnceComplete(once: *mut INIT_ONCE, flags: u32, ctx: *mut c_void) -> BOOL {
+    if once.is_null() || !matches!(flags, 0 | 4) || (flags == 4 && !ctx.is_null()) || ctx as usize & 3 != 0 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let word = unsafe { &*once.cast::<AtomicUsize>() };
+    let done = if flags == 4 { INIT_ONCE_UNINIT } else { ctx as usize | INIT_ONCE_COMPLETE };
+    let prev = word.try_update(Ordering::Release, Ordering::Relaxed, |state| {
+        matches!(state, INIT_ONCE_PENDING | INIT_ONCE_PENDING_WAITERS).then_some(done)
+    });
+    match prev {
+        Ok(INIT_ONCE_PENDING_WAITERS) => {
+            futex::wake(unsafe { &*once.cast::<AtomicU32>() }, u32::MAX);
+        }
+        Err(_) => {
+            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        _ => {}
+    }
+    TRUE
+}
+
 /// # Safety
 ///
 /// `InitOnce` must point to a valid [`INIT_ONCE`], `InitFn` must be callable,
@@ -1475,63 +1550,25 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
         crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     };
-    // SAFETY: `INIT_ONCE` is 8-byte aligned pointer-sized word; low 4 bytes at
-    // offset 0 on little-endian x86-64 serve as the futex word while pending.
-    let word = unsafe { &*(InitOnce as *const AtomicUsize) };
-    let low32 = unsafe { &*(InitOnce as *const AtomicU32) };
-
-    loop {
-        let state = word.load(Ordering::Acquire);
-        if (state & 3) == INIT_ONCE_COMPLETE {
-            if !Context.is_null() {
-                // SAFETY: caller guarantees `Context` is writable.
-                unsafe { Context.write_unaligned((state & !3) as *mut c_void) };
-            }
-            return TRUE;
-        }
-
-        if state == INIT_ONCE_UNINIT
-            && word
-                .compare_exchange(
-                    INIT_ONCE_UNINIT,
-                    INIT_ONCE_PENDING,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            let mut ctx: *mut c_void = ptr::null_mut();
-            // SAFETY: invoking caller's one-time initializer callback.
-            let ok = unsafe { init_fn(InitOnce, Parameter, &mut ctx) };
-            if ok != 0 {
-                let done = (ctx as usize & !3) | INIT_ONCE_COMPLETE;
-                let prev = word.swap(done, Ordering::Release);
-                if prev == INIT_ONCE_PENDING_WAITERS {
-                    futex::wake(low32, u32::MAX);
-                }
-                if !Context.is_null() {
-                    // SAFETY: caller guarantees `Context` is writable.
-                    unsafe { Context.write_unaligned(ctx) };
-                }
-                return TRUE;
-            }
-            let prev = word.swap(INIT_ONCE_UNINIT, Ordering::Release);
-            if prev == INIT_ONCE_PENDING_WAITERS {
-                futex::wake(low32, u32::MAX);
-            }
+    let mut pending = FALSE;
+    let mut ctx = ptr::null_mut();
+    if unsafe { InitOnceBeginInitialize(InitOnce, 0, &mut pending, &mut ctx) } == FALSE {
+        return FALSE;
+    }
+    if pending == TRUE {
+        if unsafe { init_fn(InitOnce, Parameter, &mut ctx) } == FALSE {
+            unsafe { InitOnceComplete(InitOnce, 4, ptr::null_mut()) };
             return FALSE;
         }
-
-        if state == INIT_ONCE_PENDING {
-            let _ = word.compare_exchange(
-                INIT_ONCE_PENDING,
-                INIT_ONCE_PENDING_WAITERS,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        if unsafe { InitOnceComplete(InitOnce, 0, ctx.map_addr(|addr| addr & !3)) } == FALSE {
+            unsafe { InitOnceComplete(InitOnce, 4, ptr::null_mut()) };
+            return FALSE;
         }
-        let _ = futex::wait(low32, INIT_ONCE_PENDING_WAITERS as u32, Deadline::Never);
     }
+    if !Context.is_null() {
+        unsafe { Context.write_unaligned(ctx) };
+    }
+    TRUE
 }
 
 const ADDRESS_BUCKETS: usize = 256;
@@ -1902,6 +1939,8 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "WakeAllConditionVariable" => WakeAllConditionVariable as *const () as usize,
         "SleepConditionVariableCS" => SleepConditionVariableCS as *const () as usize,
         "SleepConditionVariableSRW" => SleepConditionVariableSRW as *const () as usize,
+        "InitOnceBeginInitialize" => InitOnceBeginInitialize as *const () as usize,
+        "InitOnceComplete" => InitOnceComplete as *const () as usize,
         "InitOnceExecuteOnce" => InitOnceExecuteOnce as *const () as usize,
         "WaitOnAddress" => WaitOnAddress as *const () as usize,
         "WakeByAddressSingle" => WakeByAddressSingle as *const () as usize,

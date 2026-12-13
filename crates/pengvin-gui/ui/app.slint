@@ -12,7 +12,7 @@ export struct UpdateProgress { stage: UpdateStage, detail: string, count: string
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4 }
+export enum Component { mesa, fsr4, dlss, dlssg, xess }
 export enum SettingKind { toggle, choice, text, path, bindings }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }

@@ -300,8 +300,14 @@ fn parse_delay_imports(
     let mut modules = Vec::new();
     let mut descriptors = table.descriptors()?;
     while let Some(desc) = descriptors.next()? {
+        let rva = desc.dll_name_rva.get(LE);
+        let name = file
+            .section_table()
+            .pe_data_at(file.data(), rva)
+            .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
+            .ok_or_else(|| PeError::Malformed(format!("invalid delay import name at {rva:#x}")))?;
         modules.push(ImportModule {
-            dll: utf8(table.name(desc.dll_name_rva.get(LE))?),
+            dll: utf8(name.to_bytes()),
             entries: entries(
                 table.thunks(desc.import_name_table_rva.get(LE))?,
                 desc.import_address_table_rva.get(LE),

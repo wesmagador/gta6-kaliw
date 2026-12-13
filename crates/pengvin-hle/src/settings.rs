@@ -9,6 +9,8 @@ pub struct Settings {
     pub skip_bink: SkipBink,
     pub text_entry: fn(&TextEntry) -> Option<String>,
     pub frame_generation: bool,
+    /// `display.dlss = "m"`: where d4r's engine and the preset M model are; `None` when off.
+    pub dlss: Option<pengvin_gpu::external::dlss::Files>,
     pub mute: bool,
     pub speakers: Speakers,
     pub keyboard_mouse: bool,

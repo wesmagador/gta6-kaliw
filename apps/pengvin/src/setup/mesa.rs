@@ -292,7 +292,7 @@ impl Mesa {
         fetch
             .args(["fetch", "--depth", "1", if reporter.terminal() { "--progress" } else { "-q" }, URL])
             .arg(format!("refs/tags/{TAG}"));
-        tool::shows(fetch, reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
+        tool::shows(&mut fetch, reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
         let fetched = self.rev("FETCH_HEAD^{commit}").unwrap_or_default();
         if fetched != COMMIT {
             return Err(Failure::Fetch(format!(

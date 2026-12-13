@@ -97,6 +97,10 @@ pub fn set_look(look: Look) {
     APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()).look = look.bounded();
 }
 
+pub fn set_upscaler(preset: &'static str) {
+    APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()).upscaler = preset;
+}
+
 pub fn look() -> Look {
     appearance().look
 }
@@ -145,6 +149,7 @@ struct Request {
     output: (u32, u32),
     title: (u32, u32),
     pq: bool,
+    shown: Option<u64>,
 }
 
 impl Request {
@@ -176,7 +181,7 @@ impl Worker {
             let mut frame = 0;
             let mut last: Option<std::time::Instant> = None;
             while let Ok((now, request)) = input.recv() {
-                frames.frame(now, None);
+                frames.frame(now, request.shown);
                 frame += 1;
                 if !enabled(request.level) {
                     if last.take().is_some() {
@@ -398,6 +403,7 @@ impl Hud {
             output: (picture.extent.width, picture.extent.height),
             title: picture.title,
             pq: picture.pq,
+            shown: picture.shown,
         };
         let enabled = enabled(level);
         if enabled && self.worker.is_none() && !self.worker_refused {

@@ -3,6 +3,7 @@ mod benchmark;
 mod census;
 mod frame_trace;
 mod gui;
+mod heat_haze;
 mod input;
 mod inspect;
 mod install;
@@ -46,8 +47,7 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
     Run(run::Args),
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
-    /// Fetch and build what the title runs on: the patched Mesa driver and AMD's FSR 4 files.
-    #[command(after_help = "\
+    #[command(about = "Install the graphics driver, upscalers and frame generation.", after_help = "\
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build.")]
     Setup(setup::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.

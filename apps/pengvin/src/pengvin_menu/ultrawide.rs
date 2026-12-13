@@ -4,8 +4,10 @@ use super::config;
 use super::gpu_caps::UpscalerBackend;
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::sys;
+use pengvin_hle::modules::fidelityfx;
+use pengvin_loader::resolution::{self, Fsr4Preset};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const FOV_HOOK_RVA: usize = 0x416324C;
 const FOV_BACK_RVA: usize = 0x4163254;
@@ -270,11 +272,53 @@ pub fn boot_render_scale() -> Option<f32> {
     (bits != 0).then(|| f32::from_bits(bits))
 }
 
-/// The title's own size routine (`+0x7e92f0`) re-runs the upscaler's set-up (`+0x28f1e70`) and takes both its
-/// render size (`+0x90`) and its largest render size (`+0x94`) from it; the post path and its targets follow
-/// the latter. Writing `+0x90` in play leaves `+0x94` and every target as they were (#1990), so a changed
-/// scale waits for the next launch.
+static LIVE_SCALE: AtomicU32 = AtomicU32::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn request_resize(quality: Fsr4Preset) -> bool {
+    let scale = quality.scale();
+    let current = LIVE_SCALE.load(Ordering::Acquire);
+    if current == scale.to_bits() || (current == 0 && Some(quality) == Fsr4Preset::asked()) {
+        return true;
+    }
+    let base = GAME_BASE.load(Ordering::Acquire);
+    let renderer = base + 0x75de450;
+    let vtable = base + 0x61ecc90;
+    let refresh = base + 0x2473670;
+    if base == 0 || ORIG_FSR_GET_RENDER_SIZE.load(Ordering::Acquire) == 0
+        || read64(renderer) != Some(vtable) || read64(vtable + 0x98) != Some(refresh)
+        || sys::peek(refresh, 8).as_deref() != Some(&[0xc6, 5, 0xa9, 0xad, 0x16, 5, 1, 0xc3])
+    {
+        tracing::warn!("The title's graphics refresh is unavailable");
+        return false;
+    }
+    let request: extern "win64" fn(usize) = unsafe { std::mem::transmute(refresh) };
+    LIVE_SCALE.store(scale.to_bits(), Ordering::Release);
+    request(renderer);
+    true
+}
+
+fn apply_selection() {
+    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active()
+        || !REFRESH_PENDING.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    let backend = UpscalerBackend::from_i32(config::upscaler_backend());
+    let quality = super::shared::quality_of(config::upscaler_quality());
+    if let Some(backend) = super::shared::upscaler_of(backend)
+        && backend.fidelityfx(quality).preset().is_some()
+        && request_resize(quality)
+    {
+        fidelityfx::switch(backend, quality);
+    }
+}
+
 pub fn sync_upscaler_scale() {
+    if fidelityfx::switching() {
+        REFRESH_PENDING.store(true, Ordering::Release);
+        return;
+    }
     let scale = desired_internal_scale();
     let boot = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
     super::log(&format!(
@@ -442,6 +486,12 @@ unsafe extern "win64" fn hk_fsr_get_render_size(
         unsafe { std::mem::transmute(ORIG_FSR_GET_RENDER_SIZE.load(Ordering::Acquire)) };
     orig(this, out_w, out_h, output_w, output_h);
     if !out_w.is_null() && !out_h.is_null() {
+        apply_selection();
+        let scale = LIVE_SCALE.load(Ordering::Acquire);
+        if scale != 0 && output_w > 0 && output_h > 0 {
+            let size = resolution::render_size((output_w, output_h), f32::from_bits(scale));
+            unsafe { (*out_w, *out_h) = size };
+        }
         let (mut rw, mut rh) = unsafe { (*out_w, *out_h) };
         if rw > output_w && output_w > 0 {
             rw = output_w;

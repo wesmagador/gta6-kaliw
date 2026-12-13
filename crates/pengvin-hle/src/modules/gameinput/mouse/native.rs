@@ -129,10 +129,22 @@ fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
     }
 }
 
+/// Whether the pointer is hidden over the title window because keyboard and mouse are off.
+static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn allow_look(state: &mut Capture, keyboard_mouse: bool) -> bool {
     if !keyboard_mouse {
         release(state, "keyboard_mouse off");
+        // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
+        // once, so it does not sit over the picture while a pad plays.
+        if !HIDDEN_FOR_PAD.swap(true, Relaxed) {
+            window::hide_cursor(true);
+            tracing::info!("mouse: the pointer is hidden over the window, keyboard and mouse are off");
+        }
         return false;
+    }
+    if HIDDEN_FOR_PAD.swap(false, Relaxed) {
+        window::hide_cursor(false);
     }
     true
 }

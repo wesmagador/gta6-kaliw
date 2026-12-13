@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "tempfile",
@@ -3264,11 +3264,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "pengvin-game"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "memchr",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "libc",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fontique",
  "png",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-hle"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "libdeflater",
@@ -3336,14 +3336,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-kernel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengvin-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gimli",
  "libc",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-loader"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3373,8 +3373,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengvin-nvml"
+version = "0.2.1"
+
+[[package]]
 name = "pengvin-pe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -3382,11 +3386,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-probe"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "pengvin-profile"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gimli",
  "iced-x86",
@@ -3402,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-shader"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pengvin-core",
  "thiserror 2.0.21",
@@ -3411,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "pengvin-core",
@@ -3826,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",

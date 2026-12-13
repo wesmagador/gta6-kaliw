@@ -221,7 +221,7 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
 ];
 
 fn load_stock(runtime: &Runtime) -> usize {
-    if super::ledger::on() || pengvin_gpu::device_vendor_id() != Some(0x1002) {
+    if pengvin_gpu::device_vendor_id() != Some(0x1002) {
         return 0;
     }
     let (backed, cap) = {
@@ -236,9 +236,13 @@ fn load_stock(runtime: &Runtime) -> usize {
     let available = crate::run::plan::available_ram_mib()
         .saturating_sub(crate::settings::get().run.keep_free.mib());
     let spare = ((available as usize) << 20).saturating_sub(base);
-    let footprint = (cap / 3 * 2).min(5 << 30);
+    let (footprint, room) = if super::ledger::on() {
+        ((cap / 2).min(4 << 30), spare / 4)
+    } else {
+        ((cap / 3 * 2).min(5 << 30), spare - spare / 4)
+    };
     let held = backed + blocks * super::backing::GRAIN;
-    footprint.saturating_sub(held).min(spare - spare / 4) / super::backing::GRAIN
+    footprint.saturating_sub(held).min(room) / super::backing::GRAIN
 }
 
 /// The pool maker: a thread of ours that, while the title loads, makes and shows whole the blocks

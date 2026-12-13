@@ -11,6 +11,7 @@ use pengvin_linux::input::pad::{
 };
 use pengvin_linux::input::steam;
 
+use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -25,8 +26,10 @@ const BTN_THUMB2: u16 = 0x122;
 const BTN_GAMEPAD: u16 = 0x130;
 const BTN_SOUTH: u16 = 0x130;
 const BTN_EAST: u16 = 0x131;
+const BTN_C: u16 = 0x132;
 const BTN_NORTH: u16 = 0x133;
 const BTN_WEST: u16 = 0x134;
+const BTN_Z: u16 = 0x135;
 const BTN_TL: u16 = 0x136;
 const BTN_TR: u16 = 0x137;
 const BTN_TL2: u16 = 0x138;
@@ -67,6 +70,10 @@ enum Layout {
     /// Gamepad codes by position, as the kernel's `gamepad.rst` has them: the left face button is `BTN_WEST`, the top
     /// one `BTN_NORTH`.
     Gamepad,
+    /// Gamepad codes in HID button order with no gaps, as DirectInput numbers an Xbox pad's buttons (A, B, X, Y, LB,
+    /// RB, Back, Start, L3, R3 from `BTN_SOUTH` on): Xbox-style Bluetooth pads on hid-generic whose report has no
+    /// unused buttons. Their X comes as `BTN_C`, Y as `BTN_NORTH`, LB as `BTN_WEST` and Back as `BTN_TL`.
+    Gapless,
     Joystick,
 }
 
@@ -87,13 +94,24 @@ const NINTENDO: u16 = 0x057E;
 ///
 /// A pad [`Sony::of`] knows takes the positional layout whatever its driver (a uinput bridge, hid-generic), as it
 /// takes the PlayStation prompts.
-fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16) -> Option<Layout> {
+/// Pads that number their buttons straight through (A, B, X, Y, LB, RB, View, Menu, L3, R3, Guide from BTN_SOUTH)
+/// although their buttons reach BTN_THUMBL: (vendor, product, version). The Xbox One S controller over Bluetooth on
+/// its first firmware (045E:02E0, version 0x0903) is one; SDL's mapping for that firmware is the same order
+/// (`a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,guide:b10`).
+const GAPLESS_PADS: [(u16, u16, u16); 1] = [(0x045E, 0x02E0, 0x0903)];
+
+fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) -> Option<Layout> {
     if bit(keys, BTN_GAMEPAD) {
         let positional = POSITIONAL_DRIVERS.contains(&driver)
             || (driver.is_empty() && vendor == NINTENDO)
             || Sony::of(vendor, product).is_some();
+        // An Xbox pad's report over Bluetooth leaves buttons 3 and 6 unused (BTN_C, BTN_Z) and puts L3 / R3 on its
+        // 14th and 15th (BTN_THUMBL, BTN_THUMBR); a gapless one declares BTN_C and ends before BTN_THUMBL.
+        let gapless = (bit(keys, BTN_C) && !bit(keys, BTN_THUMBL)) || GAPLESS_PADS.contains(&(vendor, product, version));
         Some(if positional {
             Layout::Gamepad
+        } else if gapless {
+            Layout::Gapless
         } else {
             Layout::Xbox
         })
@@ -176,7 +194,7 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         _ => (BTN_WEST, BTN_NORTH),
     };
     let (hx, hy) = s.hat();
-    let buttons = [
+    let named = [
         (BTN_SOUTH, A),
         (BTN_EAST, B),
         (x_code, X),
@@ -191,7 +209,24 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         (BTN_DPAD_DOWN, DOWN),
         (BTN_DPAD_LEFT, LEFT),
         (BTN_DPAD_RIGHT, RIGHT),
-    ]
+    ];
+    let gapless = [
+        (BTN_SOUTH, A),
+        (BTN_EAST, B),
+        (BTN_C, X),
+        (BTN_NORTH, Y),
+        (BTN_WEST, LEFT_SHOULDER),
+        (BTN_Z, RIGHT_SHOULDER),
+        (BTN_TL, VIEW),
+        (BTN_TR, MENU),
+        (BTN_TL2, LEFT_STICK),
+        (BTN_TR2, RIGHT_STICK),
+        (BTN_DPAD_UP, UP),
+        (BTN_DPAD_DOWN, DOWN),
+        (BTN_DPAD_LEFT, LEFT),
+        (BTN_DPAD_RIGHT, RIGHT),
+    ];
+    let buttons = if layout == Layout::Gapless { &gapless } else { &named }
     .iter()
     .filter(|(code, _)| s.held(*code))
     .fold(0, |all, (_, b)| all | b)
@@ -298,6 +333,10 @@ struct Pad {
     abs: [u8; ABS_BYTES],
     rx_ry_triggers: bool,
     sony: bool,
+    /// Labelled as a Nintendo Switch pad is (and not Sony's): the prompts show its letters.
+    nintendo: bool,
+    /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
+    sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
     motors: (u16, u16),
     last: PadState,
 }
@@ -310,7 +349,7 @@ impl Pad {
             return Err(NotSeated::Unreadable);
         }
         let keys = pad.key_bits().map_err(NotSeated::unreadable)?;
-        let layout = layout(&keys, &pad.found.driver, pad.found.vendor, pad.found.product)
+        let layout = layout(&keys, &pad.found.driver, pad.found.vendor, pad.found.product, pad.found.version)
             .ok_or(NotSeated::Unreadable)?;
         let abs = pad.abs_bits().map_err(NotSeated::unreadable)?;
         let rx_ry_triggers = if layout == Layout::Joystick {
@@ -323,14 +362,37 @@ impl Pad {
         } else {
             false
         };
-        let sony = Sony::of(pad.found.vendor, pad.found.product).is_some();
+        let sony_driver = Sony::of(pad.found.vendor, pad.found.product).is_some();
+        // PlayStation prompts for Sony's pads and for the pads SDL's controller list labels as PlayStation ones
+        // (third-party PS3 / PS4 / PS5 pads, and PS4-style pads on the Xbox 360 protocol).
+        let sony = sony_driver || sdl_map::playstation(pad.found.vendor, pad.found.product);
+        // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
+        let nintendo =
+            !sony && (pad.found.driver == "hid-nintendo" || sdl_map::nintendo(pad.found.vendor, pad.found.product));
+        // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on hid-generic, whose
+        // buttons are HID button numbers and no names: a pad a driver names keeps the layout above.
+        let database = pad.found.driver == "hid-generic" && !sony_driver;
+        let guid = sdl_map::guid(pad.found.bus, pad.found.vendor, pad.found.product, pad.found.version);
+        let sdl = sdl_map::lookup(guid, database).map(|(mapping, source)| {
+            tracing::info!(
+                path = %pad.found.event.display(),
+                name = %mapping.name,
+                ?source,
+                "evdev pad read through an SDL mapping"
+            );
+            (mapping, sdl_map::numbering(|c| bit(&keys, c), |c| bit(&abs, c).then(|| pad.read_abs(c).ok()).flatten()))
+        });
         tracing::info!(
             path = %pad.found.event.display(),
             driver = %pad.found.driver,
             ?layout,
             vendor = format_args!("{:04x}", pad.found.vendor),
             product = format_args!("{:04x}", pad.found.product),
+            version = format_args!("{:04x}", pad.found.version),
+            playstation_prompts = sony,
+            nintendo_prompts = nintendo,
             can_rumble = pad.can_rumble(),
+            touchpad = ?pad.found.touchpad.as_ref().map(|t| t.display().to_string()),
             rx_ry_triggers,
             "evdev pad connected"
         );
@@ -341,6 +403,8 @@ impl Pad {
             abs,
             rx_ry_triggers,
             sony,
+            nintendo,
+            sdl,
             motors: (0, 0),
             last: PadState::default(),
         })
@@ -371,14 +435,19 @@ impl Pad {
             }
             self.pad.read_abs(code).ok()
         };
-        self.last = read(
-            self.layout,
-            self.rx_ry_triggers,
-            &Snapshot {
-                keys: &keys,
-                abs: &abs,
-            },
-        );
+        let snapshot = Snapshot {
+            keys: &keys,
+            abs: &abs,
+        };
+        self.last = match &self.sdl {
+            Some((mapping, numbering)) => {
+                sdl_map::apply(mapping, numbering, |c| snapshot.held(c), |c| snapshot.axis(c))
+            }
+            None => read(self.layout, self.rx_ry_triggers, &snapshot),
+        };
+        if self.pad.touchpad_clicked() {
+            self.last.buttons |= VIEW;
+        }
         Some(self.last)
     }
 
@@ -563,6 +632,10 @@ impl Pads {
         self.pads.iter().any(|p| p.id == id && p.sony)
     }
 
+    pub fn is_nintendo(&self, id: u64) -> bool {
+        self.pads.iter().any(|p| p.id == id && p.nintendo)
+    }
+
     pub fn rumble(&mut self, id: u64, low: u16, high: u16) {
         if let Some(pad) = self.pads.iter_mut().find(|p| p.id == id) {
             pad.rumble(low, high);
@@ -624,6 +697,21 @@ mod tests {
             all.buttons,
             A | B | LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | MENU | LEFT_STICK | RIGHT_STICK
         );
+    }
+
+    #[test]
+    fn a_gapless_pad_reads_in_directinput_order() {
+        let read = |code| snapshot_read(Layout::Gapless, &[code], &[]).buttons;
+        assert_eq!(read(BTN_SOUTH), A);
+        assert_eq!(read(BTN_EAST), B);
+        assert_eq!(read(BTN_C), X);
+        assert_eq!(read(BTN_NORTH), Y);
+        assert_eq!(read(BTN_WEST), LEFT_SHOULDER);
+        assert_eq!(read(BTN_Z), RIGHT_SHOULDER);
+        assert_eq!(read(BTN_TL), VIEW);
+        assert_eq!(read(BTN_TR), MENU);
+        assert_eq!(read(BTN_TL2), LEFT_STICK);
+        assert_eq!(read(BTN_TR2), RIGHT_STICK);
     }
 
     #[test]
@@ -740,16 +828,25 @@ mod tests {
             // A DualSense behind a uinput bridge and a DualShock 4 on hid-generic: Sony's, as their prompts are.
             ("", 0x054C, 0x0CE6, &pad, Some(Layout::Gamepad)),
             ("hid-generic", 0x054C, 0x09CC, &pad, Some(Layout::Gamepad)),
+            // Xbox-style Bluetooth pads on hid-generic: the Xbox report (15 buttons, gaps at 3 and 6) and a clone's
+            // gapless one (10 buttons, BTN_SOUTH..=BTN_TR2).
+            ("hid-generic", 0, 0, &keys(&(0x130..=0x13e).collect::<Vec<_>>()), Some(Layout::Xbox)),
+            ("hid-generic", 0, 0, &keys(&(0x130..=0x139).collect::<Vec<_>>()), Some(Layout::Gapless)),
             ("", 0, 0, &keys(&[BTN_JOYSTICK]), Some(Layout::Joystick)),
             ("", 0, 0, &keys(&[0x110, 30]), None),
         ];
         for (driver, vendor, product, keys, want) in cases {
             assert_eq!(
-                layout(keys, driver, vendor, product),
+                layout(keys, driver, vendor, product, 0),
                 want,
                 "driver {driver:?}, vendor {vendor:04x}, product {product:04x}"
             );
         }
+        // The Xbox One S controller over Bluetooth declares 16 buttons on every firmware; only its first one (0x0903)
+        // numbers them straight through.
+        let sixteen = keys(&(0x130..=0x13f).collect::<Vec<_>>());
+        assert_eq!(layout(&sixteen, "hid-generic", 0x045E, 0x02E0, 0x0903), Some(Layout::Gapless));
+        assert_eq!(layout(&sixteen, "hid-generic", 0x045E, 0x02E0, 0x0517), Some(Layout::Xbox));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #![allow(unsafe_code, non_snake_case)]
 
-use super::config;
+use super::config::{self, draft, draft::ids::*};
 use super::gpu_caps::{self, UpscalerBackend};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image};
 use super::shared;
@@ -197,6 +197,8 @@ const H_OPT_INV_Y: u32 = 0x5056_0413;
 const H_DESC_INV_Y: u32 = 0x5056_0414;
 const H_OPT_VIEW_DIST: u32 = 0x5056_0419;
 const H_DESC_VIEW_DIST: u32 = 0x5056_041A;
+const H_OPT_HEAT_HAZE: u32 = 0x5056_041B;
+const H_DESC_HEAT_HAZE: u32 = 0x5056_041C;
 const H_OPT_ADAPTIVE_TRIGGERS: u32 = 0x5056_0461;
 const H_DESC_ADAPTIVE_TRIGGERS: u32 = 0x5056_0462;
 
@@ -258,55 +260,6 @@ const ABOUT: [(u32, u32); 4] = [
     (H_OPT_ABOUT_GPU, H_DESC_ABOUT_GPU),
 ];
 const H_BENCHMARK_REASON_BASE: u32 = 0x5057_0000;
-
-const SID_WIN_MODE: u32 = 1;
-const SID_ASPECT_RATIO: u32 = 8;
-const SID_OUT_RES: u32 = 2;
-const SID_FPS_CAP: u32 = 3;
-const SID_VSYNC: u32 = 4;
-const SID_GAMMA: u32 = 5;
-const SID_FOV: u32 = 6;
-const SID_HUD: u32 = 7;
-
-pub(super) const SID_PERF_HUD: u32 = 59;
-pub(super) const SID_PERF_CORNER: u32 = 60;
-pub(super) const SID_PERF_SCALE: u32 = 61;
-pub(super) const SID_PERF_ALPHA: u32 = 62;
-pub(super) const SID_PERF_BACKGROUND: u32 = 63;
-
-const SID_UPS_ACTIVE: u32 = 10;
-const SID_UPS_QUAL: u32 = 11;
-const SID_DLSS_PRESET: u32 = 12;
-const SID_SHARPNESS: u32 = 13;
-const SID_FG_MODE: u32 = 19;
-const SID_FG_BACKEND: u32 = 20;
-const SID_FRAME_GEN: u32 = 21;
-const SID_REFLEX: u32 = 22;
-const SID_FRAME_START: u32 = 23;
-
-const SID_TAA: u32 = 30;
-const SID_MBLUR: u32 = 31;
-const SID_MBLUR_SCALE: u32 = 32;
-const SID_TEX_DETAIL: u32 = 33;
-const SID_HDR_MODE: u32 = 34;
-const SID_HDR_TM: u32 = 35;
-const SID_HDR_PEAK: u32 = 36;
-const SID_INPUT: u32 = 37;
-const SID_PROMPTS: u32 = 38;
-const SID_INV_Y: u32 = 39;
-
-pub(super) const SID_ADAPTIVE_TRIGGERS: u32 = 58;
-
-const SID_RED_BG: u32 = 40;
-const SID_SOLID_ICON: u32 = 41;
-const SID_STROKE_W: u32 = 42;
-const SID_ICON_COLOR: u32 = 43;
-const SID_ICON_SIZE: u32 = 44;
-const SID_OPACITY: u32 = 45;
-const SID_VERBOSE: u32 = 46;
-const SID_VIGNETTE: u32 = 48;
-const SID_DOF: u32 = 49;
-const SID_VIEW_DIST: u32 = 50;
 
 static PENGVIN_HEADER_CSTR: &[u8] = b"PENGVIN\0";
 
@@ -390,13 +343,15 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_MBLUR, b"Motion Blur\0"),
     (H_DESC_MBLUR, b"Adds blur to moving objects and camera movement.\0"),
     (H_OPT_VIEW_DIST, b"View Distance\0"),
-    (H_DESC_VIEW_DIST, b"How far buildings and objects keep their detailed models. A lower value takes effect at once, a higher one at the next launch.\0"),
+    (H_DESC_VIEW_DIST, b"How far buildings and objects keep their detailed models. Lower values apply when you close this menu. Higher values apply on the next launch.\0"),
     (H_OPT_MBLUR_SCALE, b"Motion Blur Intensity\0"),
     (H_DESC_MBLUR_SCALE, b"\0"),
     (H_OPT_VIGNETTE, b"Vignette\0"),
     (H_DESC_VIGNETTE, b"Also controls the screen colour gradient.\0"),
     (H_OPT_DOF, b"Depth of Field\0"),
     (H_DESC_DOF, b"Blurs objects outside the camera's focus.\0"),
+    (H_OPT_HEAT_HAZE, b"Heat Haze\0"),
+    (H_DESC_HEAT_HAZE, b"Controls the atmospheric distortion caused by hot air.\0"),
     (H_OPT_TEX_DETAIL, b"Texture Detail\0"),
     (H_DESC_TEX_DETAIL, b"Lower settings use less video memory.\0"),
     (H_OPT_HDR_MODE, b"HDR Output\0"),
@@ -429,7 +384,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_VERBOSE, b"Verbose Event Logging\0"),
     (H_DESC_VERBOSE, b"Records menu events in pengvin-menu.log.\0"),
     (H_OPT_SAVE_NOW, b"Save Settings\0"),
-    (H_DESC_SAVE_NOW, b"Settings also save when you close this menu.\0"),
+    (H_DESC_SAVE_NOW, b"Settings are saved when you close this menu.\0"),
     (H_OPT_RESET, b"Reset PengVIn Settings\0"),
     (H_DESC_RESET, b"Keeps the title's settings.\0"),
 
@@ -448,7 +403,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_FG_OFF, b"Requires Frame Generation.\0"),
     (H_DIS_FSR3_2X_ONLY, b"AMD FSR 3 only supports 2x.\0"),
     (H_DIS_UPS_OFF, b"Requires upscaling.\0"),
-    (H_DIS_FRAME_GEN, b"Requires an active AMD FSR upscaler and frame generation support.\0"),
+    (H_DIS_FRAME_GEN, b"Choose FSR, DLSS or XeSS upscaling.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Controlled by the upscaler.\0"),
 ];
 
@@ -510,7 +465,7 @@ fn quality_labels() -> &'static [&'static [u8]] {
                 .collect()
         })
     });
-    &labels[usize::from(config::upscaler_backend() == UpscalerBackend::BuiltIn as i32)]
+    &labels[usize::from(draft::upscaler_backend() == UpscalerBackend::BuiltIn as i32)]
 }
 
 static LBL_DLSS_PRESET: [&[u8]; 11] = [
@@ -526,10 +481,12 @@ static LBL_DLSS_PRESET: [&[u8]; 11] = [
     b"Preset L   10\0",
     b"Preset M   11\0",
 ];
-static LBL_FG_MODE: [&[u8]; 3] = [
+static LBL_FG_MODE: [&[u8]; 5] = [
     b"2x   1\0",
     b"3x   2\0",
     b"4x   3\0",
+    b"5x   4\0",
+    b"6x   5\0",
 ];
 static LBL_REFLEX: [&[u8]; 3] = [
     b"Off   1\0",
@@ -620,12 +577,7 @@ fn compact_choices() -> &'static CompactChoices {
             .iter()
             .enumerate()
             .map(|(i, &id)| {
-                let short = match id {
-                    1 => "AMD FSR 3 FG",
-                    2 => "ANR FG",
-                    3 => "NVIDIA DLSS-G",
-                    _ => "Off",
-                };
+                let short = config::frame_gen_backend_name(id);
                 leak_cstr(format!("{short}   {}", i + 1))
             })
             .collect();
@@ -862,6 +814,7 @@ pub fn enter_pengvin_page() {
     SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
     let opens = PAGE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     config::reload_if_changed_on_disk();
+    draft::begin();
     PENGVIN_PAGE_ACTIVE.store(true, Ordering::SeqCst);
     pengvin_hle::capture_settings_accept(Some(capture_focused_action));
     REPOLL_PENDING.store(true, Ordering::Release);
@@ -885,6 +838,7 @@ fn title_to_stepper_sid(s: &str) -> Option<u32> {
         "Upscaler Quality" => Some(SID_UPS_QUAL),
         "DLSS Model Preset" => Some(SID_DLSS_PRESET),
         "Multiplier" => Some(SID_FG_MODE),
+        "Frame Generation" => Some(SID_FG_BACKEND),
         "NVIDIA Reflex Low Latency" => Some(SID_REFLEX),
         "Low Latency" => Some(SID_FRAME_START),
         "Anti-Aliasing" | "Anti-Aliasing (TAA)" => Some(SID_TAA),
@@ -1159,9 +1113,11 @@ fn benchmark_state() -> BenchmarkAvailability {
         why
     } else if !crate::title::depth_of_field_active() || !crate::settings::get().display.depth_of_field {
         "Enable Depth of Field and restart before benchmarking."
-    } else if config::picked_view_distance() {
+    } else if draft::picked_view_distance() {
         "Restart after changing View Distance before benchmarking."
-    } else if config::display_changed() {
+    } else if draft::upscaling_changed() {
+        "Restore the original upscaler and quality before benchmarking."
+    } else if draft::display_changed() {
         "Restore window mode, VSync, frame rate and low latency before benchmarking."
     } else {
         return benchmark_availability();
@@ -1185,20 +1141,13 @@ fn handle_action_hash(h: u32) -> bool {
             true
         }
         ACT_SAVE_NOW => {
-            let ok = config::save_or_retry();
-            super::log(&format!(
-                "[PengVIn] Action triggered: Save Settings Now -> ok={ok} ({})",
-                config::summary()
-            ));
+            config::mark_dirty();
             true
         }
         ACT_RESET_DEFAULTS => {
-            config::reset_defaults();
+            draft::reset_defaults();
             PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
-            super::log(&format!(
-                "[PengVIn] Action triggered: Reset PengVIn Defaults -> ({})",
-                config::summary()
-            ));
+            super::log("[PengVIn] Reset PengVIn defaults on close");
             true
         }
         ACT_LOG_DIAG => {
@@ -1284,16 +1233,16 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
             item.has_path = 1;
         }
         let val = match item.setting_id {
-            SID_VSYNC => u8::from(config::vsync_enabled()),
-            SID_FRAME_GEN => u8::from(config::frame_generation()),
-            SID_MBLUR => u8::from(config::motion_blur()),
-            SID_VIGNETTE => u8::from(config::vignette()),
-            SID_DOF => u8::from(config::depth_of_field()),
-            SID_INV_Y => u8::from(config::mouse_invert_y()),
-            SID_ADAPTIVE_TRIGGERS => u8::from(config::adaptive_triggers()),
-            SID_RED_BG => u8::from(config::red_background_tint()),
-            SID_SOLID_ICON => u8::from(config::solid_unfocused_icon()),
-            SID_VERBOSE => u8::from(config::verbose_logging()),
+            SID_VSYNC => u8::from(draft::vsync_enabled()),
+            SID_MBLUR => u8::from(draft::motion_blur()),
+            SID_VIGNETTE => u8::from(draft::vignette()),
+            SID_DOF => u8::from(draft::depth_of_field()),
+            SID_HEAT_HAZE => u8::from(draft::heat_haze()),
+            SID_INV_Y => u8::from(draft::mouse_invert_y()),
+            SID_ADAPTIVE_TRIGGERS => u8::from(draft::adaptive_triggers()),
+            SID_RED_BG => u8::from(draft::red_background_tint()),
+            SID_SOLID_ICON => u8::from(draft::solid_unfocused_icon()),
+            SID_VERBOSE => u8::from(draft::verbose_logging()),
             _ => item.value,
         };
         let en = u8::from(item.hdr.state != 1);
@@ -1314,19 +1263,19 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             item.has_path = 1;
         }
         let val = match item.setting_id {
-            SID_GAMMA => config::gamma(),
-            SID_FOV => config::fov_scale(),
-            SID_HUD => config::hud_scale(),
-            SID_SHARPNESS => config::upscaler_sharpness(),
-            SID_MBLUR_SCALE => config::motion_blur_scale(),
-            SID_VIEW_DIST => config::view_distance(),
-            SID_HDR_PEAK => config::hdr_peak_nits(),
-            SID_FPS_CAP => config::frame_rate_fps(),
-            SID_STROKE_W => config::icon_stroke_width(),
-            SID_OPACITY => config::icon_opacity(),
-            SID_PERF_SCALE => config::perf_hud_scale(),
-            SID_PERF_ALPHA => config::perf_hud_alpha(),
-            SID_PERF_BACKGROUND => config::perf_hud_background(),
+            SID_GAMMA => draft::gamma(),
+            SID_FOV => draft::fov_scale(),
+            SID_HUD => draft::hud_scale(),
+            SID_SHARPNESS => draft::upscaler_sharpness(),
+            SID_MBLUR_SCALE => draft::motion_blur_scale(),
+            SID_VIEW_DIST => draft::view_distance(),
+            SID_HDR_PEAK => draft::hdr_peak_nits(),
+            SID_FPS_CAP => draft::frame_rate_fps(),
+            SID_STROKE_W => draft::icon_stroke_width(),
+            SID_OPACITY => draft::icon_opacity(),
+            SID_PERF_SCALE => draft::perf_hud_scale(),
+            SID_PERF_ALPHA => draft::opacity(),
+            SID_PERF_BACKGROUND => draft::perf_hud_background(),
             _ => item.value,
         };
         let en = u8::from(item.hdr.state != 1);
@@ -1347,26 +1296,26 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
             item.has_path = 1;
         }
         let val = match item.setting_id {
-            SID_WIN_MODE => config::window_mode(),
-            SID_ASPECT_RATIO => config::aspect_ratio(),
-            SID_OUT_RES => config::output_res_preset(),
-            SID_UPS_ACTIVE => upscaler_compact_idx(config::upscaler_backend()),
-            SID_UPS_QUAL => config::upscaler_quality(),
-            SID_DLSS_PRESET => config::dlss_preset(),
-            SID_FG_MODE => config::frame_gen_mode(),
-            SID_FG_BACKEND => fg_backend_compact_idx(config::frame_gen_backend()),
-            SID_REFLEX => config::reflex_mode(),
-            SID_FRAME_START => config::frame_start(),
-            SID_TAA => config::taa_mode(),
-            SID_TEX_DETAIL => config::texture_detail(),
-            SID_HDR_MODE => config::hdr_mode(),
-            SID_HDR_TM => config::hdr_tonemapper(),
-            SID_INPUT => config::input_method(),
-            SID_PROMPTS => config::prompt_style(),
-            SID_ICON_COLOR => config::icon_color(),
-            SID_ICON_SIZE => config::icon_size_preset(),
-            SID_PERF_HUD => config::perf_hud(),
-            SID_PERF_CORNER => config::perf_hud_corner(),
+            SID_WIN_MODE => draft::window_mode(),
+            SID_ASPECT_RATIO => draft::aspect_ratio(),
+            SID_OUT_RES => draft::output_res_preset(),
+            SID_UPS_ACTIVE => upscaler_compact_idx(draft::upscaler_backend()),
+            SID_UPS_QUAL => draft::quality(),
+            SID_DLSS_PRESET => draft::dlss_preset(),
+            SID_FG_MODE => draft::multiplier(),
+            SID_FG_BACKEND => fg_backend_compact_idx(draft::generation()),
+            SID_REFLEX => draft::reflex_mode(),
+            SID_FRAME_START => draft::frame_start(),
+            SID_TAA => draft::taa_mode(),
+            SID_TEX_DETAIL => draft::texture_detail(),
+            SID_HDR_MODE => draft::hdr_mode(),
+            SID_HDR_TM => draft::hdr_tonemapper(),
+            SID_INPUT => draft::input_method(),
+            SID_PROMPTS => draft::prompt_style(),
+            SID_ICON_COLOR => draft::icon_color(),
+            SID_ICON_SIZE => draft::icon_size_preset(),
+            SID_PERF_HUD => draft::perf_hud(),
+            SID_PERF_CORNER => draft::perf_hud_corner(),
             _ => item.value,
         };
         let val = val.clamp(item.min, item.max);
@@ -1392,7 +1341,7 @@ unsafe extern "win64" fn push_binding_action(this: *mut PengActionItem, path: us
 
 unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
     let item = unsafe { &mut *(obs_at_60.wrapping_sub(0x60) as *mut PengBoolItem) };
-    if item.hdr.state == 1 {
+    if !is_active() || item.hdr.state == 1 {
         return;
     }
     let v = item.value != 0;
@@ -1403,29 +1352,28 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         unsafe { push_bool(&mut item.val_minus_min, vmin, path_ptr, PROP_VAL_MINUS_MIN) };
     }
     let name = match item.setting_id {
-        SID_VSYNC => { config::set_vsync_enabled(v); "VSync" }
-        SID_FRAME_GEN => { config::set_frame_generation(v); "Frame Generation" }
+        SID_VSYNC => { draft::set_vsync_enabled(v); "VSync" }
         SID_MBLUR => {
-            config::set_motion_blur(v);
+            draft::set_motion_blur(v);
             sync_dependent_rows_in_place();
             "Motion Blur"
         }
-        SID_VIGNETTE => { config::set_vignette(v); "Vignette" }
-        SID_DOF => { config::set_depth_of_field(v); "Depth of Field" }
-        SID_INV_Y => { config::set_mouse_invert_y(v); "Mouse Invert Y" }
-        SID_ADAPTIVE_TRIGGERS => { config::set_adaptive_triggers(v); "Adaptive Triggers" }
-        SID_RED_BG => { config::set_red_background_tint(v); "Red Background Filter" }
-        SID_SOLID_ICON => { config::set_solid_unfocused_icon(v); "Solid Unfocused Icon" }
-        SID_VERBOSE => { config::set_verbose_logging(v); "Verbose Event Logging" }
+        SID_VIGNETTE => { draft::set_vignette(v); "Vignette" }
+        SID_DOF => { draft::set_depth_of_field(v); "Depth of Field" }
+        SID_HEAT_HAZE => { draft::set_heat_haze(v); "Heat Haze" }
+        SID_INV_Y => { draft::set_mouse_invert_y(v); "Mouse Invert Y" }
+        SID_ADAPTIVE_TRIGGERS => { draft::set_adaptive_triggers(v); "Adaptive Triggers" }
+        SID_RED_BG => { draft::set_red_background_tint(v); "Red Background Filter" }
+        SID_SOLID_ICON => { draft::set_solid_unfocused_icon(v); "Solid Unfocused Icon" }
+        SID_VERBOSE => { draft::set_verbose_logging(v); "Verbose Event Logging" }
         _ => "Toggle",
     };
     super::log(&format!("[PengVIn] Setting changed: {name} = {}", if v { "ON" } else { "OFF" }));
-    config::mark_dirty();
 }
 
 unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
     let item = unsafe { &mut *(obs_at_60.wrapping_sub(0x60) as *mut PengFloatItem) };
-    if item.hdr.state == 1 {
+    if !is_active() || item.hdr.state == 1 {
         return;
     }
     let v = item.value;
@@ -1436,33 +1384,31 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         unsafe { push_float(&mut item.val_minus_min, vmin, path_ptr, PROP_VAL_MINUS_MIN) };
     }
     let name = match item.setting_id {
-        SID_GAMMA => { config::set_gamma(v); "Gamma" }
-        SID_FOV => { config::set_fov_scale(v); "Player FOV Scale" }
-        SID_HUD => { config::set_hud_scale(v); "HUD and Minimap Size" }
-        SID_SHARPNESS => { config::set_upscaler_sharpness(v); "Upscaler Sharpness" }
-        SID_MBLUR_SCALE => { config::set_motion_blur_scale(v); "Motion Blur Intensity" }
-        SID_VIEW_DIST => { config::set_view_distance(v); "View Distance" }
-        SID_HDR_PEAK => { config::set_hdr_peak_nits(v); "HDR Peak Brightness" }
+        SID_GAMMA => { draft::set_gamma(v); "Gamma" }
+        SID_FOV => { draft::set_fov_scale(v); "Player FOV Scale" }
+        SID_HUD => { draft::set_hud_scale(v); "HUD and Minimap Size" }
+        SID_SHARPNESS => { draft::set_upscaler_sharpness(v); "Upscaler Sharpness" }
+        SID_MBLUR_SCALE => { draft::set_motion_blur_scale(v); "Motion Blur Intensity" }
+        SID_VIEW_DIST => { draft::set_view_distance(v); "View Distance" }
+        SID_HDR_PEAK => { draft::set_hdr_peak_nits(v); "HDR Peak Brightness" }
         SID_FPS_CAP => {
-            config::set_frame_rate_fps(v);
-            super::log(&format!("[PengVIn] Setting changed: Frame Rate Limit = {}", config::frame_rate_name()));
-            config::mark_dirty();
+            draft::set_frame_rate_fps(v);
+            super::log(&format!("[PengVIn] Setting changed: Frame Rate Limit = {}", shared::rate_name(draft::frame_rate_interval())));
             return;
         }
-        SID_STROKE_W => { config::set_icon_stroke_width(v); "Icon Stroke Width" }
-        SID_OPACITY => { config::set_icon_opacity(v); "Icon Opacity" }
-        SID_PERF_SCALE => { config::set_perf_hud_scale(v); "Overlay Size" }
-        SID_PERF_ALPHA => { config::set_perf_hud_alpha(v); "Overlay Opacity" }
-        SID_PERF_BACKGROUND => { config::set_perf_hud_background(v); "Overlay Background Opacity" }
+        SID_STROKE_W => { draft::set_icon_stroke_width(v); "Icon Stroke Width" }
+        SID_OPACITY => { draft::set_icon_opacity(v); "Icon Opacity" }
+        SID_PERF_SCALE => { draft::set_perf_hud_scale(v); "Overlay Size" }
+        SID_PERF_ALPHA => { draft::set_perf_hud_alpha(v); "Overlay Opacity" }
+        SID_PERF_BACKGROUND => { draft::set_perf_hud_background(v); "Overlay Background Opacity" }
         _ => "Slider",
     };
     super::log(&format!("[PengVIn] Setting changed: {name} = {v:.2}"));
-    config::mark_dirty();
 }
 
 unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
     let item = unsafe { &mut *(obs_at_60.wrapping_sub(0x60) as *mut PengIntItem) };
-    if item.hdr.state == 1 {
+    if !is_active() || item.hdr.state == 1 {
         return;
     }
     let v = item.value.clamp(item.min, item.max);
@@ -1478,100 +1424,98 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
 
     match item.setting_id {
         SID_WIN_MODE => {
-            config::set_window_mode(v);
+            draft::set_window_mode(v);
             super::log(&format!("[PengVIn] Setting changed: Window Mode = {}", super::display::mode_name(v)));
         }
         SID_ASPECT_RATIO => {
-            config::set_aspect_ratio(v);
+            draft::set_aspect_ratio(v);
             super::log(&format!("[PengVIn] Setting changed: Aspect Ratio = {}", config::aspect_ratio_name(v)));
         }
         SID_OUT_RES => {
-            config::set_output_res_preset(v);
+            if config::output_res_value(v).is_some() {
+                draft::set_output_res_preset(v);
+            } else {
+                draft::reset_single(SID_OUT_RES);
+            }
             super::log(&format!("[PengVIn] Setting changed: Output Resolution = {}", config::output_res_name(v)));
         }
         SID_UPS_ACTIVE => {
             let cc = compact_choices();
             let backend = cc.upscalers.get(v as usize).copied().unwrap_or(UpscalerBackend::Native);
-            config::set_upscaler_backend(backend as i32);
+            draft::set_upscaler_backend(backend as i32);
             sync_dependent_rows_in_place();
             super::log(&format!("[PengVIn] Setting changed: Upscaling Method = {}", backend.name()));
         }
         SID_UPS_QUAL => {
-            config::set_upscaler_quality(v);
-            super::log(&format!("[PengVIn] Setting changed: Upscaler Quality = {}", config::upscaler_quality_name(v)));
+            draft::set_upscaler_quality(v);
+            super::log(&format!("[PengVIn] Setting changed: Upscaler Quality = {}", config::quality_name(draft::upscaler_backend(), v)));
         }
         SID_DLSS_PRESET => {
-            config::set_dlss_preset(v);
+            draft::set_dlss_preset(v);
             super::log(&format!("[PengVIn] Setting changed: DLSS Model Preset = {}", config::dlss_preset_name(v)));
         }
         SID_FG_MODE => {
-            config::set_frame_gen_mode(v);
+            draft::set_frame_gen_mode(v);
             super::log(&format!("[PengVIn] Setting changed: Multiplier = {}", config::frame_gen_mode_name(v)));
         }
         SID_FG_BACKEND => {
             let cc = compact_choices();
             let fg_id = cc.fg_backends.get(v as usize).copied().unwrap_or(0);
-            config::set_frame_gen_backend(fg_id);
-            // FSR 3 FG (1) caps at 2x (0); ANR FG (2) & DLSS-G (3) support 2x/3x/4x (0..=2)
-            let mult_max = if fg_id == 2 || fg_id == 3 { 2 } else { 0 };
-            if config::frame_gen_mode() > mult_max {
-                config::set_frame_gen_mode(mult_max);
-            }
+            draft::set_frame_gen_backend(fg_id);
             sync_dependent_rows_in_place();
             super::log(&format!("[PengVIn] Setting changed: Frame Generation = {}", config::frame_gen_backend_name(fg_id)));
         }
         SID_REFLEX => {
-            config::set_reflex_mode(v);
+            draft::set_reflex_mode(v);
             super::log(&format!("[PengVIn] Setting changed: NVIDIA Reflex = {}", config::reflex_mode_name(v)));
         }
         SID_FRAME_START => {
-            config::set_frame_start(v);
+            draft::set_frame_start(v);
             super::log(&format!("[PengVIn] Setting changed: Low Latency = {}", config::frame_start_name(v)));
         }
         SID_TAA => {
-            config::set_taa_mode(v);
+            draft::set_taa_mode(v);
             super::log(&format!("[PengVIn] Setting changed: Anti-Aliasing = {}", config::taa_mode_name(v)));
         }
         SID_TEX_DETAIL => {
-            config::set_texture_detail(v);
+            draft::set_texture_detail(v);
             super::log(&format!("[PengVIn] Setting changed: Texture Detail = {v}"));
         }
         SID_HDR_MODE => {
-            config::set_hdr_mode(v);
+            draft::set_hdr_mode(v);
             super::log(&format!("[PengVIn] Setting changed: HDR Mode = {v}"));
         }
         SID_HDR_TM => {
-            config::set_hdr_tonemapper(v);
+            draft::set_hdr_tonemapper(v);
             super::log(&format!("[PengVIn] Setting changed: HDR Tonemapper = {v}"));
         }
         SID_INPUT => {
-            config::set_input_method(v);
+            draft::set_input_method(v);
             super::log(&format!("[PengVIn] Setting changed: Input Method = {v}"));
         }
         SID_PROMPTS => {
-            config::set_prompt_style(v);
+            draft::set_prompt_style(v);
             super::log(&format!("[PengVIn] Setting changed: Button Prompts = {v}"));
         }
         SID_ICON_COLOR => {
-            config::set_icon_color(v);
+            draft::set_icon_color(v);
             super::log(&format!("[PengVIn] Setting changed: Icon Color Tint = {}", config::icon_color_name(v)));
         }
         SID_ICON_SIZE => {
-            config::set_icon_size_preset(v);
+            draft::set_icon_size_preset(v);
             super::log(&format!("[PengVIn] Setting changed: Icon Size Preset = {}", config::icon_size_name(v)));
         }
         SID_PERF_HUD => {
-            config::set_perf_hud(v);
+            draft::set_perf_hud(v);
             sync_dependent_rows_in_place();
             super::log(&format!("[PengVIn] Setting changed: Performance Overlay = {}", config::perf_hud_name(v)));
         }
         SID_PERF_CORNER => {
-            config::set_perf_hud_corner(v);
+            draft::set_perf_hud_corner(v);
             super::log(&format!("[PengVIn] Setting changed: Overlay Corner = {}", config::perf_hud_corner_name(v)));
         }
         _ => {}
     }
-    config::mark_dirty();
 }
 
 // `cached_*`, `value`, `val_minus_min` and `max_minus_min` start as sentinels so the first `push_binding_*` always diffs.
@@ -1801,7 +1745,7 @@ unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8)
 
 unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
-    let saved = if was_pengvin {
+    if was_pengvin {
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);
         if let Ok(mut pending) = NATIVE_ACTION.lock() {
@@ -1826,16 +1770,15 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
         }
         // Reset theme tracking before `orig(app)` frees the Settings page nodes, so freed `fwuiNode` pointers are never touched.
         super::theme::on_settings_exit();
-        config::save_if_dirty()
-    } else {
-        false
-    };
+    }
 
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_ON_EXIT.load(Ordering::Acquire)) };
     orig(app);
 
     if was_pengvin {
+        draft::finish();
+        let saved = config::save_if_dirty();
         super::log(&format!(
             "[PengVIn] Exited PengVIn page (saved_on_exit={saved}) -> stock Settings & purple background restored"
         ));
@@ -1847,9 +1790,9 @@ fn sync_dependent_rows_in_place() {
         .lock()
         .map(|v| v.clone())
         .unwrap_or_default();
-    let ups = config::upscaler_backend();
-    let fg_model = config::frame_gen_backend();
-    let mblur = config::motion_blur();
+    let ups = draft::upscaler_backend();
+    let fg_model = draft::generation();
+    let mblur = draft::motion_blur();
 
     for (sid, ptr, kind) in snapshot {
         if ptr < 0x10000 {
@@ -1860,7 +1803,7 @@ fn sync_dependent_rows_in_place() {
                 (SID_UPS_QUAL, ItemKind::Int) => {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let disabled = ups == UpscalerBackend::Native as i32;
-                    item.max = config::quality_last();
+                    item.max = draft::quality_last();
                     item.hdr.state = u8::from(disabled);
                     item.hdr.disabled_hash = if disabled { H_DIS_UPS_OFF } else { 0 };
                     push_item_in_place(ptr, kind);
@@ -1886,17 +1829,24 @@ fn sync_dependent_rows_in_place() {
                     item.hdr.disabled_hash = if disabled { H_DIS_XESS_NO_SHARP } else { 0 };
                     push_item_in_place(ptr, kind);
                 }
+                (SID_FG_BACKEND, ItemKind::Int) => {
+                    let item = &mut *(ptr as *mut PengIntItem);
+                    let disabled = matches!(UpscalerBackend::from_i32(ups), UpscalerBackend::Native | UpscalerBackend::BuiltIn);
+                    item.hdr.state = u8::from(disabled);
+                    item.hdr.disabled_hash = if disabled { H_DIS_FRAME_GEN } else { 0 };
+                    push_item_in_place(ptr, kind);
+                }
                 (SID_FG_MODE, ItemKind::Int) => {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let (disabled, reason, new_max) = match fg_model {
                         0 => (true, H_DIS_FG_OFF, 2),
                         1 => (true, H_DIS_FSR3_2X_ONLY, 0),
-                        _ => (false, 0, 2),
+                        _ => (false, 0, 4),
                     };
                     item.hdr.state = u8::from(disabled);
                     item.hdr.disabled_hash = reason;
                     item.max = new_max;
-                    let target_val = config::frame_gen_mode().min(new_max);
+                    let target_val = draft::multiplier().min(new_max);
                     // Force a diff on value & max_minus_min so the stepper denominator and label update in place.
                     item.value = target_val.wrapping_add(1);
                     item.val_minus_min = target_val.wrapping_add(1);
@@ -1912,7 +1862,7 @@ fn sync_dependent_rows_in_place() {
                 }
                 (SID_PERF_CORNER, ItemKind::Int) => {
                     let item = &mut *(ptr as *mut PengIntItem);
-                    let disabled = !config::perf_hud_shown();
+                    let disabled = !draft::perf_hud_shown();
                     item.hdr.state = u8::from(disabled);
                     item.hdr.disabled_hash = if disabled { H_DIS_PERF_HUD_OFF } else { 0 };
                     push_item_in_place(ptr, kind);
@@ -2024,10 +1974,10 @@ fn probe_focused_row(app: usize) {
 static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 
 fn live_state() -> u32 {
-    1 | ((config::window_mode() as u32) << 1)
+    1 | ((draft::window_mode() as u32) << 1)
         | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
         | (u32::from(config::frame_generation()) << 3)
-        | (u32::from(config::display_changed() || config::picked_view_distance()) << 4)
+        | (u32::from(draft::display_changed() || draft::picked_view_distance()) << 4)
 }
 
 unsafe extern "win64" fn hk_settings_update(app: usize) {
@@ -2246,9 +2196,9 @@ unsafe fn push_item_in_place(ptr: usize, kind: ItemKind) {
 /// Whether a performance overlay look row is greyed out, and the reason it shows: every look row needs the
 /// overlay on, the background row a level with a panel.
 fn perf_hud_row_disabled(sid: u32) -> (bool, u32) {
-    if !config::perf_hud_shown() {
+    if !draft::perf_hud_shown() {
         (true, H_DIS_PERF_HUD_OFF)
-    } else if sid == SID_PERF_BACKGROUND && !config::perf_hud_has_background() {
+    } else if sid == SID_PERF_BACKGROUND && !draft::perf_hud_has_background() {
         (true, H_DIS_PERF_HUD_NO_PANEL)
     } else {
         (false, 0)
@@ -2263,11 +2213,11 @@ fn restore_focused_item(vm: usize, tag: &str) {
         .and_then(|v| v.get(focused_idx).copied());
     if let Some((sid, ptr, kind)) = entry
         && sid != 0 {
-            let name = config::reset_single(sid);
+            draft::reset_single(sid);
             unsafe { push_item_in_place(ptr, kind) };
             sync_dependent_rows_in_place();
             super::log(&format!(
-                "[PengVIn] {tag} -> reset focused row[{focused_idx}] sid={sid} ({name}) in-place"
+                "[PengVIn] {tag} -> reset focused row[{focused_idx}] sid={sid} in-place"
             ));
             return;
         }
@@ -2284,7 +2234,7 @@ fn restore_current_tab_items(tag: &str) {
     let mut reset_cnt = 0usize;
     for (sid, ptr, kind) in snapshot {
         if sid != 0 {
-            let _ = config::reset_single(sid);
+            draft::reset_single(sid);
             unsafe { push_item_in_place(ptr, kind) };
             reset_cnt += 1;
         }
@@ -2376,25 +2326,45 @@ fn boot_size(st: &super::BootAppliedState) -> String {
 fn boot_note(hash: u32) -> Option<String> {
     let st = super::boot_state()?;
     let current = match hash {
+        H_DESC_FG_BACKEND | H_DESC_FG_MODE => return config::generation_note(draft::generation(), draft::multiplier()),
         H_DESC_UPS_ACTIVE => {
-            let cur = config::upscaler_backend();
+            let cur = draft::upscaler_backend();
             if st.fsr_missing && matches!(UpscalerBackend::from_i32(cur), UpscalerBackend::Fsr3 | UpscalerBackend::Fsr4) {
                 return Some("FSR files missing. Install them in Setup.".to_owned());
+            }
+            if pengvin_hle::modules::fidelityfx::switching() {
+                use pengvin_gpu::upscaler::{self, Provider};
+                let current = match upscaler::dispatch().provider() {
+                    Provider::Dlss => UpscalerBackend::Dlss,
+                    Provider::Fsr3 => UpscalerBackend::Fsr3,
+                    Provider::Fsr4 => UpscalerBackend::Fsr4,
+                    Provider::Xess => UpscalerBackend::XeSS,
+                    Provider::Unknown => return None,
+                };
+                if !matches!(UpscalerBackend::from_i32(cur), UpscalerBackend::Native | UpscalerBackend::BuiltIn) {
+                    return (cur != current as i32).then(|| format!("Current: {}.", current.name()));
+                }
+                return Some(format!("Restart required. Current: {}.", current.name()));
             }
             let booted = config::on_this_gpu(st.upscaler);
             (cur != booted).then(|| UpscalerBackend::from_i32(booted).name().to_owned())
         }
         H_DESC_UPS_QUAL => {
-            if config::upscaler_backend() == UpscalerBackend::BuiltIn as i32 && crate::settings::get().display.render_scale.is_some() {
+            if pengvin_hle::modules::fidelityfx::switching()
+                && !matches!(UpscalerBackend::from_i32(draft::upscaler_backend()), UpscalerBackend::Native | UpscalerBackend::BuiltIn)
+            {
+                return None;
+            }
+            if draft::upscaler_backend() == UpscalerBackend::BuiltIn as i32 && crate::settings::get().display.render_scale.is_some() {
                 return Some("Overridden by Render Scale.".to_owned());
             }
-            (st.upscaler != UpscalerBackend::Native as i32 && config::upscaler_quality() != st.quality)
+            (st.upscaler != UpscalerBackend::Native as i32 && draft::quality() != st.quality)
                 .then(|| config::quality_name(st.upscaler, st.quality).to_owned())
         }
-        H_DESC_ASPECT => (config::aspect_ratio() != st.aspect).then(|| config::aspect_ratio_name(st.aspect).to_owned()),
+        H_DESC_ASPECT => (draft::aspect_ratio() != st.aspect).then(|| config::aspect_ratio_name(st.aspect).to_owned()),
         H_DESC_FPS_CAP => {
             let booted = crate::settings::get().display.frame_interval;
-            let cur = config::frame_rate_interval();
+            let cur = draft::frame_rate_interval();
             if shared::rate_waits_for_restart(cur, booted) {
                 Some(shared::rate_name(booted))
             } else if !shared::slider_holds(cur) {
@@ -2404,16 +2374,16 @@ fn boot_note(hash: u32) -> Option<String> {
             }
         }
         H_DESC_HUD if st.use_vi_ultrawide => {
-            if config::hud_scale() == st.hud_scale {
+            if draft::hud_scale() == st.hud_scale {
                 return Some("Changes apply on the next launch.".to_owned());
             }
             Some(format!("{:.0}%", st.hud_scale * 100.0))
         }
         H_DESC_DOF => {
             let active = crate::title::depth_of_field_active();
-            (config::depth_of_field() != active).then(|| if active { "On" } else { "Off" }.to_owned())
+            (draft::depth_of_field() != active).then(|| if active { "On" } else { "Off" }.to_owned())
         }
-        H_DESC_OUT_RES => (config::output_res_preset() != st.res_preset)
+        H_DESC_OUT_RES => (draft::output_res_preset() != st.res_preset)
             .then(|| boot_size(&st)),
         _ => None,
     }?;
@@ -2429,10 +2399,12 @@ fn shared_key(hash: u32) -> Option<&'static str> {
         H_DESC_VSYNC => Some(shared::VSYNC),
         H_DESC_UPS_ACTIVE => Some(shared::UPSCALER),
         H_DESC_UPS_QUAL => Some(shared::UPSCALER_QUALITY),
-        H_DESC_FRAME_GEN => Some(shared::FRAME_GENERATION),
+        H_DESC_FRAME_GEN | H_DESC_FG_BACKEND => Some(shared::FRAME_GENERATION),
+        H_DESC_FG_MODE => Some(shared::MULTIPLIER),
         H_DESC_FRAME_START => Some(shared::FRAME_START),
         H_DESC_VIGNETTE => Some(shared::VIGNETTE),
         H_DESC_DOF => Some(shared::DEPTH_OF_FIELD),
+        H_DESC_HEAT_HAZE => Some(shared::HEAT_HAZE),
         _ => None,
     }
 }
@@ -2440,7 +2412,10 @@ fn shared_key(hash: u32) -> Option<&'static str> {
 /// The note a shared row's description gets when this run's `--set` gives its key.
 fn pinned_note(hash: u32) -> Option<&'static str> {
     let key = shared_key(hash)?;
-    config::pinned(key).then_some("Launch options override saved settings.")
+    let pinned = config::pinned(key)
+        || (hash == H_DESC_FG_BACKEND && config::pinned(shared::DLSS_GENERATION))
+        || (hash == H_DESC_UPS_ACTIVE && config::pinned(shared::DLSS));
+    pinned.then_some("Launch options override saved settings.")
 }
 
 fn dynamic_desc(hash: u32) -> Option<*const u8> {
@@ -2475,7 +2450,7 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
             H_DESC_ABOUT_TITLE => return about_strings().title_desc.as_ptr(),
             H_DESC_ABOUT_GPU => return about_strings().gpu_desc.as_ptr(),
             H_DESC_UPS_ACTIVE | H_DESC_UPS_QUAL | H_DESC_ASPECT | H_DESC_OUT_RES | H_DESC_WIN_MODE | H_DESC_FPS_CAP
-            | H_DESC_VSYNC | H_DESC_FRAME_GEN | H_DESC_FRAME_START | H_DESC_VIGNETTE | H_DESC_DOF | H_DESC_HUD => {
+            | H_DESC_VSYNC | H_DESC_FG_BACKEND | H_DESC_FG_MODE | H_DESC_FRAME_GEN | H_DESC_FRAME_START | H_DESC_VIGNETTE | H_DESC_DOF | H_DESC_HEAT_HAZE | H_DESC_HUD => {
                 if let Some(p) = dynamic_desc(hash) {
                     return p;
                 }
@@ -2611,53 +2586,62 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     &SectionKey { hash: H_SEC_BENCHMARK, sort_order: 110 },
                 );
                 push_item_to_section(base, benchmark, new_benchmark_item(benchmark_state()));
-                let win_val = config::window_mode().min(1);
+                let win_val = draft::window_mode().min(1);
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_DISPLAY, sort_order: 100 });
                 push_item_to_section(base, s1, new_int_item(1000, H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, config::aspect_ratio(), 0, 5, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, config::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
-                push_item_to_section(base, s1, new_float_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, config::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
-                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, config::vsync_enabled(), false, 0));
-                push_item_to_section(base, s1, new_int_item(965, H_OPT_FRAME_START, H_DESC_FRAME_START, SID_FRAME_START, config::frame_start(), 0, config::frame_start_last(), 1, false, 0));
-                push_item_to_section(base, s1, new_float_item(960, H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, config::gamma(), 0.0, 30.0, 1.0, false, 0));
+                push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, draft::aspect_ratio(), 0, 5, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, draft::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
+                push_item_to_section(base, s1, new_float_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
+                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, draft::vsync_enabled(), false, 0));
+                push_item_to_section(base, s1, new_int_item(965, H_OPT_FRAME_START, H_DESC_FRAME_START, SID_FRAME_START, draft::frame_start(), 0, config::frame_start_last(), 1, false, 0));
+                push_item_to_section(base, s1, new_float_item(960, H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, draft::gamma(), 0.0, 30.0, 1.0, false, 0));
 
                 let s2 = get_sec(items, &SectionKey { hash: H_SEC_CAMERA_HUD, sort_order: 90 });
-                push_item_to_section(base, s2, new_float_item(1000, H_OPT_FOV, H_DESC_FOV, SID_FOV, config::fov_scale(), 0.5, 2.0, 0.05, false, 0));
-                push_item_to_section(base, s2, new_float_item(990, H_OPT_HUD, H_DESC_HUD, SID_HUD, config::hud_scale(), 0.8, 1.5, 0.05, false, 0));
+                push_item_to_section(base, s2, new_float_item(1000, H_OPT_FOV, H_DESC_FOV, SID_FOV, draft::fov_scale(), 0.5, 2.0, 0.05, false, 0));
+                push_item_to_section(base, s2, new_float_item(990, H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
 
                 let s3 = get_sec(items, &SectionKey { hash: H_SEC_PERF_HUD, sort_order: 85 });
-                let off = !config::perf_hud_shown();
+                let off = !draft::perf_hud_shown();
                 let off_why = if off { H_DIS_PERF_HUD_OFF } else { 0 };
-                push_item_to_section(base, s3, new_int_item(1000, H_OPT_PERF_HUD, H_DESC_PERF_HUD, SID_PERF_HUD, config::perf_hud(), 0, LBL_PERF_HUD.len() as i32 - 1, 1, false, 0));
-                push_item_to_section(base, s3, new_int_item(990, H_OPT_PERF_CORNER, H_DESC_PERF_CORNER, SID_PERF_CORNER, config::perf_hud_corner(), 0, LBL_PERF_CORNER.len() as i32 - 1, 1, off, off_why));
-                push_item_to_section(base, s3, new_float_item(980, H_OPT_PERF_SCALE, H_DESC_PERF_SCALE, SID_PERF_SCALE, config::perf_hud_scale(), 0.5, 2.0, 0.1, off, off_why));
-                push_item_to_section(base, s3, new_float_item(970, H_OPT_PERF_ALPHA, H_DESC_PERF_ALPHA, SID_PERF_ALPHA, config::perf_hud_alpha(), 0.1, 1.0, 0.05, off, off_why));
+                push_item_to_section(base, s3, new_int_item(1000, H_OPT_PERF_HUD, H_DESC_PERF_HUD, SID_PERF_HUD, draft::perf_hud(), 0, LBL_PERF_HUD.len() as i32 - 1, 1, false, 0));
+                push_item_to_section(base, s3, new_int_item(990, H_OPT_PERF_CORNER, H_DESC_PERF_CORNER, SID_PERF_CORNER, draft::perf_hud_corner(), 0, LBL_PERF_CORNER.len() as i32 - 1, 1, off, off_why));
+                push_item_to_section(base, s3, new_float_item(980, H_OPT_PERF_SCALE, H_DESC_PERF_SCALE, SID_PERF_SCALE, draft::perf_hud_scale(), 0.5, 2.0, 0.1, off, off_why));
+                push_item_to_section(base, s3, new_float_item(970, H_OPT_PERF_ALPHA, H_DESC_PERF_ALPHA, SID_PERF_ALPHA, draft::opacity(), 0.1, 1.0, 0.05, off, off_why));
                 let (no_background, why) = perf_hud_row_disabled(SID_PERF_BACKGROUND);
-                push_item_to_section(base, s3, new_float_item(960, H_OPT_PERF_BACKGROUND, H_DESC_PERF_BACKGROUND, SID_PERF_BACKGROUND, config::perf_hud_background(), 0.0, 1.0, 0.05, no_background, why));
+                push_item_to_section(base, s3, new_float_item(960, H_OPT_PERF_BACKGROUND, H_DESC_PERF_BACKGROUND, SID_PERF_BACKGROUND, draft::perf_hud_background(), 0.0, 1.0, 0.05, no_background, why));
                 let controller = get_sec(items, &SectionKey { hash: H_SEC_CONTROLLER, sort_order: 80 });
-                push_item_to_section(base, controller, new_bool_item(1000, H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, config::adaptive_triggers(), false, 0));
+                push_item_to_section(base, controller, new_bool_item(1000, H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, draft::adaptive_triggers(), false, 0));
             }
             TAB_GRAPHICS_ID => {
-                let active_ups = config::upscaler_backend();
+                let active_ups = draft::upscaler_backend();
                 let ups_is_off = active_ups == UpscalerBackend::Native as i32;
                 let ups_max = (cc.upscalers.len().saturating_sub(1)) as i32;
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_UPSCALER, sort_order: 100 });
                 push_item_to_section(base, s1, new_int_item(1000, H_OPT_UPS_ACTIVE, H_DESC_UPS_ACTIVE, SID_UPS_ACTIVE, upscaler_compact_idx(active_ups), 0, ups_max, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(990, H_OPT_UPS_QUAL, H_DESC_UPS_QUAL, SID_UPS_QUAL, config::upscaler_quality(), 0, config::quality_last(), 1, ups_is_off, H_DIS_UPS_OFF));
-                push_item_to_section(base, s1, new_bool_item(987, H_OPT_FRAME_GEN, H_DESC_FRAME_GEN, SID_FRAME_GEN, config::frame_generation(), !pengvin_gpu::frame_generation_can_run(), H_DIS_FRAME_GEN));
-                push_item_to_section(base, s1, new_int_item(985, H_OPT_TAA, H_DESC_TAA, SID_TAA, config::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
+                push_item_to_section(base, s1, new_int_item(990, H_OPT_UPS_QUAL, H_DESC_UPS_QUAL, SID_UPS_QUAL, draft::quality(), 0, draft::quality_last(), 1, ups_is_off, H_DIS_UPS_OFF));
+                let fg = draft::generation();
+                let disabled = ups_is_off || active_ups == UpscalerBackend::BuiltIn as i32;
+                push_item_to_section(base, s1, new_int_item(988, H_OPT_FG_BACKEND, H_DESC_FG_BACKEND, SID_FG_BACKEND,
+                    fg_backend_compact_idx(fg), 0, cc.fg_backends.len() as i32 - 1, 1, disabled, H_DIS_FRAME_GEN));
+                push_item_to_section(base, s1, new_int_item(987, H_OPT_FG_MODE, H_DESC_FG_MODE, SID_FG_MODE,
+                    draft::multiplier(), 0, if fg >= 2 { 4 } else { 0 }, 1, fg < 2,
+                    if fg == 1 { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
+                push_item_to_section(base, s1, new_int_item(985, H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_POSTFX, sort_order: 90 });
-                push_item_to_section(base, s1, new_bool_item(990, H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, config::motion_blur(), false, 0));
-                push_item_to_section(base, s1, new_float_item(1000, H_OPT_VIEW_DIST, H_DESC_VIEW_DIST, SID_VIEW_DIST, config::view_distance(), 1.0, 3.0, 0.25, false, 0));
-                push_item_to_section(base, s1, new_float_item(980, H_OPT_MBLUR_SCALE, H_DESC_MBLUR_SCALE, SID_MBLUR_SCALE, config::motion_blur_scale(), 0.25, 2.0, 0.25, !config::motion_blur(), H_DIS_NEED_MBLUR));
-                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VIGNETTE, H_DESC_VIGNETTE, SID_VIGNETTE, config::vignette(), false, 0));
-                push_item_to_section(base, s1, new_bool_item(960, H_OPT_DOF, H_DESC_DOF, SID_DOF, config::depth_of_field(), false, 0));
+                push_item_to_section(base, s1, new_bool_item(990, H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, draft::motion_blur(), false, 0));
+                push_item_to_section(base, s1, new_float_item(1000, H_OPT_VIEW_DIST, H_DESC_VIEW_DIST, SID_VIEW_DIST, draft::view_distance(), 1.0, 3.0, 0.25, false, 0));
+                push_item_to_section(base, s1, new_float_item(980, H_OPT_MBLUR_SCALE, H_DESC_MBLUR_SCALE, SID_MBLUR_SCALE, draft::motion_blur_scale(), 0.25, 2.0, 0.25, !draft::motion_blur(), H_DIS_NEED_MBLUR));
+                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VIGNETTE, H_DESC_VIGNETTE, SID_VIGNETTE, draft::vignette(), false, 0));
+                push_item_to_section(base, s1, new_bool_item(960, H_OPT_DOF, H_DESC_DOF, SID_DOF, draft::depth_of_field(), false, 0));
+                if crate::heat_haze::available() {
+                    push_item_to_section(base, s1, new_bool_item(950, H_OPT_HEAT_HAZE, H_DESC_HEAT_HAZE, SID_HEAT_HAZE, draft::heat_haze(), false, 0));
+                }
             }
             TAB_ADVANCED_ID => {
                 let diagnostics = get_sec(items, &SectionKey { hash: H_SEC_RUNTIME, sort_order: 100 });
-                push_item_to_section(base, diagnostics, new_bool_item(1000, H_OPT_VERBOSE, H_DESC_VERBOSE, SID_VERBOSE, config::verbose_logging(), false, 0));
+                push_item_to_section(base, diagnostics, new_bool_item(1000, H_OPT_VERBOSE, H_DESC_VERBOSE, SID_VERBOSE, draft::verbose_logging(), false, 0));
                 push_item_to_section(base, diagnostics, new_action_item(990, H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None));
                 let about = get_sec(items, &SectionKey { hash: H_SEC_ABOUT, sort_order: 90 });
                 for (index, (title, desc)) in ABOUT.into_iter().enumerate() {

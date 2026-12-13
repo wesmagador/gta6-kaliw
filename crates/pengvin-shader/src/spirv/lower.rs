@@ -2875,20 +2875,33 @@ impl<'a> LoweringCtx<'a> {
                 let mut limit64 = self.b.select(u64_ty, vsharp.unstrided, bytes, strided_bytes);
                 let most = self.b.const_u64(0xFFFF_FFFC);
                 let base_va = self.pack_u64(vsharp.base_lo, vsharp.hi16);
-                if self.harness.is_some()
-                    && let Some((start, end)) = self.harness_window()
-                {
+                let stored_base = if self.reads_cannot_fault() {
+                    let (arena, arena_size) = self.b.arena_and_size();
                     let zero64 = self.b.const_u64(0);
-                    let ge_start = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[base_va, start]);
-                    let lt_end = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[base_va, end]);
-                    let in_space = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[ge_start, lt_end]);
-                    let room = self.b.emit_res(OP_I_SUB, u64_ty, &[end, base_va]);
-                    let avail = self.b.select(u64_ty, in_space, room, zero64);
+                    let in_arena = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[base_va, arena_size]);
+                    let room = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, base_va]);
+                    let avail = self.b.select(u64_ty, in_arena, room, zero64);
                     limit64 = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit64, avail]);
-                }
+                    let base_off = self.b.select(u64_ty, in_arena, base_va, zero64);
+                    self.b.emit_res(OP_I_ADD, u64_ty, &[arena, base_off])
+                } else {
+                    if self.harness.is_some()
+                        && let Some((start, end)) = self.harness_window()
+                    {
+                        let zero64 = self.b.const_u64(0);
+                        let ge_start =
+                            self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[base_va, start]);
+                        let lt_end = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[base_va, end]);
+                        let in_space = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[ge_start, lt_end]);
+                        let room = self.b.emit_res(OP_I_SUB, u64_ty, &[end, base_va]);
+                        let avail = self.b.select(u64_ty, in_space, room, zero64);
+                        limit64 = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit64, avail]);
+                    }
+                    base_va
+                };
                 let clamped64 = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit64, most]);
                 let valid_bytes = self.b.emit_res(OP_U_CONVERT, u32_ty, &[clamped64]);
-                self.b.store(base_var, base_va);
+                self.b.store(base_var, stored_base);
                 self.b.store(limit_var, valid_bytes);
             }
         }
@@ -2930,11 +2943,6 @@ impl<'a> LoweringCtx<'a> {
                 let zero = self.b.const_u32(0);
                 let base = self.b.load(u64_ty, base_var);
                 let valid_bytes = self.b.load(u32_ty, limit_var);
-                if dwords >= 4 && self.reads_cannot_fault() {
-                    let total = self.b.const_u64(u64::from(imm_aligned));
-                    let limit = self.b.emit_res(OP_U_CONVERT, u64_ty, &[valid_bytes]);
-                    return Some(self.arena_scalar_words(base, total, limit, dwords));
-                }
                 let read_only = self.scalar_cache_only && !self.coherent;
                 let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
                 let first = if imm_aligned == 0 {
@@ -2943,6 +2951,31 @@ impl<'a> LoweringCtx<'a> {
                     let delta = self.b.const_u64(u64::from(imm_aligned));
                     self.b.emit_res(OP_I_ADD, u64_ty, &[base, delta])
                 };
+
+                if self.reads_cannot_fault() {
+                    let (arena, _) = self.b.arena_and_size();
+                    let mut out = Vec::with_capacity(usize::from(dwords));
+                    for k in 0..u32::from(dwords) {
+                        let addr = if k == 0 {
+                            first
+                        } else {
+                            let delta = self.b.const_u64(4 * u64::from(k));
+                            self.b.emit_res(OP_I_ADD, u64_ty, &[first, delta])
+                        };
+                        let end = self.b.const_u32(imm_aligned + 4 * (k + 1));
+                        let valid =
+                            self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_bytes]);
+                        let at = self.b.select(u64_ty, valid, addr, arena);
+                        let ptr = self.card_ptr(at, u32_ty, tag);
+                        let raw = if read_only {
+                            self.b.load_aligned(u32_ty, ptr, 4)
+                        } else {
+                            self.memory_load(u32_ty, ptr, 4)
+                        };
+                        out.push(self.b.select(u32_ty, valid, raw, zero));
+                    }
+                    return Some(out);
+                }
 
                 let load_word = |ctx: &mut Self, at| {
                     let at = ctx.memory_va(at, 4);

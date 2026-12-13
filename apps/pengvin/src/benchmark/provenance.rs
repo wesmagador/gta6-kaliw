@@ -36,6 +36,8 @@ pub(crate) enum MenuGraphics {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view_distance: Option<f32>,
         vignette: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heat_haze: Option<bool>,
         depth_of_field: bool,
     },
 }
@@ -56,6 +58,7 @@ impl MenuGraphics {
             view_distance: (config::view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::view_distance),
             blur_scale: (fields & config::BLUR_SCALE != 0).then(config::motion_blur_scale),
             vignette: config::vignette(),
+            heat_haze: crate::heat_haze::available().then(crate::heat_haze::enabled),
             depth_of_field: crate::title::depth_of_field_active(),
         }
     }
@@ -368,6 +371,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.vsync"
         | "display.frame_generation"
         | "display.vignette"
+        | "display.heat_haze"
         | "display.depth_of_field"
         | "display.hud"
         | "display.hdr"
@@ -375,6 +379,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "run.rest"
         | "profiling.ops"
         | "dev.arena"
+        | "dev.marks"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"
@@ -394,9 +399,13 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.render_scale" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
+        "display.dlss" => Rule::Choice(&["off", "m"]),
+        "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
+        "display.dlss_frame_generation_frames" => Rule::Unsigned,
+        "dev.dlss_frame_generation_camera" => Rule::Bool,
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
-        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "off"]),
+        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
         "display.frame_start" => Rule::Choice(&["off", "present_timed", "anti_lag"]),
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
@@ -742,6 +751,8 @@ pub(crate) fn rendered(settings: &Settings, output: (u32, u32), fidelityfx: Opti
 /// `fsr4:<quality>` or `fsr3:<quality>` when FidelityFX runs, `off` with no upscaler, `title` for the title's own.
 fn upscaler_name(upscaler: Upscaler, fidelityfx: Option<Fsr4Preset>) -> String {
     match (fidelityfx, upscaler) {
+        (Some(preset), Upscaler::Dlss) => format!("dlss:{}", preset.name()),
+        (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
         (Some(preset), Upscaler::Fsr3) => format!("fsr3:{}", preset.name()),
         (Some(preset), _) => format!("fsr4:{}", preset.name()),
         (None, Upscaler::Off) => "off".to_owned(),
@@ -750,13 +761,14 @@ fn upscaler_name(upscaler: Upscaler, fidelityfx: Option<Fsr4Preset>) -> String {
 }
 
 pub(crate) fn frame_generation(settings: &Settings) -> bool {
+    if settings.display.fidelityfx().preset().is_none() {
+        return false;
+    }
+    if settings.display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
+        return pengvin_gpu::vk::dlssg::library_in(&settings.paths.dlssg()).is_some();
+    }
     settings.display.frame_generation
-        && settings.display.fidelityfx().preset().is_some()
-        && settings
-            .paths
-            .fsr4()
-            .join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL)
-            .is_file()
+        && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file()
 }
 
 #[cfg(test)]

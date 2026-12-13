@@ -11,6 +11,8 @@ use pengvin_probe::Mutex;
 
 use super::shared::{self, Rows};
 
+pub(super) mod draft;
+
 // Window mode, output size, frame rate, VSync, upscaler and quality are config.toml's: see `shared`.
 pub const DEFAULT_ASPECT_RATIO: i32 = 0;      // 0=Auto (Monitor), 1=16:9, 2=16:10, 3=21:9, 4=32:9
 pub const DEFAULT_GAMMA: f32 = 15.0;          // 0..=30
@@ -20,8 +22,8 @@ pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
 
 pub const DEFAULT_DLSS_PRESET: i32 = 7;       // 0=Auto, 1..6=A..F, 7=J, 8=K, 9=L, 10=M
 pub const DEFAULT_SHARPNESS: f32 = 0.5;       // 0.0..=1.0
-pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: 0=2x, 1=3x, 2=4x
-pub const DEFAULT_FG_BACKEND: i32 = 0;        // Model: 0=Off, 1=AMD FSR 3 FG, 2=ANR FG, 3=NVIDIA DLSS-G
+pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: index + 2, up to 6x
+pub const DEFAULT_FG_BACKEND: i32 = 0;        // Model: 0=Off, 1=AMD FSR 3 FG, 2=DLSS Lite, 3=DLSS Full
 pub const DEFAULT_REFLEX: i32 = 0;            // 0=Off, 1=On, 2=On+Boost
 
 pub const DEFAULT_TAA_MODE: i32 = 2;          // 0=Off, 1=TAA, 2=TAA2
@@ -153,7 +155,6 @@ static PICKED_VSYNC: AtomicBool = AtomicBool::new(false);
 pub fn picked_frame_rate() -> bool { PICKED_FRAME_RATE.load(Ordering::Acquire) }
 pub fn picked_vsync() -> bool { PICKED_VSYNC.load(Ordering::Acquire) }
 
-/// The display and pacing this page changes while the title runs; output size and upscaler wait for the next launch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Applied {
     window: i32,
@@ -176,14 +177,23 @@ fn applied(boot: Applied, window: i32, interval: Option<Interval>, vsync: Option
     }
 }
 
-/// Whether the display or pacing the title runs with now differs from what it booted with.
-pub fn display_changed() -> bool {
+fn different_upscaler(backend: i32, quality: i32) -> bool {
+    let display = &crate::settings::get().display;
+    pengvin_hle::modules::fidelityfx::switching()
+        && (backend != shared::backend_of(display.selected_upscaler()) as i32
+            || quality != shared::quality_index(display.upscaler_quality))
+}
+
+fn different_pacing(window: i32, interval: Interval, vsync: bool, start: i32) -> bool {
     BOOT_APPLIED.get().is_some_and(|&boot| {
-        let interval = picked_frame_rate().then(frame_rate_interval);
-        let vsync = picked_vsync().then(vsync_enabled);
         let initial = shared::frame_start_index(crate::settings::get().display.frame_start).min(frame_start_last());
-        frame_start() != initial || applied(boot, window_mode(), interval, vsync) != boot
+        start != initial || applied(boot, window, Some(interval), Some(vsync)) != boot
     })
+}
+
+pub fn display_changed() -> bool {
+    different_upscaler(upscaler_backend(), upscaler_quality())
+        || different_pacing(window_mode(), frame_rate_interval(), vsync_enabled(), frame_start())
 }
 
 /// Changes to the shared settings not yet written to config.toml: a value, or None to remove the key.
@@ -228,9 +238,9 @@ fn seed() {
         OUTPUT_RES.store(shared::output_index(&output_rows().rows, display.output) as i32, Ordering::SeqCst);
         store_frame_rate(display.frame_interval);
         VSYNC_ENABLED.store(display.vsync, Ordering::SeqCst);
-        UPSCALER_BACKEND.store(shared::backend_of(display.upscaler) as i32, Ordering::SeqCst);
+        UPSCALER_BACKEND.store(shared::backend_of(display.selected_upscaler()) as i32, Ordering::SeqCst);
         UPSCALER_QUALITY.store(shared::quality_index(display.upscaler_quality), Ordering::SeqCst);
-        FG_BACKEND.store(shared::fg_backend_of(display.frame_generation), Ordering::SeqCst);
+        seed_generation(display);
         HDR_MODE.store(shared::hdr_mode_of(display.hdr), Ordering::SeqCst);
         FRAME_START.store(shared::frame_start_index(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(display.vignette);
@@ -330,15 +340,8 @@ pub fn output_res_label(v: i32) -> Option<&'static [u8]> { output_rows().labels.
 pub fn output_res_value(v: i32) -> Option<Output> { output_rows().rows.value(v) }
 pub fn set_output_res_preset(v: i32) {
     let c = v.clamp(0, output_res_last());
-    let mut c = c;
-    let value = output_res_value(c);
-    if value.is_none() {
-        // "The title's modes" is no key at all: in a profile under a top part that sets an output size, the next
-        // launch gets that size, so the row shows it now.
-        c = shared::output_index(&output_rows().rows, inherited().output) as i32;
-    }
     OUTPUT_RES.store(c, Ordering::SeqCst);
-    queue(shared::OUTPUT, value);
+    queue(shared::OUTPUT, output_res_value(c));
 }
 
 fn store_frame_rate(interval: Interval) {
@@ -348,16 +351,8 @@ fn store_frame_rate(interval: Interval) {
 }
 
 pub fn frame_rate_interval() -> Interval { FRAME_RATE.lock().map_or(Interval::Ms(0.0), |held| *held) }
-/// Where the Frame Rate Limit slider stands.
-pub fn frame_rate_fps() -> f32 { shared::slider_fps(frame_rate_interval()) }
 pub fn frame_rate_name() -> String { shared::rate_name(frame_rate_interval()) }
-pub fn set_frame_rate_fps(fps: f32) {
-    let picked = shared::slider_interval(fps);
-    // A change that leaves the slider where it stands keeps what it holds: config.toml's cap off the slider's steps,
-    // or the title's own timing at the top end.
-    if fps == frame_rate_fps() || shared::slider_fps(frame_rate_interval()) == shared::slider_fps(picked) {
-        return;
-    }
+fn set_frame_rate_interval(picked: Interval) {
     store_frame_rate(picked);
     PICKED_FRAME_RATE.store(true, Ordering::Release);
     let written = match picked {
@@ -365,7 +360,6 @@ pub fn set_frame_rate_fps(fps: f32) {
         title => title,
     };
     queue(shared::FRAME_INTERVAL, Some(written));
-    super::engine::sync_gpu_pacing();
 }
 
 pub fn vsync_enabled() -> bool { VSYNC_ENABLED.load(Ordering::Relaxed) }
@@ -373,15 +367,9 @@ pub fn set_vsync_enabled(v: bool) {
     VSYNC_ENABLED.store(v, Ordering::SeqCst);
     PICKED_VSYNC.store(true, Ordering::Release);
     queue(shared::VSYNC, Some(v));
-    super::engine::sync_gpu_pacing();
 }
 
 pub fn frame_generation() -> bool { pengvin_gpu::frame_generation_running() }
-pub fn set_frame_generation(v: bool) {
-    FG_BACKEND.store(shared::fg_backend_of(v), Ordering::SeqCst);
-    queue(shared::FRAME_GENERATION, Some(v));
-    pengvin_gpu::switch_frame_generation(v);
-}
 
 pub fn gamma() -> f32 { f32::from_bits(GAMMA_BITS.load(Ordering::Relaxed)).clamp(0.0, 30.0) }
 pub fn set_gamma(v: f32) {
@@ -420,20 +408,22 @@ pub fn set_upscaler_backend(v: i32) {
     UPSCALER_BACKEND.store(c, Ordering::SeqCst);
     if let Some(upscaler) = shared::upscaler_of(b) {
         queue(shared::UPSCALER, Some(upscaler));
+        queue(shared::DLSS, Some("off"));
+        if !supports_generation(c) {
+            set_frame_gen_backend(0);
+        }
     }
-    super::ultrawide::sync_upscaler_scale();
 }
 
-pub fn quality_last() -> i32 {
-    if upscaler_backend() == super::gpu_caps::UpscalerBackend::BuiltIn as i32 { 4 } else { 5 }
+fn quality_limit(backend: i32) -> i32 {
+    if backend == super::gpu_caps::UpscalerBackend::BuiltIn as i32 { 4 } else { 5 }
 }
 
-pub fn upscaler_quality() -> i32 { UPSCALER_QUALITY.load(Ordering::Relaxed).clamp(0, quality_last()) }
+pub fn upscaler_quality() -> i32 { UPSCALER_QUALITY.load(Ordering::Relaxed).clamp(0, quality_limit(upscaler_backend())) }
 pub fn set_upscaler_quality(v: i32) {
-    let c = v.clamp(0, quality_last());
+    let c = v.clamp(0, quality_limit(upscaler_backend()));
     UPSCALER_QUALITY.store(c, Ordering::SeqCst);
     queue(shared::UPSCALER_QUALITY, Some(shared::quality_of(c)));
-    super::ultrawide::sync_upscaler_scale();
 }
 /// Clamped `<= 1.0` so the game never renders above output resolution.
 pub fn upscaler_quality_scale(v: i32) -> f32 {
@@ -481,23 +471,76 @@ pub fn set_upscaler_sharpness(v: f32) {
     SHARPNESS_BITS.store(snapped.to_bits(), Ordering::SeqCst);
 }
 
-pub fn frame_gen_mode() -> i32 { FG_MODE.load(Ordering::Relaxed).clamp(0, 2) }
-pub fn set_frame_gen_mode(v: i32) { FG_MODE.store(v.clamp(0, 2), Ordering::SeqCst); }
+fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
+    use pengvin_gpu::vk::dlssg::Mode;
+    match mode {
+        Mode::Off => shared::fg_backend_of(amd),
+        Mode::Lite => 2,
+        Mode::Full => 3,
+    }
+}
+
+fn seed_generation(display: &crate::settings::Display) {
+    let backend = generation_backend(display.dlss_frame_generation, display.frame_generation);
+    FG_BACKEND.store(backend, Ordering::SeqCst);
+    FG_MODE.store(display.dlss_frame_generation_frames.get() as i32 - 2, Ordering::SeqCst);
+}
+
+pub fn generation_note(selected: i32, multiplier: i32) -> Option<String> {
+    let (backend, shown) = match pengvin_gpu::vk::dlssg::current() {
+        Some((mode, shown)) => (generation_backend(mode, false), shown),
+        None if frame_generation() => (1, 2),
+        None => (0, 0),
+    };
+    if backend == selected && (backend < 2 || shown == multiplier as usize + 2) {
+        return None;
+    }
+    let name = frame_gen_backend_name(backend);
+    let current = if backend == 0 { name.to_owned() } else { format!("{name} {shown}x") };
+    Some(format!("Current: {current}."))
+}
+
+fn apply_generation() {
+    use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
+    let backend = frame_gen_backend();
+    let mode = match backend {
+        2 => Mode::Lite,
+        3 => Mode::Full,
+        _ => Mode::Off,
+    };
+    if let Ok(shown) = Shown::new(frame_gen_mode() as u32 + 2) {
+        dlssg::switch(mode, shown, backend == 1);
+    }
+}
+
+fn selected_multiplier() -> i32 { FG_MODE.load(Ordering::Relaxed).clamp(0, 4) }
+pub fn frame_gen_mode() -> i32 {
+    if frame_gen_backend() < 2 { 0 } else { selected_multiplier() }
+}
+pub fn set_frame_gen_mode(v: i32) {
+    if frame_gen_backend() < 2 { return; }
+    let index = v.clamp(0, 4);
+    FG_MODE.store(index, Ordering::SeqCst);
+    queue(shared::MULTIPLIER, Some(index + 2));
+}
 pub fn frame_gen_mode_name(v: i32) -> &'static str {
-    match v { 1 => "3x", 2 => "4x", _ => "2x" }
+    match v { 1 => "3x", 2 => "4x", 3 => "5x", 4 => "6x", _ => "2x" }
 }
 
 pub fn frame_gen_backend() -> i32 { FG_BACKEND.load(Ordering::Relaxed).clamp(0, 3) }
+fn supports_generation(backend: i32) -> bool {
+    use super::gpu_caps::UpscalerBackend;
+    !matches!(UpscalerBackend::from_i32(backend), UpscalerBackend::Native | UpscalerBackend::BuiltIn)
+}
+
 pub fn set_frame_gen_backend(v: i32) {
-    let v = v.clamp(0, 3);
+    let v = if supports_generation(upscaler_backend()) { v.clamp(0, 3) } else { 0 };
     FG_BACKEND.store(v, Ordering::SeqCst);
-    if let Some(on) = shared::frame_generation_of(v) {
-        queue(shared::FRAME_GENERATION, Some(on));
-        pengvin_gpu::switch_frame_generation(on);
-    }
+    queue(shared::FRAME_GENERATION, Some(shared::frame_generation_of(v).unwrap_or(false)));
+    queue(shared::DLSS_GENERATION, Some(match v {2 => "lite", 3 => "full", _ => "off"}));
 }
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
-    match v { 1 => "AMD FSR 3 FG", 2 => "ANR FG", 3 => "NVIDIA DLSS-G", _ => "Off" }
+    match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", _ => "Off" }
 }
 
 pub fn reflex_mode() -> i32 { REFLEX_MODE.load(Ordering::Relaxed).clamp(0, 2) }
@@ -526,9 +569,6 @@ pub fn frame_start_name(v: i32) -> &'static str {
     }
 }
 
-// The performance overlay: its level is the HUD's own (F3 changes it too) and its look the HUD's, so the rows
-// show what is on the screen. A change applies at once and is written to config.toml.
-
 pub fn perf_hud() -> i32 { shared::perf_hud_index(pengvin_core::hud::level()) }
 pub fn set_perf_hud(v: i32) {
     let level = shared::perf_hud_of(v);
@@ -542,12 +582,6 @@ pub fn perf_hud_name(v: i32) -> &'static str {
     let pengvin_core::config::Shape::Choice { options, .. } = pengvin_core::hud::Level::shape() else { return "" };
     options.get(usize::try_from(v).unwrap_or(0)).map_or("", |choice| choice.label)
 }
-/// Off hides every look row; Mini has no background.
-pub fn perf_hud_shown() -> bool { pengvin_core::hud::level() != pengvin_core::hud::Level::Off }
-pub fn perf_hud_has_background() -> bool {
-    !matches!(pengvin_core::hud::level(), pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
-}
-
 /// F3 stepped the HUD to `level`: saved to config.toml about a second after the last press, off the input thread.
 pub fn perf_hud_pressed(level: pengvin_core::hud::Level) {
     queue_change(shared::PERF_HUD, Some(level), true);
@@ -639,6 +673,12 @@ pub fn vignette() -> bool { crate::vignette::enabled() }
 pub fn set_vignette(v: bool) {
     crate::vignette::set(v);
     queue(shared::VIGNETTE, Some(v));
+}
+
+pub fn heat_haze() -> bool { crate::heat_haze::enabled() }
+pub fn set_heat_haze(v: bool) {
+    crate::heat_haze::set(v);
+    queue(shared::HEAT_HAZE, Some(v));
 }
 
 pub fn depth_of_field() -> bool { DEPTH_OF_FIELD.load(Ordering::Relaxed) }
@@ -856,7 +896,6 @@ pub fn load() {
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
             "dlss_preset" => if let Ok(i) = v.parse::<i32>() { DLSS_PRESET.store(i.clamp(0, 10), Ordering::SeqCst); },
             "upscaler_sharpness" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { SHARPNESS_BITS.store(f.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst); },
-            "frame_gen_mode" => if let Ok(i) = v.parse::<i32>() { FG_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "reflex_mode" => if let Ok(i) = v.parse::<i32>() { REFLEX_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); fields |= TAA; },
             "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); fields |= BLUR; },
@@ -920,7 +959,6 @@ fn format_ini() -> String {
          // Upscaling & Frame Gen (CrossScaler)\n\
          dlss_preset = {}\n\
          upscaler_sharpness = {:.2}\n\
-         frame_gen_mode = {}\n\
          reflex_mode = {}\n\
          \n\
          // Graphics & Controls\n\
@@ -944,7 +982,6 @@ fn format_ini() -> String {
         hud_scale(),
         dlss_preset(),
         upscaler_sharpness(),
-        frame_gen_mode(),
         reflex_mode(),
         texture_detail(),
         hdr_tonemapper(),
@@ -1174,64 +1211,6 @@ fn write_pending(
     }
 }
 
-pub fn reset_single(sid: u32) -> &'static str {
-    let name = match sid {
-        1 => { reset_window_mode(); "Window Mode" }
-        8 => { set_aspect_ratio(DEFAULT_ASPECT_RATIO); "Aspect Ratio" }
-        2 => { reset_output_res(); "Output Resolution" }
-        3 => { reset_frame_rate(); "Frame Rate Limit" }
-        4 => { reset_vsync(); "VSync" }
-        5 => { set_gamma(DEFAULT_GAMMA); "Gamma" }
-        6 => { set_fov_scale(DEFAULT_FOV_SCALE); "Player FOV Scale" }
-        7 => { set_hud_scale(DEFAULT_HUD_SCALE); "HUD and Minimap Size" }
-        super::page::SID_PERF_HUD => { reset_perf_hud(); "Performance Overlay" }
-        super::page::SID_PERF_CORNER => { reset_perf_hud_look(shared::PERF_HUD_CORNER); "Overlay Corner" }
-        super::page::SID_PERF_SCALE => { reset_perf_hud_look(shared::PERF_HUD_SCALE); "Overlay Size" }
-        super::page::SID_PERF_ALPHA => { reset_perf_hud_look(shared::PERF_HUD_ALPHA); "Overlay Opacity" }
-        super::page::SID_PERF_BACKGROUND => { reset_perf_hud_look(shared::PERF_HUD_BACKGROUND); "Overlay Background Opacity" }
-        10 => { reset_upscaler(); "Upscaling Method" }
-        11 => { reset_upscaler_quality(); "Upscaler Quality" }
-        12 => { set_dlss_preset(DEFAULT_DLSS_PRESET); "DLSS Model Preset" }
-        13 => { set_upscaler_sharpness(DEFAULT_SHARPNESS); "Upscaler Sharpness" }
-        19 => { set_frame_gen_mode(DEFAULT_FG_MODE); "Frame Generation" }
-        20 => { reset_frame_generation(); "Frame Gen Backend" }
-        21 => { reset_frame_generation(); "Frame Generation" }
-        22 => {
-            REFLEX_MODE.store(DEFAULT_REFLEX, Ordering::SeqCst);
-            reconcile_with_gpu_caps();
-            "NVIDIA Reflex"
-        }
-        23 => { reset_frame_start(); "Low Latency" }
-        30 => { set_taa_mode(DEFAULT_TAA_MODE); "Anti-Aliasing (TAA)" }
-        31 => { set_motion_blur(DEFAULT_MOTION_BLUR); "Motion Blur" }
-        32 => { set_motion_blur_scale(DEFAULT_MOTION_BLUR_SCALE); "Motion Blur Intensity" }
-        50 => { set_view_distance(DEFAULT_VIEW_DISTANCE); "View Distance" }
-        33 => { set_texture_detail(DEFAULT_TEXTURE_DETAIL); "Texture Detail" }
-        34 => { reset_hdr(); "HDR Output" }
-        35 => { set_hdr_tonemapper(DEFAULT_HDR_TONEMAPPER); "HDR Tonemapper" }
-        36 => { set_hdr_peak_nits(DEFAULT_HDR_PEAK); "HDR Peak Brightness" }
-        37 => { set_input_method(DEFAULT_INPUT_METHOD); "Input Method" }
-        38 => { set_prompt_style(DEFAULT_PROMPT_STYLE); "Button Prompt Icons" }
-        39 => { set_mouse_invert_y(DEFAULT_MOUSE_INVERT_Y); "Mouse Invert Y" }
-        super::page::SID_ADAPTIVE_TRIGGERS => { reset_adaptive_triggers(); "Adaptive Triggers" }
-        40 => { set_red_background_tint(DEFAULT_RED_BG_TINT); "Red Background Filter" }
-        41 => { set_solid_unfocused_icon(DEFAULT_SOLID_UNFOCUSED); "Solid Unfocused Icon" }
-        42 => { set_icon_stroke_width(DEFAULT_STROKE_WIDTH); "Icon Stroke Width" }
-        43 => { set_icon_color(DEFAULT_ICON_COLOR); "Icon Color Tint" }
-        44 => { set_icon_size_preset(DEFAULT_ICON_SIZE_PRESET); "Icon Size Preset" }
-        45 => { set_icon_opacity(DEFAULT_ICON_OPACITY); "Icon Opacity" }
-        46 => { set_verbose_logging(DEFAULT_VERBOSE_LOGGING); "Verbose Event Logging" }
-        48 => { reset_vignette(); "Vignette" }
-        49 => { reset_depth_of_field(); "Depth of Field" }
-        _ => return "None",
-    };
-    mark_dirty();
-    name
-}
-
-// A reset of a shared setting removes its key from the part of config.toml the run writes, as the launcher's
-// clear does, and shows and applies what the next launch then gets.
-
 fn reset_window_mode() {
     let c = i32::from(!inherited().fullscreen);
     WINDOW_MODE.store(c, Ordering::SeqCst);
@@ -1239,8 +1218,12 @@ fn reset_window_mode() {
     super::display::apply_live(c);
 }
 
+fn inherited_output() -> i32 {
+    shared::output_index(&output_rows().rows, inherited().output) as i32
+}
+
 fn reset_output_res() {
-    let c = shared::output_index(&output_rows().rows, inherited().output) as i32;
+    let c = inherited_output();
     OUTPUT_RES.store(c, Ordering::SeqCst);
     queue::<Output>(shared::OUTPUT, None);
 }
@@ -1249,35 +1232,40 @@ fn reset_frame_rate() {
     store_frame_rate(inherited().frame_interval);
     PICKED_FRAME_RATE.store(true, Ordering::Release);
     queue::<Interval>(shared::FRAME_INTERVAL, None);
-    super::engine::sync_gpu_pacing();
 }
 
 fn reset_vsync() {
     VSYNC_ENABLED.store(inherited().vsync, Ordering::SeqCst);
     PICKED_VSYNC.store(true, Ordering::Release);
     queue::<bool>(shared::VSYNC, None);
-    super::engine::sync_gpu_pacing();
 }
 
 fn reset_upscaler() {
-    UPSCALER_BACKEND.store(shared::backend_of(inherited().upscaler) as i32, Ordering::SeqCst);
+    let display = inherited();
+    UPSCALER_BACKEND.store(shared::backend_of(display.selected_upscaler()) as i32, Ordering::SeqCst);
     queue::<bool>(shared::UPSCALER, None);
+    queue::<bool>(shared::DLSS, None);
     reconcile_with_gpu_caps();
-    super::ultrawide::sync_upscaler_scale();
+    if !supports_generation(upscaler_backend()) {
+        set_frame_gen_backend(0);
+    }
 }
 
 fn reset_upscaler_quality() {
     UPSCALER_QUALITY.store(shared::quality_index(inherited().upscaler_quality), Ordering::SeqCst);
     queue::<bool>(shared::UPSCALER_QUALITY, None);
-    super::ultrawide::sync_upscaler_scale();
 }
 
 fn reset_frame_generation() {
-    let inherited = inherited().frame_generation;
-    FG_BACKEND.store(shared::fg_backend_of(inherited), Ordering::SeqCst);
+    let display = inherited();
+    seed_generation(&display);
+    if !supports_generation(upscaler_backend()) {
+        FG_BACKEND.store(0, Ordering::SeqCst);
+    }
+    queue::<u32>(shared::MULTIPLIER, None);
+    queue::<bool>(shared::DLSS_GENERATION, None);
     queue::<bool>(shared::FRAME_GENERATION, None);
     reconcile_with_gpu_caps();
-    pengvin_gpu::switch_frame_generation(inherited);
 }
 
 fn reset_hdr() {
@@ -1319,66 +1307,16 @@ fn reset_depth_of_field() {
     queue::<bool>(shared::DEPTH_OF_FIELD, None);
 }
 
+fn reset_heat_haze() {
+    if crate::heat_haze::available() {
+        crate::heat_haze::set(inherited_settings().display.heat_haze);
+        queue::<bool>(shared::HEAT_HAZE, None);
+    }
+}
+
 fn reset_adaptive_triggers() {
     pengvin_loader::pad_effects::set_adaptive_triggers(inherited_settings().input.adaptive_triggers);
     queue::<bool>(shared::ADAPTIVE_TRIGGERS, None);
-}
-
-pub fn reset_defaults() {
-    reset_window_mode();
-    ASPECT_RATIO.store(DEFAULT_ASPECT_RATIO, Ordering::SeqCst);
-    reset_output_res();
-    reset_frame_rate();
-    reset_vsync();
-    GAMMA_BITS.store(DEFAULT_GAMMA.to_bits(), Ordering::SeqCst);
-
-    FOV_SCALE_BITS.store(DEFAULT_FOV_SCALE.to_bits(), Ordering::SeqCst);
-    HUD_SCALE_BITS.store(DEFAULT_HUD_SCALE.to_bits(), Ordering::SeqCst);
-
-    reset_upscaler();
-    reset_upscaler_quality();
-    DLSS_PRESET.store(DEFAULT_DLSS_PRESET, Ordering::SeqCst);
-    SHARPNESS_BITS.store(DEFAULT_SHARPNESS.to_bits(), Ordering::SeqCst);
-    FG_MODE.store(DEFAULT_FG_MODE, Ordering::SeqCst);
-    reset_frame_generation();
-    REFLEX_MODE.store(DEFAULT_REFLEX, Ordering::SeqCst);
-    reset_frame_start();
-
-    TAA_MODE.store(DEFAULT_TAA_MODE, Ordering::SeqCst);
-    MOTION_BLUR.store(DEFAULT_MOTION_BLUR, Ordering::SeqCst);
-    MOTION_BLUR_SCALE_BITS.store(DEFAULT_MOTION_BLUR_SCALE.to_bits(), Ordering::SeqCst);
-    reset_vignette();
-    reset_depth_of_field();
-    reset_perf_hud();
-    for key in [shared::PERF_HUD_CORNER, shared::PERF_HUD_SCALE, shared::PERF_HUD_ALPHA, shared::PERF_HUD_BACKGROUND] {
-        reset_perf_hud_look(key);
-    }
-    set_view_distance(DEFAULT_VIEW_DISTANCE);
-    TEXTURE_DETAIL.store(DEFAULT_TEXTURE_DETAIL, Ordering::SeqCst);
-    reset_hdr();
-    HDR_TONEMAPPER.store(DEFAULT_HDR_TONEMAPPER, Ordering::SeqCst);
-    HDR_PEAK_BITS.store(DEFAULT_HDR_PEAK.to_bits(), Ordering::SeqCst);
-    INPUT_METHOD.store(DEFAULT_INPUT_METHOD, Ordering::SeqCst);
-    PROMPT_STYLE.store(DEFAULT_PROMPT_STYLE, Ordering::SeqCst);
-    MOUSE_INVERT_Y.store(DEFAULT_MOUSE_INVERT_Y, Ordering::SeqCst);
-    reset_adaptive_triggers();
-
-    RED_BG_TINT.store(DEFAULT_RED_BG_TINT, Ordering::SeqCst);
-    VERBOSE_LOGGING.store(DEFAULT_VERBOSE_LOGGING, Ordering::SeqCst);
-    SOLID_UNFOCUSED.store(DEFAULT_SOLID_UNFOCUSED, Ordering::SeqCst);
-    STROKE_WIDTH_BITS.store(DEFAULT_STROKE_WIDTH.to_bits(), Ordering::SeqCst);
-    ICON_COLOR.store(DEFAULT_ICON_COLOR, Ordering::SeqCst);
-    ICON_SIZE_PRESET.store(DEFAULT_ICON_SIZE_PRESET, Ordering::SeqCst);
-    ICON_OPACITY_BITS.store(DEFAULT_ICON_OPACITY.to_bits(), Ordering::SeqCst);
-
-    reconcile_with_gpu_caps();
-    super::ultrawide::apply_fov_scale(fov_scale());
-    super::ultrawide::apply_hud_scale(hud_scale());
-    super::ultrawide::sync_upscaler_scale();
-    change(GAMMA | TAA | BLUR | BLUR_SCALE);
-    super::theme::sync_background_tint(super::page::is_active());
-    super::icon::mark_style_dirty();
-    let _ = save_or_retry();
 }
 
 pub fn summary() -> String {

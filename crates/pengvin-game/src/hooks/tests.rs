@@ -393,3 +393,47 @@ fn the_title_write_sites_are_no_branch_target_in_the_retail_executable() {
     let found: Vec<usize> = into.iter().map(|i| i.0).collect();
     assert_eq!(found, known, "branch forms into sites: {into:#?}");
 }
+
+#[test]
+fn retail_render_phases_have_sorted_unique_ids_and_decoded_labels() {
+    let hooks = retail();
+    let phases = hooks.render_phases.expect("retail render phases");
+    for pair in phases.names.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "phase IDs must stay strictly sorted and unique: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let required = [
+        (35, "g-buffer"),
+        (36, "sky and environment prepass"),
+        (67, "g-buffer, opaque"),
+        (78, "g-buffer, ray-tracing structures"),
+    ];
+    for entry in required {
+        assert!(
+            phases.names.contains(&entry),
+            "missing decoded render phase {entry:?}"
+        );
+    }
+
+    let mut image = Synthetic::of(hooks);
+    let end = phases.invoke.rva + phases.invoke.entry.len();
+    image.0[phases.invoke.rva..end].fill(0xFF);
+    assert!(hooks.verify(&image).is_ok());
+
+    let HookError::Mismatch(all) = phases.verify(&image).unwrap_err() else {
+        panic!("a mismatch");
+    };
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (all[0].group, all[0].entry.as_str(), all[0].rva),
+        ("render_phases", "invoke", phases.invoke.rva)
+    );
+    assert_eq!(all[0].expected, phases.invoke.entry);
+
+    image.0[phases.invoke.rva..end].copy_from_slice(phases.invoke.entry);
+    assert!(phases.verify(&image).is_ok());
+}

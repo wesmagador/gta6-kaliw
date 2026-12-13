@@ -118,6 +118,10 @@ pub fn start_memory_accounts() -> std::io::Result<impl Drop> {
     d3d12x::accounts::start()
 }
 
+pub fn start_marks() -> impl Drop {
+    d3d12x::marks::start()
+}
+
 pub use d3d12x::accounts::{device_memory_percent, device_pci_pdev, device_vendor_id};
 
 pub fn start_slot_map() {
@@ -178,7 +182,7 @@ fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool 
 /// Whether the title's frame generation is served now, after the swapchain had its chance to give
 /// it up. The boot estimate in the display report can be stale; this is the runtime truth.
 pub fn frame_generation_running() -> bool {
-    frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
+    vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
 }
 
 pub fn switch_frame_generation(on: bool) {

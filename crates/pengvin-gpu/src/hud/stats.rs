@@ -47,13 +47,13 @@ impl Sampler {
             stats.cpu = self.cpu.read();
             let appearance = super::appearance();
             stats.upscaler_configured = appearance.upscaler;
-            stats.framegen_configured = crate::vk::framegen::switched_on();
             let upscale = crate::external::upscaler_dispatches();
             stats.upscaler_active = self
                 .last_upscale
                 .replace(upscale)
                 .map(|previous| upscale > previous);
-            let framegen = crate::vk::framegen::state();
+            let framegen = crate::upscaler::generation_state();
+            stats.framegen_configured = framegen.0 != crate::vk::framegen::FrameGen::Off;
             stats.framegen_active = self
                 .last_generate
                 .replace(framegen.1)

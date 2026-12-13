@@ -1,5 +1,6 @@
 //! The settings the pause menu shares with config.toml: window mode, output size, frame rate, VSync, upscaler
-//! and its quality, frame generation, HDR, what holds the title's frame beginnings, the vignette and depth of field. The menu starts from the resolved config and writes a change back to it, so the launcher and
+//! and its quality, frame generation, HDR, what holds the title's frame beginnings and graphics effects.
+//! The menu starts from the resolved config and writes a change back to it, so the launcher and
 //! the menu show the same values. A list row is a list of config values; a config value the list does not have is
 //! added to it as its own row, so the menu never shows a value the config does not hold. The frame rate is a slider
 //! in whole FPS, which keeps a config value off its steps until it is moved.
@@ -19,10 +20,14 @@ pub const VSYNC: &str = "display.vsync";
 pub const UPSCALER: &str = "display.upscaler";
 pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
 pub const FRAME_GENERATION: &str = "display.frame_generation";
+pub const DLSS: &str = "display.dlss";
+pub const DLSS_GENERATION: &str = "display.dlss_frame_generation";
+pub const MULTIPLIER: &str = "display.dlss_frame_generation_frames";
 pub const HDR: &str = "display.hdr";
 pub const FRAME_START: &str = "display.frame_start";
 pub const VIGNETTE: &str = "display.vignette";
 pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
+pub const HEAT_HAZE: &str = "display.heat_haze";
 pub const PERF_HUD: &str = "display.perf_hud";
 pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
 pub const PERF_HUD_SCALE: &str = "display.perf_hud_scale";
@@ -43,11 +48,15 @@ pub const KEYS: &[&str] = &[
     UPSCALER,
     UPSCALER_QUALITY,
     FRAME_GENERATION,
+    DLSS,
+    DLSS_GENERATION,
+    MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,
     FRAME_START,
     VIGNETTE,
     DEPTH_OF_FIELD,
+    HEAT_HAZE,
 ];
 
 /// The Performance Overlay row: one step a level, in F3's order.
@@ -291,6 +300,8 @@ pub fn title_rate(interval: Interval) -> Option<u32> {
 /// The menu's upscaler backend for the config's upscaler.
 pub fn backend_of(upscaler: Upscaler) -> UpscalerBackend {
     match upscaler {
+        Upscaler::Dlss => UpscalerBackend::Dlss,
+        Upscaler::Xess => UpscalerBackend::XeSS,
         Upscaler::Title => UpscalerBackend::BuiltIn,
         Upscaler::Fsr4 => UpscalerBackend::Fsr4,
         Upscaler::Fsr3 => UpscalerBackend::Fsr3,
@@ -305,7 +316,9 @@ pub fn upscaler_of(backend: UpscalerBackend) -> Option<Upscaler> {
         UpscalerBackend::Fsr4 => Some(Upscaler::Fsr4),
         UpscalerBackend::Fsr3 => Some(Upscaler::Fsr3),
         UpscalerBackend::Native => Some(Upscaler::Off),
-        UpscalerBackend::Dlss | UpscalerBackend::XeSS | UpscalerBackend::Sgsr2 => None,
+        UpscalerBackend::Dlss => Some(Upscaler::Dlss),
+        UpscalerBackend::XeSS => Some(Upscaler::Xess),
+        UpscalerBackend::Sgsr2 => None,
     }
 }
 
@@ -493,6 +506,8 @@ mod tests {
     #[test]
     fn every_config_upscaler_has_its_own_menu_backend() {
         let cases = [
+            (Upscaler::Dlss, UpscalerBackend::Dlss),
+            (Upscaler::Xess, UpscalerBackend::XeSS),
             (Upscaler::Title, UpscalerBackend::BuiltIn),
             (Upscaler::Fsr4, UpscalerBackend::Fsr4),
             (Upscaler::Fsr3, UpscalerBackend::Fsr3),
@@ -502,7 +517,7 @@ mod tests {
             assert_eq!(backend_of(upscaler), backend, "{upscaler:?}");
             assert_eq!(upscaler_of(backend), Some(upscaler), "{backend:?}");
         }
-        for backend in [UpscalerBackend::Dlss, UpscalerBackend::XeSS, UpscalerBackend::Sgsr2] {
+        for backend in [UpscalerBackend::Sgsr2] {
             assert_eq!(upscaler_of(backend), None, "{backend:?} has no config value");
         }
     }

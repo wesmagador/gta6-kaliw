@@ -6,6 +6,7 @@ use crate::d3d12x::backend::{
 };
 use crate::d3d12x::barriers;
 use crate::d3d12x::kernels::{self, Kernel};
+use crate::d3d12x::marks::{self, InternalSite};
 use crate::object::This;
 use crate::um::to_gpu_va;
 use crate::vk::ffi::VkUmWaitTagRADV;
@@ -283,7 +284,9 @@ pub(super) fn sync_packed4(
     let read = region(read_at);
     unsafe { (vk.fns.cmd_copy_image_to_buffer)(cmd, from, general, p.scratch, 1, &read) };
     crate::d3d12x::sync::memory_barrier(cmd);
+    let mark = marks::begin_internal(cmd, InternalSite::SyncPacked4);
     unsafe { (vk.fns.cmd_dispatch)(cmd, pairs.div_ceil(64), 1, 1) };
+    marks::end(cmd, mark);
     crate::d3d12x::sync::memory_barrier(cmd);
     let write = region(write_at);
     unsafe { (vk.fns.cmd_copy_buffer_to_image)(cmd, p.scratch, to, general, 1, &write) };
@@ -669,7 +672,9 @@ impl CommandList {
             pad: 0,
         };
         if bind_kernel(self.cmd, Kernel::GatherQueries, bytes_of(&args)) {
+            let mark = marks::begin_internal(self.cmd, InternalSite::GatherQueries);
             unsafe { (vk.fns.cmd_dispatch)(self.cmd, (entries.len() as u32).div_ceil(64), 1, 1) };
+            marks::end(self.cmd, mark);
         }
         barriers::emit(
             self.cmd,
@@ -740,7 +745,9 @@ impl CommandList {
         if !bind_kernel(self.cmd, Kernel::Predicate, bytes_of(&args)) {
             return;
         }
+        let mark = marks::begin_internal(self.cmd, InternalSite::Predicate);
         unsafe { (vk.fns.cmd_dispatch)(self.cmd, 1, 1, 1) };
+        marks::end(self.cmd, mark);
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -889,8 +896,10 @@ impl CommandList {
             let push = [at as u32, (at >> 32) as u32, n, shift];
             unsafe {
                 (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, if packed { 16 } else { 8 }, push.as_ptr().cast());
-                (vk.fns.cmd_dispatch)(cmd, x, y, 1);
             }
+            let mark = marks::begin_internal(cmd, InternalSite::TabledRecords);
+            unsafe { (vk.fns.cmd_dispatch)(cmd, x, y, 1) };
+            marks::end(cmd, mark);
         }
         true
     }
@@ -906,7 +915,9 @@ impl CommandList {
         if !bind_kernel(self.cmd, kernel, args) {
             return false;
         }
+        let mark = marks::begin_internal(self.cmd, InternalSite::RecordsHere);
         unsafe { (vk.fns.cmd_dispatch)(self.cmd, max.div_ceil(64), 1, 1) };
+        marks::end(self.cmd, mark);
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1102,8 +1113,10 @@ fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], gri
     for r in run {
         unsafe {
             (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, kernels::RECORD_ROW as u32, r.args.as_ptr().cast());
-            (vk.fns.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1);
         }
+        let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
+        unsafe { (vk.fns.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1) };
+        marks::end(cmd, mark);
     }
 }
 

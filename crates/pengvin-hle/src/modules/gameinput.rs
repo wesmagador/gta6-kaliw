@@ -20,6 +20,8 @@ mod hid;
 
 mod evdev;
 
+mod sdl_map;
+
 pub(super) mod mouse;
 
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -343,10 +345,16 @@ trait Source: Send {
         [false; PADS]
     }
 
+    /// The slots whose pad is labelled as a Nintendo Switch pad is.
+    fn nintendo_slots(&mut self) -> [bool; PADS] {
+        [false; PADS]
+    }
+
     fn own_buttons(&mut self) -> [u32; PADS];
 }
 
 static SONY_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static NINTENDO_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn merged(a: PadState, b: PadState) -> PadState {
     let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
@@ -829,6 +837,12 @@ impl Hub {
                 .enumerate()
                 .fold(0u8, |bits, (slot, &s)| bits | (u8::from(s) << slot));
             SONY_SLOTS.store(sony, Ordering::Relaxed);
+            let nintendo = source
+                .nintendo_slots()
+                .iter()
+                .enumerate()
+                .fold(0u8, |bits, (slot, &n)| bits | (u8::from(n) << slot));
+            NINTENDO_SLOTS.store(nintendo, Ordering::Relaxed);
             (pads, own, keys, marked, source.landing_shortcut_down())
         };
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
@@ -1129,14 +1143,22 @@ impl State {
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
             let sony = SONY_SLOTS.load(Ordering::Relaxed);
+            let nintendo = NINTENDO_SLOTS.load(Ordering::Relaxed);
             let mut claimed = None;
             for (index, (slot, pad)) in seen.iter_mut().zip(pads.iter()).enumerate() {
                 if pad_claims(slot, pad.as_ref()) {
-                    claimed = Some(sony & (1 << index) != 0);
+                    use pengvin_loader::keyboard_events::PadKind;
+                    claimed = Some(if sony & (1 << index) != 0 {
+                        PadKind::PlayStation
+                    } else if nintendo & (1 << index) != 0 {
+                        PadKind::Nintendo
+                    } else {
+                        PadKind::Xbox
+                    });
                 }
             }
-            if let Some(playstation) = claimed {
-                pengvin_loader::keyboard_events::pad_used(playstation);
+            if let Some(kind) = claimed {
+                pengvin_loader::keyboard_events::pad_used(kind);
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -2717,6 +2739,10 @@ mod x11_host {
 
         fn sony_slots(&mut self) -> [bool; PADS] {
             std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_sony(id)))
+        }
+
+        fn nintendo_slots(&mut self) -> [bool; PADS] {
+            std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_nintendo(id)))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

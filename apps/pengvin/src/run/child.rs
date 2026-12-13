@@ -343,7 +343,8 @@ fn watch_group(pid: i32, stop: &dyn Fn() -> Option<Stop>) -> std::io::Result<Opt
             }
         } else if let Some(reason) = stop() {
             unsafe { libc::kill(-pid, libc::SIGTERM) };
-            stopping = Some((reason, Instant::now() + Duration::from_secs(2)));
+            let grace = pengvin_win32::psm::EXIT_DEADLINE + Duration::from_millis(250);
+            stopping = Some((reason, Instant::now() + grace));
         }
     }
 }

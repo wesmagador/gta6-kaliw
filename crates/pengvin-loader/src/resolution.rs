@@ -460,6 +460,8 @@ pub enum Upscaler {
     Fsr4,
     /// AMD FSR 3.1 through FidelityFX on Vulkan.
     Fsr3,
+    Dlss,
+    Xess,
     /// No upscaler: the title renders at the output size.
     Off,
 }
@@ -468,14 +470,16 @@ pengvin_core::choices!(Upscaler {
     Upscaler::Title => "Built-in TAAU",
     Upscaler::Fsr4 => "AMD FSR 4",
     Upscaler::Fsr3 => "AMD FSR 3.1",
+    Upscaler::Dlss => "DLSS (Preset M)",
+    Upscaler::Xess => "Intel XeSS",
     Upscaler::Off => "Off (Native)",
 });
 
 impl Upscaler {
-    /// FidelityFX at `quality` for FSR 4 and FSR 3.1, nothing for the others.
+    /// FidelityFX supplies the render inputs for FSR, DLSS and XeSS.
     pub fn fidelityfx(self, quality: Fsr4Preset) -> Fsr4 {
         match self {
-            Self::Fsr4 | Self::Fsr3 => Fsr4::with(quality),
+            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess => Fsr4::with(quality),
             Self::Title | Self::Off => Fsr4::OFF,
         }
     }
@@ -552,32 +556,30 @@ pub(crate) fn fsr4_code(preset: Fsr4Preset) -> Vec<(&'static Site, Vec<u8>)> {
 
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply_fsr4(base: usize, size: usize, preset: Fsr4Preset) -> bool {
+pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upscaler: Upscaler, switching: bool) -> bool {
     let mut sites = fsr4_code(preset);
-    sites.extend(fsr4_mask_code());
-    sites.push(fsr4_exposure_code());
+    if switching || upscaler != Upscaler::Xess {
+        sites.extend(fsr4_mask_code());
+        sites.push(fsr4_exposure_code());
+    }
     for (site, _) in &sites {
         // SAFETY: the caller's promise.
         let found = unsafe { matches(base, size, site) };
         if found != Patched::Done {
-            tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, ?found, "FSR 4: not applied, the title's bytes there are not the ones expected (another build?)");
-            println!("fsr4: not applied: {} at title+{:#x}: {found:?}", site.what, site.at);
+            tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, ?found, "upscaler: not applied, the title's bytes there are not the ones expected (another build?)");
+            println!("upscaler: not applied: {} at title+{:#x}: {found:?}", site.what, site.at);
             return false;
         }
     }
     for (site, code) in &sites {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, code) };
-        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, preset = preset.name(), ?done, "FSR 4: patched");
+        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, preset = preset.name(), ?done, "upscaler: patched");
         if done != Patched::Done {
             return false;
         }
     }
-    println!(
-        "fsr4: the title's FidelityFX upscaler, {} ({:.3} of the output), with the title's exposure and its reactive and transparency masks",
-        preset.name(),
-        preset.scale(),
-    );
+    println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
     true
 }
 

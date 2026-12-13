@@ -77,7 +77,7 @@ pub struct Steps {
 
 pub enum Note {
     Mesa(String),
-    Fsr(String),
+    Graphics(crate::setup::Step, String),
     Hud,
     Memory,
     Settings(String),
@@ -86,7 +86,7 @@ pub enum Note {
 impl Note {
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text) | Self::Fsr(text) | Self::Settings(text) => text,
+            Self::Mesa(text) | Self::Graphics(_, text) | Self::Settings(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd-run here, so the title runs without a memory limit",
         }
@@ -169,6 +169,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
         set("MANGOHUD", "0");
         set("DISABLE_MANGOHUD", "1");
     }
+    env.extend(dlssg_env(settings, std::env::var_os("VK_ADD_LAYER_PATH")));
     env.extend(driver.env(settings));
     env.extend(
         settings
@@ -177,6 +178,27 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
             .iter()
             .map(|(key, value)| (key.as_str().to_owned(), value.clone())),
     );
+    env
+}
+
+fn dlssg_env(settings: &Settings, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let mode = settings.display.dlss_frame_generation;
+    if !settings.prepare_dlssg() {
+        return env;
+    }
+    let layer = settings.paths.dlssg().join(pengvin_gpu::vk::dlssg::LAYER_FOLDER);
+    let before = layer_path.into_iter().flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>());
+    let paths: Vec<PathBuf> = std::iter::once(layer.clone()).chain(before.filter(|p| *p != layer)).collect();
+    if let Ok(joined) = std::env::join_paths(paths) {
+        env.insert("VK_ADD_LAYER_PATH".to_owned(), joined.to_string_lossy().into_owned());
+    }
+    env.insert("NVXRT_CACHE".to_owned(), crate::setup::dlssg_cache(settings).to_string_lossy().into_owned());
+    env.insert("NVXRT_TEX".to_owned(), "hw".to_owned());
+    env.insert("NVXRT_ACC".to_owned(), "fast".to_owned());
+    if mode == pengvin_gpu::vk::dlssg::Mode::Lite {
+        env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
+    }
     env
 }
 
@@ -224,6 +246,7 @@ impl Plan {
         {
             problems.push(Failure::Config(format!("input.key_binds: {why}")));
         }
+        problems.extend(settings.display.conflicts().into_iter().map(|why| Failure::Config(why.to_owned())));
         problems.extend(settings.dev.refusals().into_iter().map(Failure::Config));
         let Some(game) = game else {
             return Err(problems);
@@ -237,13 +260,8 @@ impl Plan {
         {
             notes.push(Note::Mesa(note));
         }
-        let fsr4 = settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL);
-        if settings.display.fidelityfx().preset().is_some() && !fsr4.is_file() {
-            notes.push(Note::Fsr(format!(
-                "fsr4: display.upscaler is {} but {} is missing, so the title's own upscaler runs: pengvin setup fsr4 fetches it",
-                pengvin_core::config::name(&settings.display.upscaler),
-                fsr4.display()
-            )));
+        for step in crate::setup::pending(settings) {
+            notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
         }
         if settings.display.hud && !super::driver::mangohud_layer() {
             notes.push(Note::Hud);
@@ -303,8 +321,30 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use super::budget;
+    use super::{budget, dlssg_env};
     use crate::settings::Settings;
+    use pengvin_core::paths::Place;
+    use pengvin_gpu::vk::dlssg::Mode;
+
+    /// The title finds the nvxrt layer first on the loader's layer path, keeping folders already there; Lite also
+    /// turns off the layer's launch groups; off sets nothing.
+    #[test]
+    fn frame_generation_puts_its_layer_first_on_the_layer_path() {
+        let cases = [
+            (Mode::Off, None, None, None),
+            (Mode::Full, None, Some("/deps/dlssg/nvxrt"), None),
+            (Mode::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
+            (Mode::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+        ];
+        for (mode, before, layer_path, groups) in cases {
+            let mut settings = Settings::default();
+            settings.paths.deps = Place::new("/deps");
+            settings.display.dlss_frame_generation = mode;
+            let env = dlssg_env(&settings, before.map(std::ffi::OsString::from));
+            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{mode:?} after {before:?}");
+            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{mode:?}");
+        }
+    }
 
     #[test]
     fn a_compile_keeps_less_free_than_a_run() {

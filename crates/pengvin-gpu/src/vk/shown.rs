@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+use pengvin_probe::facts::PresentStep;
 use pengvin_probe::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,14 +23,6 @@ use super::ffi::{
 
 const SLICE: Duration = Duration::from_millis(20);
 pub(crate) const LATE: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Settled {
-    Shown,
-    Unseen,
-    Late,
-    Lost,
-}
 
 struct Queued {
     swapchain: VkSwapchainKHR,
@@ -111,9 +104,8 @@ fn ahead() -> Duration {
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).1.map_or(Duration::ZERO, |r| r.period)
 }
 
-/// `at` on CLOCK_MONOTONIC, in nanoseconds (Rust's `Instant` reads it on Linux).
-fn monotonic_ns(at: Instant) -> u64 {
-    let (now, ns) = (Instant::now(), crate::frame::monotonic_ns());
+fn clock_ns(at: Instant, read: fn() -> u64) -> u64 {
+    let (now, ns) = (Instant::now(), read());
     if at <= now { ns.saturating_sub((now - at).as_nanos() as u64) } else { ns + (at - now).as_nanos() as u64 }
 }
 
@@ -201,6 +193,17 @@ pub(crate) fn offered(ctx: &VkContext, swapchain: VkSwapchainKHR, domains: Vec<(
     let asked = asked_domain(device_domains(ctx), &domains);
     timed_on(swapchain).domains = domains;
     asked.map(|(_, id)| id)
+}
+
+pub(crate) fn displayed(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<u64> {
+    let _guard = presenting();
+    let mut t = timed_on(swapchain);
+    if t.off {
+        return None;
+    }
+    read_timings(ctx, ctx.dev.get_past_presentation_timing_ext?, &mut t);
+    let count = t.read.drain(..).filter(|(_, record)| matches!(record, Record::Out(_))).count();
+    Some(count as u64)
 }
 
 fn first_pixel_out(ctx: &VkContext, swapchain: VkSwapchainKHR, id: u64, timed: bool) -> Option<Record> {
@@ -501,11 +504,17 @@ fn start() {
                         queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                if let (Settled::Shown, Some(out)) = wait(&q) {
-                    crate::pacing::policy().scanned_out(q.id, monotonic_ns(out));
+                let (step, out) = wait(&q);
+                if let Some(at) = out {
+                    crate::pacing::policy().scanned_out(q.id, clock_ns(at, crate::frame::monotonic_ns));
                 }
                 crate::pacing::policy().settled();
-                pengvin_probe::emit!(Present { id: q.id, frame: 0, step: pengvin_probe::facts::PresentStep::Shown, at: 0 });
+                pengvin_probe::emit!(Present {
+                    id: q.id,
+                    frame: 0,
+                    step,
+                    at: out.map_or(0, |at| clock_ns(at, pengvin_probe::raw_ns)),
+                });
             }
         });
         if let Err(why) = spawned {
@@ -516,13 +525,13 @@ fn start() {
 }
 
 /// How a present settled and, shown, when it went out ([`went_out`]).
-fn wait(q: &Queued) -> (Settled, Option<Instant>) {
-    let Some(ctx) = CTX.get() else { return (Settled::Lost, None) };
-    let Some(wait_for_present) = ctx.dev.wait_for_present_khr else { return (Settled::Lost, None) };
+fn wait(q: &Queued) -> (PresentStep, Option<Instant>) {
+    let Some(ctx) = CTX.get() else { return (PresentStep::Lost, None) };
+    let Some(wait_for_present) = ctx.dev.wait_for_present_khr else { return (PresentStep::Lost, None) };
     loop {
         let g = GENERATION.read().unwrap_or_else(|e| e.into_inner());
         if *g != q.generation {
-            return (Settled::Lost, None);
+            return (PresentStep::Lost, None);
         }
         let waiting = pengvin_probe::waiting(pengvin_probe::Wait::Shown, 0, 0);
         let res = unsafe { wait_for_present(ctx.device, q.swapchain, q.id, SLICE.as_nanos() as u64) };
@@ -539,16 +548,19 @@ fn wait(q: &Queued) -> (Settled, Option<Instant>) {
             .flatten();
         drop(g);
         match res {
-            VK_SUCCESS | VK_SUBOPTIMAL_KHR if out == Some(Record::NotOut) => return (Settled::Unseen, None),
-            VK_SUCCESS | VK_SUBOPTIMAL_KHR => return (Settled::Shown, went_out(out, q.at, Instant::now(), ahead())),
+            VK_SUCCESS | VK_SUBOPTIMAL_KHR => return match out {
+                Some(Record::Out(_)) => (PresentStep::Shown, went_out(out, q.at, Instant::now(), ahead())),
+                Some(Record::NotOut) => (PresentStep::Unseen, None),
+                None => (PresentStep::Unconfirmed, None),
+            },
             VK_TIMEOUT if q.at.elapsed() < LATE => {}
-            VK_TIMEOUT => return (Settled::Late, None),
+            VK_TIMEOUT => return (PresentStep::Late, None),
             other => {
                 static TOLD: AtomicBool = AtomicBool::new(false);
                 if !TOLD.swap(true, Ordering::Relaxed) {
                     tracing::warn!(result = other, "vkWaitForPresentKHR failed: the present is settled lost (told once)");
                 }
-                return (Settled::Lost, None);
+                return (PresentStep::Lost, None);
             }
         }
     }

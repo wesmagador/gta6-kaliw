@@ -145,6 +145,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
     layer.display.frame_generation = Some(false);
+    layer.display.dlss_frame_generation = Some(pengvin_gpu::vk::dlssg::Mode::Off);
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
         Some(Some(manual.clone().unwrap_or_else(|| {
@@ -159,7 +160,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         .into(),
         layer,
     });
-    let session = match Session::open(&asked, "pengvin benchmark") {
+    let session = match Session::open(&asked, "pengvin benchmark", Some(reporter)) {
         Ok(session) => session,
         Err(failures) => return Ok(run::refused(reporter, &failures)),
     };
@@ -620,6 +621,7 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && !pengvin_probe::ON
         && settings.dev.threads_log.is_none()
         && !settings.dev.hold_watchdog
+        && !settings.dev.marks
         && settings.dev.present_limit.is_none()
         && settings.dev.mod_menu.is_none()
         && settings.dev.script.geometry_probe.is_none()

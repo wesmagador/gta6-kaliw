@@ -160,6 +160,7 @@ pub struct SwapchainPresenter {
     surface: Surface,
     swapchain: VkSwapchainKHR,
     images: Vec<VkImage>,
+    acquirable: usize,
     views: Vec<VkImageView>,
     composer: Option<Composer>,
     format: VkSurfaceFormatKHR,
@@ -186,6 +187,7 @@ pub struct SwapchainPresenter {
     frame_index: usize,
     hud: crate::hud::Hud,
     framegen: Option<super::framegen::Swapchain>,
+    dlssg: Option<super::dlssg::Generator>,
 }
 
 // SAFETY: Synchronized externally by the presenter owner; all Vulkan device/queue calls
@@ -315,6 +317,7 @@ impl SwapchainPresenter {
             surface,
             swapchain: VK_NULL_HANDLE,
             images: Vec::new(),
+            acquirable: 0,
             views: Vec::new(),
             composer: None,
             format: VkSurfaceFormatKHR::default(),
@@ -341,7 +344,13 @@ impl SwapchainPresenter {
             frame_index: 0,
             hud: crate::hud::Hud::new(FRAMES_IN_FLIGHT),
             framegen: None,
+            dlssg: None,
         };
+        // Made before the first swapchain, which takes its extra images, usage and present settings only from a
+        // generator that is there. AMD's frame generation (asked for: it holds a queue) takes the swapchain instead.
+        if !super::framegen::holds_queue() {
+            presenter.dlssg = super::dlssg::Generator::new(ctx, FRAMES_IN_FLIGHT);
+        }
         presenter.recreate_swapchain()?;
         Ok(presenter)
     }
@@ -455,7 +464,22 @@ impl SwapchainPresenter {
         }
     }
 
+    /// A generator that gave up goes, after presenting what it holds; the swapchain is then made again without
+    /// what it needed (extra images, the copy usage, present ids and timing off).
+    fn drop_dlssg_given_up(&mut self) {
+        if self.dlssg.is_some() && !super::dlssg::generating() {
+            if let Some(dlssg) = self.dlssg.take() {
+                dlssg.destroy();
+            }
+            self.needs_recreate = true;
+        }
+    }
+
     fn recreate_swapchain(&mut self) -> Result<bool, VkError> {
+        // A frame the pacing thread still holds is presented on the swapchain it was acquired from.
+        if let Some(dlssg) = &self.dlssg {
+            dlssg.flush();
+        }
         let (width, height) = (self.extent.width, self.extent.height);
         let get_caps = self
             .ctx
@@ -562,7 +586,14 @@ impl SwapchainPresenter {
             }
         };
 
-        let mut image_count = (caps.minImageCount + 1).max(FRAMES_IN_FLIGHT as u32);
+        // NVIDIA's frame generation copies the composed frame out of the swapchain's image: without that usage on
+        // this surface it cannot run, and the swapchain is made as without it.
+        if self.dlssg.is_some() && caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
+            super::dlssg::give_up("the surface's images cannot be copied from (no VK_IMAGE_USAGE_TRANSFER_SRC_BIT)");
+        }
+        self.drop_dlssg_given_up();
+        let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
+        let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
         if caps.maxImageCount > 0 {
             image_count = image_count.min(caps.maxImageCount);
         }
@@ -602,7 +633,9 @@ impl SwapchainPresenter {
             imageColorSpace: chosen_format.colorSpace,
             imageExtent: extent,
             imageArrayLayers: 1,
-            imageUsage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            imageUsage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                | if self.dlssg.is_some() { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 },
             imageSharingMode: VK_SHARING_MODE_EXCLUSIVE,
             queueFamilyIndexCount: 0,
             pQueueFamilyIndices: std::ptr::null(),
@@ -686,7 +719,7 @@ impl SwapchainPresenter {
         self.present_ids = present_ids_on(
             self.ctx.extensions.present_wait && self.ctx.dev.wait_for_present_khr.is_some(),
             self.framegen.is_some(),
-        );
+        ).and(if self.dlssg.is_some() { Err("DLSS frame generation controls presentation") } else { Ok(()) });
         self.present_timing = match (self.framegen.is_some(), timing_surface) {
             (true, _) => Err("AMD's frame generation swapchain presents"),
             (false, Err(why)) => Err(why),
@@ -765,6 +798,7 @@ impl SwapchainPresenter {
                 .push(self.ctx.create_binary_semaphore()?);
         }
 
+        self.acquirable = images.len().saturating_sub(caps.minImageCount as usize);
         self.images = images;
         self.composite_alpha = composite_alpha;
         self.extent = extent;
@@ -900,9 +934,17 @@ impl SwapchainPresenter {
             self.seen_resize_gen = rgen;
             self.needs_recreate = true;
         }
+        if super::dlssg::apply_switch() {
+            if let Some(generator) = self.dlssg.take() {
+                generator.destroy();
+            }
+            self.dlssg = super::dlssg::Generator::new(self.ctx, FRAMES_IN_FLIGHT);
+            self.needs_recreate = true;
+        }
         if self.framegen.is_some() != super::framegen::stands() {
             self.needs_recreate = true;
         }
+        self.drop_dlssg_given_up();
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
@@ -926,6 +968,17 @@ impl SwapchainPresenter {
 
         self.ctx.wait_fence(fence)?;
 
+        let framegen_off = self.framegen.is_none();
+        let mut generation = None;
+        if let Some(dlssg) = self.dlssg.as_mut().filter(|_| framegen_off) {
+            if dlssg.reserve(self.acquirable) {
+                self.needs_recreate = true;
+            }
+            if self.composer.is_some() {
+                generation = dlssg.begin(slot, title_frame, self.extent, self.format.format);
+            }
+        }
+
         let acquire_fn = match &self.framegen {
             Some(framegen) => framegen.acquire(),
             None => self.ctx.dev.acquire_next_image_khr.unwrap(),
@@ -945,6 +998,8 @@ impl SwapchainPresenter {
             }
         };
         if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
+            // Made for the old swapchain's size.
+            generation = None;
             if !self.recreate_swapchain()? {
                 return Ok(false);
             }
@@ -969,6 +1024,41 @@ impl SwapchainPresenter {
             return Err(VkError::Vulkan("vkAcquireNextImageKHR", acq_res));
         }
         let plan = crate::pacing::accept();
+        let mut generated_images: Vec<u32> = Vec::new();
+        if let (Some(_), Some(dlssg)) = (&generation, &self.dlssg) {
+            let frames = dlssg.frames().min(self.acquirable);
+            if frames < dlssg.frames() {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    tracing::warn!(images = self.images.len(), acquirable = self.acquirable, generated = frames,
+                        "NVIDIA frame generation: the swapchain has too few images for every generated frame; fewer are shown");
+                });
+            }
+            for k in 0..frames {
+                let mut index = 0u32;
+                let res = {
+                    let _presenting = super::shown::presenting();
+                    unsafe { acquire_fn(self.ctx.device, self.swapchain, u64::MAX, dlssg.acquire_semaphore(slot, k), VK_NULL_HANDLE, &mut index) }
+                };
+                match res {
+                    VK_SUCCESS => generated_images.push(index),
+                    VK_SUBOPTIMAL_KHR => {
+                        self.needs_recreate = true;
+                        generated_images.push(index);
+                    }
+                    other => {
+                        if other == VK_ERROR_OUT_OF_DATE_KHR {
+                            self.needs_recreate = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if generated_images.is_empty() {
+                generation = None;
+            }
+        }
+
 
         VkError::check("vkResetFences(present)", unsafe {
             (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence)
@@ -1010,10 +1100,15 @@ impl SwapchainPresenter {
         let mut hud = HudPresent::default();
         let mut hud_query = false;
         let mut shown_hud = None;
+        let mut recorded = None;
+        let mut dlssg_timing = None;
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
             let layer = crate::hud::BenchmarkLayer::for_present();
             let level = pengvin_core::hud::level();
+            if generation.is_some() && crate::hud::enabled(level) {
+                dlssg_timing = self.present_timing.ok();
+            }
             let picture = crate::hud::Picture {
                 image: self.images[image],
                 extent: self.extent,
@@ -1021,7 +1116,13 @@ impl SwapchainPresenter {
                     .max_by_key(|&(w, h)| u64::from(w) * u64::from(h)).unwrap_or_default(),
                 format: self.format.format,
                 pq: hdr10,
-                shown: self.framegen.is_some().then(pengvin_win32::vk_thunk::dll_presents),
+                shown: if self.framegen.is_some() {
+                    Some(pengvin_win32::vk_thunk::dll_presents())
+                } else if dlssg_timing.is_some() {
+                    self.dlssg.as_mut().and_then(|g| g.displayed(self.swapchain))
+                } else {
+                    None
+                },
             };
             if self.framegen.is_some() {
                 // AMD generates from the image it is handed: the panel goes onto each frame it shows.
@@ -1095,6 +1196,12 @@ impl SwapchainPresenter {
                 }
             }
             curtain = self.hud.record_benchmark(self.ctx, cmd, slot, &picture, layer);
+            if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
+                let targets: Vec<_> = generated_images.iter().map(|&i| self.images[i as usize]).collect();
+                let (ready, values) = (generation.ready, generation.values);
+                let made = dlssg.record(cmd, slot, generation, self.images[image], &targets);
+                recorded = Some((ready, values, made));
+            }
         }
 
         if let Some(query) = &query {
@@ -1130,16 +1237,42 @@ impl SwapchainPresenter {
             stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             deviceIndex: 0,
         };
+        let mut waits = Vec::new();
+        let mut signals = Vec::new();
+        let mut generated = Vec::new();
+        if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, &self.dlssg) {
+            let info = |semaphore, value| VkSemaphoreSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                pNext: std::ptr::null(),
+                semaphore,
+                value,
+                stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                deviceIndex: 0,
+            };
+            waits.reserve_exact(generated_images.len() + 2);
+            signals.reserve_exact(generated_images.len() + 1);
+            waits.push(info(acquire_sem, 0));
+            waits.push(info(producer, value));
+            signals.push(info(render_done_sem, 0));
+            for (k, &index) in generated_images.iter().enumerate() {
+                let done = self.render_finished_semaphores[index as usize];
+                generated.push((index, done));
+                waits.push(info(dlssg.acquire_semaphore(slot, k), 0));
+                signals.push(info(done, 0));
+            }
+        }
+        let waits = if waits.is_empty() { std::slice::from_ref(&wait_info) } else { waits.as_slice() };
+        let signals = if signals.is_empty() { std::slice::from_ref(&signal_info) } else { signals.as_slice() };
         let submit = VkSubmitInfo2 {
             sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             pNext: std::ptr::null(),
             flags: 0,
-            waitSemaphoreInfoCount: 1,
-            pWaitSemaphoreInfos: &wait_info,
+            waitSemaphoreInfoCount: waits.len() as u32,
+            pWaitSemaphoreInfos: waits.as_ptr(),
             commandBufferInfoCount: 1,
             pCommandBufferInfos: &cmd_info,
-            signalSemaphoreInfoCount: 1,
-            pSignalSemaphoreInfos: &signal_info,
+            signalSemaphoreInfoCount: signals.len() as u32,
+            pSignalSemaphoreInfos: signals.as_ptr(),
         };
         let composition = match query {
             Some(query) => CompositionTiming::Pending { query, submitted_ns: crate::frame::monotonic_ns(), with_hud: hud_query },
@@ -1149,6 +1282,12 @@ impl SwapchainPresenter {
         };
         self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
             .inspect_err(|_| self.hud.invalidate_upload())?;
+
+        if recorded.is_some() {
+            self.ctx.wait_fence(fence)?;
+        } else if let Some(dlssg) = &self.dlssg {
+            self.needs_recreate |= dlssg.flush();
+        }
 
         // Held through AMD's present, which takes the frame configured now.
         let mut presenting = None;
@@ -1187,20 +1326,31 @@ impl SwapchainPresenter {
             pResults: std::ptr::null_mut(),
         };
         super::anti_lag::present(title_frame);
-        let guard = super::shown::presenting();
+        let guard = recorded.is_none().then(super::shown::presenting);
         // No first pixel of this present goes out before its call begins: the lower bound of when it went out.
         let handed = std::time::Instant::now();
-        let pres_res = if self.framegen.is_some() {
+        let direct = recorded.is_none() && self.framegen.is_none();
+        let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
+            let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), dlssg_timing);
+            dlssg.recorded(title_frame, present_accepted(result).then_some((values, generated.len() + 1)));
+            result
+        } else if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
             let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud: shown_hud };
             super::framegen::presenting(&shown, || unsafe { present_fn(q, &present_info) })
         } else {
+            if let Some(dlssg) = self.dlssg.as_mut() {
+                dlssg.recorded(title_frame, None);
+            }
             let q = self.ctx.graphics_queue().lock();
             unsafe { present_fn(*q, &present_info) }
         };
-        let timed = match present_id {
-            Some(id) if timing_asked => super::shown::time_asked(&guard, self.swapchain, id, pres_res),
+        if present_accepted(pres_res) {
+            crate::upscaler::rendered(direct);
+        }
+        let timed = match (present_id, &guard) {
+            (Some(id), Some(guard)) if timing_asked => super::shown::time_asked(guard, self.swapchain, id, pres_res),
             _ => false,
         };
         drop(guard);
@@ -1280,7 +1430,7 @@ fn timing_from_surface(res: i32, supported: bool, stages: u32) -> Result<(), &'s
 /// hands a present's timing to it) and Mesa's Wayland swapchain take just under half a refresh off a time with it,
 /// gamescope half of the window's cycle, which its frame limiter lengthens; with it, frames went out a refresh before
 /// their target.
-fn present_timing(aimed: Option<Target>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
+pub(super) fn present_timing(aimed: Option<Target>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
     VkPresentTimingInfoEXT {
         sType: VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
         pNext: std::ptr::null(),
@@ -1304,6 +1454,9 @@ fn present_accepted(result: VkResult) -> bool {
 impl Drop for SwapchainPresenter {
     fn drop(&mut self) {
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+        if let Some(dlssg) = self.dlssg.take() {
+            dlssg.destroy();
+        }
         let _retiring = super::shown::retiring();
         self.hud.destroy(self.ctx);
         for view in self.views.drain(..) {

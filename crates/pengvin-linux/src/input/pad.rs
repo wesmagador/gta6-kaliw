@@ -18,6 +18,8 @@ const BUS_BLUETOOTH: u16 = 0x0005;
 
 const BTN_JOYSTICK: u16 = 0x120;
 const BTN_GAMEPAD: u16 = 0x130;
+/// A touchpad's click (hid-playstation's touchpad node reports it as a left button).
+const BTN_LEFT: u16 = 0x110;
 /// A, Z and Space: keys every keyboard has and no pad reports.
 const KEYBOARD_KEYS: [u16; 3] = [30, 44, 57];
 const EV_FF: u16 = 0x15;
@@ -118,8 +120,12 @@ pub struct Found {
     pub bus: u16,
     pub vendor: u16,
     pub product: u16,
+    /// The input device's version (its firmware, for some pads).
+    pub version: u16,
     pub driver: String,
     pub hidraw: Option<PathBuf>,
+    /// A Sony pad's touchpad: hid-playstation puts it on an input node of its own under the same HID device.
+    pub touchpad: Option<PathBuf>,
     pub rumble: bool,
     /// A joystick, not a gamepad, on a device that is also a keyboard: the analog joystick interface of a
     /// Hall-effect keyboard (a Keychron Q1 HE, or its Link receiver) is one, with every axis at rest in the middle.
@@ -222,12 +228,17 @@ fn probe(dev: &Path, sys: &Path, name: &str, keys: &str, keyboards: &[PathBuf]) 
             sysfs_id(&device, "product").unwrap_or(0),
         ),
     };
+    let version = sysfs_id(&device, "version").unwrap_or(0);
     let kind = Kind::of(vendor, product);
     let driver = fs::read_link(device.join("device/driver"))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
+    let touchpad = hid
+        .as_deref()
+        .filter(|_| kind.has_sony_outputs())
+        .and_then(|hid| touchpad_node(hid, dev));
     let hidraw = hid.as_deref().and_then(|hid| match kind {
         Kind::SteamController2026 if driver == "hid-steam" => steam_client(hid, dev),
         kind if kind.has_sony_outputs() => hidraw_node(hid, dev),
@@ -244,8 +255,10 @@ fn probe(dev: &Path, sys: &Path, name: &str, keys: &str, keyboards: &[PathBuf]) 
         bus,
         vendor,
         product,
+        version,
         driver,
         hidraw,
+        touchpad,
         rumble: has_bit(&ff, FF_RUMBLE),
         keyboard_joystick,
     })
@@ -275,6 +288,23 @@ fn hid_id(hid: &Path) -> Option<(u16, u16, u16)> {
     let vendor = parts.next()??;
     let product = parts.next()??;
     Some((bus as u16, vendor as u16, product as u16))
+}
+
+/// The event node of the input under HID device `hid` that clicks like a touchpad: a left button and
+/// no pad buttons.
+fn touchpad_node(hid: &Path, dev: &Path) -> Option<PathBuf> {
+    fs::read_dir(hid.join("input")).ok()?.flatten().find_map(|input| {
+        let keys = fs::read_to_string(input.path().join("capabilities/key")).unwrap_or_default();
+        if !has_bit(&keys, BTN_LEFT) || has_bit(&keys, BTN_GAMEPAD) {
+            return None;
+        }
+        fs::read_dir(input.path())
+            .ok()?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("event"))
+            .map(|n| dev.join("input").join(n))
+    })
 }
 
 fn steam_client(hid: &Path, dev: &Path) -> Option<PathBuf> {
@@ -351,6 +381,7 @@ pub struct Pad {
     pub found: Found,
     event: File,
     hid: Option<File>,
+    touchpad: Option<File>,
     sent: Option<Output>,
     seq: u8,
     effect: Option<i16>,
@@ -372,6 +403,7 @@ impl Pad {
             found,
             event,
             hid,
+            touchpad: None,
             sent: None,
             seq: 0,
             effect: None,
@@ -394,10 +426,18 @@ impl Pad {
                 open(false)?
             }
         };
+        let touchpad = found.touchpad.as_ref().and_then(|node| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(node)
+                .ok()
+        });
         Ok(Pad {
             found,
             event,
             hid: None,
+            touchpad,
             sent: None,
             seq: 0,
             effect: None,
@@ -428,6 +468,19 @@ impl Pad {
             return Err(io::Error::last_os_error());
         }
         Ok(bits)
+    }
+
+    /// Whether the touchpad is clicked down now (false without one, or when it cannot be read).
+    pub fn touchpad_clicked(&self) -> bool {
+        let Some(touchpad) = &self.touchpad else {
+            return false;
+        };
+        let mut keys = [0u8; KEY_BYTES];
+        // SAFETY: `keys` has room for `KEY_BYTES`, matching `EVIOCGKEY`.
+        if unsafe { libc::ioctl(touchpad.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) } < 0 {
+            return false;
+        }
+        keys.get(usize::from(BTN_LEFT / 8)).is_some_and(|b| b & (1 << (BTN_LEFT % 8)) != 0)
     }
 
     pub fn read_keys(&self, keys: &mut [u8; KEY_BYTES]) -> io::Result<()> {
@@ -541,6 +594,7 @@ mod tests {
         let hid_dir = usb_dir.join(interface).join(hid);
         let input = hid_dir.join("input").join(format!("input-{event}"));
         fs::create_dir_all(input.join("capabilities")).unwrap();
+        fs::create_dir_all(input.join(event)).unwrap();
         fs::write(usb_dir.join("uevent"), "DEVTYPE=usb_device\n").unwrap();
         let ids: Vec<&str> = hid.split(['.', ':']).collect();
         fs::write(
@@ -666,5 +720,38 @@ mod tests {
             .filter_map(|&(event, .., marked)| marked.map(|m| (event, m)))
             .collect();
         assert_eq!(marked, want);
+    }
+
+    #[test]
+    fn a_sony_pad_finds_the_touchpad_beside_it_and_other_pads_do_not() {
+        // Keys as a DualSense reports them: the pad's buttons from BTN_SOUTH (0x130) up; its
+        // touchpad node's BTN_LEFT (0x110), BTN_TOOL_FINGER, BTN_TOUCH and BTN_TOOL_DOUBLETAP.
+        const PAD: &str = "7fdb000000000000 0 0 0 0";
+        const TOUCHPAD: &str = "2420 10000 0 0 0 0";
+        let root = tempfile::tempdir().unwrap();
+        // (node, USB device, HID device, keys)
+        let nodes = [
+            ("event8", "usb1/1-1", "0003:054C:0CE6.0001", PAD),
+            ("event9", "usb1/1-1", "0003:054C:0CE6.0001", "0"),
+            ("event10", "usb1/1-1", "0003:054C:0CE6.0001", TOUCHPAD),
+            // A pad not of Sony's with a touchpad-like node beside it.
+            ("event20", "usb1/1-2", "0003:1234:5678.0002", PAD),
+            ("event21", "usb1/1-2", "0003:1234:5678.0002", TOUCHPAD),
+        ];
+        for (event, usb, hid, keys) in nodes {
+            node(root.path(), event, usb, "1-x:1.3", hid, keys);
+        }
+
+        let found = scan(Path::new("/dev"), root.path());
+
+        let touchpads: Vec<(&str, Option<PathBuf>)> =
+            found.iter().map(|f| (f.name.as_str(), f.touchpad.clone())).collect();
+        assert_eq!(
+            touchpads,
+            [
+                ("event8", Some(PathBuf::from("/dev/input/event10"))),
+                ("event20", None),
+            ]
+        );
     }
 }

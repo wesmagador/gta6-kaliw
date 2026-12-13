@@ -140,11 +140,11 @@ pub fn prepare_boot_output(data_dir: &Path) {
     let ups = config::upscaler_backend();
     let qual = config::upscaler_quality();
     let fsr_files = crate::settings::get().paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
-    let preset = display.fidelityfx().preset().filter(|_| fsr_files);
+    let preset = display.fidelityfx().preset().filter(|_| fsr_files || display.upscaler == pengvin_loader::resolution::Upscaler::Xess);
     let fsr_active = preset.is_some();
     match preset {
         Some(preset) => log(&format!(
-            "boot: AMD FidelityFX Vulkan upscaler (method={}, quality={})",
+            "boot: Vulkan upscaler (method={}, quality={})",
             gpu_caps::UpscalerBackend::from_i32(ups).name(),
             preset.name()
         )),
@@ -165,9 +165,8 @@ pub fn prepare_boot_output(data_dir: &Path) {
     let is_stock_16_9 = STOCK_16_9.contains(&(rx, ry))
         && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
     let use_vi_ultrawide = sized && !is_stock_16_9;
-    // Renderer 6 always allocates 1.0x targets (OWN_SCALE = 1.0); FSR allocates scaled targets
-    // unless Native/AA (100%) is selected.
-    let native_pool = preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
+    let native_pool = pengvin_hle::modules::fidelityfx::switching()
+        || preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
     log(&format!(
         "boot: {} -> {} (aspect={}, preset={}, native_pool={native_pool})",
         if use_vi_ultrawide { "VI-Ultrawide mode" } else { "stock 16:9 mode" },

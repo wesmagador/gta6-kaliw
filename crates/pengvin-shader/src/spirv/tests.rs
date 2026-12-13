@@ -4228,7 +4228,24 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             } else {
                 assert!(compiled.uses_raw_desc);
             }
+            if rebased {
+                // Only the `dwords` trailing `global_store_dword` arena guards emit selection merges;
+                // the rebased table CBV load itself emits 0 merges and 0 phis.
+                assert_eq!(
+                    count_op(&compiled.words, OP_SELECTION_MERGE),
+                    usize::from(case.dwords),
+                    "{} [{mode}]: rebased table CBV loads must add no selection merges",
+                    case.label
+                );
+                assert_eq!(
+                    count_op(&compiled.words, OP_PHI),
+                    0,
+                    "{} [{mode}]: rebased table CBV loads must emit no phis",
+                    case.label
+                );
+            }
             let mut mem: HashMap<u64, u32> = HashMap::new();
+            mem.insert(0, 0xDEAD_BEEF);
             for (k, &w) in vsharp.iter().enumerate() {
                 mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
             }
@@ -4250,8 +4267,12 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
                 let loads = EVAL_LOADS.take().unwrap();
                 let table = TABLE + u64::from(TABLE_OFF);
                 let first = DATA + u64::from(case.imm_offset & !3);
+                // Out-of-bounds words intentionally redirect to arena offset 0 (`(0, 4)`) and are
+                // masked to zero by `OpSelect`; no other out-of-range read may occur.
                 assert!(loads.iter().all(|&(at, n)| {
-                    (at >= table && at + n <= table + 16) || (at >= first && at + n <= end)
+                    (at == 0 && n == 4)
+                        || (at >= table && at + n <= table + 16)
+                        || (at >= first && at + n <= end)
                 }), "{}: {loads:x?}", case.label);
             }
             let got: Vec<u32> = (0..u64::from(case.dwords)).map(|k| mem[&(OUT + 4 * k)]).collect();
@@ -4261,6 +4282,118 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
                 case.label, case.records
             );
         }
+    }
+}
+
+#[test]
+fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
+    use crate::native::{ResourceType, RootType, UsedResource};
+    use super::HashedTableCbvs;
+
+    // Arrange
+    const ARENA_SIZE: u64 = 0x4200_1000;
+    const TABLE: u64 = 0x4200_0000;
+    const OUT: u64 = 0x4200_0400;
+    const TABLE_OFF: u32 = 0x40;
+    let code = program(&[
+        vec![0xbe88_0304, 0xbe89_0380],                                       // s8 = s4, s9 = 0
+        vec![0xf408_0304, (125u32 << 25) | (TABLE_OFF & 0x001F_FFFF)],        // s_load_dwordx4 s[12:15], s[8:9], TABLE_OFF
+        vec![0xf400_0506 | (10u32 << 18), 125u32 << 25],                      // s_buffer_load_dwordx4 s[20:23], s[12:15], 0
+        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20)], Mods::default()).unwrap(),
+        vec![0xDC70_8000, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(21)], Mods::default()).unwrap(),
+        vec![0xDC70_8004, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(22)], Mods::default()).unwrap(),
+        vec![0xDC70_8008, 0x007D_0402],
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(23)], Mods::default()).unwrap(),
+        vec![0xDC70_800C, 0x007D_0402],
+    ]);
+    let cbv = UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Table,
+        table_offset_dwords: TABLE_OFF / 4,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        user_sgpr_count: 8,
+        target: Target {
+            gfx: HostGfx::Gfx10_3,
+            addresses: super::Addresses::Rebased,
+            descriptors: super::Descriptors::Indexed,
+            ..Target::default()
+        },
+        full_buffers: true,
+        table_cbvs: HashedTableCbvs(vec![cbv]),
+        ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let push = [0, 0, 0, 0, TABLE as u32, 0, 0, 0];
+
+    struct Case {
+        label: &'static str,
+        base: u64,
+        records: u32,
+        want: [u32; 4],
+    }
+    let cases = [
+        Case {
+            label: "straddles arena end (2 in-bounds words, 2 past arena)",
+            base: ARENA_SIZE - 8,
+            records: 16,
+            want: [0x1122_3344, 0x5566_7788, 0, 0],
+        },
+        Case {
+            label: "starts exactly at arena end",
+            base: ARENA_SIZE,
+            records: 16,
+            want: [0, 0, 0, 0],
+        },
+        Case {
+            label: "high address near 48-bit limit does not wrap",
+            base: 0x0000_FFFF_FFFF_FFF0,
+            records: 16,
+            want: [0, 0, 0, 0],
+        },
+    ];
+
+    // Act & Assert
+    // Only the 4 trailing `global_store_dword` arena guards emit selection merges.
+    assert_eq!(count_op(&compiled.words, OP_SELECTION_MERGE), 4);
+    assert_eq!(count_op(&compiled.words, OP_PHI), 0);
+    for case in cases {
+        let mut mem: HashMap<u64, u32> = HashMap::new();
+        mem.insert(0, 0xDEAD_BEEF);
+        mem.insert(ARENA_SIZE - 8, 0x1122_3344);
+        mem.insert(ARENA_SIZE - 4, 0x5566_7788);
+        let vsharp = [case.base as u32, ((case.base >> 32) as u32) & 0xFFFF, case.records, 0];
+        for (k, &w) in vsharp.iter().enumerate() {
+            mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
+        }
+        for k in 0..4u64 {
+            mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
+        }
+        EVAL_SPACE.set(ARENA_SIZE);
+        EVAL_LOADS.set(Some(Vec::new()));
+        eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
+        EVAL_SPACE.set(0);
+        let loads = EVAL_LOADS.take().unwrap();
+        assert!(
+            loads.iter().all(|&(addr, bytes)| addr.checked_add(bytes).is_some_and(|e| e <= ARENA_SIZE)),
+            "{}: read outside arena: {loads:x?}",
+            case.label
+        );
+        let got = [mem[&OUT], mem[&(OUT + 4)], mem[&(OUT + 8)], mem[&(OUT + 12)]];
+        assert_eq!(got, case.want, "{}", case.label);
     }
 }
 

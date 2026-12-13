@@ -23,7 +23,7 @@ use super::child::{self, Exit, Ran, Stop};
 use super::clock;
 use super::failure::{At, Failure};
 use super::lock::{self, Holder, Lock};
-use super::plan::Plan;
+use super::plan::{Note, Plan};
 use super::report::{Event, Phase, Reporter, Stage};
 use super::rest;
 use super::spec::{self, Spec};
@@ -49,7 +49,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn open(asked: &Asked, command: &str) -> Result<Self, Vec<Failure>> {
+    pub fn open(asked: &Asked, command: &str, reporter: Option<&Reporter>) -> Result<Self, Vec<Failure>> {
         let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
         let mut plan = Plan::new(&mut resolved)?;
         let lock = take_run_lock(
@@ -74,7 +74,18 @@ impl Session {
             };
             resolved = asked.resolve().map_err(|failure| vec![failure])?;
             plan = Plan::new(&mut resolved)?;
-            plan.notes.push(super::plan::Note::Settings(note));
+            plan.notes.push(Note::Settings(note));
+        }
+        let watch = child::watch();
+        if let Some(reporter) = reporter {
+            let pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
+                Note::Graphics(step, _) => Some(*step),
+                _ => None,
+            }).collect();
+            if !pending.is_empty() {
+                crate::setup::install(&resolved, &pending, command, reporter).map_err(|failure| vec![failure])?;
+                plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
+            }
         }
         rest::stop();
         let paths = &plan.settings.paths;
@@ -92,7 +103,7 @@ impl Session {
             resolved,
             plan,
             _lock: lock,
-            _watch: child::watch(),
+            _watch: watch,
         })
     }
 }

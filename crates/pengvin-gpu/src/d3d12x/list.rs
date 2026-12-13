@@ -27,6 +27,7 @@ use crate::d3d12x::backend::{
     VkStridedDeviceAddressRange, VkViewport,
 };
 use crate::d3d12x::barriers::{self, D3d12BarrierGroup, D3d12ResourceBarrier};
+use crate::d3d12x::marks::{self, InternalSite};
 use crate::d3d12x::objects::{Bound, BoundId};
 use crate::d3d12x::queue::{Gate, Hold};
 use crate::d3d12x::{RootLayout, RootLocation, bound, crumbs, draw_state, heap, indirect, kernels, pipeline, sample_mask, textures, views};
@@ -649,9 +650,11 @@ fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, to_depth: bool) -> boo
             dst_offset: VkOffset3D::default(),
             extent,
         };
+        let mark = marks::begin_internal(cmd, InternalSite::SyncTwin);
         unsafe {
             (vk.fns.cmd_copy_image)(cmd, src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         }
+        marks::end(cmd, mark);
     }
     let mut post_imgs = [barriers::image_barrier(0, 0, 0, 0, 0, sub_range(0)); 2];
     let mut post_len = 0usize;
@@ -881,6 +884,21 @@ fn rects_eq(a: &[VkRect2D], b: &[VkRect2D]) -> bool {
                 && x.extent.width == y.extent.width
                 && x.extent.height == y.extent.height
         })
+}
+
+#[inline]
+fn compute_push_words_from(
+    cmd_pushed: &[u32; 64],
+    threads: Option<[u32; 3]>,
+) -> [u32; marks::COMPUTE_ROOT_WORDS] {
+    let words = if threads.is_some() {
+        marks::COMPUTE_ROOT_WORDS
+    } else {
+        pengvin_shader::spirv::DISPATCH_THREADS as usize
+    };
+    let mut root = [0u32; marks::COMPUTE_ROOT_WORDS];
+    root[..words].copy_from_slice(&cmd_pushed[..words]);
+    root
 }
 
 #[inline]
@@ -2115,8 +2133,9 @@ impl CommandList {
         REFUSED.call_once(|| tracing::error!(%device, kind = self.kind, "a draw of the console's rect list is skipped: this card has no rect lists and no geometry stages"));
     }
 
-    fn bind_resolved_graphics(&mut self, vk: &backend::VkBackend, resolved: u8) {
+    fn bind_resolved_graphics(&mut self, vk: &backend::VkBackend, resolved: u8) -> Option<[u32; 4]> {
         let held = self.graphics_resolved.held(resolved).expect("resolved graphics state");
+        let programs = marks::enabled().then(|| held.bound.programs());
         if let Some(first) = held.id.bind_start(self.graphics.bound.as_ref()) {
             held.bound.bind_from(vk, self.cmd, first);
             self.binds.bound(held.id.word(), true, self.draws_recorded, held.bound.programs());
@@ -2125,6 +2144,7 @@ impl CommandList {
             }
             self.graphics.bound = Some(held.id);
         }
+        programs
     }
 
     fn flush_mesh_rows(&mut self) {
@@ -2142,7 +2162,7 @@ impl CommandList {
         if pengvin_probe::ON {
             crate::vk::probe::tag(self.cmd, rows.tag);
         }
-        self.bind_resolved_graphics(rows.vk, rows.resolved);
+        let programs = self.bind_resolved_graphics(rows.vk, rows.resolved);
         let bytes = if rows.count == 1 && rows.vk.quad_mask_on_card().is_some() { 128 } else { 256 };
         self.push_changed(rows.vk, &rows.words, bytes);
         self.cmd_pushed_pso = 0;
@@ -2152,7 +2172,7 @@ impl CommandList {
             count: VkDeviceAddressRange { address: 0, size: 4 },
             max: 1,
         };
-        deferred::emit(rows.vk, self.cmd, call);
+        deferred::emit(rows.vk, self.cmd, call, programs, None);
         if pengvin_probe::ON {
             crate::vk::probe::tag(self.cmd, self.calls);
         }
@@ -2299,9 +2319,11 @@ impl CommandList {
             unsafe { set(self.cmd, quad_mask) };
             self.quad_on_card = quad_mask;
         }
-        if packed.is_none() {
-            self.bind_resolved_graphics(vk, self.graphics.resolved);
-        }
+        let programs = if packed.is_none() {
+            self.bind_resolved_graphics(vk, self.graphics.resolved)
+        } else {
+            None
+        };
         self.sync_dynamic_state(vk, mesh);
         if !mesh {
             self.apply_restart(pso.strip_cut, call.indexed());
@@ -2325,7 +2347,7 @@ impl CommandList {
         if call.indexed() && !self.bind_index_buffer() {
             return;
         }
-        deferred::emit(vk, self.cmd, call);
+        deferred::emit(vk, self.cmd, call, programs, None);
     }
 
     fn bound_work(&mut self, stage: bound::Stage, pso: &pipeline::PipelineState, indexed: bool) {
@@ -2439,6 +2461,7 @@ impl CommandList {
         let Some(held) = self.compute_resolved.held(self.compute.resolved) else {
             return;
         };
+        let programs = marks::enabled().then(|| held.bound.programs());
         let variant = held.bound.variant();
         let changed = self.compute.bound != Some(held.id);
         if changed {
@@ -2455,7 +2478,8 @@ impl CommandList {
         }
         self.push(vk, false, pso, threads, variant);
         self.title_work_outside();
-        deferred::emit(vk, self.cmd, call);
+        let root_args = programs.map(|_| compute_push_words_from(&self.cmd_pushed, threads));
+        deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
     }
 
     fn compute_clobbered(&mut self) {
@@ -2637,7 +2661,9 @@ impl CommandList {
             region_count: 1,
             regions: &region,
         };
+        let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemory);
         unsafe { (vk.fns.cmd_copy_memory)(self.cmd, &info) };
+        marks::end(self.cmd, mark);
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
         self.gpu_wrote(dst, bytes);
     }
@@ -2657,14 +2683,18 @@ impl CommandList {
         let bytes = bytes / unit * unit;
         if pattern.iter().all(|&w| w == pattern[0]) {
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: bytes };
+            let mark = marks::begin_internal(self.cmd, InternalSite::FillMemory);
             unsafe { (vk.fns.cmd_fill_memory)(self.cmd, &range, 0, pattern[0]) };
+            marks::end(self.cmd, mark);
         } else {
             let first = bytes.min(65536 / unit * unit);
             let words: Vec<u32> = pattern.iter().copied().cycle().take((first / 4) as usize).collect();
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: first };
+            let mark = marks::begin_internal(self.cmd, InternalSite::UpdateMemory);
             unsafe {
                 (vk.fns.cmd_update_memory)(self.cmd, &range, 0, first, words.as_ptr().cast());
             }
+            marks::end(self.cmd, mark);
             let mut filled = first;
             while filled < bytes {
                 crate::d3d12x::sync::memory_barrier(self.cmd);
@@ -2683,7 +2713,9 @@ impl CommandList {
                     region_count: 1,
                     regions: &region,
                 };
+                let mark = marks::begin_internal(self.cmd, InternalSite::FillCopyMemory);
                 unsafe { (vk.fns.cmd_copy_memory)(self.cmd, &info) };
+                marks::end(self.cmd, mark);
                 filled += n;
             }
         }
@@ -2864,9 +2896,13 @@ impl CommandList {
         };
         unsafe {
             if to_image {
+                let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemoryToImage);
                 (vk.fns.cmd_copy_memory_to_image)(self.cmd, &info);
+                marks::end(self.cmd, mark);
             } else {
+                let mark = marks::begin_internal(self.cmd, InternalSite::CopyImageToMemory);
                 (vk.fns.cmd_copy_image_to_memory)(self.cmd, &info);
+                marks::end(self.cmd, mark);
             }
         }
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
@@ -2905,6 +2941,7 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
+        let mark = marks::begin_internal(self.cmd, InternalSite::CopyImage);
         unsafe {
             (vk.fns.cmd_copy_image)(
                 self.cmd,
@@ -2916,6 +2953,7 @@ impl CommandList {
                 regions.as_ptr(),
             );
         }
+        marks::end(self.cmd, mark);
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
     }
 
@@ -3750,7 +3788,9 @@ fn clear_attachment(
             .collect();
         unsafe {
             begin_fn(l.cmd, &info);
+            let mark = marks::begin_internal(l.cmd, InternalSite::ClearAttachments);
             (vk.fns.cmd_clear_attachments)(l.cmd, 1, &attachment, clear_rects.len() as u32, clear_rects.as_ptr());
+            marks::end(l.cmd, mark);
             end_fn(l.cmd);
         }
     }
@@ -3883,7 +3923,9 @@ fn clear_uav(l: &mut CommandList, cpu: u64, res: This, value: VkClearColorValue,
         base_array_layer: 0,
         layer_count: native.array_layers,
     };
+    let mark = marks::begin_internal(l.cmd, InternalSite::ClearColorImage);
     unsafe { (vk.fns.cmd_clear_color_image)(l.cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range) };
+    marks::end(l.cmd, mark);
     l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
     barriers::uav_clear_image_barrier(l.cmd, queue, native.image, range, &mut l.dirty_stages);
 }
@@ -4354,9 +4396,11 @@ extern "win64" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_su
             depth: 1,
         },
     };
+    let mark = marks::begin_internal(l.cmd, InternalSite::ResolveImage);
     unsafe {
         (vk.fns.cmd_resolve_image)(l.cmd, s_img.image, VK_IMAGE_LAYOUT_GENERAL, d_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     }
+    marks::end(l.cmd, mark);
     l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
 }
 
@@ -4714,6 +4758,17 @@ mod tests {
         assert_eq!(super::push_diff_range(&cur, 256, &next, 256), Some((7, 7)));
         next[11] = 456;
         assert_eq!(super::push_diff_range(&cur, 256, &next, 256), Some((7, 11)));
+    }
+
+    #[test]
+    fn compute_push_words_zeroes_stale_graphics_tail_beyond_compute_span() {
+        let pushed: [u32; 64] = std::array::from_fn(|i| 0x100 + i as u32);
+        let plain = super::compute_push_words_from(&pushed, None);
+        assert_eq!(&plain[..32], &pushed[..32]);
+        assert!(plain[32..].iter().all(|&w| w == 0));
+
+        let counted = super::compute_push_words_from(&pushed, Some([64, 1, 1]));
+        assert_eq!(&counted[..], &pushed[..35]);
     }
 
     #[test]

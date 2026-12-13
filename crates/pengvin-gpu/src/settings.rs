@@ -22,10 +22,14 @@ pub struct Settings {
     pub world_draws: Option<DrawRange>,
     pub card_detail: CardDetail,
     pub deep: Deep,
+    pub dlss: crate::external::dlss::Dlss,
+    pub dlssg: Option<crate::vk::dlssg::Asked>,
     pub frame_start: FrameStart,
     /// `dev.targets_on_card`: render targets and depth in card-only memory (see [`TargetsOnCard`]).
     pub targets_on_card: TargetsOnCard,
     pub discard: Discard,
+    /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
+    pub marks: bool,
     /// `dev.mip_bias`: levels added to the LOD bias of every sampler the title makes in its heaps.
     pub mip_bias: MipBias,
 }
@@ -230,9 +234,12 @@ impl Settings {
             world_draws: None,
             card_detail: CardDetail::default(),
             deep: Deep::default(),
+            dlss: crate::external::dlss::Dlss::Off,
+            dlssg: None,
             frame_start: FrameStart::default(),
             targets_on_card: TargetsOnCard::default(),
             discard: Discard::default(),
+            marks: false,
             mip_bias: MipBias::default(),
         }
     }

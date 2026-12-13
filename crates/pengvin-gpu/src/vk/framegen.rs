@@ -73,7 +73,7 @@ pub(crate) fn switched_on() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn can_stand() -> bool {
-    KEPT.load(Ordering::Acquire) && FNS.get().is_some() && DEVICE_KEPT.get() == Some(&true) && !GAVE_UP.load(Ordering::Acquire)
+    !super::dlssg::wanted() && KEPT.load(Ordering::Acquire) && FNS.get().is_some() && DEVICE_KEPT.get() == Some(&true) && !GAVE_UP.load(Ordering::Acquire)
 }
 
 pub(crate) fn stands() -> bool {

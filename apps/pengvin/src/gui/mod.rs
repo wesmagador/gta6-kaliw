@@ -256,10 +256,7 @@ impl App {
                 let mut step = view::step(status);
                 if state.activity == Activity::SettingUp(status.step) {
                     step.state = StepState::Running;
-                    step.meta = s(match status.step {
-                        Step::Mesa => "Installing driver…",
-                        Step::Fsr4 => "Installing FSR files…",
-                    });
+                    step.meta = self.app().get_job();
                     step.progress = state.progress;
                 } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
                     step.state = StepState::Failed;
@@ -294,7 +291,8 @@ impl App {
                 let display = &loaded.resolved.settings.display;
                 item.unavailable = match entry.key.as_str() {
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
-                    "display.frame_generation" => display.fidelityfx().preset().is_none(),
+                    "display.frame_generation" => display.fidelityfx().preset().is_none()
+                        && !display.frame_generation && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
                     "display.render_scale" => display.upscaler != pengvin_loader::resolution::Upscaler::Title,
                     "display.hdr_peak" | "display.hdr_paper_white" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
@@ -665,8 +663,7 @@ impl App {
         let (shown, job, name) = match activity {
             Activity::Idle => (Shown::Idle, "", app.get_output_name().to_string()),
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
-            Activity::SettingUp(Step::Mesa) => (Shown::SettingUp, "Installing patched RADV…", "pengvin setup mesa".to_owned()),
-            Activity::SettingUp(Step::Fsr4) => (Shown::SettingUp, "Installing AMD FSR…", "pengvin setup fsr4".to_owned()),
+            Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
             Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
             Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
@@ -804,6 +801,14 @@ impl App {
                         state.output.filtered(&bytes, |line| updates::keep_line(&app, line));
                     }
                     Said::Output(bytes) => state.output.bytes(&bytes),
+                    Said::Installing(stage) => {
+                        state.output.line(&stage);
+                        app.set_job(s(&stage));
+                        if matches!(state.activity, Activity::Playing | Activity::Benchmarking) {
+                            app.set_shader_stage(s(stage));
+                        }
+                        stepped = true;
+                    }
                     Said::Event(Event::Started { run, log, .. }) => {
                         state.output.line(&format!("run {run}, log {}", short(&log)));
                     }
@@ -972,7 +977,20 @@ impl App {
             };
             (snapshot.file(), snapshot.profile.clone())
         };
-        match settings::write(&file, profile.as_deref(), key, value) {
+        let result = match key {
+            "display.frame_generation" => {
+                let selected = value.and_then(toml::Value::as_str);
+                let amd = selected.map(|s| toml::Value::Boolean(s == "fsr"));
+                let dlss = selected.map(|s| toml::Value::from(if matches!(s,"full"|"lite") {s} else {"off"}));
+                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref())])
+            }
+            "display.upscaler" => {
+                let off = toml::Value::from("off");
+                settings::write_all(&file, profile.as_deref(), &[(key, value), ("display.dlss", value.map(|_| &off))])
+            }
+            _ => settings::write(&file, profile.as_deref(), key, value),
+        };
+        match result {
             Ok(()) => {
                 self.app().set_message(s(""));
                 self.refresh();
@@ -1260,6 +1278,9 @@ impl App {
             me.start(Activity::SettingUp(match component {
                 Component::Mesa => Step::Mesa,
                 Component::Fsr4 => Step::Fsr4,
+                Component::Dlss => Step::Dlss,
+                Component::Dlssg => Step::Dlssg,
+                Component::Xess => Step::Xess,
             }));
         });
         let me = self.clone();
@@ -1628,6 +1649,44 @@ mod tests {
         }
         let (section, name) = key.split_once('.').unwrap();
         table.get(section)?.get(name).cloned()
+    }
+
+    #[test]
+    fn changing_upscaler_preserves_the_generator_and_switching_generator_clears_the_other() {
+        let (_surface, _folder, file, app) = settings_window("[profile.a.display]\nupscaler = 'fsr4'\ndlss = 'm'\n", Some("a"), "Graphics");
+        let pick = |key: &str, value: &str| {
+            let index = {
+                let state = app.state.borrow();
+                let entry = state.snapshot.as_ref().unwrap().entry(key).unwrap();
+                let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape else { panic!("{key}") };
+                options.iter().position(|o| o.value.as_str() == Some(value)).unwrap()
+            };
+            app.choose(key, index);
+            refreshed(&app, &file);
+        };
+        let read = |key| written(&file, Some("a"), key).unwrap();
+        pick("display.frame_generation", "lite");
+        pick("display.upscaler", "xess");
+        assert_eq!(read("display.upscaler").as_str(), Some("xess"));
+        assert_eq!(read("display.dlss").as_str(), Some("off"));
+        assert_eq!(read("display.dlss_frame_generation").as_str(), Some("lite"));
+        assert_eq!(read("display.frame_generation").as_bool(), Some(false));
+        let multiplier = "display.dlss_frame_generation_frames";
+        app.choose(multiplier, 4);
+        refreshed(&app, &file);
+        assert_eq!(read(multiplier).as_integer(), Some(6));
+        pick("display.frame_generation", "fsr");
+        {
+            let state = app.state.borrow();
+            let entry = state.snapshot.as_ref().unwrap().entry(multiplier).unwrap();
+            let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape else { panic!("multiplier") };
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].value.as_integer(), Some(2));
+        }
+        assert_eq!(read("display.dlss_frame_generation").as_str(), Some("off"));
+        assert_eq!(read("display.frame_generation").as_bool(), Some(true));
+        pick("display.upscaler", "off");
+        assert_eq!(read("display.frame_generation").as_bool(), Some(false));
     }
 
     #[test]
