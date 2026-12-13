@@ -5,6 +5,8 @@ use super::image::NativeImage;
 use pengvin_probe::Mutex;
 
 mod hdr;
+mod layers;
+pub(crate) use layers::Over;
 
 /// What a plane's values are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +52,7 @@ pub(crate) enum Transfer {
     DecodePq,
     LinearizeSdr,
     EncodePq,
+    EncodeScene,
 }
 
 impl Transfer {
@@ -125,6 +128,12 @@ impl Shape {
     fn rect(&self) -> [i32; 4] {
         self.source
             .unwrap_or([0, 0, self.width as i32, self.height as i32])
+    }
+
+    fn covers(&self, extent: VkExtent2D) -> bool {
+        (self.width, self.height) == (extent.width, extent.height)
+            && self.rect() == [0, 0, self.width as i32, self.height as i32]
+            && self.spot() == [0.0, 0.0, 1.0, 1.0]
     }
 
     fn spot(&self) -> [f32; 4] {
@@ -267,9 +276,7 @@ pub(crate) fn pq_unchanged(
     key.is_none()
         && format == target
         && scene_scale == 1.0
-        && (shape.width, shape.height) == (extent.width, extent.height)
-        && shape.rect() == [0, 0, shape.width as i32, shape.height as i32]
-        && shape.spot() == [0.0, 0.0, 1.0, 1.0]
+        && shape.covers(extent)
 }
 
 const GRID_FORMAT: VkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
@@ -299,7 +306,7 @@ impl Grid {
             arrayLayers: 1,
             samples: VK_SAMPLE_COUNT_1_BIT,
             tiling: VK_IMAGE_TILING_OPTIMAL,
-            usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             sharingMode: VK_SHARING_MODE_EXCLUSIVE,
             queueFamilyIndexCount: 0,
             pQueueFamilyIndices: std::ptr::null(),
@@ -404,11 +411,6 @@ fn transition(
     }
 }
 
-/// The planes over the title's scene, placed, for frame generation to draw on each frame it shows (`Composer::split`).
-pub(crate) struct Over<'a> {
-    planes: Vec<(Plane<'a>, Placed)>,
-}
-
 /// `frame` (in its layout) copied whole into `output`, which is then left as `to` says; `frame` goes back to its layout.
 pub(crate) fn copy_shown(
     ctx: &VkContext,
@@ -481,6 +483,9 @@ pub struct Composer {
     layout: VkPipelineLayout,
     pipelines: Pipelines,
     unchanged: VkPipeline,
+    combine: VkPipeline,
+    encode_scene: VkPipeline,
+    staging: Mutex<Grids>,
     limit: u32,
     grids: Mutex<Grids>,
 }
@@ -502,6 +507,7 @@ const PUSH_STAGES: VkFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGME
 enum Composition {
     Legacy,
     PreserveNativeSdr,
+    Scene,
     #[cfg(test)]
     Direct,
 }
@@ -530,6 +536,9 @@ impl Composer {
             layout: VK_NULL_HANDLE,
             pipelines: [[[[[VK_NULL_HANDLE; FILTERS.len()]; 2]; 2]; 2]; 2],
             unchanged: VK_NULL_HANDLE,
+            combine: VK_NULL_HANDLE,
+            encode_scene: VK_NULL_HANDLE,
+            staging: Mutex::new(Grids::default()),
             limit: (properties.limitsAndSparse[0] >> 32) as u32,
             grids: Mutex::new(Grids::default()),
         };
@@ -561,19 +570,19 @@ impl Composer {
                 &mut this.sampler,
             )
         })?;
-        let binding = VkDescriptorSetLayoutBinding {
-            binding: 0,
+        let bindings = [0, 1].map(|binding| VkDescriptorSetLayoutBinding {
+            binding,
             descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             descriptorCount: 1,
             stageFlags: VK_SHADER_STAGE_FRAGMENT_BIT,
             pImmutableSamplers: &this.sampler,
-        };
+        });
         let set_info = VkDescriptorSetLayoutCreateInfo {
             sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            bindingCount: 1,
-            pBindings: &binding,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
         };
         VkError::check("vkCreateDescriptorSetLayout(compose)", unsafe {
             (ctx.dev.create_descriptor_set_layout)(
@@ -609,7 +618,13 @@ impl Composer {
         let built = match output {
             Output::Sdr => this.build_sdr(vertex),
             Output::Hdr10 => this.build_hdr10(vertex),
-        };
+        }.and_then(|()| {
+            let fragment = this.module(&pixel_spirv(Some(output)))?;
+            let combine = this.pipeline(vertex, fragment, false, format);
+            unsafe { (ctx.dev.destroy_shader_module)(ctx.device, fragment, std::ptr::null()) };
+            this.combine = combine?;
+            Ok(())
+        });
         unsafe { (ctx.dev.destroy_shader_module)(ctx.device, vertex, std::ptr::null()) };
         built?;
         Ok(this)
@@ -661,7 +676,13 @@ impl Composer {
         let encode = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.pipelines[0][0][0][0][0] = encode?;
-        let fragment = self.module(&unchanged_spirv())?;
+        if super::hdr_settings::settings().scene_scale() != 1.0 {
+            let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodeScene))?;
+            let encode = self.pipeline(vertex, fragment, false, self.format);
+            unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
+            self.encode_scene = encode?;
+        }
+        let fragment = self.module(&pixel_spirv(None))?;
         let unchanged = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.unchanged = unchanged?;
@@ -837,7 +858,11 @@ impl Composer {
     }
 
     fn grid(&self, want: VkExtent2D) -> Option<(VkImage, VkImageView, VkExtent2D)> {
-        let mut grids = self.grids.lock().unwrap_or_else(|e| e.into_inner());
+        self.intermediate(&self.grids, want, self.grid_format)
+    }
+
+    fn intermediate(&self, grids: &Mutex<Grids>, want: VkExtent2D, format: VkFormat) -> Option<(VkImage, VkImageView, VkExtent2D)> {
+        let mut grids = grids.lock().unwrap_or_else(|e| e.into_inner());
         let covers = |g: &Grid| g.extent.width >= want.width && g.extent.height >= want.height;
         if let Some(g) = grids.held.as_ref().filter(|g| covers(g)) {
             return Some((g.image, g.view, g.extent));
@@ -853,7 +878,7 @@ impl Composer {
             let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
             grids.held = None;
         }
-        match Grid::new(self.ctx, extent, self.grid_format) {
+        match Grid::new(self.ctx, extent, format) {
             Ok(g) => {
                 let made = (g.image, g.view, g.extent);
                 grids.held = Some(g);
@@ -894,6 +919,10 @@ impl Composer {
     }
 
     fn begin(&self, cmd: VkCommandBuffer, view: VkImageView, extent: VkExtent2D, load_op: u32) {
+        self.begin_clearing(cmd, view, extent, load_op, 1.0);
+    }
+
+    fn begin_clearing(&self, cmd: VkCommandBuffer, view: VkImageView, extent: VkExtent2D, load_op: u32, alpha: f32) {
         let area = VkRect2D {
             offset: VkOffset2D { x: 0, y: 0 },
             extent,
@@ -909,7 +938,7 @@ impl Composer {
             loadOp: load_op,
             storeOp: VK_ATTACHMENT_STORE_OP_STORE,
             clearValue: VkClearValue {
-                color: [0.0, 0.0, 0.0, 1.0],
+                color: [0.0, 0.0, 0.0, alpha],
             },
         };
         let rendering = VkRenderingInfo {
@@ -941,44 +970,16 @@ impl Composer {
         placed: &Placed,
         key: Option<[f32; 4]>,
     ) {
+        self.bind_texture(cmd, 0, view, layout);
         let ctx = self.ctx;
-        let image = VkDescriptorImageInfo {
-            sampler: VK_NULL_HANDLE,
-            imageView: view,
-            imageLayout: layout,
-        };
-        let write = VkWriteDescriptorSet {
-            sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            pNext: std::ptr::null(),
-            dstSet: VK_NULL_HANDLE,
-            dstBinding: 0,
-            dstArrayElement: 0,
-            descriptorCount: 1,
-            descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            pImageInfo: &image,
-            pBufferInfo: std::ptr::null(),
-            pTexelBufferView: std::ptr::null(),
-        };
         let push = Push {
             uv: placed.uv,
             footprint: placed.footprint,
             size: [size.0 as f32, size.1 as f32],
             key: key.unwrap_or([0.0; 4]),
         };
-        let push_descriptor = ctx
-            .dev
-            .cmd_push_descriptor_set_khr
-            .expect("checked in Composer::new");
         unsafe {
             (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-            push_descriptor(
-                cmd,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                self.layout,
-                0,
-                1,
-                &write,
-            );
             (ctx.dev.cmd_push_constants)(
                 cmd,
                 self.layout,
@@ -989,6 +990,40 @@ impl Composer {
             );
             (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &placed.viewport);
             (ctx.dev.cmd_draw)(cmd, 4, 1, 0, 0);
+        }
+    }
+
+    fn bind_texture(&self, cmd: VkCommandBuffer, binding: u32, view: VkImageView, layout: VkImageLayout) {
+        let image = VkDescriptorImageInfo {
+            sampler: VK_NULL_HANDLE,
+            imageView: view,
+            imageLayout: layout,
+        };
+        let write = VkWriteDescriptorSet {
+            sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            pNext: std::ptr::null(),
+            dstSet: VK_NULL_HANDLE,
+            dstBinding: binding,
+            dstArrayElement: 0,
+            descriptorCount: 1,
+            descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            pImageInfo: &image,
+            pBufferInfo: std::ptr::null(),
+            pTexelBufferView: std::ptr::null(),
+        };
+        let push_descriptor = self.ctx
+            .dev
+            .cmd_push_descriptor_set_khr
+            .expect("checked in Composer::new");
+        unsafe {
+            push_descriptor(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                self.layout,
+                0,
+                1,
+                &write,
+            );
         }
     }
 
@@ -1129,67 +1164,6 @@ impl Composer {
             && placed[0].is_some_and(|p| p.footprint == [1.0, 1.0])
     }
 
-    /// With frame generation, what of a present is drawn after generation: the planes over the scene. Only where `record`
-    /// draws the planes straight onto the target, so that the scene (`record_scene`) and then these planes on a frame
-    /// (`record_shown`) give the pixels `record` gives.
-    pub(crate) fn split<'a>(&self, planes: &[Plane<'a>], extent: VkExtent2D, sdr_output: bool) -> Option<Over<'a>> {
-        let shapes: Vec<_> = planes.iter().map(Plane::shape).collect();
-        let placed = place(&shapes, extent);
-        (sdr_output && self.draws_directly(planes, &shapes, &placed)).then(|| Over {
-            planes: planes.iter().zip(placed).skip(1).filter_map(|(plane, placed)| Some((*plane, placed?))).collect(),
-        })
-    }
-
-    /// The scene alone, as `record` draws it under the planes `split` kept.
-    pub(crate) fn record_scene(
-        &self,
-        cmd: VkCommandBuffer,
-        planes: &[Plane],
-        target: VkImage,
-        view: VkImageView,
-        extent: VkExtent2D,
-        final_layout: VkImageLayout,
-    ) {
-        let scene = &planes[..planes.len().min(1)];
-        self.record_into(cmd, scene, target, view, extent, final_layout, Composition::PreserveNativeSdr, None, None, false);
-    }
-
-    /// A frame frame generation shows: `frame` (generated or rendered, in its layout) copied to `output`, then the
-    /// planes over the scene and PengVIn's menu drawn on it, as `record` draws them. `output` is left in its layout.
-    pub(crate) fn record_shown(
-        &self,
-        cmd: VkCommandBuffer,
-        frame: (VkImage, VkImageLayout),
-        output: (VkImage, VkImageView, VkImageLayout),
-        extent: VkExtent2D,
-        over: &Over,
-    ) {
-        let (image, view, layout) = output;
-        let drawn = (
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        );
-        copy_shown(self.ctx, cmd, frame, (image, drawn), extent);
-        let written = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            dstAccessMask: VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-        };
-        self.barrier(cmd, Some(&written), &[]);
-        self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
-        for (plane, placed) in &over.planes {
-            self.draw_plane(cmd, 0, true, plane, placed);
-        }
-        crate::menu_overlay::draw(self.ctx, cmd, extent);
-        unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
-        let shown = transition(image, drawn, (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT));
-        self.barrier(cmd, None, &[shown]);
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_with_perf_hud(
         &self,
@@ -1270,6 +1244,7 @@ impl Composer {
             .any(|p| p.footprint[0] > 1.0 || p.footprint[1] > 1.0);
         let direct = match mode {
             Composition::Legacy => false,
+            Composition::Scene => true,
             Composition::PreserveNativeSdr => self.draws_directly(planes, &shapes, &placed),
             #[cfg(test)]
             Composition::Direct => true,
@@ -1361,7 +1336,11 @@ impl Composer {
                 self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw(
                     cmd,
-                    self.pipelines[0][0][0][0][filter(whole.footprint)],
+                    if matches!(mode, Composition::Scene) && self.encode_scene != VK_NULL_HANDLE {
+                        self.encode_scene
+                    } else {
+                        self.pipelines[0][0][0][0][filter(whole.footprint)]
+                    },
                     grid_view,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     (held.width, held.height),
@@ -1415,7 +1394,7 @@ impl Drop for Composer {
         let (dev, device) = (&self.ctx.dev, self.ctx.device);
         unsafe {
             let pipelines = self.pipelines.into_iter().flatten().flatten().flatten().flatten();
-            for p in pipelines.chain([self.unchanged]) {
+            for p in pipelines.chain([self.unchanged, self.combine, self.encode_scene]) {
                 if p != VK_NULL_HANDLE {
                     (dev.destroy_pipeline)(device, p, std::ptr::null());
                 }
@@ -1549,12 +1528,14 @@ mod op {
     pub const F_MUL: u16 = 133;
     pub const F_DIV: u16 = 136;
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
+    pub const DOT: u16 = 148;
     pub const SELECT: u16 = 169;
     pub const S_LESS_THAN_EQUAL: u16 = 179;
     pub const F_ORD_GREATER_THAN: u16 = 186;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const BITWISE_AND: u16 = 199;
     pub const LOOP_MERGE: u16 = 246;
+    pub const SELECTION_MERGE: u16 = 247;
     pub const LABEL: u16 = 248;
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
@@ -1658,22 +1639,23 @@ pub(crate) fn vertex_spirv() -> Vec<u32> {
     s.finish()
 }
 
-/// Writes the plane's texel under each fragment with alpha 1, the alpha the PQ encode pass
-/// writes. FragCoord is the pixel centre x + 0.5, which truncates to x, and OpImageFetch reads
-/// that one texel unfiltered, so no neighbour can blend in; a UNORM code read as code / (2^n - 1)
-/// and stored to a UNORM target of the same width rounds back to the same code.
-fn unchanged_spirv() -> Vec<u32> {
-    let (mut s, _, main, vars) = Spirv::new(spv::FRAGMENT, 3);
+fn pixel_spirv(combine: Option<Output>) -> Vec<u32> {
+    let (mut s, glsl, main, vars) = Spirv::new(spv::FRAGMENT, 3 + usize::from(combine.is_some()));
     let [plane, coord, color] = [vars[0], vars[1], vars[2]];
     s.op(op::EXECUTION_MODE, &[main, spv::ORIGIN_UPPER_LEFT]);
     s.op(op::DECORATE, &[plane, spv::DESCRIPTOR_SET, 0]);
     s.op(op::DECORATE, &[plane, spv::BINDING, 0]);
     s.op(op::DECORATE, &[coord, spv::BUILT_IN, spv::FRAG_COORD]);
     s.op(op::DECORATE, &[color, spv::LOCATION, 0]);
+    if let Some(&ui) = vars.get(3) {
+        s.op(op::DECORATE, &[ui, spv::DESCRIPTOR_SET, 0]);
+        s.op(op::DECORATE, &[ui, spv::BINDING, 1]);
+    }
     let void = s.def(op::TYPE_VOID, &[]);
     let func = s.def(op::TYPE_FUNCTION, &[void]);
     let float = s.def(op::TYPE_FLOAT, &[32]);
     let vec2 = s.def(op::TYPE_VECTOR, &[float, 2]);
+    let vec3 = s.def(op::TYPE_VECTOR, &[float, 3]);
     let vec4 = s.def(op::TYPE_VECTOR, &[float, 4]);
     let int = s.def(op::TYPE_INT, &[32, 1]);
     let ivec2 = s.def(op::TYPE_VECTOR, &[int, 2]);
@@ -1684,6 +1666,12 @@ fn unchanged_spirv() -> Vec<u32> {
     let vec4_out = s.def(op::TYPE_POINTER, &[spv::OUTPUT, vec4]);
     let opaque = s.float(float, 1.0);
     let lod = s.val(op::CONSTANT, int, &[0]);
+    let hdr = (combine == Some(Output::Hdr10)).then(|| hdr::HdrTransfer::new(&mut s, glsl, float, vec3));
+    let boolean = s.def(op::TYPE_BOOL, &[]);
+    let zero = s.float(float, 0.0);
+    if let Some(&ui) = vars.get(3) {
+        s.op(op::VARIABLE, &[sampled_ptr, ui, spv::UNIFORM_CONSTANT]);
+    }
     s.op(op::VARIABLE, &[sampled_ptr, plane, spv::UNIFORM_CONSTANT]);
     s.op(op::VARIABLE, &[vec4_in, coord, spv::INPUT]);
     s.op(op::VARIABLE, &[vec4_out, color, spv::OUTPUT]);
@@ -1693,10 +1681,43 @@ fn unchanged_spirv() -> Vec<u32> {
     let at = s.val(op::LOAD, vec4, &[coord]);
     let xy = s.val(op::VECTOR_SHUFFLE, vec2, &[at, at, 0, 1]);
     let texel_at = s.val(op::CONVERT_F_TO_S, ivec2, &[xy]);
-    let texture = s.val(op::LOAD, sampled, &[plane]);
-    let picture = s.val(op::IMAGE, image, &[texture]);
-    let texel = s.val(op::IMAGE_FETCH, vec4, &[picture, texel_at, spv::LOD, lod]);
-    let out = s.val(op::COMPOSITE_INSERT, vec4, &[opaque, texel, 3]);
+    let fetch = |s: &mut Spirv, binding| {
+        let texture = s.val(op::LOAD, sampled, &[binding]);
+        let picture = s.val(op::IMAGE, image, &[texture]);
+        s.val(op::IMAGE_FETCH, vec4, &[picture, texel_at, spv::LOD, lod])
+    };
+    let texel = fetch(&mut s, plane);
+    let out = if let Some(&ui) = vars.get(3) {
+        let layer = fetch(&mut s, ui);
+        let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[layer, 3]);
+        let foreground = s.val(op::VECTOR_SHUFFLE, vec3, &[layer, layer, 0, 1, 2]);
+        let scene = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
+        let background = if let Some(hdr) = &hdr {
+            if super::hdr_settings::settings().scene_scale() == 1.0 {
+                let energy = s.val(op::DOT, float, &[layer, layer]);
+                let covered = s.val(op::F_ORD_GREATER_THAN, boolean, &[energy, zero]);
+                let pass = s.id();
+                let blend = s.id();
+                s.op(op::SELECTION_MERGE, &[blend, 0]);
+                s.op(op::BRANCH_CONDITIONAL, &[covered, blend, pass]);
+                s.op(op::LABEL, &[pass]);
+                let original = s.val(op::COMPOSITE_INSERT, vec4, &[opaque, texel, 3]);
+                s.op(op::STORE, &[color, original]);
+                s.op(op::RETURN, &[]);
+                s.op(op::LABEL, &[blend]);
+            }
+            hdr.decode_pq(&mut s, scene)
+        } else {
+            scene
+        };
+        let uncovered = s.val(op::F_SUB, float, &[opaque, alpha]);
+        let visible = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[background, uncovered]);
+        let rgb = s.val(op::F_ADD, vec3, &[foreground, visible]);
+        let rgb = hdr.map_or(rgb, |hdr| hdr.encode_pq(&mut s, rgb));
+        s.val(op::COMPOSITE_CONSTRUCT, vec4, &[rgb, opaque])
+    } else {
+        s.val(op::COMPOSITE_INSERT, vec4, &[opaque, texel, 3])
+    };
     s.op(op::STORE, &[color, out]);
     s.op(op::RETURN, &[]);
     s.op(op::FUNCTION_END, &[]);
@@ -1881,6 +1902,7 @@ pub(crate) fn fragment_spirv(
     let f0 = s.float(float, 0.0);
     let f1 = s.float(float, 1.0);
     let half = s.float(float, 0.5);
+    let undo_scale = (transfer == Transfer::EncodeScene).then(|| s.float(float, 1.0 / super::hdr_settings::settings().scene_scale()));
     let minimum_footprint = hdr
         .as_ref()
         .map(|_| s.val(op::CONSTANT_COMPOSITE, vec2, &[f1, f1]));
@@ -1959,7 +1981,8 @@ pub(crate) fn fragment_spirv(
             &[texture, at, spv::LOD, f0],
         );
         let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
-        let (shown, alpha) = if transfer == Transfer::EncodePq {
+        let (shown, alpha) = if matches!(transfer, Transfer::EncodePq | Transfer::EncodeScene) {
+            let rgb = undo_scale.map_or(rgb, |scale| s.val(op::VECTOR_TIMES_SCALAR, vec3, &[rgb, scale]));
             let hdr = hdr.as_ref().expect("made for every transfer but Sdr");
             (hdr.encode_pq(&mut s, rgb), f1)
         } else if transfer == Transfer::PqToSdr {

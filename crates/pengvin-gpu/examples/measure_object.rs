@@ -1,6 +1,6 @@
 //! Measure a compute module from `translation_dump --target nvidia`. Requires `spirv-val`.
 //!
-//! cargo run -p pengvin-gpu --example measure_object -- compute-42-12345.spv
+//! __GL_SHADER_DISK_CACHE=0 cargo run -p pengvin-gpu --example measure_object -- compute-42-12345.spv
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -37,6 +37,7 @@ fn read_compute() -> Result<Vec<u32>, String> {
         .collect();
     let mut instructions = &words[5..];
     while let Some(&op) = instructions.first() {
+        // spirv-val already checked every instruction's word count is non-zero.
         let (instruction, rest) = instructions.split_at((op >> 16) as usize);
         // OpEntryPoint GLCompute %id "main"
         if op & 0xffff == 15

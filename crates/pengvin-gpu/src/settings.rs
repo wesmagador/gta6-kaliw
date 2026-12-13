@@ -43,10 +43,10 @@ pub enum FrameStart {
     Off,
     /// Present-timed: held to its present's deadline less the work learned from the frames before, so that it is ready
     /// right at its present (the design is Hufflez's runtime's).
-    #[default]
     PresentTimed,
     /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
     /// Where the device does not offer it, present-timed.
+    #[default]
     AntiLag,
 }
 

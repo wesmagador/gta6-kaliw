@@ -14,8 +14,10 @@
 //! Limits: ring coverage wraps after 65,536 newer calls; overlapping simultaneous or back-to-back
 //! replays of a reusable command list share slot ids; serialized replays of previously completed
 //! lists are discovered on the 100 ms prefix sweep (so persistent hangs are discovered within
-//! 100 ms, while short replays finishing between sweeps may not be sampled); and an id recorded
-//! but never executed pins the scan cursor until the 65,536-call window passes it.
+//! 100 ms, while short replays finishing between sweeps may not be sampled); an id recorded
+//! but never executed pins the scan cursor until the 65,536-call window passes it; and packed
+//! mesh draws sample the active render phase when `flush_mesh_rows` emits the batch, so if a
+//! phase ends before the flush the logged label may reflect a later phase or be absent.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};

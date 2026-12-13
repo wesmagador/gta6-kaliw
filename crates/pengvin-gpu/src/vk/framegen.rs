@@ -686,7 +686,13 @@ fn submit_locked(
     let Some(submit) = queue_submit(ctx) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let q = queue(ctx).lock();
+    let queue = queue(ctx);
+    let q = queue.lock();
+    if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
+        return unsafe {
+            super::frame_pacer::submit1(ctx, *q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
+        };
+    }
     // SAFETY: the swapchain's submits, on a queue held.
     unsafe { submit(*q, count, submits, fence) }
 }

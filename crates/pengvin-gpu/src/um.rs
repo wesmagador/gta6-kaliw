@@ -3770,8 +3770,9 @@ impl Um {
         let (budget, usage) = ctx.heap_budget(heap)?;
         let mut free = budget.saturating_sub(usage);
         let headroom = ctx.heap_headroom(heap);
+        let physical = crate::d3d12x::slot_map::refresh_budget();
         if budget != 0
-            && (tight() || free < 2 * headroom)
+            && (tight() || free < 2 * headroom || physical.vram_low())
             && crate::d3d12x::streamed::trim_heap(heap, free < headroom)
         {
             let (budget, usage) = ctx.heap_budget(heap)?;

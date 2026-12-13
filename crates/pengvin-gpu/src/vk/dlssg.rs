@@ -1642,11 +1642,15 @@ impl Generator {
         Ok(())
     }
 
-    /// Records, after the real frame was composed into `real` (in PRESENT_SRC): its copy to our backbuffer, then
-    /// for each of `generated` (acquired, contents undefined; in presentation order) an evaluation at its place
-    /// between the frames into our output and the output's copy into it; all swapchain images end in PRESENT_SRC.
-    /// When an evaluation fails, it and the later ones get the real frame.
-    pub(crate) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, g: Generation, real: VkImage, generated: &[VkImage]) -> usize {
+    pub(crate) fn record(
+        &mut self,
+        cmd: VkCommandBuffer,
+        slot: usize,
+        g: Generation,
+        real: VkImage,
+        generated: &[VkImage],
+        compose: Option<&dyn Fn(usize, VkImageView)>,
+    ) -> usize {
         let ctx = self.ctx;
         let (Some(back), Some(out), Some(feature)) = (self.backbuffer.as_ref(), self.output.as_ref(), self.feature.as_mut()) else {
             return 0;
@@ -1654,8 +1658,10 @@ impl Generator {
         let size = back.size;
         let mut first: Vec<_> = [back.to_general(), out.to_general()].into_iter().flatten().collect();
         first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
-        for &image in generated {
-            first.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+        if compose.is_none() {
+            for &image in generated {
+                first.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+            }
         }
         barrier(ctx, cmd, &first);
         blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
@@ -1671,7 +1677,6 @@ impl Generator {
         let depth_res = g.inputs.depth.resource(false);
         let motion_res = g.inputs.motion.resource(false);
         p.ptr(c"DLSSG.Backbuffer", &back_res);
-        // Lite takes no separate HUD: the hudless input is the frame itself.
         p.ptr(c"DLSSG.HUDLess", &back_res);
         p.ptr(c"DLSSG.Depth", &depth_res);
         p.ptr(c"DLSSG.MVecs", &motion_res);
@@ -1738,15 +1743,23 @@ impl Generator {
                 }
             }
             barrier(ctx, cmd, &[]);
-            let source = if k < made { out.image } else { back.image };
-            blit(ctx, cmd, (source, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
+            let source = if k < made { out } else { back };
+            if let Some(compose) = compose {
+                compose(k, source.view);
+            } else {
+                blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
+            }
             barrier(ctx, cmd, &[]);
         }
-        let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
-        for &image in generated {
-            last.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
+        if let Some(compose) = compose {
+            compose(generated.len(), back.view);
+        } else {
+            let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
+            for &image in generated {
+                last.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
+            }
+            barrier(ctx, cmd, &last);
         }
-        barrier(ctx, cmd, &last);
         self.in_flight[slot] = Some(g.inputs);
         made
     }
@@ -2208,7 +2221,7 @@ mod tests {
                             unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &info) };
                         }
                         barrier(ctx, cmd, &[image_barrier(real.image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)]);
-                        g.record(cmd, 0, generation, real.image, &targets[..n]);
+                        g.record(cmd, 0, generation, real.image, &targets[..n], None);
                         for (k, &image) in targets[..n].iter().enumerate() {
                             barrier(ctx, cmd, &[image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)]);
                             let r = region(k * frame_bytes, colour, [w, h]);

@@ -2969,13 +2969,29 @@ impl VkBackend {
         } else {
             batches
         };
-        let res = unsafe {
-            (self.fns.queue_submit2)(
-                *queue,
-                submission.len() as u32,
-                submission.as_ptr(),
-                VK_NULL_HANDLE,
-            )
+        let res = if lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active() {
+            const _: () = assert!(
+                size_of::<VkSubmitInfo2>() == size_of::<crate::vk::ffi::VkSubmitInfo2>()
+            );
+            // SAFETY: identical #[repr(C)] Vulkan VkSubmitInfo2 layout, and `queue` is held.
+            let ffi_submits = unsafe {
+                std::slice::from_raw_parts(
+                    submission.as_ptr().cast::<crate::vk::ffi::VkSubmitInfo2>(),
+                    submission.len(),
+                )
+            };
+            unsafe {
+                crate::vk::frame_pacer::submit2(self.ctx, *queue, ffi_submits, VK_NULL_HANDLE)
+            }
+        } else {
+            unsafe {
+                (self.fns.queue_submit2)(
+                    *queue,
+                    submission.len() as u32,
+                    submission.as_ptr(),
+                    VK_NULL_HANDLE,
+                )
+            }
         };
         let handle = *queue;
         if res == VK_SUCCESS && crate::vk::probe::on() {

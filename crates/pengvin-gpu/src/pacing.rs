@@ -61,6 +61,10 @@ pub(crate) trait Clock: Send + Sync {
 
 struct System;
 
+pub(crate) fn sleep_until(deadline: u64) {
+    System.sleep_until(deadline);
+}
+
 impl Clock for System {
     fn now(&self) -> u64 {
         crate::frame::monotonic_ns()
@@ -514,8 +518,10 @@ impl Policy {
         self.state().note_sim_paced(Some(frame), woke);
     }
 
-    /// The title's pace wait for `frame`, with Anti-Lag 2: RADV holds it at its INPUT update, numbered as the token the
-    /// frame will be handed (pace waits are bound to origin tokens in turn), which its present's PRESENT update carries.
+    /// The title's pace wait for `frame`, with Anti-Lag 2: RADV (or PengVIn's title-frame GPU pacer under frame
+    /// generation) holds it at its INPUT update, numbered as the token the frame will be handed (pace waits are bound
+    /// to origin tokens in turn), which its present's PRESENT update carries. Falls back to `pace_sim_origin` only if
+    /// the device cannot run either pacer.
     pub(crate) fn anti_lag_input(&self, frame: u64) {
         let index = {
             let st = self.state();
@@ -524,7 +530,10 @@ impl Policy {
             }
             crate::frame::current() + 1 + st.pending_wakes.len() as u64
         };
-        crate::vk::anti_lag::input(index);
+        if !crate::vk::anti_lag::input(index) {
+            self.pace_sim_origin(frame);
+            return;
+        }
         let woke = self.clock.now();
         self.state().note_sim_paced(Some(frame), woke);
     }

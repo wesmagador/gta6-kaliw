@@ -1697,6 +1697,7 @@ pub(crate) enum Why {
     Translation(String),
     Driver(String),
     Unbuilt(&'static str),
+    NotStored(&'static str),
 }
 
 impl Refusal {
@@ -2081,7 +2082,7 @@ fn store_objects(vk: &backend::VkBackend, stages: &[MadeStage]) -> Result<(), St
 fn stored(vk: &backend::VkBackend, name: impl FnOnce() -> String, stages: &[MadeStage]) -> (Built, Option<Refusal>) {
     if let Err(why) = store_objects(vk, stages) {
         tracing::warn!(%why, "a precompiled stage object's binary is not in the store");
-        return (Built::Failed, Refusal::new(name(), Why::Unbuilt("a stage object's binary was not stored")));
+        return (Built::Failed, Refusal::new(name(), Why::NotStored("a stage object's binary was not stored")));
     }
     let compiled = stages.iter().any(|stage| stage.made == Made::Compiled);
     (if compiled { Built::Compiled } else { Built::Cached }, None)
@@ -2487,7 +2488,7 @@ pub(crate) fn build_merged_compute(members: &[&NativeProgram], counted: bool) ->
         let key = compute_input(vk, &cs.patched_code(), &compute_options(cs, counted)).key();
         if let Err(e) = vk.store_merged(&key, &translation, variant as u32) {
             tracing::warn!(%e, "a merged program's record was not stored");
-            return (Built::Failed, Refusal::new(name(), Why::Unbuilt("a merged program's record was not stored")));
+            return (Built::Failed, Refusal::new(name(), Why::NotStored("a merged program's record was not stored")));
         }
     }
     built

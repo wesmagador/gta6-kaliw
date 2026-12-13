@@ -8,6 +8,7 @@ pub mod dlssg;
 pub(crate) mod directory;
 pub mod feed;
 pub mod ffi;
+pub(crate) mod frame_pacer;
 pub mod framegen;
 pub mod harness;
 pub mod hdr_surface;

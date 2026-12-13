@@ -329,8 +329,12 @@ pub fn merge(programs: &[&[u8]]) -> Result<Merged, String> {
         }
         let to = wants.iter().map(|&(_, t)| t).min().ok_or("a branch no program takes")?;
         for &(v, t) in &wants {
-            let skipped = offset.iter().zip(&masks).filter(|&(&o, _)| o >= to && o < t);
-            if skipped.into_iter().any(|(_, &m)| m & 1 << v != 0) {
+            if t == to {
+                continue;
+            }
+            let start = offset.partition_point(|&o| o < to);
+            let stop = offset.partition_point(|&o| o < t);
+            if masks[start..stop].iter().any(|&m| m & 1 << v != 0) {
                 return Err(format!("a shared branch at {:#x} cannot land where program {v} expects", offset[k]));
             }
         }
@@ -453,11 +457,7 @@ fn check(merged: &Merged, lists: &[Vec<Instruction>], n: usize) -> Result<(), St
             }
             if is_branch(want) {
                 let t = target(got);
-                let lands = insts
-                    .iter()
-                    .find(|i| i.offset >= t && merged.variants.mask(i.offset).is_none_or(|m| m & 1 << v != 0))
-                    .and_then(|i| mine.iter().position(|x| x.offset == i.offset))
-                    .unwrap_or(list.len());
+                let lands = mine.partition_point(|x| x.offset < t);
                 let expect = index.get(&target(want)).copied().unwrap_or(list.len());
                 if lands != expect {
                     return Err(format!("program {v}'s branch {k} lands on instruction {lands}, not {expect}"));
@@ -494,7 +494,7 @@ mod tests {
     fn a_merge_keeps_shared_instructions_once_and_marks_each_programs_own() {
         let add = || valu("v_add_nc_u32", 1, 1, 2);
         type Case<'a> = (&'a str, Vec<Vec<u32>>, Vec<Vec<u32>>, &'a [&'a str], &'a [(u32, u32)]);
-        let cases: [Case<'_>; 3] = [
+        let cases: [Case<'_>; 4] = [
             (
                 "one instruction differs",
                 vec![add(), valu("v_xor_b32", 3, 1, 2)],
@@ -515,6 +515,13 @@ mod tests {
                 vec![branch_over(1), valu("v_sub_nc_u32", 1, 1, 2), valu("v_xor_b32", 3, 1, 2)],
                 &["s_cbranch_scc1", "v_add_nc_u32", "v_sub_nc_u32", "v_xor_b32", "s_endpgm"],
                 &[(4, 1), (8, 2)],
+            ),
+            (
+                "a shared branch lands on the first program's nop and the second program's end",
+                vec![branch_over(0), nop()],
+                vec![branch_over(0)],
+                &["s_cbranch_scc1", "s_nop", "s_endpgm"],
+                &[(4, 1)],
             ),
         ];
         for (name, a, b, want, guards) in cases {

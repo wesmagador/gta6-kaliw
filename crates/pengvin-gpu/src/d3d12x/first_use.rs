@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::Mutex;
 
+use crate::vk::host::Descriptors;
+use super::object_store;
 use super::pipeline::{self, CompactCompute, Targets};
 
 const USES: &str = "first-use.bin";
@@ -571,19 +573,13 @@ fn replace(dir: &std::path::Path, name: &str, out: &[u8]) -> std::io::Result<()>
 }
 
 pub(crate) fn rewrite_uses(
+    cache: &Path,
     uses: &[Use],
     snapshot: &UsesSnapshot,
-    stamp: Option<&[u8; 32]>,
+    seed: &[u8; 32],
+    descriptors: Option<Descriptors>,
 ) -> std::io::Result<bool> {
-    rewrite_uses_in(&super::object_store::shaders_dir(), uses, snapshot, stamp)
-}
-
-fn rewrite_uses_in(
-    dir: &Path,
-    uses: &[Use],
-    snapshot: &UsesSnapshot,
-    stamp: Option<&[u8; 32]>,
-) -> std::io::Result<bool> {
+    let dir = &object_store::shaders_in(cache);
     if JOURNAL.get().is_some() {
         return Err(std::io::Error::other("this process appends to the journal"));
     }
@@ -606,9 +602,7 @@ fn rewrite_uses_in(
         if masked.len() > MASKED_MAGIC.len() || dir.join(MASKED).exists() {
             replace(dir, MASKED, &masked)?;
         }
-        if let Some(seed) = stamp {
-            keep_stamp(dir, seed)?;
-        }
+        keep_stamp(cache, USES_STAMP, &uses_stamp_in(dir, seed)?, descriptors)?;
         Ok(true)
     })?
 }
@@ -671,22 +665,33 @@ fn uses_stamp_in(dir: &Path, seed: &[u8; 32]) -> std::io::Result<[u8; 32]> {
     Ok(*h.finalize().as_bytes())
 }
 
-pub(crate) fn unchanged_since_last_precompile(seed: &[u8; 32]) -> bool {
-    unchanged_in(&super::object_store::shaders_dir(), seed)
-}
-
-pub(crate) fn unchanged_in(dir: &Path, seed: &[u8; 32]) -> bool {
+pub(crate) fn unchanged_in(cache: &Path, seed: &[u8; 32]) -> bool {
+    let dir = &object_store::shaders_in(cache);
     locked(dir, || {
-        let kept = std::fs::read(dir.join(USES_STAMP)).ok()?;
-        Some(uses_stamp_in(dir, seed).ok()?.as_slice() == kept.as_slice())
+        uses_stamp_in(dir, seed).is_ok_and(|stamp| stamp_matches(cache, USES_STAMP, &stamp))
     })
-    .ok()
-    .flatten()
     .unwrap_or(false)
 }
 
-fn keep_stamp(dir: &Path, seed: &[u8; 32]) -> std::io::Result<()> {
-    replace(dir, USES_STAMP, &uses_stamp_in(dir, seed)?)
+pub(super) fn stamp_matches(cache: &Path, name: &str, stamp: &[u8; 32]) -> bool {
+    let Ok(data) = std::fs::read(object_store::objects_in(cache).join(name)) else { return false };
+    match data.strip_prefix(stamp) {
+        Some([0]) => true,
+        Some([1]) => super::descriptors::indexed::literals_intact(&object_store::shaders_in(cache)),
+        _ => false,
+    }
+}
+
+pub(super) fn keep_stamp(
+    cache: &Path,
+    name: &str,
+    stamp: &[u8; 32],
+    descriptors: Option<Descriptors>,
+) -> std::io::Result<()> {
+    let Some(mode) = descriptors else { return Ok(()) };
+    let mut data = stamp.to_vec();
+    data.push(u8::from(mode == Descriptors::Indexed));
+    replace(&object_store::objects_in(cache), name, &data)
 }
 
 // Console 16-bit depth+stencil (DXGI 118..=120) maps to D16_UNORM_S8_UINT where supported and falls back
@@ -1033,4 +1038,54 @@ pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
         .chain(parse_origins(&kept))
         .map(|(id, kind, payload)| (id, (kind, payload.to_vec())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12x::precompile;
+
+    #[test]
+    fn precompile_skips_only_while_the_store_will_survive_opening() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let dir = object_store::shaders_in(cache);
+        let objects = object_store::objects_in(cache);
+        let literals = dir.join("literal-samplers.bin");
+        let seed = *blake3::hash(b"pass").as_bytes();
+        let check = |first, all| {
+            let left = precompile::left(cache, "pass");
+            assert_eq!((left.first_uses, left.all), (first, all));
+        };
+        let finish = |descriptors, all| {
+            std::fs::create_dir_all(&objects).unwrap();
+            assert!(rewrite_uses(cache, &[], &raw_uses(&dir), &seed, descriptors).unwrap());
+            if all {
+                keep_stamp(cache, precompile::COMPLETE, &seed, descriptors).unwrap();
+            }
+        };
+
+        finish(Some(Descriptors::Native), true);
+        check(false, false);
+        std::fs::write(&literals, b"VLITSMP3").unwrap();
+        finish(Some(Descriptors::Indexed), true);
+        let mut data = b"VLITSMP3".to_vec();
+        data.extend([0; 17]);
+        std::fs::write(&literals, &data).unwrap();
+        check(false, false);
+        data[24] = 2;
+        for damaged in [&data[..], &data[..24], b"bad magic"] {
+            std::fs::write(&literals, damaged).unwrap();
+            check(true, true);
+        }
+        std::fs::remove_file(&literals).unwrap();
+        check(true, true);
+        std::fs::write(&literals, b"VLITSMP3").unwrap();
+        std::fs::remove_dir_all(&objects).unwrap();
+        check(true, true);
+        finish(None, true);
+        check(true, true);
+        finish(Some(Descriptors::Indexed), false);
+        check(false, true);
+    }
 }

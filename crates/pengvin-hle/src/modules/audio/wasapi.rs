@@ -2790,7 +2790,7 @@ mod tests {
                 std::slice::from_raw_parts_mut(data.cast::<i16>(), frames as usize * 2).fill(16_384);
                 assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, frames, 0), S_OK);
             };
-            // The sink's reserve (25 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
+            // The sink's reserve (40 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
             // the queue is empty and has its whole buffer to write, however much of it fills the reserve.
             let mut reserve = super::super::sink::reserve_frames(44_100) as u32;
             while reserve > 0 {

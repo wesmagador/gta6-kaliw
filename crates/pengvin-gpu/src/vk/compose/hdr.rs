@@ -148,7 +148,7 @@ impl HdrTransfer {
     pub(super) fn linear_to_sdr(&self, s: &mut Spirv, rgb: u32) -> u32 {
         let converted = self
             .bt2020_to_709
-            .map(|row| s.val(OP_DOT, self.float, &[row, rgb]));
+            .map(|row| s.val(op::DOT, self.float, &[row, rgb]));
         let linear_709 = s.val(op::COMPOSITE_CONSTRUCT, self.vec3, &converted);
         let sdr = s.val(
             op::VECTOR_TIMES_SCALAR,
@@ -165,7 +165,7 @@ impl HdrTransfer {
     pub(super) fn sdr_to_linear(&self, s: &mut Spirv, rgb: u32) -> u32 {
         let converted = self
             .bt709_to_2020
-            .map(|row| s.val(OP_DOT, self.float, &[row, rgb]));
+            .map(|row| s.val(op::DOT, self.float, &[row, rgb]));
         let linear_2020 = s.val(op::COMPOSITE_CONSTRUCT, self.vec3, &converted);
         s.val(
             op::VECTOR_TIMES_SCALAR,
@@ -174,5 +174,3 @@ impl HdrTransfer {
         )
     }
 }
-
-const OP_DOT: u16 = 148;

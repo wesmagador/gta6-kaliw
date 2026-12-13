@@ -358,6 +358,7 @@ pub const VK_COMMAND_POOL_CREATE_TRANSIENT_BIT: VkFlags = 0x0000_0001;
 pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002;
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
+pub const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: VkFlags = 0x0000_0004;
 
 pub const VK_FILTER_NEAREST: u32 = 0;
 pub const VK_FILTER_LINEAR: u32 = 1;
@@ -455,6 +456,7 @@ pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
 pub const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
 pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub const VK_RESOLVE_MODE_NONE: u32 = 0;
 
@@ -2161,6 +2163,7 @@ pub struct VkCommandBufferBeginInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkSemaphoreSubmitInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2171,6 +2174,7 @@ pub struct VkSemaphoreSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkCommandBufferSubmitInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2179,6 +2183,23 @@ pub struct VkCommandBufferSubmitInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSubmitInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub waitSemaphoreCount: u32,
+    pub pWaitSemaphores: *const VkSemaphore,
+    pub pWaitDstStageMask: *const VkFlags,
+    pub commandBufferCount: u32,
+    pub pCommandBuffers: *const VkCommandBuffer,
+    pub signalSemaphoreCount: u32,
+    pub pSignalSemaphores: *const VkSemaphore,
+}
+
+const _: () = assert!(size_of::<VkSubmitInfo>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkSubmitInfo2 {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -3287,7 +3308,8 @@ impl VkInstanceFns {
             get_physical_device_surface_present_modes_khr: opt!(
                 c"vkGetPhysicalDeviceSurfacePresentModesKHR"
             ),
-            get_physical_device_calibrateable_time_domains_khr: opt!(c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"),
+            get_physical_device_calibrateable_time_domains_khr: opt!(c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR")
+                .or_else(|| opt!(c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT")),
         })
     }
 }
@@ -3386,6 +3408,7 @@ pub struct VkDeviceFns {
     pub create_query_pool: PFN_vkCreateQueryPool,
     pub destroy_query_pool: PFN_vkDestroyQueryPool,
     pub cmd_reset_query_pool: PFN_vkCmdResetQueryPool,
+    pub reset_query_pool: Option<PFN_vkResetQueryPool>,
     pub cmd_write_timestamp2: PFN_vkCmdWriteTimestamp2,
     pub cmd_copy_query_pool_results: PFN_vkCmdCopyQueryPoolResults,
     pub get_query_pool_results: PFN_vkGetQueryPoolResults,
@@ -3531,6 +3554,7 @@ impl VkDeviceFns {
             create_query_pool: req!(c"vkCreateQueryPool"),
             destroy_query_pool: req!(c"vkDestroyQueryPool"),
             cmd_reset_query_pool: req!(c"vkCmdResetQueryPool"),
+            reset_query_pool: opt!(c"vkResetQueryPool"),
             cmd_write_timestamp2: req!(c"vkCmdWriteTimestamp2"),
             cmd_copy_query_pool_results: req!(c"vkCmdCopyQueryPoolResults"),
             get_query_pool_results: req!(c"vkGetQueryPoolResults"),
@@ -3569,7 +3593,8 @@ impl VkDeviceFns {
             get_past_presentation_timing_ext: opt!(c"vkGetPastPresentationTimingEXT"),
             get_swapchain_timing_properties_ext: opt!(c"vkGetSwapchainTimingPropertiesEXT"),
             get_swapchain_time_domain_properties_ext: opt!(c"vkGetSwapchainTimeDomainPropertiesEXT"),
-            get_calibrated_timestamps_khr: opt!(c"vkGetCalibratedTimestampsKHR"),
+            get_calibrated_timestamps_khr: opt!(c"vkGetCalibratedTimestampsKHR")
+                .or_else(|| opt!(c"vkGetCalibratedTimestampsEXT")),
             set_hdr_metadata_ext: opt!(c"vkSetHdrMetadataEXT"),
             anti_lag_update_amd: opt!(c"vkAntiLagUpdateAMD"),
         };
@@ -3645,6 +3670,8 @@ pub type PFN_vkDestroyQueryPool =
     unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
 pub type PFN_vkCmdResetQueryPool =
     unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
+pub type PFN_vkResetQueryPool =
+    unsafe extern "system" fn(VkDevice, VkQueryPool, u32, u32);
 pub type PFN_vkCmdWriteTimestamp2 =
     unsafe extern "system" fn(VkCommandBuffer, VkFlags64, VkQueryPool, u32);
 pub type PFN_vkCmdCopyQueryPoolResults = unsafe extern "system" fn(

@@ -1979,7 +1979,7 @@ fn conditions(key: &str) -> Option<(&str, [u64; 4])> {
     let id_of = |term: &str| -> u64 {
         let (name, mark) = match term.strip_prefix("exclusive ") {
             Some(name) => (name.trim(), EXCLUSIVE_MARK),
-            None => (term, 0),
+            None => term.strip_prefix("prompt ").map_or((term, 0), |name| (name.trim(), PROMPT_CONDITION_MARK)),
         };
         let id = name
             .strip_prefix("0x")
@@ -2171,11 +2171,16 @@ fn pad_button(name: &str) -> Option<u32> {
 /// has a key, though the binds file gives it none. Only keys the binds file does not name work by
 /// their native line.
 fn native_key_has(id: u32) -> bool {
-    let named: Vec<u32> = {
-        let deep = DEEP.get().map(|d| d.iter().map(|(k, _)| real_key(*k)).collect::<Vec<_>>()).unwrap_or_default();
-        let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner());
-        deep.into_iter().chain(conds.iter().map(|c| c.0)).collect()
-    };
+    let named = DEEP.get().map_or(&[][..], Vec::as_slice);
+    let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner());
+    let named: Vec<u32> = named.iter().filter_map(|(vk, _)| {
+        match conds.iter().find(|c| c.1 == *vk) {
+            Some(c) if c.2.iter().any(|id| id & PROMPT_CONDITION_MARK != 0) => None,
+            Some(c) => Some(c.0),
+            None => Some(*vk),
+        }
+    }).collect();
+    drop(conds);
     KEY_MAP
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2224,7 +2229,7 @@ fn first_key_of(id: u32) -> Option<u32> {
 /// condition always does; a conditional one while its condition lets it through.
 fn key_live(base: usize, conds: &[(u32, u32, [u64; 4])], vk: u32) -> bool {
     match conds.iter().find(|c| c.1 == vk) {
-        Some(c) => base != 0 && cond_blocked(base, &c.2).is_empty(),
+        Some(c) => base != 0 && cond_blocked(base, c.0, &c.2).is_empty(),
         None => true,
     }
 }
@@ -2272,10 +2277,7 @@ pub fn pause_keys() -> Vec<u8> {
     let base = IMAGE.load(Ordering::Relaxed);
     let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
     keys.into_iter()
-        .filter(|&vk| match conds.iter().find(|c| c.1 == vk) {
-            Some(c) => base != 0 && cond_blocked(base, &c.2).is_empty(),
-            None => true,
-        })
+        .filter(|&vk| key_live(base, &conds, vk))
         .filter_map(|vk| u8::try_from(real_key(vk)).ok())
         .collect()
 }
@@ -2493,12 +2495,14 @@ fn prompt_button(me: &Relay, key: u32, kind: u32) {
     }
 }
 
-fn cond_blocked(base: usize, cond: &[u64; 4]) -> Vec<u64> {
+fn cond_blocked(base: usize, key: u32, cond: &[u64; 4]) -> Vec<u64> {
     cond.iter()
         .filter(|&&id| id != 0)
         .filter(|&&id| {
             let action = id as u32;
-            let active = if id & EXCLUSIVE_MARK != 0 {
+            let active = if id & PROMPT_CONDITION_MARK != 0 {
+                prompt_showing(key).is_some_and(|p| p.action == Some(action))
+            } else if id & EXCLUSIVE_MARK != 0 {
                 exclusive::now(base, find_action(base, action, &mut 0))
             } else {
                 cond_active(base, action)
@@ -2560,7 +2564,7 @@ fn bound_key(key: u32, kind: u32) -> bool {
         return false;
     }
     match kind {
-        7 => conds.iter().any(|c| cond_blocked(base, &c.2).is_empty()),
+        7 => conds.iter().any(|c| cond_blocked(base, c.0, &c.2).is_empty()),
         11 => {
             let held = DEEP_COND_HELD.lock().unwrap_or_else(|p| p.into_inner());
             conds.iter().any(|c| held.contains(&c.1))
@@ -2599,6 +2603,7 @@ static DEEP_CONDS: pengvin_probe::Mutex<Vec<(u32, u32, [u64; 4])>> = pengvin_pro
 /// `if` both ways, and its `unless` and `if` keys were one).
 const IF_MARK: u64 = 1 << 32;
 const EXCLUSIVE_MARK: u64 = 1 << 33;
+const PROMPT_CONDITION_MARK: u64 = 1 << 34;
 static DEEP_COND_HELD: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
 
 /// The source map slot of `code` (its 0x78 bytes start at the code), for `dev.rico.listen`.
@@ -2732,7 +2737,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
         for (_, stand_in, cond) in conds {
             let mut held = DEEP_COND_HELD.lock().unwrap_or_else(|p| p.into_inner());
             let pressed = held.contains(&stand_in);
-            let blocked = cond_blocked(base, &cond);
+            let blocked = cond_blocked(base, key, &cond);
             if kind == 7 && !pressed {
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 200 {

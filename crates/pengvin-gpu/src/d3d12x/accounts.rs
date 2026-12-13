@@ -33,6 +33,10 @@ pub(crate) struct BudgetSample {
 }
 
 impl BudgetSample {
+    pub(crate) fn vram_low(self) -> bool {
+        self.vram_total.saturating_sub(self.vram_used) < vram_reserve_bytes(self.vram_total)
+    }
+
     pub(crate) fn gtt_deficit(self) -> u64 {
         if self.gtt_total == 0 {
             return 0;

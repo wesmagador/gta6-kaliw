@@ -429,6 +429,11 @@ impl Card for NativeViews {
         }
     }
 
+    fn released(&self, handle: u64) {
+        let id = crate::d3d12x::slot_map::handle_image(handle);
+        crate::d3d12x::release_slots::forget(&[id]);
+    }
+
     fn arm_counts(&self) -> Vec<(&'static str, u64)> {
         let c = self.counts();
         vec![

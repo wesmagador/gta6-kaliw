@@ -968,9 +968,10 @@ impl SwapchainPresenter {
 
         self.ctx.wait_fence(fence)?;
 
-        let framegen_off = self.framegen.is_none();
+        let layer = crate::hud::BenchmarkLayer::for_present();
+        let allow_dlssg = self.framegen.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
         let mut generation = None;
-        if let Some(dlssg) = self.dlssg.as_mut().filter(|_| framegen_off) {
+        if let Some(dlssg) = self.dlssg.as_mut().filter(|_| allow_dlssg) {
             if dlssg.reserve(self.acquirable) {
                 self.needs_recreate = true;
             }
@@ -1092,10 +1093,22 @@ impl SwapchainPresenter {
 
         let image = image_index as usize;
         let sdr_output = self.format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-        let over = match (&self.framegen, &self.composer, &hdr_composition) {
-            (Some(framegen), Some(composer), None) if framegen.shows_over() => composer.split(planes, self.extent, sdr_output),
-            _ => None,
+        let presenting = self.framegen.as_mut().map(|fg| fg.configure(self.swapchain));
+        let present_fn = match self.framegen.as_ref() {
+            Some(fg) => fg.present(),
+            None => self.ctx.dev.queue_present_khr.unwrap(),
         };
+        let amd_over = self.framegen.as_ref().is_some_and(|fg| fg.shows_over());
+        let over = self.composer.as_ref().filter(|_| amd_over || generation.is_some()).and_then(|composer| {
+            let mut over = composer.split(planes, self.extent, sdr_output)?;
+            composer.cache_layer(&mut over, self.extent, amd_over)?;
+            if planes.len() > 1 {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(hdr10, amd_over, planes = planes.len(),
+                    "frame generation: interpolating the scene without the title's UI"));
+            }
+            Some(over)
+        });
         let mut curtain = false;
         let mut hud = HudPresent::default();
         let mut hud_query = false;
@@ -1104,7 +1117,6 @@ impl SwapchainPresenter {
         let mut dlssg_timing = None;
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
-            let layer = crate::hud::BenchmarkLayer::for_present();
             let level = pengvin_core::hud::level();
             if generation.is_some() && crate::hud::enabled(level) {
                 dlssg_timing = self.present_timing.ok();
@@ -1112,8 +1124,7 @@ impl SwapchainPresenter {
             let picture = crate::hud::Picture {
                 image: self.images[image],
                 extent: self.extent,
-                title: planes.iter().map(|p| (p.image.desc.width, p.image.desc.height))
-                    .max_by_key(|&(w, h)| u64::from(w) * u64::from(h)).unwrap_or_default(),
+                title: (planes[0].image.desc.width, planes[0].image.desc.height),
                 format: self.format.format,
                 pq: hdr10,
                 shown: if self.framegen.is_some() {
@@ -1124,82 +1135,58 @@ impl SwapchainPresenter {
                     None
                 },
             };
-            if self.framegen.is_some() {
-                // AMD generates from the image it is handed: the panel goes onto each frame it shows.
-                if let Some(composition) = &hdr_composition {
-                    composer.record_prepared_hdr10(
-                        cmd,
-                        composition,
-                        self.images[image],
-                        self.views[image],
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    );
-                } else if over.is_some() {
-                    composer.record_scene(
-                        cmd,
-                        planes,
-                        self.images[image],
-                        self.views[image],
-                        self.extent,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    );
-                } else {
-                    composer.record(
-                        cmd,
-                        planes,
-                        self.images[image],
-                        self.views[image],
-                        self.extent,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        sdr_output,
-                    );
-                }
-                if hud_after_generation(
-                    self.framegen.as_ref().is_some_and(|framegen| framegen.shows_over()),
-                    over.is_some(),
-                ) {
-                    shown_hud = self.hud.record_held(self.ctx, cmd, slot, &picture);
-                } else {
-                    self.hud.record(self.ctx, cmd, slot, &picture);
-                }
-            } else {
+            let plane = if self.framegen.is_none() {
                 let plane = self.hud.prepare(self.ctx, cmd, slot, &picture, &layer, level);
                 hud.cpu_ns = started.map(|start| start.elapsed().as_nanos() as u64);
                 hud.no_plane = !crate::hud::enabled(level);
-                if let Some(plane) = plane {
-                    let drawn = composer.record_with_perf_hud(
-                        cmd, planes, picture.image, self.views[image], picture.extent,
-                        sdr_output,
-                        hdr_composition.as_ref(),
-                        PerfHud { plane, query: query.as_ref().map(|query| query.pool) },
-                    );
-                    hud.cpu_ns = hud.cpu_ns.zip(drawn).map(|(prepare, draw)| prepare + draw);
-                    hud_query = drawn.is_some();
-                } else if let Some(composition) = &hdr_composition {
+                plane.map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool) })
+            } else {
+                None
+            };
+            let drawn = if let Some(over) = &over {
+                composer.record_scene(cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                composer.record_layer(cmd, self.extent, over, plane)
+            } else if let Some(plane) = plane {
+                composer.record_with_perf_hud(
+                    cmd, planes, picture.image, self.views[image], picture.extent,
+                    sdr_output, hdr_composition.as_ref(), plane,
+                )
+            } else {
+                if let Some(composition) = &hdr_composition {
                     composer.record_prepared_hdr10(
-                        cmd,
-                        composition,
-                        self.images[image],
-                        self.views[image],
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        cmd, composition, picture.image, self.views[image], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                     );
                 } else {
                     composer.record(
-                        cmd,
-                        planes,
-                        self.images[image],
-                        self.views[image],
-                        self.extent,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        sdr_output,
+                        cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, sdr_output,
                     );
+                }
+                None
+            };
+            if let Some(draw) = drawn {
+                hud.cpu_ns = hud.cpu_ns.map(|prepare| prepare + draw);
+                hud_query = true;
+            }
+            if self.framegen.is_some() {
+                if hud_after_generation(amd_over, over.is_some()) {
+                    shown_hud = self.hud.record_held(self.ctx, cmd, slot, &picture);
+                } else {
+                    self.hud.record(self.ctx, cmd, slot, &picture);
                 }
             }
             curtain = self.hud.record_benchmark(self.ctx, cmd, slot, &picture, layer);
             if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
                 let targets: Vec<_> = generated_images.iter().map(|&i| self.images[i as usize]).collect();
                 let (ready, values) = (generation.ready, generation.values);
-                let made = dlssg.record(cmd, slot, generation, self.images[image], &targets);
+                let combine = over.as_ref().map(|over| |k: usize, source| {
+                    let i = generated_images.get(k).copied().unwrap_or(image_index) as usize;
+                    composer.combine_layer(
+                        cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
+                        (self.images[i], self.views[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
+                    );
+                });
+                let made = dlssg.record(cmd, slot, generation, picture.image, &targets,
+                    combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView)));
                 recorded = Some((ready, values, made));
             }
         }
@@ -1289,15 +1276,6 @@ impl SwapchainPresenter {
             self.needs_recreate |= dlssg.flush();
         }
 
-        // Held through AMD's present, which takes the frame configured now.
-        let mut presenting = None;
-        let present_fn = match &mut self.framegen {
-            Some(framegen) => {
-                presenting = Some(framegen.configure(self.swapchain));
-                framegen.present()
-            }
-            None => self.ctx.dev.queue_present_khr.unwrap(),
-        };
         let present_id = self.present_ids.is_ok().then(super::shown::next_id);
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(self.swapchain);
         let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
@@ -1349,6 +1327,7 @@ impl SwapchainPresenter {
         if present_accepted(pres_res) {
             crate::upscaler::rendered(direct);
         }
+        super::anti_lag::present_done();
         let timed = match (present_id, &guard) {
             (Some(id), Some(guard)) if timing_asked => super::shown::time_asked(guard, self.swapchain, id, pres_res),
             _ => false,
@@ -1496,10 +1475,6 @@ impl Drop for SwapchainPresenter {
     }
 }
 
-/// Whether the performance HUD is copied onto each frame AMD shows, after generation, instead of
-/// being recorded into the image generation interpolates. AMD composes over the title's planes
-/// whenever its swapchain shows over them; `split` only says the composer could split an SDR frame,
-/// so on HDR output the panel is still held back from the generated image.
 fn hud_after_generation(shows_over: bool, split: bool) -> bool {
     shows_over || split
 }

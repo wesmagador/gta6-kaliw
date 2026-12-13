@@ -18,7 +18,7 @@ use crate::vk::host::PrecompileBuckets;
 
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
-const COMPLETE: &str = "precompile-complete.stamp";
+pub(super) const COMPLETE: &str = "precompile-complete.stamp";
 
 pub struct Left {
     pub first_uses: bool,
@@ -30,8 +30,8 @@ pub fn left(cache: &Path, stamp: &str) -> Left {
     let seed = *blake3::hash(stamp.as_bytes()).as_bytes();
     let dir = super::object_store::shaders_in(cache);
     Left {
-        first_uses: !first_use::unchanged_in(&dir, &seed),
-        all: std::fs::read(dir.join(COMPLETE)).ok().as_deref() != Some(seed.as_slice()),
+        first_uses: !first_use::unchanged_in(cache, &seed),
+        all: !first_use::stamp_matches(cache, COMPLETE, &seed),
         poisoned: std::fs::read_to_string(dir.join(POISONED))
             .ok()
             .map(|text| text.trim_end().to_owned())
@@ -43,12 +43,6 @@ pub fn roots_journal(cache: &Path) -> std::path::PathBuf {
     super::object_store::shaders_in(cache).join(first_use::ROOTS)
 }
 
-fn keep_complete(stamp: &[u8; 32], note: &mut impl FnMut(&str)) {
-    let path = super::object_store::shaders_dir().join(COMPLETE);
-    if let Err(why) = std::fs::write(&path, stamp) {
-        note(&format!("{}: {why}; the next run compiles everything again", path.display()));
-    }
-}
 const STATE_MAGIC: &[u8; 8] = b"PVPRST01";
 const START: u8 = 1;
 const END: u8 = 2;
@@ -125,6 +119,7 @@ struct Counts {
     failed: AtomicUsize,
     failed_translation: AtomicUsize,
     failed_driver: AtomicUsize,
+    store_failed: AtomicBool,
     refused: AtomicUsize,
     wrong_guesses: AtomicUsize,
     unknown_targets: AtomicUsize,
@@ -764,7 +759,7 @@ fn failed_line(what: &str, key: &[u8; 32], refusal: Option<&pipeline::Refusal>) 
         Some(r) => match &r.why {
             pipeline::Why::Translation(why) => (r.programs.as_str(), "translation", why.as_str()),
             pipeline::Why::Driver(why) => (r.programs.as_str(), "driver", why.as_str()),
-            pipeline::Why::Unbuilt(why) => (r.programs.as_str(), "unbuilt", *why),
+            pipeline::Why::Unbuilt(why) | pipeline::Why::NotStored(why) => (r.programs.as_str(), "unbuilt", *why),
         },
         None => ("", "unbuilt", "no reason given"),
     };
@@ -2732,6 +2727,10 @@ fn build_prepared(
                     let whose = match refusal.as_ref().map(|r| &r.why) {
                         Some(pipeline::Why::Translation(_)) => Some(&c.failed_translation),
                         Some(pipeline::Why::Driver(_)) => Some(&c.failed_driver),
+                        Some(pipeline::Why::NotStored(_)) => {
+                            c.store_failed.store(true, Ordering::Relaxed);
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(whose) = whose {
@@ -3271,7 +3270,8 @@ pub fn run(
 ) -> Result<Report, String> {
     let t0 = Instant::now();
     let stamp = *blake3::hash(stamp.as_bytes()).as_bytes();
-    if first_uses_only && died.is_none() && first_use::unchanged_since_last_precompile(&stamp) {
+    let cache = &crate::settings::settings().cache;
+    if first_uses_only && died.is_none() && first_use::unchanged_in(cache, &stamp) {
         return Ok(Report {
             first_uses_unchanged: true,
             wall: t0.elapsed(),
@@ -3281,7 +3281,7 @@ pub fn run(
     let initial_workers = workers(memory);
     super::compiler::full_width();
     super::compiler::set_pool_workers(initial_workers);
-    super::backend::get().ok_or("no Vulkan device")?;
+    let vk = super::backend::get().ok_or("no Vulkan device")?;
     // The heavy builds' share of the budget is the driver's: asked once the device is made.
     let policy = super::backend::compile_policy();
     super::compiler::set_heavy_permits(
@@ -3334,9 +3334,6 @@ pub fn run(
         Opened::Finished(poisoned) => {
             report.poisoned = poisoned;
             report.wall = t0.elapsed();
-            if !first_uses_only {
-                keep_complete(&stamp, &mut note);
-            }
             return Ok(report);
         }
     };
@@ -3398,7 +3395,6 @@ pub fn run(
     let mut failed_sizing = Vec::new();
     let (queue, heavy_jobs) = match policy.precompile_buckets {
         Some(buckets) if sizes_up_front(heavy_permits, policy.precompile_buckets) => {
-            let vk = super::backend::get().ok_or("no Vulkan device")?;
             let known = std::mem::take(&mut guard.words);
             let source = PrecompileSizes { programs: &programs, guard: &guard, vk };
             let all: Vec<Job> = classified.iter().map(|&(_, job, _)| job).collect();
@@ -3622,6 +3618,11 @@ pub fn run(
     for job in fallback {
         run_serial(job, total);
     }
+    let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
+    let descriptors = retained.then_some(vk.ctx.host().descriptors());
+    if !first_uses_only && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
+        note(&format!("{COMPLETE}: {why}; the next run compiles everything again"));
+    }
     record(&[FINISHED]);
     report.object_store = super::backend::object_store_stats();
 
@@ -3670,7 +3671,7 @@ pub fn run(
         kept.push(Use { key, ..*u });
     }
     report.first_uses = kept.len();
-    match first_use::rewrite_uses(&kept, &use_snapshot, Some(&stamp)) {
+    match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
         Ok(true) => {}
         Ok(false) => note(
             "the first-use journal changed while precompiling; its rekey was skipped and will be done on a later run",
@@ -3708,9 +3709,6 @@ pub fn run(
     write_refused(&shared.guard.refused, &shared.refused_now.lock().unwrap_or_else(|e| e.into_inner()));
     report.poisoned = poisoned;
     report.wall = t0.elapsed();
-    if !first_uses_only {
-        keep_complete(&stamp, &mut note);
-    }
     Ok(report)
 }
 

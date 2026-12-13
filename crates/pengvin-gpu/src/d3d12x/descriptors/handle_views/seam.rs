@@ -49,6 +49,7 @@ pub(crate) trait Card: Send + Sync + 'static {
     fn unregister(&self, handle: u64, view: Self::View);
     fn begin(&self, _handle: u64, _since: u64) {}
     fn end(&self, _handle: u64, _old_texture: Option<&Arc<Self::Texture>>) {}
+    fn released(&self, _handle: u64) {}
     fn arm_counts(&self) -> Vec<(&'static str, u64)> {
         Vec::new()
     }
@@ -245,6 +246,7 @@ impl<C: Card> HandleViews<C> {
             }
             let old_texture = entry.shown.map(|(_, t)| t);
             self.card.end(handle, old_texture.as_ref());
+            self.card.released(handle);
             gone.texture = old_texture;
         }
         self.let_go(gone);

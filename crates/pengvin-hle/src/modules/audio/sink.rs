@@ -418,10 +418,11 @@ impl PcmRing {
     }
 }
 
-/// The reserve each sink keeps beneath what the title sees ([`PcmRing::with_reserve`]): 25 ms, or
+/// The reserve each sink keeps beneath what the title sees ([`PcmRing::with_reserve`]): 40 ms, or
 /// `PENGVIN_AUDIO_RESERVE_MS` (0 to 200). The title keeps only a few ms queued ahead of the device;
-/// a write a few ms late was a gap (a crackle) before.
-const DEFAULT_RESERVE_MS: u32 = 25;
+/// a write a few ms late was a gap (a crackle) before, and in a busy scene its mixing runs a few
+/// periods behind for a while, which 25 ms did not cover.
+const DEFAULT_RESERVE_MS: u32 = 40;
 
 pub(crate) fn reserve_frames(sample_rate: u32) -> usize {
     static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();

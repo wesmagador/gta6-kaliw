@@ -128,8 +128,10 @@ impl VkQueueHandle {
         fence: VkFence,
     ) -> Result<(), VkError> {
         let q = self.lock();
-        let res = unsafe {
-            (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence)
+        let res = if ctx.is_graphics_queue(self.family, self.index) && super::anti_lag::pacer_active() {
+            unsafe { super::frame_pacer::submit2(ctx, *q, submits, fence) }
+        } else {
+            unsafe { (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence) }
         };
         if res == VK_SUCCESS {
             crate::vk::probe::submitted_batches(*q, self.family, self.index, submits);
@@ -296,7 +298,9 @@ pub struct VkContext {
     pub top_levels_update_after_bind: bool,
     pub acceleration_structure_props: VkPhysicalDeviceAccelerationStructurePropertiesKHR,
     pub timestamp_period_ns: f32,
+    pub graphics_timestamp_valid_bits: u32,
     pub compute_timestamp_valid_bits: u32,
+    pub host_query_reset: bool,
     pub max_sampler_lod_bias: f32,
     pub storage_int16: bool,
     pub geometry_shader: bool,
@@ -1676,7 +1680,9 @@ impl VkContext {
             },
             acceleration_structure_props: as_props,
             timestamp_period_ns,
+            graphics_timestamp_valid_bits: queue_plan.graphics_timestamp_valid_bits,
             compute_timestamp_valid_bits: queue_plan.compute_timestamp_valid_bits,
+            host_query_reset: en_vk12.hostQueryReset != 0,
             max_sampler_lod_bias,
             storage_int16: en_features.shaderInt16 != 0 && en_vk11.storageBuffer16BitAccess != 0,
             geometry_shader: en_features.geometryShader != 0,
@@ -1708,6 +1714,10 @@ impl VkContext {
 
     pub fn graphics_queue(&self) -> &VkQueueHandle {
         &self.graphics_queue
+    }
+
+    pub(crate) fn is_graphics_queue(&self, family: u32, index: u32) -> bool {
+        self.graphics_queue.family == family && self.graphics_queue.index == index
     }
 
     pub fn compute_queue(&self) -> &VkQueueHandle {
@@ -2519,6 +2529,7 @@ struct QueuePlan {
     compute: (u32, u32),
     transfer: (u32, u32),
     graphics_sparse: bool,
+    graphics_timestamp_valid_bits: u32,
     compute_timestamp_valid_bits: u32,
     spare: Option<u32>,
     arena: Option<(u32, u32)>,
@@ -2689,6 +2700,7 @@ fn plan_from_families(
         compute,
         transfer,
         graphics_sparse: families[gfx_family as usize].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT != 0,
+        graphics_timestamp_valid_bits: families[gfx_family as usize].timestampValidBits,
         compute_timestamp_valid_bits: families[compute.0 as usize].timestampValidBits,
     })
 }
@@ -3080,6 +3092,7 @@ mod lane_plan_tests {
             compute: (COMPUTE, 0),
             transfer: if transfer_queues > 0 { (TRANSFER, 0) } else { (COMPUTE, 0) },
             graphics_sparse: false,
+            graphics_timestamp_valid_bits: 64,
             compute_timestamp_valid_bits: 64,
             spare: None,
             arena: None,

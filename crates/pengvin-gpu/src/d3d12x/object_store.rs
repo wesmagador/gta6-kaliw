@@ -505,7 +505,11 @@ fn check_entry(raw: &[u8]) -> Result<(), &'static str> {
 }
 
 pub(crate) fn resolve_object_store_dir() -> PathBuf {
-    crate::settings::settings().cache.join("shader-objects")
+    objects_in(&crate::settings::settings().cache)
+}
+
+pub(super) fn objects_in(cache: &Path) -> PathBuf {
+    cache.join("shader-objects")
 }
 
 pub(crate) fn shaders_dir() -> PathBuf {

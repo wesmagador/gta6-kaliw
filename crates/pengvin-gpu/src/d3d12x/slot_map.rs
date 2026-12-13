@@ -1142,13 +1142,11 @@ struct SlotShardSlot {
 #[derive(Default)]
 struct HandleShard {
     live: FastMap<u64, u64>,
-    births: FastMap<u64, u32>,
 }
 
 #[derive(Default)]
 struct ImageEntry {
     handle: u64,
-    birth: u32,
     single_first: u32,
     current: bool,
     destroyed: bool,
@@ -1218,47 +1216,36 @@ impl CountShard {
     }
 
     fn dec(&mut self, id: u64, va: u64, first: u32, outside: bool, now: &mut Option<Instant>) {
-        let mut remove_entry = false;
-        if let Some(e) = self.entries.get_mut(&id) {
-            if e.named.slots > 0 {
-                if !e.multi_first {
-                    e.named.slots -= 1;
-                    e.named.outside = e.named.outside.saturating_sub(u32::from(outside));
-                    if e.named.slots == 0 {
-                        e.named.firsts = 0;
-                        e.fell = Some(*now.get_or_insert_with(Instant::now));
-                        if self.zeroed.len() < ZEROED_PER_SHARD_CAP {
-                            self.zeroed.push((va, id));
-                        }
-                    }
-                } else {
-                    let mut first_gone = false;
-                    if let Some(c) = self.counts.get_mut(&(id, first)) {
-                        *c -= 1;
-                        if *c == 0 {
-                            self.counts.remove(&(id, first));
-                            first_gone = true;
-                        }
-                    }
-                    e.named.slots -= 1;
-                    e.named.outside = e.named.outside.saturating_sub(u32::from(outside));
-                    if first_gone {
-                        e.named.firsts &= !first_bit(first);
-                    }
-                    if e.named.slots == 0 {
-                        e.multi_first = false;
-                        e.named.firsts = 0;
-                        e.fell = Some(*now.get_or_insert_with(Instant::now));
-                        if self.zeroed.len() < ZEROED_PER_SHARD_CAP {
-                            self.zeroed.push((va, id));
-                        }
-                    }
-                }
-            }
-            remove_entry = e.is_empty();
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(id) else {
+            return;
+        };
+        let e = entry.get_mut();
+        if e.named.slots == 0 {
+            return;
         }
-        if remove_entry {
-            self.entries.remove(&id);
+        if e.multi_first
+            && let Some(count) = self.counts.get_mut(&(id, first))
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&(id, first));
+                e.named.firsts &= !first_bit(first);
+            }
+        }
+        e.named.slots -= 1;
+        e.named.outside = e.named.outside.saturating_sub(u32::from(outside));
+        if e.named.slots != 0 {
+            return;
+        }
+        if e.is_empty() {
+            entry.remove();
+            return;
+        }
+        e.multi_first = false;
+        e.named.firsts = 0;
+        e.fell = Some(*now.get_or_insert_with(Instant::now));
+        if self.zeroed.len() < ZEROED_PER_SHARD_CAP {
+            self.zeroed.push((va, id));
         }
     }
 
@@ -2475,11 +2462,6 @@ impl SlotMap {
             .0
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let birth = {
-            let b = hs.births.entry(handle).or_insert(0);
-            *b += 1;
-            *b
-        };
         let id = self
             .next_id
             .fetch_add(1, Ordering::Relaxed)
@@ -2490,7 +2472,6 @@ impl SlotMap {
             let mut cs = self.lock_count(image_shard_index(id));
             let entry = cs.entries.entry(id).or_default();
             entry.handle = handle;
-            entry.birth = birth;
             entry.current = true;
             entry.destroyed = false;
         }

@@ -81,10 +81,10 @@ impl State {
 
     fn reclaimable(&self, urgent: bool) -> impl Iterator<Item = (usize, Key)> {
         let now = Instant::now();
-        let mut spare = [urgent; MEMORY_TYPES];
+        let mut spare = [false; MEMORY_TYPES];
         self.ranges.empty().filter(move |&(block, key)| {
-            std::mem::replace(&mut spare[key.memory_type as usize], true)
-                && now.duration_since(self.slots[block].empty_since) >= KEEP_EMPTY
+            urgent || (std::mem::replace(&mut spare[key.memory_type as usize], true)
+                && now.duration_since(self.slots[block].empty_since) >= KEEP_EMPTY)
         })
     }
 }

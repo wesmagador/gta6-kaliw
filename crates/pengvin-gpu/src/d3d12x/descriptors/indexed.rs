@@ -1349,6 +1349,20 @@ fn literal_record(key: LiteralKey) -> [u8; LITERAL_RECORD_SIZE] {
     record
 }
 
+fn literal_records(data: &[u8]) -> Option<&[[u8; LITERAL_RECORD_SIZE]]> {
+    let (records, _) = data.strip_prefix(LITERALS_MAGIC)?.as_chunks::<LITERAL_RECORD_SIZE>();
+    let valid = records.iter().position(|record| record[16] > 1).unwrap_or(records.len());
+    Some(&records[..valid])
+}
+
+pub(crate) fn literals_intact(dir: &Path) -> bool {
+    std::fs::read(dir.join(LITERALS_FILE)).is_ok_and(|data| {
+        literal_records(&data).is_some_and(|records| {
+            LITERALS_MAGIC.len() + records.len() * LITERAL_RECORD_SIZE == data.len()
+        })
+    })
+}
+
 /// Begins the file again when it is missing or not one and cuts a torn last record, once `lost` has made the programs that read the slots go; a file this run cannot open or lock is left to another run.
 fn open_literals(
     path: &Path,
@@ -1386,7 +1400,7 @@ fn open_literals(
     }
     let mut data = Vec::new();
     let read = file.read_to_end(&mut data).is_ok();
-    let Some(body) = data.strip_prefix(LITERALS_MAGIC).filter(|_| read) else {
+    let Some(records) = literal_records(&data).filter(|_| read) else {
         if !lost() {
             return (Vec::new(), None);
         }
@@ -1397,20 +1411,14 @@ fn open_literals(
         })();
         return (Vec::new(), begun.is_ok().then_some(file));
     };
-    let kept: Vec<LiteralKey> = body
-        .as_chunks::<LITERAL_RECORD_SIZE>()
-        .0
+    let kept: Vec<LiteralKey> = records
         .iter()
-        .map_while(|record| {
-            let compare = match record[16] {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
+        .map(|record| {
+            let compare = record[16] == 1;
             let ssharp = std::array::from_fn(|i| {
                 u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            Some(LiteralKey { ssharp, compare })
+            LiteralKey { ssharp, compare }
         })
         .collect();
     let whole = LITERALS_MAGIC.len() + kept.len() * LITERAL_RECORD_SIZE;

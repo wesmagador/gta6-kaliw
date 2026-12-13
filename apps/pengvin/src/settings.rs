@@ -125,7 +125,7 @@ pengvin_core::section! {
         pub frame_interval: Interval = Interval::Ms(10.0),
         #[title = "Low latency"]
         #[help = "Reduces input latency."]
-        pub frame_start: FrameStart = FrameStart::PresentTimed,
+        pub frame_start: FrameStart = FrameStart::default(),
         #[title = "Render scale"]
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
@@ -753,13 +753,10 @@ fn each_display(table: &mut toml::Table, mut fold: impl FnMut(&mut toml::Table) 
     folded
 }
 
-/// The `display.frame_start` an old `dev.anti_lag` of `on` asks for, in a part under one whose `frame_start` is
-/// `above`: AMD Anti-Lag 2 for true. False turned Anti-Lag 2 off: the default where `above` is Anti-Lag 2, else
-/// nothing, so that the default or the part above applies.
 fn old_anti_lag(on: bool, above: Option<&str>) -> Option<&'static str> {
     match (on, above) {
         (true, _) => Some("anti_lag"),
-        (false, Some("anti_lag")) => Some("present_timed"),
+        (false, None | Some("anti_lag")) => Some("present_timed"),
         (false, _) => None,
     }
 }
@@ -1262,6 +1259,9 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         Some(Err(fly)) => (None, Some(fly)),
         None => (None, None),
     };
+    let amd_fg = s.display.frame_generation
+        || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file());
+    let dlssg = s.prepare_dlssg();
     let loader = pengvin_loader::settings::Settings {
         output: s.display.output,
         render_scale: s.display.own_scale(),
@@ -1275,9 +1275,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             pengvin_loader::recording_threads::AsyncCompute::Off
         },
         pad_speaker_off: !s.audio.controller_speaker,
-        frame_generation: s.display.frame_generation
-            || (s.prepare_dlssg() && s.dev.dlss_frame_generation_camera)
-            || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file()),
+        frame_generation: amd_fg || (dlssg && s.dev.dlss_frame_generation_camera),
+        separate_ui: amd_fg || dlssg,
         first_person: s.title.first_person,
         mod_menu: s.dev.mod_menu.clone(),
         benchmark_session: script.benchmark_session.clone(),
@@ -1579,7 +1578,7 @@ mod tests {
     fn a_file_with_the_old_anti_lag_key_reads_as_frame_start() {
         let cases = [
             ("true is Anti-Lag 2", "[dev]\nanti_lag = true\n", None, FrameStart::AntiLag),
-            ("false goes: the default", "[dev]\nanti_lag = false\n", None, FrameStart::PresentTimed),
+            ("false keeps Anti-Lag 2 off", "[dev]\nanti_lag = false\n", None, FrameStart::PresentTimed),
             ("a frame_start the file sets wins", "[display]\nframe_start = \"off\"\n\n[dev]\nanti_lag = true\n", None, FrameStart::Off),
             ("in a profile", "[profile.p.dev]\nanti_lag = true\n", Some("p"), FrameStart::AntiLag),
             ("the top's reaches a profile", "[dev]\nanti_lag = true\n\n[profile.p.display]\nvsync = true\n", Some("p"), FrameStart::AntiLag),

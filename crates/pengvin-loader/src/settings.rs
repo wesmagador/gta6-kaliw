@@ -20,6 +20,7 @@ pub struct Settings {
     pub pad_speaker_off: bool,
     /// Frame generation is on: the script hook reads the title's camera for it.
     pub frame_generation: bool,
+    pub separate_ui: bool,
     pub first_person: bool,
     pub mod_menu: Option<Place>,
     pub script: Option<Script>,

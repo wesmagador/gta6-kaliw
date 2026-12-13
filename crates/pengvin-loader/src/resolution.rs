@@ -182,11 +182,16 @@ pub(crate) const FOUR_K_MODE: Site = Site {
     bytes: &[0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00],
 };
 
-pub(crate) const BACK_BUFFER_POOL: Site = Site {
-    at: 0x247ad4a,
-    what: "Series X back buffer pool's size",
-    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+pub(crate) const BACK_BUFFER_POOLS: Site = Site {
+    at: 0x247ad45,
+    what: "back buffer pools",
+    bytes: &[0xb8, 0, 0, 0x20, 5, 0xb9, 0, 0, 0, 4],
 };
+
+pub(crate) fn tiled_pool(output: (u32, u32), ui: (u32, u32)) -> u64 {
+    let tiled = |(w, h): (u32, u32)| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 64 * 1024;
+    (2 * tiled(output) + 2 * tiled(ui)).next_multiple_of(2 << 20)
+}
 
 pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     const MIB: u64 = 1 << 20;
@@ -194,15 +199,15 @@ pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     let output = (64 * MIB * u64::from(width) * u64::from(height)).div_ceil(four_k);
     let bytes = 64 * MIB + output + 2 * MIB;
     // At least two output and two 3840x2160 UI RGBA8 buffers in 64 KiB tiles of 128x128, rounded up to 2 MiB; the share above falls short of it for a wide output.
-    let tiled = |(w, h): (u32, u32)| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 64 * 1024;
-    let laid_out = (2 * tiled((width, height)) + 2 * tiled(FOUR_K)).next_multiple_of(2 * MIB);
+    let laid_out = tiled_pool((width, height), FOUR_K);
     (bytes.max(laid_out).next_multiple_of(0x10000)) as u32
 }
 
-pub(crate) fn back_buffer_pool_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = vec![0xb9];
-    c.extend(back_buffer_pool(width, height).to_le_bytes());
-    c
+pub(crate) fn pool_code(series_s: u32, series_x: u32) -> Vec<u8> {
+    let mut code = BACK_BUFFER_POOLS.bytes.to_vec();
+    code[1..5].copy_from_slice(&series_s.to_le_bytes());
+    code[6..10].copy_from_slice(&series_x.to_le_bytes());
+    code
 }
 
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
@@ -610,7 +615,7 @@ pub(crate) fn output_code(width: u32, height: u32) -> Vec<u8> {
     c
 }
 
-pub(crate) fn output_overlay_code(width: u32, height: u32, ui_size_at: usize) -> Vec<u8> {
+pub(crate) fn output_overlay_code(output: Option<(u32, u32)>, ui_size_at: usize) -> Vec<u8> {
     let at = OUTPUT.at;
     let mut c = Vec::with_capacity(OUTPUT.bytes.len());
     c.extend([0x48, 0x8d, 0xbe, 0xe8, 0x01, 0x00, 0x00]);
@@ -618,12 +623,17 @@ pub(crate) fn output_overlay_code(width: u32, height: u32, ui_size_at: usize) ->
     c.extend([0x48, 0x8b, 0x05]);
     c.extend(rel(ui_size_at, at + c.len() + 4));
     c.extend([0x48, 0x89, 0x47, 0x04]);
-    c.push(0xb9);
-    c.extend(width.to_le_bytes());
-    c.extend([0x89, 0x4f, 0x1c]);
-    c.push(0xba);
-    c.extend(height.to_le_bytes());
-    c.extend([0x89, 0x57, 0x20]);
+    if let Some((width, height)) = output {
+        c.push(0xb9);
+        c.extend(width.to_le_bytes());
+        c.extend([0x89, 0x4f, 0x1c]);
+        c.push(0xba);
+        c.extend(height.to_le_bytes());
+        c.extend([0x89, 0x57, 0x20]);
+    } else {
+        c.extend([0x8b, 0x4f, 0x1c, 0x8b, 0x57, 0x20]);
+        c.resize(c.len() + 10, 0x90);
+    }
     c.extend([0x89, 0xd7]);
     c.extend([0x8b, 0x2d]);
     c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
@@ -714,15 +724,17 @@ pub unsafe fn apply_asked(
     output: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = output {
-        let output = format!("{w}x{h}");
-        if (w, h) == FOUR_K {
+    let separate = crate::settings::settings().separate_ui;
+    if let Some((w, h)) = output.or(separate.then_some(FOUR_K)) {
+        let requested = output;
+        let output = if requested.is_some() { format!("{w}x{h}") } else { "title modes".to_owned() };
+        if (w, h) == FOUR_K && !separate {
             asked.push((&OUTPUT, output_code(w, h), output));
         } else {
             // SAFETY: the caller keeps the image of `size` bytes at `base` mapped, as `matches` asks.
             let mode = unsafe { matches(base, size, &FOUR_K_MODE) };
             // Every site a wide output needs is compared before any is written, so another build of the title gets none of them rather than a listed mode without its output.
-            let differs = [&OUTPUT, &BACK_BUFFER_POOL, &POOL_CHECK]
+            let differs = [&OUTPUT, &BACK_BUFFER_POOLS, &POOL_CHECK]
                 .into_iter()
                 // SAFETY: as above, the caller keeps the image mapped.
                 .map(|site| (site, unsafe { matches(base, size, site) }))
@@ -731,27 +743,25 @@ pub unsafe fn apply_asked(
                 // SAFETY: `list_wide` asks what this function's caller promises: the image
                 // stays mapped and no thread runs its code yet.
                 (Patched::Done, None) if wide((w, h)) => unsafe { list_wide(base, size, w, h) },
-                (Patched::Done, Some((site, found))) if wide((w, h)) => {
-                    tracing::warn!(site = %format!("{:#x}", site.at), what = site.what, ?found, "resolution: wide output not listed");
+                (Patched::Done, Some((site, found))) => {
+                    tracing::warn!(site = %format!("{:#x}", site.at), what = site.what, ?found, "resolution: separate UI not enabled");
                     println!("resolution: {output} not listed: {} at title+{:#x}: {found:?}", site.what, site.at);
                     None
                 }
                 (Patched::Done, _) => Some(FOUR_K_MODE.at),
                 (_, _) => None,
             };
-            if wide((w, h)) && ui_size_at.is_none() {
+            if (wide((w, h)) || requested.is_none()) && ui_size_at.is_none() {
                 tracing::warn!(output, ?mode, "resolution: wide output left off");
                 println!("resolution: {output} left off: the title's 4K mode could not take it ({mode:?})");
             } else if let Some(ui_size_at) = ui_size_at {
+                let bytes = back_buffer_pool(w, h);
+                asked.push((&BACK_BUFFER_POOLS, pool_code(bytes.max(0x5200000), bytes), format!("{bytes} bytes")));
+                asked.push((&POOL_CHECK, pool_check_code(), output.clone()));
                 asked.push((
                     &OUTPUT,
-                    output_overlay_code(w, h, ui_size_at),
+                    output_overlay_code(requested, ui_size_at),
                     format!("{output}, UI overlay 3840x2160"),
-                ));
-                asked.push((
-                    &BACK_BUFFER_POOL,
-                    back_buffer_pool_code(w, h),
-                    format!("{} bytes", back_buffer_pool(w, h)),
                 ));
             } else {
                 tracing::warn!(site = %format!("{:#x}", FOUR_K_MODE.at), what = FOUR_K_MODE.what, ?mode, "resolution: UI overlay left off");
@@ -759,10 +769,7 @@ pub unsafe fn apply_asked(
                     "resolution: UI overlay left off, {} at title+{:#x}: {mode:?}",
                     FOUR_K_MODE.what, FOUR_K_MODE.at
                 );
-                asked.push((&OUTPUT, output_code(w, h), output.clone()));
-            }
-            if !wide((w, h)) || ui_size_at.is_some() {
-                asked.push((&POOL_CHECK, pool_check_code(), output));
+                asked.push((&OUTPUT, output_code(w, h), output));
             }
         }
     }
@@ -774,6 +781,10 @@ pub unsafe fn apply_asked(
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
+        if done != Patched::Done && [BACK_BUFFER_POOLS.at, POOL_CHECK.at].contains(&site.at) {
+            tracing::warn!(?done, offset, "resolution: keeping the title's modes after a refused buffer patch");
+            break;
+        }
         match done {
             Patched::Done => {
                 if site.at == OUTPUT.at {

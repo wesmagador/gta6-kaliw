@@ -310,10 +310,10 @@ fn first_out(complete: bool, stages: &[VkPresentStageTimeEXT]) -> Option<u64> {
 }
 
 /// Most a reading of a record's clock beside `CLOCK_MONOTONIC` may be off by, in nanoseconds, and still place a present.
-const CALIBRATED_MOST: u64 = 250_000;
+pub(super) const CALIBRATED_MOST: u64 = 250_000;
 
 /// The time domains `vkGetCalibratedTimestampsKHR` reads on this device, asked once: none without the call.
-fn device_domains(ctx: &VkContext) -> &'static [i32] {
+pub(super) fn device_domains(ctx: &VkContext) -> &'static [i32] {
     static DOMAINS: OnceLock<Vec<i32>> = OnceLock::new();
     DOMAINS.get_or_init(|| {
         let Some(get) = ctx.inst.get_physical_device_calibrateable_time_domains_khr else { return Vec::new() };

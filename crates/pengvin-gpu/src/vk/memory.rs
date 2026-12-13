@@ -1497,6 +1497,13 @@ impl Spilled {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Growth {
+    Existing,
+    Budgeted,
+    Required,
+}
+
 struct Heap {
     ctx: &'static VkContext,
     title: Option<u32>,
@@ -1504,6 +1511,7 @@ struct Heap {
     space: u32,
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
+    card_growth: Mutex<()>,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
     grown_on_caller: AtomicU64,
@@ -1526,6 +1534,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
+            card_growth: Mutex::new(()),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
                 .collect(),
@@ -1567,13 +1576,13 @@ pub fn allocate(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: Imag
             )));
         }
         return heap
-            .take(kind, size, align, true)
+            .take(kind, size, align, Growth::Required)
             .ok_or(VkError::Vulkan("image block in title memory", VK_ERROR_OUT_OF_DEVICE_MEMORY));
     }
     let card = ctx.find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     let spill = ctx.host().pool.spill_types.select(reqs.memoryTypeBits);
-    let room = card.is_some_and(|k| heap.card_room[k as usize].load(Ordering::Acquire));
-    let tries = [(card, room), (spill, true), (card, true)];
+    let first = if card.is_some_and(|k| heap.room(k)) { Growth::Required } else { Growth::Existing };
+    let tries = [(card, first), (spill, Growth::Required), (card, Growth::Required)];
     for (kind, grow) in tries {
         let Some(kind) = kind else {
             continue;
@@ -1617,10 +1626,9 @@ pub fn is_card_only(ctx: &'static VkContext, kind: u32) -> bool {
 pub fn allocate_card_only(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: ImageUse) -> Option<Allocation> {
     let kind = card_only_type(ctx, reqs.memoryTypeBits)?;
     let heap = heap(ctx);
-    if !heap.card_room[kind as usize].load(Ordering::Acquire) {
-        return None;
-    }
-    heap.take(kind, granted(reqs.size), reqs.alignment.max(GRANULE).next_power_of_two(), true).map(|allocation| heap.counted(allocation, what))
+    let align = reqs.alignment.max(GRANULE).next_power_of_two();
+    heap.take(kind, granted(reqs.size), align, Growth::Budgeted)
+        .map(|allocation| heap.counted(allocation, what))
 }
 
 pub fn sparse(ctx: &'static VkContext) -> bool {
@@ -1634,7 +1642,7 @@ pub fn sparse(ctx: &'static VkContext) -> bool {
 pub fn reserve(ctx: &'static VkContext, size: u64, align: u64) -> Option<Allocation> {
     let heap = heap(ctx);
     heap.title?;
-    heap.take(heap.space, size.next_multiple_of(PAGE), align.max(PAGE).next_power_of_two(), true)
+    heap.take(heap.space, size.next_multiple_of(PAGE), align.max(PAGE).next_power_of_two(), Growth::Required)
 }
 
 fn coalesce_runs(mut runs: Vec<Allocation>) -> Vec<Allocation> {
@@ -1767,7 +1775,7 @@ pub fn pages(ctx: &'static VkContext, bytes: u64) -> Option<Vec<Allocation>> {
         runs.push(run);
     }
     if left > 0 {
-        runs.push(heap.take(heap.pages, left, PAGE, true)?);
+        runs.push(heap.take(heap.pages, left, PAGE, Growth::Required)?);
     }
     Some(coalesce_runs(runs))
 }
@@ -2347,7 +2355,19 @@ impl Heap {
         self.finish_packed_take(k, kind, block, at, chunk, may_ring)
     }
 
-    fn take(&'static self, kind: u32, size: u64, align: u64, grow: bool) -> Option<Allocation> {
+    fn card_block(&self, kind: u32, bytes: u64, reclaim: bool) -> Option<Backing> {
+        let _growth = locked(&self.card_growth);
+        if !self.ctx.device_local_fits(kind, bytes) {
+            self.card_room[kind as usize].store(false, Ordering::Release);
+            let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+            if !reclaim || !crate::d3d12x::streamed::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
+                return None;
+            }
+        }
+        self.make_block(kind, bytes)
+    }
+
+    fn take(&'static self, kind: u32, size: u64, align: u64, grow: Growth) -> Option<Allocation> {
         let lock = &self.kinds[kind as usize];
         let pool = self.ctx.host().pool;
         let block_size = self.block_size_for(kind);
@@ -2379,7 +2399,7 @@ impl Heap {
                 }
                 return allocation;
             }
-            if !grow {
+            if matches!(grow, Growth::Existing) {
                 return None;
             }
             let whole = size > block_size / 2;
@@ -2410,10 +2430,17 @@ impl Heap {
             self.grown_on_caller.fetch_add(1, Ordering::Relaxed);
             let made = {
                 let _growing = pengvin_probe::span!("image memory: a block grows on the thread that needs it");
-                self.make_block(kind, bytes)
+                if matches!(grow, Growth::Budgeted) {
+                    self.card_block(kind, bytes, true)
+                } else {
+                    self.make_block(kind, bytes)
+                }
             };
             k = locked(lock);
             let Some(backing) = made else {
+                if matches!(grow, Growth::Budgeted) {
+                    return None;
+                }
                 let least = k
                     .refused
                     .filter(|&(_, _, then)| then == let_go)
@@ -2558,6 +2585,7 @@ impl Heap {
         let pool = self.ctx.host().pool;
         let mut budget: HashMap<u32, bool> = HashMap::new();
         let mut pressure: HashMap<u32, bool> = HashMap::new();
+        let low = self.title.is_some() && crate::d3d12x::accounts::cached_budget_sample().vram_low();
         for (kind, lock) in self.kinds.iter().enumerate() {
             let kind = kind as u32;
             let block_size = self.block_size_for(kind);
@@ -2568,7 +2596,9 @@ impl Heap {
             if !active {
                 continue;
             }
-            let pressure_high = if pool.drop_spares_under_pressure
+            let pressure_high = if low && !self.ours(kind) && device_local(self.ctx, kind) {
+                true
+            } else if pool.drop_spares_under_pressure
                 && !self.ours(kind)
                 && device_local(self.ctx, kind)
             {
@@ -2584,7 +2614,11 @@ impl Heap {
                 if k.capacity == 0 && !k.wanted {
                     continue;
                 }
-                let limit = self.spare_limit(kind);
+                let limit = if low && (self.title == Some(kind) || kind == self.pages) {
+                    pool.block
+                } else {
+                    self.spare_limit(kind)
+                };
                 k.pace(limit);
                 let want = k.spare_wanted(pool.low_water).min(limit);
                 let gone = k.surplus(pool.spare.max(want).min(limit), pressure_high);
@@ -2630,13 +2664,14 @@ impl Heap {
     fn grow(&self, kind: u32) {
         crate::topology::pin_background_worker();
         let block_size = self.block_size_for(kind);
-        let fits = self.ours(kind) || !device_local(self.ctx, kind) || self.ctx.device_local_fits(kind, block_size);
         let started = Instant::now();
-        let made = if fits {
+        let made = {
             let _growing = pengvin_probe::span!("image memory: a block grows ahead of use");
-            self.make_block(kind, block_size)
-        } else {
-            None
+            if self.ours(kind) || !device_local(self.ctx, kind) {
+                self.make_block(kind, block_size)
+            } else {
+                self.card_block(kind, block_size, false)
+            }
         };
         let zero = made.is_some_and(|b| kind == self.pages && b.window != 0);
         if let Some(backing) = made.filter(|_| zero) {
@@ -2647,16 +2682,12 @@ impl Heap {
         let took = started.elapsed();
         let mut k = locked(&self.kinds[kind as usize]);
         k.growing -= 1;
-        match made {
-            Some(backing) => {
-                let id = k.add(backing, block_size, false);
-                if zero {
-                    k.put_zero(id, 0, block_size);
-                }
-                k.grown(took);
+        if let Some(backing) = made {
+            let id = k.add(backing, block_size, false);
+            if zero {
+                k.put_zero(id, 0, block_size);
             }
-            None if !fits => self.card_room[kind as usize].store(false, Ordering::Release),
-            None => {}
+            k.grown(took);
         }
     }
 }
