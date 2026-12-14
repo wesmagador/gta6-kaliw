@@ -5,7 +5,7 @@ mod benchmark;
 mod details;
 mod logs;
 mod notices;
-mod preferences;
+pub(crate) mod preferences;
 mod shaders;
 mod updates;
 mod view;
@@ -25,7 +25,7 @@ use pengvin_gui::{
     SettingItem, StepState, Theme,
 };
 
-use crate::install::{self, Updated};
+use crate::install::{self, Channel, Updated};
 use crate::run::failure::Failure;
 use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child};
 use crate::settings;
@@ -650,6 +650,7 @@ impl App {
         let app = self.app();
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
+        app.set_unstable_updates(state.notices.channel == Channel::Unstable);
         app.set_update_offer(s(if app.get_restart_offered() || state.activity == Activity::Updating { "" } else { state.notices.offer() }));
         app.set_checking(state.notices.check == Check::Checking);
         app.set_up_to_date(state.notices.check == Check::Current);
@@ -679,7 +680,7 @@ impl App {
     }
 
     fn check_updates(&self, manual: bool) {
-        {
+        let (channel, check_id) = {
             let mut state = self.state.borrow_mut();
             if (!manual && !state.notices.enabled)
                 || state.activity == Activity::Updating
@@ -691,13 +692,15 @@ impl App {
             state.notices.check = Check::Checking;
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
-        }
+            state.notices.check_id += 1;
+            (state.notices.channel, state.notices.check_id)
+        };
         self.fill_notices();
-        std::thread::spawn(|| {
-            let found = install::available();
+        std::thread::spawn(move || {
+            let found = install::available(channel);
             post(move |app| {
                 let mut state = app.state.borrow_mut();
-                if state.notices.check != Check::Checking {
+                if state.notices.check != Check::Checking || state.notices.check_id != check_id {
                     return;
                 }
                 state.notices.check = match found {
@@ -775,9 +778,10 @@ impl App {
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
+                let channel = self.state.borrow().notices.channel;
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter))
+                    Done::Updated(install::update(&reporter, channel))
                 });
             }
             Activity::Benchmarking => {
@@ -1185,6 +1189,10 @@ impl App {
     /// The theme changes on screen only once it is saved.
     fn set_theme(&self, theme: Theme) {
         let saved = self.state.borrow_mut().preferences.set_theme(theme);
+        self.preference_saved(saved);
+    }
+
+    fn preference_saved(&self, saved: Result<(), Failure>) {
         match saved {
             Ok(()) => self.take_preferences(),
             Err(failure) => self.app().set_message(s(failure.message())),
@@ -1193,22 +1201,26 @@ impl App {
 
     /// Shows what was just saved, which also holds any change another launcher window made.
     fn take_preferences(&self) {
-        let (theme, enabled) = {
+        let (theme, enabled, channel) = {
             let state = self.state.borrow();
-            (state.preferences.theme(), state.preferences.notify_updates())
+            (state.preferences.theme(), state.preferences.notify_updates(), state.preferences.update_channel())
         };
         self.ui.global::<Ink>().set_theme(theme);
-        let changed = {
-            let mut state = self.state.borrow_mut();
-            let changed = state.notices.enabled != enabled;
-            if changed {
-                state.notices.enabled = enabled;
-                state.notices.check = Check::Idle;
-            }
-            changed
-        };
+        let mut state = self.state.borrow_mut();
+        let switched = state.notices.channel != channel;
+        let changed = switched || state.notices.enabled != enabled;
         if changed {
-            self.check_updates(false);
+            state.notices.enabled = enabled;
+            state.notices.channel = channel;
+            state.notices.check = Check::Idle;
+        }
+        drop(state);
+        if switched {
+            self.app().set_update_message(s(""));
+            self.app().set_update_error(s(""));
+        }
+        if changed {
+            self.check_updates(switched);
         }
         self.fill_notices();
     }
@@ -1299,13 +1311,16 @@ impl App {
         let me = self.clone();
         app.on_set_update_notice(move |enabled| {
             let saved = me.state.borrow_mut().preferences.set_notify_updates(enabled);
-            match saved {
-                Ok(()) => me.take_preferences(),
-                Err(failure) => {
-                    me.app().set_message(s(failure.message()));
-                    me.fill_notices();
-                }
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_set_unstable_updates(move |unstable| {
+            let channel = if unstable { Channel::Unstable } else { Channel::Stable };
+            if !me.app().get_free() || me.state.borrow().notices.channel == channel {
+                return;
             }
+            let saved = me.state.borrow_mut().preferences.set_update_channel(channel);
+            me.preference_saved(saved);
         });
         let me = self.clone();
         app.on_dismiss_update_notice(move || {
@@ -1434,6 +1449,8 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
     ui.global::<Ink>().set_theme(preferences.theme());
     let notices = Notices {
         enabled: preferences.notify_updates(),
+        channel: preferences.update_channel(),
+        check_id: 0,
         check: Check::Idle,
     };
     let app = Rc::new(App {

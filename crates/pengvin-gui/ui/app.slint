@@ -83,6 +83,7 @@ export global App {
     in property <bool> force-available;
     in property <string> update-message;
     in property <bool> notify-updates;
+    in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <UpdateProgress> update-progress;
     in property <string> update-elapsed;
@@ -167,6 +168,7 @@ export global App {
     callback remove-shortcut();
     callback restart();
     callback set-update-notice(bool);
+    callback set-unstable-updates(bool);
     callback dismiss-update-notice();
     callback refresh();
     callback open(string);
@@ -1349,10 +1351,18 @@ component UpdatesPage inherits Rectangle {
             }
         }
         if root.show-log: LogPane { vertical-stretch: 1; name: "Update log"; text: App.output; source: App.output-source; }
-        if App.has-install && !App.restart-offered: Card {
+        if !App.restart-offered: Card {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
-                Row { title: "Update notifications"; control-width: 44px; divider: false;
+                Row { title: "Update channel"; divider: App.has-install;
+                    help: "Unstable gets more frequent updates and may introduce bugs or regressions.";
+                    Segmented {
+                        label: "Update channel"; model: ["Stable", "Unstable"];
+                        current: App.unstable-updates ? 1 : 0; enabled: App.free;
+                        picked(index) => { App.set-unstable-updates(index == 1); }
+                    }
+                }
+                if App.has-install: Row { title: "Update notifications"; control-width: 44px; divider: false;
                     Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
             }
         }
@@ -1579,7 +1589,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
         if App.notify-updates && App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
-            icon: "download"; tone: Ink.accent; title: "Update available"; detail: "Build " + App.update-offer;
+            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Unstable update available" : "Update available"; detail: "Build " + App.update-offer;
             VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismiss-update-notice(); } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
         }

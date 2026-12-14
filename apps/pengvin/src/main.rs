@@ -253,10 +253,12 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
         }))),
         Command::Update => {
-            let updated = install::update(&run::Reporter::new(false)).map(|updated| match updated {
-                install::Updated::To(commit) => println!("update: commit {commit} is installed"),
-                install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
-            });
+            let updated = gui::preferences::Preferences::load()
+                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel()))
+                .map(|updated| match updated {
+                    install::Updated::To(commit) => println!("update: commit {commit} is installed"),
+                    install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
+                });
             return Ok(installed(updated));
         }
         Command::Profiling(cli) => return profiling::run(cli),
