@@ -158,9 +158,13 @@ fn installer(mode: &str, channel: Channel) -> Command {
     command
 }
 
-pub fn available(channel: Channel) -> Result<Option<String>, Failure> {
+pub fn available(channel: Channel, refresh: bool) -> Result<Option<String>, Failure> {
     let Some(current) = installed() else { return Ok(None) };
-    let output = installer("--check", channel).output().at("update check")?;
+    let mut command = installer("--check", channel);
+    if refresh {
+        command.arg("--refresh");
+    }
+    let output = command.output().at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) { Failure::Requirement(why) } else { Failure::Fetch(why) });

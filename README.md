@@ -20,12 +20,12 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
 - Git, Rustup and a C compiler.
-- Radicle with a local identity (`rad auth`) and a running node (`rad node start`).
+- [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
 
 ## Install
 
 ```sh
-rad clone --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b &&
+rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
   ./PengVIn/install.sh
 ```
 
