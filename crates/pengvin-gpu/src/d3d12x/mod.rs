@@ -1,5 +1,5 @@
-pub(crate) mod accounts;
-pub(crate) mod usage;
+pub(crate) use pengvin_vk::d3d12x::accounts;
+pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
 pub(crate) mod bindless_split;
@@ -7,26 +7,39 @@ pub(crate) mod bound;
 pub(crate) mod last_binds;
 pub(crate) mod marks;
 pub(crate) mod capture;
+mod c2;
+pub use c2::{SunMaps, configure_sun_maps};
 pub(crate) mod compiler;
+mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
-pub mod discard_zero;
+pub mod dispatch_time;
+pub use pengvin_vk::d3d12x::discard_zero;
+pub mod draw_probe;
 pub(crate) mod draw_state;
 pub(crate) mod dxgi;
 pub(crate) mod fence;
 pub(crate) mod first_use;
+mod floating_ui;
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
 pub(crate) mod list;
+mod native;
+mod radiance;
 pub(crate) mod object_store;
 pub(crate) mod objects;
+pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
+mod screen_look;
+pub(crate) mod screens;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;
+pub mod texture_layers;
+pub mod texture_override;
 pub(crate) mod kernels;
 pub(crate) mod pipeline;
 pub mod precompile;
@@ -36,7 +49,10 @@ pub(crate) mod shipped;
 pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
+pub mod rt_shadow_denoise;
 pub(crate) mod slot_map;
+pub(crate) mod ui_layouts;
+pub(crate) mod code_layouts;
 pub(crate) mod views;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
 
@@ -55,9 +71,10 @@ pub use pipeline::{
 };
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use crate::object::HRESULT;
+pub(crate) use crate::frame::{count_draws, drawn};
 
 pub(crate) const GRAPHICS_FIRST_USER: u32 = 8;
 pub(crate) const COMPUTE_FIRST_USER: u32 = 4;
@@ -181,9 +198,49 @@ pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
 
 static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
-static DRAWS: AtomicU64 = AtomicU64::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
+
+// Shared vertical depth atlas for the enhanced sun shadow presets.
+pub const SHADOW_TILE: u32 = 4096;
+/// The resolve must undo this projection stretch on normalized depth offsets.
+pub const LONG_SHADOW_DEPTH_FACTOR: f32 = 6.;
+// Publish the two decisions together so each resolve sees a consistent pair.
+static SUN_FIT: AtomicU8 = AtomicU8::new(0);
+const OUTER: u8 = 1;
+const MIDDLE: u8 = 2;
+
+pub fn set_sun_fit(middle: bool, outer: bool) {
+    SUN_FIT.store(u8::from(outer) * OUTER | u8::from(middle) * MIDDLE, Ordering::Relaxed);
+}
+
+fn sun_resolve_words(fit: u8) -> [u32; 2] {
+    // At low sun the last few metres of enlarged C2 can lack blockers.
+    // Reserve 1% of the tile (1.55 m on a 155 m fit) for the extended C3.
+    let scale = if fit & OUTER != 0 { LONG_SHADOW_DEPTH_FACTOR.recip() } else { 1.0 };
+    let inset = if fit == (OUTER | MIDDLE) {
+        pengvin_shader::spirv::SUN_INSET
+    } else {
+        0.0
+    };
+    [scale.to_bits(), inset.to_bits()]
+}
+
+#[test]
+fn mixed_tiles_handoff_needs_both_fits() {
+    for flags in [0, MIDDLE, OUTER, MIDDLE | OUTER] {
+        let [scale, inset] = sun_resolve_words(flags).map(f32::from_bits);
+        assert_eq!(scale, if flags & OUTER != 0 { 1. / 6. } else { 1. });
+        if flags == (MIDDLE | OUTER) {
+            // At maximum jitter a bridge blocker is still exclusive to C2.
+            // At minimum jitter the last strip must already be using C3.
+            assert!(0.476 < 0.4903 - inset);
+            assert!(0.490 >= 0.4991 - inset);
+        } else {
+            assert_eq!(inset, 0.);
+        }
+    }
+}
 
 pub fn enable_shadow_batch() {
     SHADOW_BATCH.store(true, Ordering::Relaxed);
@@ -213,8 +270,15 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         return;
     }
     GUARDED.store(true, Ordering::Release);
+    let told = if device_lost {
+        let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
+        ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
+    } else {
+        None
+    };
+    let told = told.as_deref().unwrap_or(why);
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
-        tell(why);
+        tell(told);
     }
     let (send, done) = std::sync::mpsc::channel();
     let report = move || {
@@ -227,9 +291,57 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         tracing::warn!("device fault: diagnostics did not finish");
     }
     if let Some(f) = FAILURE.get() {
-        f(why);
+        f(told);
     }
-    tracing::error!(why, "d3d12x device failure");
+    tracing::error!(why = told, "d3d12x device failure");
+}
+
+/// The words a device loss carries when the kernel's RAM side for the card was full; the launcher looks for them.
+pub const RAM_SIDE_FULL: &str = "the GPU ran out of system RAM it may use";
+
+/// What a device loss says when the kernel's RAM side for the card was full: amdgpu then refuses command
+/// submissions ("Not enough memory for command submission") and the driver reports the device lost.
+fn ram_side_full(why: &str, used: u64, cap: u64, card_unreached: bool) -> Option<String> {
+    const FULL_WITHIN: u64 = 256 << 20;
+    if cap == 0 || cap.saturating_sub(used) >= FULL_WITHIN {
+        return None;
+    }
+    let (used, cap) = (accounts::mb(used), accounts::mb(cap));
+    let hint = if card_unreached {
+        "resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS, \
+         with CSM off"
+    } else {
+        "close other programs using the GPU and try again"
+    };
+    Some(format!("{why}: {RAM_SIDE_FULL} ({used} of {cap} MB); {hint}"))
+}
+
+#[cfg(test)]
+mod ram_side_tests {
+    use super::ram_side_full;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_full_ram_side_names_the_cause_and_the_bios_fix_when_resizable_bar_is_off() {
+        let why = "VK_ERROR_DEVICE_LOST in vkQueueSubmit2";
+        let told = ram_side_full(why, 7949 * MB, 7949 * MB, true).unwrap();
+        assert_eq!(
+            told,
+            "VK_ERROR_DEVICE_LOST in vkQueueSubmit2: the GPU ran out of system RAM it may use (7949 of 7949 MB); \
+             resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS, \
+             with CSM off"
+        );
+        let told = ram_side_full(why, 7900 * MB, 7949 * MB, false).unwrap();
+        assert!(told.contains("(7900 of 7949 MB)") && !told.contains("resizable BAR"), "{told}");
+    }
+
+    #[test]
+    fn room_left_or_no_reading_leaves_the_loss_as_it_was() {
+        assert_eq!(ram_side_full("lost", 6000 * MB, 7949 * MB, true), None);
+        assert_eq!(ram_side_full("lost", 7949 * MB - 256 * MB, 7949 * MB, true), None);
+        assert_eq!(ram_side_full("lost", 0, 0, true), None);
+    }
 }
 
 fn report_diagnostics(why: &str, device_lost: bool) {
@@ -343,7 +455,14 @@ fn report_diagnostics(why: &str, device_lost: bool) {
     accounts::tell(AT_DEVICE_LOSS);
 }
 
-pub const AT_DEVICE_LOSS: &str = "at the device's loss";
+pub use crate::AT_DEVICE_LOSS;
+
+pub fn at_crash() -> Option<String> {
+    if lost().is_some() {
+        return None;
+    }
+    last_binds::at_crash()
+}
 
 pub(crate) fn lost() -> Option<HRESULT> {
     let hr = LOST_REASON.load(Ordering::Acquire);
@@ -376,16 +495,6 @@ impl Drop for GuardedForTest {
 
 pub(crate) fn ready() -> Result<(), String> {
     backend::ready()
-}
-
-pub(crate) fn drawn() -> u64 {
-    DRAWS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn count_draws(draws: u64) {
-    if draws != 0 {
-        DRAWS.fetch_add(draws, Ordering::Relaxed);
-    }
 }
 
 pub(crate) const fn device_methods(mut f: [*const (); 160]) -> [*const (); 160] {

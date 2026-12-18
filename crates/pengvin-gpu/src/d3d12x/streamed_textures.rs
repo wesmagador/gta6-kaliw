@@ -115,12 +115,17 @@ impl Premise {
     }
 }
 
+pub struct CopyRange {
+    pub levels: std::ops::Range<u32>,
+    pub slices: u32,
+}
+
 pub enum Op<T, U> {
     Upload { into: Arc<T>, upload: U },
     Copy {
         from: Arc<T>,
         into: Arc<T>,
-        pieces: Vec<(u32, u32)>,
+        range: CopyRange,
     },
     Shows {
         handle: u64,
@@ -271,12 +276,17 @@ impl Premises {
     }
 }
 
+enum Batch<T, U> {
+    Ready(Vec<Op<T, U>>),
+    Show { handle: u64, first: u32, texture: Arc<T>, upload: Option<U> },
+}
+
 pub struct Streamed<T, U> {
     handles: Handles<T>,
     kept_enabled: AtomicBool,
     kept: Mutex<Option<Store<T>>>,
     shelf: Arc<Shelf>,
-    ops: Mutex<Vec<Op<T, U>>>,
+    ops: Mutex<VecDeque<Batch<T, U>>>,
     partial_shows: AtomicU64,
 }
 
@@ -308,7 +318,7 @@ impl<T, U> Streamed<T, U> {
             kept_enabled: AtomicBool::new(false),
             kept: Mutex::new(None),
             shelf: Arc::new(Shelf::new()),
-            ops: Mutex::new(Vec::new()),
+            ops: Mutex::new(VecDeque::new()),
             partial_shows: AtomicU64::new(0),
         }
     }
@@ -322,7 +332,7 @@ impl<T, U> Streamed<T, U> {
 
     fn flush_ops(&self, pending: Vec<Op<T, U>>) {
         if !pending.is_empty() {
-            locked(&self.ops).extend(pending);
+            locked(&self.ops).push_back(Batch::Ready(pending));
         }
     }
 
@@ -513,7 +523,7 @@ impl<T, U> Streamed<T, U> {
             born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         let new = (range.first, range.levels.max(range.first));
-        open_change(&mut record, range.first, new, texture);
+        open_change(&mut record, new, texture);
         match self.insert_with(record, |handle, _| handle) {
             Ok(handle) => handle,
             Err(record) => {
@@ -550,18 +560,8 @@ impl<T, U> Streamed<T, U> {
         let mut upload = upload;
         let handle = match self.insert_with(record, |handle, _| {
             if let Some(texture) = texture.take() {
-                let mut ops = locked(&self.ops);
-                if let Some(upload) = upload.take() {
-                    ops.push(Op::Upload {
-                        into: texture.clone(),
-                        upload,
-                    });
-                }
-                ops.push(Op::Shows {
-                    handle,
-                    first: range.first,
-                    texture,
-                });
+                let batch = Batch::Show { handle, first: range.first, texture, upload: upload.take() };
+                locked(&self.ops).push_back(batch);
             }
             handle
         }) {
@@ -606,7 +606,7 @@ impl<T, U> Streamed<T, U> {
                 }
                 Ok(r) => {
                     let before = r.target;
-                    open_change(r, first, (first, before.max(first)), texture);
+                    open_change(r, (first, before.max(first)), texture);
                 }
             }
         });
@@ -615,7 +615,7 @@ impl<T, U> Streamed<T, U> {
     pub fn keep_textures(
         &self,
         cap: u64,
-        bytes_of: fn(&T) -> Option<u64>,
+        bytes_of: fn(&T) -> Option<kept::Keep>,
         given: fn(&T) -> bool,
         share_shown: bool,
     ) {
@@ -681,12 +681,7 @@ impl<T, U> Streamed<T, U> {
             content: Some(content),
             born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
-        open_change(
-            &mut record,
-            range.first,
-            (range.first, range.first),
-            Some(texture),
-        );
+        open_change(&mut record, (range.first, range.first), Some(texture));
         if let Some(c) = record.changes.back_mut() {
             c.found = true;
         }
@@ -700,6 +695,33 @@ impl<T, U> Streamed<T, U> {
                 None
             }
         }
+    }
+
+    /// Shows `texture`, a copy of what `handle` shows from level `first` made again whole, once
+    /// `upload` has written it: the Upload and Shows a loaded texture is shown by. The texture
+    /// shown is never written. Refused (false; texture and upload dropped after the lock) unless
+    /// the handle is a mip range that shows a texture from `first` and has no change.
+    pub fn restage(&self, handle: u64, first: u32, texture: Arc<T>, upload: U) -> bool {
+        let mut texture = Some(texture);
+        let mut upload = Some(upload);
+        let done = self.with_shard(handle, |h| {
+            let Ok(r) = self.mip_record(&mut h.slots, handle) else {
+                return false;
+            };
+            if !r.changes.is_empty() || r.shown.as_ref().is_none_or(|(f, _)| *f != first) {
+                return false;
+            }
+            let (Some(texture), Some(upload)) = (texture.take(), upload.take()) else {
+                return false;
+            };
+            let batch = Batch::Show { handle, first, texture: texture.clone(), upload: Some(upload) };
+            locked(&self.ops).push_back(batch);
+            self.show(r, first, texture, true, &mut h.gone_textures);
+            true
+        });
+        drop(texture);
+        drop(upload);
+        done
     }
 
     pub fn set_levels_kept(&self, handle: u64, first: u32) -> bool {
@@ -722,7 +744,7 @@ impl<T, U> Streamed<T, U> {
             else {
                 return false;
             };
-            open_change(r, first, (first, first), Some(texture));
+            open_change(r, (first, first), Some(texture));
             if let Some(c) = r.changes.back_mut() {
                 c.found = true;
             }
@@ -1069,7 +1091,21 @@ impl<T, U> Streamed<T, U> {
     }
 
     pub fn take(&self) -> Vec<Op<T, U>> {
-        std::mem::take(&mut *locked(&self.ops))
+        let batches = std::mem::take(&mut *locked(&self.ops));
+        let mut ops = Vec::new();
+        for batch in batches {
+            match batch {
+                Batch::Ready(pending) if ops.is_empty() => ops = pending,
+                Batch::Ready(pending) => ops.extend(pending),
+                Batch::Show { handle, first, texture, upload } => {
+                    if let Some(upload) = upload {
+                        ops.push(Op::Upload { into: texture.clone(), upload });
+                    }
+                    ops.push(Op::Shows { handle, first, texture });
+                }
+            }
+        }
+        ops
     }
 
     pub fn queued(&self) -> bool {
@@ -1082,8 +1118,7 @@ impl<T, U> Streamed<T, U> {
         if ops.is_empty() {
             return;
         }
-        let mut queue = locked(&self.ops);
-        queue.splice(0..0, ops);
+        locked(&self.ops).push_front(Batch::Ready(ops));
     }
 
     fn advance(
@@ -1141,19 +1176,15 @@ impl<T, U> Streamed<T, U> {
             return;
         }
         let mut whole = missing == 0;
-        let kept_pieces: Vec<(u32, u32)> = pieces(c.first, levels)
-            .filter(|(l, _)| !(c.new.0..c.new.1).contains(l))
-            .collect();
-        if !kept_pieces.is_empty() {
-            let source_whole = r.shown_whole;
+        let lowest = c.new.1;
+        if lowest < levels && slices != 0 {
             match &r.shown {
                 Some((shown_first, old)) => {
-                    let (held, never): (Vec<_>, Vec<_>) = kept_pieces
-                        .into_iter()
-                        .partition(|&(l, _)| l >= *shown_first);
-                    whole = whole && never.is_empty() && (held.is_empty() || source_whole);
-                    if let Some(&(lowest, _)) = never.first() {
-                        let (n, shown_first) = (never.len(), *shown_first);
+                    let shown_first = *shown_first;
+                    let start = lowest.max(shown_first);
+                    if lowest < shown_first {
+                        whole = false;
+                        let n = u64::from(start.min(levels) - lowest) * u64::from(slices);
                         self.premise(Premise::Place, || {
                             format!(
                                 "handle {handle:#x} keeps {n} (level, slice) pieces from level \
@@ -1162,11 +1193,12 @@ impl<T, U> Streamed<T, U> {
                             )
                         });
                     }
-                    if !held.is_empty() {
+                    if start < levels {
+                        whole &= r.shown_whole;
                         pending.push(Op::Copy {
                             from: old.clone(),
                             into: texture.clone(),
-                            pieces: held,
+                            range: CopyRange { levels: start..levels, slices },
                         });
                     }
                 }
@@ -1266,7 +1298,8 @@ impl<T, U> Streamed<T, U> {
     }
 }
 
-fn open_change<T>(r: &mut Record<T>, first: u32, new: (u32, u32), texture: Option<Arc<T>>) {
+fn open_change<T>(r: &mut Record<T>, new: (u32, u32), texture: Option<Arc<T>>) {
+    let first = new.0;
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;

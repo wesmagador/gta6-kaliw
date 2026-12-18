@@ -3,7 +3,8 @@ use std::sync::Arc;
 use pengvin_probe::Mutex;
 
 use pengvin_shader::indexed_abi::{
-    SDIM_1D, dxgi_numeric_class, sampled_binding, sdim_to_udim, storage_binding, view_type_to_sdim,
+    IMG_SLOT_MASK, MAX_STORAGE_IMAGES, SDIM_1D, dxgi_numeric_class, sampled_binding, sdim_to_udim,
+    storage_binding, view_type_to_sdim,
 };
 
 use super::card::CardViews;
@@ -385,7 +386,7 @@ impl Pass {
             plane_slice: 0,
         };
         let words = set_0
-            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT as u32, 1)
+            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT as u32, 1, [READS, 1])
             .expect("the output's storage slot");
         let sdim = view_type_to_sdim(1, false);
         let layouts = set_0.set_layouts();
@@ -409,7 +410,7 @@ impl Pass {
             set_0,
             out,
             out_view,
-            out_slot: words.slot[2],
+            out_slot: words.slot[1] & (MAX_STORAGE_IMAGES - 1),
             sampled: sampled_binding(dxgi_numeric_class(FORMAT), sdim),
             storage: storage_binding(dxgi_numeric_class(2), sdim_to_udim(sdim)),
             layout,
@@ -589,7 +590,7 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     assert_eq!(publish(&views, &some, &mut heap[3]), Some(some_words));
     assert_eq!(heap, [all_words, all_words, some_words, some_words]);
     assert_eq!(views.counts().placeholders, 2);
-    let firsts = heap.map(|w| Read { slot: w[1], lod: 0 });
+    let firsts = heap.map(|w| Read { slot: w[1] & IMG_SLOT_MASK, lod: 0 });
     assert_eq!(pass.run(&firsts), [[0; 4]; 4], "the dummy");
     eprintln!("handle views: before the first show, the slots read as the dummy");
 
@@ -602,19 +603,19 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     assert_eq!(publish(&views, &all, &mut heap[0]), Some(all_words));
     let reads = [
         Read {
-            slot: all_words[1],
+            slot: all_words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: all_words[1],
+            slot: all_words[1] & IMG_SLOT_MASK,
             lod: 3,
         },
         Read {
-            slot: some_words[1],
+            slot: some_words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: some_words[1],
+            slot: some_words[1] & IMG_SLOT_MASK,
             lod: 1,
         },
     ];
@@ -760,11 +761,11 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     drop(sent);
     let reads = [
         Read {
-            slot: words[1],
+            slot: words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: words[1],
+            slot: words[1] & IMG_SLOT_MASK,
             lod: 2,
         },
     ];
@@ -903,7 +904,7 @@ fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
     assert_eq!(words[0] & 0xF, SDIM_1D, "the handle names the 1D array");
     assert_eq!(views.counts().placeholders, 1);
     let at = |lod| Read {
-        slot: words[1],
+        slot: words[1] & IMG_SLOT_MASK,
         lod,
     };
     assert_eq!(pass.run_line(&[at(0)]), [[0; 4]], "the 1D dummy");

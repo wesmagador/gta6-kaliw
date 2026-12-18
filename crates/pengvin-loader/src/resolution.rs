@@ -13,6 +13,15 @@ pub(crate) const MODES: [(u32, u32); 5] = [
 
 static LISTED_WIDE: OnceLock<(u32, u32)> = OnceLock::new();
 
+/// The render size over the output size FidelityFX was last patched to, as f32 bits; 0 while it is not.
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The render size over the output size the upscaler renders at, once one is patched in.
+pub fn render_scale() -> Option<f32> {
+    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
 /// The wide output listed in place of the title's 4K mode, once it is.
 pub fn listed_wide() -> Option<(u32, u32)> {
     LISTED_WIDE.get().copied()
@@ -44,12 +53,21 @@ impl std::fmt::Display for Output {
 }
 
 pengvin_core::choices!(open Output {
-    Output::Monitor => "Match monitor",
     Output::Size(1280, 720) => "1280 × 720",
     Output::Size(1664, 936) => "1664 × 936",
     Output::Size(1920, 1080) => "1920 × 1080",
     Output::Size(2560, 1440) => "2560 × 1440",
     Output::Size(3840, 2160) => "3840 × 2160",
+    Output::Size(1280, 800) => "1280 × 800",
+    Output::Size(1440, 900) => "1440 × 900",
+    Output::Size(1680, 1050) => "1680 × 1050",
+    Output::Size(1920, 1200) => "1920 × 1200",
+    Output::Size(2240, 1400) => "2240 × 1400",
+    Output::Size(2560, 1600) => "2560 × 1600",
+    Output::Size(2880, 1800) => "2880 × 1800",
+    Output::Size(3072, 1920) => "3072 × 1920",
+    Output::Size(3200, 2000) => "3200 × 2000",
+    Output::Size(3840, 2400) => "3840 × 2400",
     Output::Size(3840, 2560) => "3840 × 2560",
     Output::Size(2560, 1080) => "2560 × 1080",
     Output::Size(3440, 1440) => "3440 × 1440",
@@ -84,28 +102,21 @@ pengvin_core::bounded!(
     "a scale from 0.5 to 1.0"
 );
 
-fn monitor() -> Option<(u32, u32)> {
-    static SIZE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = pengvin_win32::window::screen_size()?;
-        if supported(size) {
-            return Some(size);
-        }
-        tracing::warn!(width = size.0, height = size.1, "resolution: the monitor's size is not {SUPPORTED}: the title's own modes");
-        None
-    })
-}
-
+/// The size asked for: a set size, else the monitor's (an older "monitor" value is the same).
 pub fn asked_output() -> Option<(u32, u32)> {
     match crate::settings::settings().output {
         Some(Output::Size(width, height)) => Some((width, height)),
-        Some(Output::Monitor) => monitor(),
-        None => automatic_output(),
+        Some(Output::Monitor) | None => automatic_output(),
     }
 }
 
+/// The monitor's size when the title can run at it, else the largest of the title's modes that fits on it.
 pub fn automatic_output() -> Option<(u32, u32)> {
-    pengvin_win32::window::screen_size().filter(|&size| three_by_two(size))
+    let (width, height) = pengvin_win32::window::screen_size()?;
+    if native_tall((width, height)) || wide((width, height)) {
+        return Some((width, height));
+    }
+    MODES.iter().rev().copied().find(|&(w, h)| w <= width && h <= height).filter(|&size| size != FOUR_K)
 }
 
 pub fn output() -> (u32, u32) {
@@ -117,10 +128,34 @@ pub fn default_output() -> (u32, u32) {
     FOUR_K
 }
 
-pub const SUPPORTED: &str = "one of the title's modes (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160), a 3:2 size (even, 1280 to 3840 wide, e.g. 3840x2560), or a size wider than 16:9 (3440x1440, 2560x1080, 5120x1440: even, 720 to 2160 high, at most 7680 wide)";
+/// The common sizes of each aspect, largest first: the ones monitors and games use, not exact multiples (a
+/// "21:9" monitor is 2560x1080 or 3440x1440, neither of them 21/9).
+const COMMON_SIZES: [(f32, &[(u32, u32)]); 6] = [
+    (3.0 / 2.0, &[(3840, 2560), (3000, 2000), (2880, 1920), (2400, 1600), (2160, 1440), (1920, 1280), (1440, 960)]),
+    (16.0 / 9.0, &[(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]),
+    (16.0 / 10.0, &[(3840, 2400), (3200, 2000), (3072, 1920), (2880, 1800), (2560, 1600), (2240, 1400), (1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (1024, 640), (768, 480)]),
+    (43.0 / 18.0, &[(5120, 2160), (3840, 1600), (3440, 1440), (2560, 1080), (1720, 720), (1280, 540), (860, 360)]),
+    (32.0 / 9.0, &[(7680, 2160), (5120, 1440), (3840, 1080), (2560, 720)]),
+    (4.0 / 3.0, &[(1600, 1200), (1440, 1080), (1280, 960), (1024, 768), (800, 600), (640, 480)]),
+];
+
+/// The common sizes of the aspect nearest `aspect`.
+pub fn common_sizes(aspect: f32) -> &'static [(u32, u32)] {
+    COMMON_SIZES
+        .iter()
+        .min_by(|a, b| (a.0 - aspect).abs().total_cmp(&(b.0 - aspect).abs()))
+        .map_or(&[], |&(_, sizes)| sizes)
+}
+
+pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), or ultrawide size (720 to 2160 high, at most 7680 wide)";
 
 pub fn supported(size: (u32, u32)) -> bool {
-    MODES.contains(&size) || three_by_two(size) || wide(size)
+    MODES.contains(&size) || native_tall(size) || wide(size) || COMMON_SIZES.iter().any(|(_, sizes)| sizes.contains(&size))
+}
+
+pub fn native_tall((width, height): (u32, u32)) -> bool {
+    three_by_two((width, height))
+        || (768..=3840).contains(&width) && height.is_multiple_of(2) && u64::from(width) * 10 == u64::from(height) * 16
 }
 
 pub fn three_by_two((width, height): (u32, u32)) -> bool {
@@ -213,6 +248,10 @@ pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     (bytes.max(laid_out).next_multiple_of(0x10000)) as u32
 }
 
+pub(crate) fn back_buffer_pool_s(width: u32, height: u32) -> u32 {
+    back_buffer_pool(width, height) + (0x520_0000 - 0x400_0000)
+}
+
 pub(crate) fn pool_code(series_s: u32, series_x: u32) -> Vec<u8> {
     let mut code = BACK_BUFFER_POOLS.bytes.to_vec();
     code[1..5].copy_from_slice(&series_s.to_le_bytes());
@@ -263,30 +302,65 @@ pub(crate) const FSR_SIZE: Site = Site {
 pub(crate) const EVEN: u8 = 0xfe;
 pub(crate) const WHOLE_TILES: u8 = 0xf0;
 
-/// The size the title's upscalers render at: `output` times `scale`, truncated, both directions even, and a wide output's width a multiple of 16.
+/// The title's own upscaler and Native AA use even dimensions and whole tile
+/// columns on wide outputs. Trim a lone row in the last half-resolution tile.
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     let first = if wide((width, height)) { WHOLE_TILES } else { EVEN };
     // The title's stub masks the low byte (`and al, mask`), so the higher bits of the size stay.
     let rounded = |length: u32, mask: u8| ((length as f32 * scale) as u32) & (u32::from(mask) | 0xFFFF_FF00);
-    (rounded(width, first), rounded(height, EVEN))
+    let height = rounded(height, EVEN);
+    let height = if height % 16 == 2 { height - 2 } else { height };
+    (rounded(width, first), height)
 }
 
-/// The stub reads nothing relative to where it runs.
-pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
-    let mut stub = Vec::with_capacity(site.bytes.len() + 4);
-    let mut mask = width;
+/// Partial 16x16 tiles leave dark steps on skin at silhouettes and clothing.
+/// At 4K Balanced, trimming 2258x1270 to 2256x1270 still leaves steps along
+/// horizontal edges. Align both axes when upscaling. Keep Native AA unchanged.
+pub fn fidelityfx_render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
+    if scale >= 1.0 {
+        return render_size(output, scale);
+    }
+    let tiled = |length: u32| ((length as f32 * scale) as u32) & !15;
+    (tiled(output.0), tiled(output.1))
+}
+
+fn size_tail(site: &Site, width: u8, height: u8) -> Vec<u8> {
+    let mut stub = Vec::with_capacity(site.bytes.len() + 10);
     let mut i = 0;
     while i < site.bytes.len() {
         if site.bytes[i..].starts_with(&[0xc5, 0xfa, 0x2c]) {
             stub.extend(&site.bytes[i..i + 4]);
-            stub.extend([0x24, mask]);
-            mask = EVEN;
+            let is_height = site.bytes[i + 3] == 0xc0; // xmm0 holds height, xmm1 width
+            stub.extend([0x24, if is_height { height } else { width }]); // and al, mask
+            if is_height && height == EVEN {
+                // After rounding to even, only remainders 0 and 2 have bits 2 and 3 clear.
+                stub.extend([0xa8, 0x0c]); // test al, 0x0c
+                stub.extend([0x75, 0x02]); // jnz past the last mask
+                stub.extend([0x24, WHOLE_TILES]); // and al, 0xf0
+            }
             i += 4;
         } else {
             stub.push(site.bytes[i]);
             i += 1;
         }
     }
+    stub
+}
+
+/// At entry xmm0 still holds the scale, xmm1 the scaled width and xmm2 the
+/// output height. Select the rounding here so live preset changes work too.
+pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
+    let original = size_tail(site, width, EVEN);
+    if site.at != FSR_SIZE.at {
+        return original;
+    }
+    let scaled = size_tail(site, WHOLE_TILES, WHOLE_TILES);
+    let mut stub = vec![0xc5, 0xfa, 0x2c, 0xc0]; // vcvttss2si eax, xmm0
+    stub.extend([0x85, 0xc0]); // test eax, eax (0 for every scale below 1)
+    let skip = i8::try_from(scaled.len()).expect("scaled size code fits a short jump");
+    stub.extend([0x75, skip as u8]); // jnz native
+    stub.extend(scaled);
+    stub.extend(original);
     stub
 }
 
@@ -314,16 +388,12 @@ pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u
         };
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &jump) };
-        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, width_mask = format_args!("{width:#x}"), ?done, "render size: rounded down");
+        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, ?done, "render size: rounded down");
         if done != Patched::Done {
             return false;
         }
     }
-    if width == WHOLE_TILES {
-        println!("render size: both upscalers' render width rounded down to a multiple of 16 (a wide output), the height to even");
-    } else {
-        println!("render size: both upscalers' render width and height rounded down to even");
-    }
+    println!("render size: scaled FidelityFX inputs rounded down to whole 16x16 tiles");
     true
 }
 
@@ -485,7 +555,7 @@ pengvin_core::choices!(Upscaler {
     Upscaler::Title => "Built-in TAAU",
     Upscaler::Fsr4 => "AMD FSR 4",
     Upscaler::Fsr3 => "AMD FSR 3.1",
-    Upscaler::Dlss => "DLSS (Preset M)",
+    Upscaler::Dlss => "DLSS",
     Upscaler::Xess => "Intel XeSS",
     Upscaler::Off => "Off (Native)",
 });
@@ -594,7 +664,58 @@ pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upsca
             return false;
         }
     }
+    RENDER_SCALE.store(preset.scale().to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
+    true
+}
+
+/// Renderer 6 kept whatever the title's own pick says (the ultrawide patch's form of `RENDERER`).
+const RENDERER_6: [u8; 8] = [0xb8, 0x06, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+
+/// What a running title is switched to: renderer 7 with FidelityFX at `fsr`, or renderer 6. The renderer comes
+/// last, so FidelityFX's code is in place before the title can pick it.
+pub(crate) fn live_upscaler_code(fsr: Option<Fsr4Preset>) -> Vec<(&'static Site, Vec<u8>)> {
+    let Some(preset) = fsr else { return vec![(&RENDERER, RENDERER_6.to_vec())] };
+    let mut sites = fsr4_code(preset);
+    if preset == Fsr4Preset::Quality {
+        // The title's own 2/3, where another preset may have left its literal.
+        sites.push((&FSR_NATIVE_LOAD, FSR_NATIVE_LOAD.bytes[..8].to_vec()));
+        sites.push((&FSR_SCALED_LOAD, FSR_SCALED_LOAD.bytes.to_vec()));
+    }
+    sites.extend(fsr4_mask_code());
+    sites.push(fsr4_exposure_code());
+    sites.rotate_left(1);
+    sites
+}
+
+/// Switches the running title's upscaler (see `live_upscaler_code`); the title takes it at its next reset, which
+/// re-picks the renderer and rebuilds the upscaler. FidelityFX's sites are rewritten whole only while renderer 6
+/// runs, as nothing runs them then; under renderer 7 only their values change.
+pub fn apply_live_upscaler(base: usize, fsr: Option<Fsr4Preset>) -> bool {
+    // SAFETY: the renderer's immediate lies inside the mapped image.
+    let renderer_6_runs = unsafe { *((base + RENDERER.at + 1) as *const u8) } == 6;
+    let mut writes = Vec::new();
+    for (site, code) in live_upscaler_code(fsr) {
+        // SAFETY: the site lies inside the mapped image, which stays mapped for the process.
+        let cur = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, code.len()) };
+        let runs = crate::ultrawide::changed_runs(cur, &code);
+        let whole = cur == &site.bytes[..code.len()] && (renderer_6_runs || std::ptr::eq(site, &RENDERER));
+        if !whole && runs.iter().any(|&(_, len)| len > 8) {
+            tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, "upscaler: live switch would rewrite running code; not applied");
+            return false;
+        }
+        writes.push((site, code, runs));
+    }
+    for (site, code, runs) in writes {
+        for (at, len) in runs {
+            // SAFETY: inside the image; code that may run there sees only a value change (see above).
+            if unsafe { pengvin_linux::mem::patch(base + site.at + at, len, |b| b.copy_from_slice(&code[at..at + len])) }.is_err() {
+                return false;
+            }
+        }
+    }
+    RENDER_SCALE.store(fsr.map_or(0, |p| p.scale().to_bits()), std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(fsr = fsr.map(Fsr4Preset::name), "upscaler: live switch written");
     true
 }
 
@@ -721,6 +842,49 @@ unsafe fn list_wide(base: usize, size: usize, w: u32, h: u32) -> Option<usize> {
     Some(copy.wrapping_sub(base))
 }
 
+/// The output size boot wrote at `OUTPUT`, and its form: with the UI overlay's size address, or plain.
+static BOOT_OUTPUT: std::sync::Mutex<Option<((u32, u32), Option<usize>)>> = std::sync::Mutex::new(None);
+
+/// Whether the output boot wrote can move to `w`x`h` while the title runs: no more pixels than boot sized the
+/// back-buffer pool for.
+pub fn live_output_fits(w: u32, h: u32) -> bool {
+    if native_tall((w, h)) {
+        return false;
+    }
+    BOOT_OUTPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|((bw, bh), _)| u64::from(w) * u64::from(h) <= u64::from(bw) * u64::from(bh))
+}
+
+/// Moves the output boot wrote to `w`x`h` while the title runs: the code keeps its layout, so only its size
+/// values change (`ultrawide::changed_runs`).
+pub fn apply_live_output(base: usize, w: u32, h: u32) -> bool {
+    let Some((_, ui)) = *BOOT_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    if !live_output_fits(w, h) {
+        return false;
+    }
+    let code = match ui {
+        Some(at) => output_overlay_code(Some((w, h)), at),
+        None => output_code(w, h),
+    };
+    // SAFETY: the site lies inside the mapped image, which stays mapped for the process.
+    let cur = unsafe { std::slice::from_raw_parts((base + OUTPUT.at) as *const u8, code.len()) }.to_vec();
+    let runs = crate::ultrawide::changed_runs(&cur, &code);
+    if runs.iter().any(|&(_, len)| len > 8) {
+        tracing::warn!(w, h, "resolution: live output would rewrite code; not applied");
+        return false;
+    }
+    for (at, len) in runs {
+        // SAFETY: inside the image; only a size value changes, so code running there reads the old or new one.
+        if unsafe { pengvin_linux::mem::patch(base + OUTPUT.at + at, len, |b| b.copy_from_slice(&code[at..at + len])) }.is_err() {
+            return false;
+        }
+    }
+    tracing::info!(w, h, "resolution: live output");
+    true
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
@@ -734,12 +898,14 @@ pub unsafe fn apply_asked(
     output: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    let mut overlay: Option<Option<usize>> = None;
     let separate = crate::settings::settings().separate_ui;
     if let Some((w, h)) = output.or(separate.then_some(FOUR_K)) {
         let requested = output;
         let output = if requested.is_some() { format!("{w}x{h}") } else { "title modes".to_owned() };
         if (w, h) == FOUR_K && !separate {
             asked.push((&OUTPUT, output_code(w, h), output));
+            overlay = Some(None);
         } else {
             // SAFETY: the caller keeps the image of `size` bytes at `base` mapped, as `matches` asks.
             let mode = unsafe { matches(base, size, &FOUR_K_MODE) };
@@ -765,8 +931,9 @@ pub unsafe fn apply_asked(
                 tracing::warn!(output, ?mode, "resolution: wide output left off");
                 println!("resolution: {output} left off: the title's 4K mode could not take it ({mode:?})");
             } else if let Some(ui_size_at) = ui_size_at {
+                overlay = Some(Some(ui_size_at));
                 let bytes = back_buffer_pool(w, h);
-                asked.push((&BACK_BUFFER_POOLS, pool_code(bytes.max(0x5200000), bytes), format!("{bytes} bytes")));
+                asked.push((&BACK_BUFFER_POOLS, pool_code(back_buffer_pool_s(w, h), bytes), format!("{bytes} bytes")));
                 asked.push((&POOL_CHECK, pool_check_code(), output.clone()));
                 asked.push((
                     &OUTPUT,
@@ -779,6 +946,7 @@ pub unsafe fn apply_asked(
                     "resolution: UI overlay left off, {} at title+{:#x}: {mode:?}",
                     FOUR_K_MODE.what, FOUR_K_MODE.at
                 );
+                overlay = Some(None);
                 asked.push((&OUTPUT, output_code(w, h), output));
             }
         }
@@ -799,6 +967,9 @@ pub unsafe fn apply_asked(
             Patched::Done => {
                 if site.at == OUTPUT.at {
                     applied = output;
+                    if let (Some(size), Some(ui)) = (output, overlay) {
+                        *BOOT_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some((size, ui));
+                    }
                 }
                 tracing::info!(site = %offset, what = site.what, value, "resolution: patched")
             }
@@ -820,6 +991,76 @@ pub unsafe fn apply_asked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_series_s_back_buffer_pool_never_falls_below_its_stock_size() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440)] {
+            let pool = back_buffer_pool_s(w, h);
+            assert!(pool >= 0x520_0000, "{w}x{h}: {pool:#x}");
+            assert_eq!(pool % 0x10000, 0, "{w}x{h}: {pool:#x}");
+        }
+    }
+
+    #[test]
+    fn a_live_upscaler_switch_between_fidelityfx_presets_changes_only_values() {
+        use Fsr4Preset as P;
+        let presets = [P::NativeAA, P::UltraQuality, P::Quality, P::Balanced, P::Performance, P::UltraPerformance];
+        let code = |fsr| live_upscaler_code(fsr).into_iter().map(|(site, code)| (site.at, code)).collect::<std::collections::BTreeMap<_, _>>();
+        for from in presets {
+            for to in presets {
+                let (old, new) = (code(Some(from)), code(Some(to)));
+                assert_eq!(old.keys().collect::<Vec<_>>(), new.keys().collect::<Vec<_>>(), "{from:?} -> {to:?}");
+                for (at, bytes) in &new {
+                    let runs = crate::ultrawide::changed_runs(&old[at], bytes);
+                    assert!(runs.iter().all(|&(_, len)| len <= 8), "{from:?} -> {to:?} at {at:#x}: {runs:?}");
+                }
+            }
+            let sites = live_upscaler_code(Some(from));
+            assert_eq!(sites.last().map(|(site, _)| site.at), Some(RENDERER.at), "the renderer is written last");
+            let off = live_upscaler_code(None);
+            assert_eq!(crate::ultrawide::changed_runs(&off[0].1, &sites.last().unwrap().1), vec![(1, 1)], "6 and 7 differ in the renderer only");
+        }
+    }
+
+    #[test]
+    fn fidelityfx_size_stub_matches_live_resizing_across_preset_changes() {
+        use pengvin_linux::mem::{Access, Mapping};
+
+        // Supply the saved registers and stack space consumed by FSR_SIZE's epilogue.
+        let mut code = vec![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
+        code.extend(render_size_stub(&FSR_SIZE, EVEN));
+        let mut page = Mapping::anonymous(code.len(), Access::ReadWrite).unwrap();
+        page.as_mut_slice().unwrap()[..code.len()].copy_from_slice(&code);
+        page.protect(0..code.len(), Access::ReadExecute).unwrap();
+        // SAFETY: SysV passes the outputs in rdi/rsi and the floats in xmm0..2,
+        // as at the patch site. The mapping stays executable through the calls.
+        let run: extern "C" fn(&mut u32, &mut u32, f32, f32, f32) =
+            unsafe { std::mem::transmute(page.addr()) };
+        for output in [FOUR_K, (1920, 1080), (2560, 1440)] {
+            for preset in Fsr4Preset::ALL {
+                let scale = preset.scale();
+                let (mut w, mut h) = (0, 0);
+                run(&mut w, &mut h, scale, output.0 as f32 * scale, output.1 as f32);
+                assert_eq!((w, h), fidelityfx_render_size(output, scale), "{output:?} {preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn render_height_trims_only_a_single_row_at_half_resolution() {
+        let scale = Fsr4Preset::UltraQuality.scale();
+        assert_eq!(render_size((3440, 1440), scale), (2640, 1104));
+        assert_eq!(render_size((2560, 1440), scale), (1968, 1104));
+        for height in 1088..1120 {
+            let even = height & !1;
+            let expected = match even {
+                1090 => 1088,
+                1106 => 1104,
+                _ => even,
+            };
+            assert_eq!(render_size((1920, height), 1.0).1, expected);
+        }
+    }
 
     #[test]
     fn a_site_is_written_only_over_its_bytes() {

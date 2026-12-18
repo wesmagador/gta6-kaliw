@@ -1,12 +1,11 @@
-
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
+use pengvin_probe::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
-use pengvin_probe::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 
 pub type HANDLE = *mut c_void;
@@ -365,9 +364,7 @@ fn system_message(code: u32) -> Option<&'static str> {
         19 => "The media is write protected.\r\n",
         21 => "The device is not ready.\r\n",
         31 => "A device attached to the system is not functioning.\r\n",
-        32 => {
-            "The process cannot access the file because it is being used by another process.\r\n"
-        }
+        32 => "The process cannot access the file because it is being used by another process.\r\n",
         33 => {
             "The process cannot access the file because another process has locked a portion of the file.\r\n"
         }
@@ -1470,6 +1467,45 @@ pub(crate) unsafe extern "win64" fn BCryptGenRandom(
     }
 }
 
+/// # Safety
+/// `buf` is writable for `len` bytes.
+pub(crate) unsafe extern "win64" fn ProcessPrng(buf: *mut u8, len: usize) -> BOOL {
+    if len == 0 {
+        return 1;
+    }
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    // As in `BCryptGenRandom`.
+    let _opened = pengvin_linux::mem::dirty::open(buf as usize, len);
+    BOOL::from(fill_random(slice))
+}
+
+/// The desktop's Direct3D 12, which is not here: the title's own is `d3d12_xs.dll`, whose objects
+/// have other method tables. The answer is a Windows machine's whose adapter cannot do it.
+///
+/// # Safety
+/// `device` is null or valid to write a pointer.
+pub(crate) unsafe extern "win64" fn D3D12CreateDevice(
+    _adapter: *mut c_void,
+    minimum_feature_level: u32,
+    _iid: *const crate::com::Guid,
+    device: *mut *mut c_void,
+) -> i32 {
+    const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004_u32 as i32;
+    if !device.is_null() {
+        // SAFETY: checked non-null; the caller promises the rest.
+        unsafe { device.write(std::ptr::null_mut()) };
+    }
+    tracing::info!(
+        minimum_feature_level = format_args!("{minimum_feature_level:#x}"),
+        "D3D12CreateDevice: there is no desktop Direct3D 12 here, answered unsupported"
+    );
+    DXGI_ERROR_UNSUPPORTED
+}
+
 #[derive(Clone, Copy)]
 enum BcryptAlg {
     Rng,
@@ -2029,36 +2065,257 @@ pub(crate) unsafe extern "win64" fn GetAdaptersAddresses(
 
 const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
+const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
 const WINHTTP_OPTION_PROXY: u32 = 38;
-const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x800;
+const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x0000_0800;
+const WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE: u32 = 0x0002_0000;
+const WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: u32 = 0x0004_0000;
+const WINHTTP_CALLBACK_STATUS_READ_COMPLETE: u32 = 0x0008_0000;
+const WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE: u32 = 0x0010_0000;
+const WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE: u32 = 0x0040_0000;
+const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_STATUS_TEXT: u32 = 20;
+const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_QUERY_MODIFIER_MASK: u32 = 0xFFFF_0000;
 
 type WinHttpCallback = unsafe extern "win64" fn(HANDLE, usize, u32, *mut c_void, u32);
 
 #[derive(Default)]
 struct HttpSession {
+    async_mode: bool,
     callback: usize,
     notify: u32,
     options: HashMap<u32, Vec<u8>>,
 }
 
+struct HttpConnect {
+    async_mode: bool,
+    callback: usize,
+    notify: u32,
+    options: HashMap<u32, Vec<u8>>,
+}
+
+struct HttpRequest {
+    state_home: std::path::PathBuf,
+    verb: String,
+    object: String,
+    async_mode: bool,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    options: HashMap<u32, Vec<u8>>,
+    req_body: Vec<u8>,
+    total_len: usize,
+    status_code: u16,
+    resp_body: Vec<u8>,
+    resp_pos: usize,
+    dispatched: bool,
+}
+
 static HTTP_SESSIONS: LazyLock<Mutex<HashMap<usize, HttpSession>>> = LazyLock::new(Mutex::default);
+static HTTP_CONNECTS: LazyLock<Mutex<HashMap<usize, HttpConnect>>> = LazyLock::new(Mutex::default);
+static HTTP_REQUESTS: LazyLock<Mutex<HashMap<usize, HttpRequest>>> = LazyLock::new(Mutex::default);
 static NEXT_HTTP_SESSION: AtomicUsize = AtomicUsize::new(0x5100_0000);
 
 fn http_sessions() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpSession>> {
     HTTP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn http_connects() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpConnect>> {
+    HTTP_CONNECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn http_requests() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpRequest>> {
+    HTTP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn is_http_session(handle: HANDLE) -> bool {
     http_sessions().contains_key(&(handle as usize))
+}
+
+fn is_any_http_handle(handle: HANDLE) -> bool {
+    let key = handle as usize;
+    http_sessions().contains_key(&key)
+        || http_connects().contains_key(&key)
+        || http_requests().contains_key(&key)
+}
+
+fn dispatch_achievements_request(req: &mut HttpRequest) {
+    if req.dispatched {
+        return;
+    }
+    req.dispatched = true;
+    let verb = req.verb.to_ascii_uppercase();
+    let (status, body) = pengvin_core::achievements::xsapi_request(&req.state_home, &verb, &req.req_body);
+    tracing::info!(
+        verb = %verb,
+        object = %req.object,
+        status,
+        resp_bytes = body.len(),
+        "achievements: virtual WinHTTP response"
+    );
+    req.status_code = status;
+    req.resp_body = body.into_bytes();
+    req.resp_pos = 0;
+}
+
+#[derive(Clone, Copy)]
+enum WinHttpInfo {
+    Empty,
+    Dword(u32),
+    Handle(usize),
+    ReadBuf(usize, u32),
+}
+
+struct WinHttpJob {
+    handle: usize,
+    dispatch_request: bool,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    status: u32,
+    info: WinHttpInfo,
+}
+
+struct WinHttpQueue {
+    jobs: std::collections::VecDeque<WinHttpJob>,
+    started: bool,
+}
+
+static WINHTTP_QUEUE: LazyLock<(Mutex<WinHttpQueue>, pengvin_probe::Condvar)> = LazyLock::new(|| {
+    (
+        Mutex::new(WinHttpQueue {
+            jobs: std::collections::VecDeque::new(),
+            started: false,
+        }),
+        pengvin_probe::Condvar::new(),
+    )
+});
+
+unsafe fn fire_winhttp_cb(
+    handle: HANDLE,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    info_len: u32,
+) {
+    if callback != 0 && (notify & status) != 0 {
+        // SAFETY: caller-registered WinHTTP status callback.
+        let cb: WinHttpCallback = unsafe { std::mem::transmute(callback) };
+        // SAFETY: standard WinHTTP status callback signature.
+        unsafe { cb(handle, context, status, info, info_len) };
+    }
+}
+
+unsafe fn run_winhttp_job(job: WinHttpJob) {
+    if job.dispatch_request {
+        let mut reqs = http_requests();
+        if let Some(req) = reqs.get_mut(&job.handle) {
+            dispatch_achievements_request(req);
+        }
+    }
+    let handle = job.handle as HANDLE;
+    match job.info {
+        WinHttpInfo::Empty => unsafe {
+            fire_winhttp_cb(handle, job.callback, job.notify, job.context, job.status, null_mut(), 0);
+        },
+        WinHttpInfo::Dword(mut value) => unsafe {
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                (&raw mut value).cast(),
+                size_of::<u32>() as u32,
+            );
+        },
+        WinHttpInfo::Handle(closed) => unsafe {
+            let mut h = closed as HANDLE;
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                (&raw mut h).cast(),
+                size_of::<HANDLE>() as u32,
+            );
+        },
+        WinHttpInfo::ReadBuf(ptr, len) => unsafe {
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                ptr as *mut c_void,
+                len,
+            );
+        },
+    }
+}
+
+fn winhttp_worker() {
+    let (lock, cv) = &*WINHTTP_QUEUE;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.jobs.is_empty() {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.jobs.pop_front().unwrap()
+        };
+        // SAFETY: executes caller's WinHTTP status callback off the caller's stack on a Win32 worker thread.
+        unsafe { run_winhttp_job(job) };
+    }
+}
+
+/// Dispatches `WINHTTP_FLAG_ASYNC` completion callbacks on a dedicated Win32 worker thread so
+/// WinHTTP calls return before invoking the caller's callback and chained `ReadData`/`SendRequest`
+/// loops never recurse on the caller's or a small fiber's stack.
+unsafe fn enqueue_winhttp_job(job: WinHttpJob) {
+    let (lock, cv) = &*WINHTTP_QUEUE;
+    let need_spawn = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if job.status != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING && !http_requests().contains_key(&job.handle) {
+            return;
+        }
+        let first = !state.started;
+        state.started = true;
+        state.jobs.push_back(job);
+        cv.notify_one();
+        first
+    };
+    if need_spawn && let Err(why) = crate::thread::spawn_title_thread("pengvin-winhttp", 0, winhttp_worker) {
+        tracing::error!(%why, "winhttp: failed to spawn async callback worker; running inline");
+        loop {
+            let next = {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(next) = state.jobs.pop_front() else {
+                    state.started = false;
+                    break;
+                };
+                next
+            };
+            unsafe { run_winhttp_job(next) };
+        }
+    }
 }
 
 /// A call on a handle that is not what it takes: a session where a connect or request handle
 /// belongs is `ERROR_WINHTTP_INCORRECT_HANDLE_TYPE`; anything else is no handle, as in Wine
 /// when `grab_object` fails.
 fn winhttp_bad_handle(handle: HANDLE) -> BOOL {
-    set_last_error(if is_http_session(handle) {
+    set_last_error(if is_any_http_handle(handle) {
         ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
     } else {
         ERROR_INVALID_HANDLE
@@ -2078,18 +2335,24 @@ pub(crate) unsafe extern "win64" fn WinHttpOpen(
     access: u32,
     _proxy: *const u16,
     _bypass: *const u16,
-    _flags: u32,
+    flags: u32,
 ) -> HANDLE {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         winhttp_once("HTTP proxy ignored", format!("access type {access}"));
     }
     let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
-    http_sessions().insert(handle, HttpSession::default());
+    http_sessions().insert(
+        handle,
+        HttpSession {
+            async_mode: (flags & WINHTTP_FLAG_ASYNC) != 0,
+            ..HttpSession::default()
+        },
+    );
     handle as HANDLE
 }
 
-/// No server is reachable: `ERROR_WINHTTP_CANNOT_CONNECT`, as the Wine path gives for any
-/// server that is not loopback (nothing answers on loopback natively).
+/// Refuses all external servers except `achievements.xboxlive.com`, which is answered locally by
+/// `pengvin_core::achievements` so Xbox/GDK achievement updates and queries work offline.
 pub(crate) unsafe extern "win64" fn WinHttpConnect(
     session: HANDLE,
     server: *const u16,
@@ -2100,12 +2363,29 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
         set_last_error(ERROR_INVALID_PARAMETER);
         return null_mut();
     }
-    if !is_http_session(session) {
+    let Some((async_mode, callback, notify)) = http_sessions()
+        .get(&(session as usize))
+        .map(|s| (s.async_mode, s.callback, s.notify))
+    else {
         set_last_error(ERROR_INVALID_HANDLE);
         return null_mut();
-    }
+    };
     // SAFETY: a NUL-terminated server name.
     let name = unsafe { wide_to_string(server) }.unwrap_or_default();
+    if name.eq_ignore_ascii_case("achievements.xboxlive.com") {
+        let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
+        http_connects().insert(
+            handle,
+            HttpConnect {
+                async_mode,
+                callback,
+                notify,
+                options: HashMap::new(),
+            },
+        );
+        tracing::info!(host = %name, port, "achievements: virtual WinHttpConnect opened");
+        return handle as HANDLE;
+    }
     winhttp_once("HTTP connection refused, offline", format!("{name}:{port}"));
     set_last_error(ERROR_WINHTTP_CANNOT_CONNECT);
     null_mut()
@@ -2113,70 +2393,358 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
 
 pub(crate) unsafe extern "win64" fn WinHttpOpenRequest(
     connect: HANDLE,
-    _verb: *const u16,
-    _object: *const u16,
+    verb: *const u16,
+    object: *const u16,
     _version: *const u16,
     _referrer: *const u16,
     _types: *const *const u16,
     _flags: u32,
 ) -> HANDLE {
-    winhttp_bad_handle(connect);
-    null_mut()
+    let Some((async_mode, callback, notify)) = http_connects()
+        .get(&(connect as usize))
+        .map(|c| (c.async_mode, c.callback, c.notify))
+    else {
+        winhttp_bad_handle(connect);
+        return null_mut();
+    };
+    let verb_str = if verb.is_null() {
+        "GET".to_owned()
+    } else {
+        // SAFETY: NUL-terminated UTF-16 verb.
+        unsafe { wide_to_string(verb) }.unwrap_or_else(|| "GET".to_owned())
+    };
+    let object_str = if object.is_null() {
+        "/".to_owned()
+    } else {
+        // SAFETY: NUL-terminated UTF-16 path.
+        unsafe { wide_to_string(object) }.unwrap_or_else(|| "/".to_owned())
+    };
+    let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
+    http_requests().insert(
+        handle,
+        HttpRequest {
+            state_home: pengvin_core::paths::state_home(),
+            verb: verb_str,
+            object: object_str,
+            async_mode,
+            callback,
+            notify,
+            context: 0,
+            options: HashMap::new(),
+            req_body: Vec::new(),
+            total_len: 0,
+            status_code: 200,
+            resp_body: Vec::new(),
+            resp_pos: 0,
+            dispatched: false,
+        },
+    );
+    handle as HANDLE
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
     request: HANDLE,
     _headers: *const u16,
     _headers_len: u32,
-    _optional: *mut c_void,
-    _optional_len: u32,
-    _total_len: u32,
-    _context: usize,
+    optional: *mut c_void,
+    optional_len: u32,
+    total_len: u32,
+    context: usize,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        if context != 0 {
+            req.context = context;
+        }
+        req.total_len = total_len as usize;
+        if !optional.is_null() && optional_len > 0 {
+            // SAFETY: caller's `optional_len` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(optional.cast::<u8>(), optional_len as usize) };
+            req.req_body.extend_from_slice(slice);
+        }
+        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+                info: WinHttpInfo::Empty,
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpReceiveResponse(
     request: HANDLE,
     _reserved: *mut c_void,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let dispatch_now = !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                info: WinHttpInfo::Empty,
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpReadData(
     request: HANDLE,
-    _buf: *mut c_void,
-    _to_read: u32,
-    _read: *mut u32,
+    buf: *mut c_void,
+    to_read: u32,
+    read: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let (copied, cb_info) = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let remaining = req.resp_body.len().saturating_sub(req.resp_pos);
+        let n = (to_read as usize).min(remaining);
+        if n > 0 && !buf.is_null() {
+            // SAFETY: caller buffer holds `to_read >= n` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    req.resp_body[req.resp_pos..].as_ptr(),
+                    buf.cast::<u8>(),
+                    n,
+                );
+            }
+            req.resp_pos += n;
+        }
+        if !read.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *read = n as u32 };
+        }
+        (n as u32, req.async_mode.then_some((req.callback, req.notify, req.context)))
+    };
+    if let Some((callback, notify, ctx)) = cb_info {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request: false,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
+                info: WinHttpInfo::ReadBuf(buf as usize, copied),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpWriteData(
     request: HANDLE,
-    _buf: *const c_void,
-    _to_write: u32,
-    _written: *mut u32,
+    buf: *const c_void,
+    to_write: u32,
+    written: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let n = to_write;
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        if !buf.is_null() && to_write > 0 {
+            // SAFETY: caller's `to_write` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), to_write as usize) };
+            req.req_body.extend_from_slice(slice);
+        }
+        if !written.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *written = n };
+        }
+        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE,
+                info: WinHttpInfo::Dword(n),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpQueryDataAvailable(
     request: HANDLE,
-    _available: *mut u32,
+    available: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let (avail, cb_info) = {
+        let reqs = http_requests();
+        let Some(req) = reqs.get(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let rem = req.resp_body.len().saturating_sub(req.resp_pos) as u32;
+        if !available.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *available = rem };
+        }
+        (rem, req.async_mode.then_some((req.callback, req.notify, req.context)))
+    };
+    if let Some((callback, notify, ctx)) = cb_info {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request: false,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE,
+                info: WinHttpInfo::Dword(avail),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
     request: HANDLE,
-    _level: u32,
+    level: u32,
     _name: *const u16,
-    _buf: *mut c_void,
-    _buf_len: *mut u32,
+    buf: *mut c_void,
+    buf_len: *mut u32,
     _index: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let reqs = http_requests();
+    let Some(req) = reqs.get(&(request as usize)) else {
+        drop(reqs);
+        return winhttp_bad_handle(request);
+    };
+    if buf_len.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let query = level & !WINHTTP_QUERY_MODIFIER_MASK;
+    let as_number = (level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
+    if as_number {
+        let val: u32 = match query {
+            WINHTTP_QUERY_STATUS_CODE => u32::from(req.status_code),
+            WINHTTP_QUERY_CONTENT_LENGTH => req.resp_body.len() as u32,
+            _ => {
+                set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            }
+        };
+        // SAFETY: caller's size pointer.
+        let room = unsafe { *buf_len } as usize;
+        // SAFETY: as above.
+        unsafe { *buf_len = size_of::<u32>() as u32 };
+        if buf.is_null() || room < size_of::<u32>() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        // SAFETY: `buf` holds at least 4 bytes.
+        unsafe { buf.cast::<u32>().write(val) };
+        return 1;
+    }
+    let text = match query {
+        WINHTTP_QUERY_STATUS_CODE => req.status_code.to_string(),
+        WINHTTP_QUERY_STATUS_TEXT => match req.status_code {
+            200 => "OK".into(),
+            304 => "Not Modified".into(),
+            _ => "Bad Request".into(),
+        },
+        WINHTTP_QUERY_CONTENT_LENGTH => req.resp_body.len().to_string(),
+        WINHTTP_QUERY_CONTENT_TYPE => "application/json; charset=utf-8".into(),
+        WINHTTP_QUERY_RAW_HEADERS_CRLF => {
+            let reason = if req.status_code == 304 {
+                "Not Modified"
+            } else if req.status_code >= 400 {
+                "Bad Request"
+            } else {
+                "OK"
+            };
+            format!(
+                "HTTP/1.1 {} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+                req.status_code,
+                req.resp_body.len()
+            )
+        }
+        _ => {
+            set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+            return 0;
+        }
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed_bytes = (wide.len() * 2) as u32;
+    // SAFETY: caller's size pointer.
+    let room = unsafe { *buf_len };
+    if buf.is_null() || room < needed_bytes {
+        // SAFETY: as above.
+        unsafe { *buf_len = needed_bytes };
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: `buf` holds `needed_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), buf.cast::<u16>(), wide.len());
+        *buf_len = ((wide.len() - 1) * 2) as u32;
+    }
+    1
 }
 
 /// A session's option as `WinHttpSetOption` set it; one it never set is
@@ -2220,20 +2788,18 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
     buf: *mut c_void,
     buf_len: u32,
 ) -> BOOL {
-    let mut sessions = http_sessions();
-    let Some(session) = sessions.get_mut(&(handle as usize)) else {
-        drop(sessions);
-        return winhttp_bad_handle(handle);
-    };
+    let key = handle as usize;
     if option == WINHTTP_OPTION_PROXY {
-        winhttp_once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
-        return 1;
+        if is_any_http_handle(handle) {
+            winhttp_once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+            return 1;
+        }
+        return winhttp_bad_handle(handle);
     }
     if buf.is_null() && buf_len != 0 {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // The context value is a pointer, whatever length is given.
     let len = if option == WINHTTP_OPTION_CONTEXT_VALUE { size_of::<usize>() } else { buf_len as usize };
     let value = if buf.is_null() {
         Vec::new()
@@ -2241,8 +2807,22 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
         // SAFETY: the caller's `len` bytes.
         unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec()
     };
-    session.options.insert(option, value);
-    1
+    if let Some(session) = http_sessions().get_mut(&key) {
+        session.options.insert(option, value);
+        return 1;
+    }
+    if let Some(conn) = http_connects().get_mut(&key) {
+        conn.options.insert(option, value);
+        return 1;
+    }
+    if let Some(req) = http_requests().get_mut(&key) {
+        if option == WINHTTP_OPTION_CONTEXT_VALUE && value.len() >= size_of::<usize>() {
+            req.context = usize::from_le_bytes(value[..size_of::<usize>()].try_into().unwrap_or_default());
+        }
+        req.options.insert(option, value);
+        return 1;
+    }
+    winhttp_bad_handle(handle)
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
@@ -2256,7 +2836,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if is_http_session(handle) {
+    if is_any_http_handle(handle) {
         return 1;
     }
     winhttp_bad_handle(handle)
@@ -2272,35 +2852,68 @@ pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if http_requests().contains_key(&(request as usize)) {
+        return 1;
+    }
     winhttp_bad_handle(request)
 }
 
-/// Closes a session; a callback that asked for `HANDLE_CLOSING` hears of it first, on this
-/// thread, with the session's context value.
+/// Closes a session, connect, or request handle; a callback that asked for `HANDLE_CLOSING`
+/// hears of it first, on this thread, with the handle's context value.
 pub(crate) unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
-    let Some(session) = http_sessions().remove(&(handle as usize)) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if session.callback != 0 && session.notify & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING != 0 {
-        let context = session
+    let key = handle as usize;
+    let closed_info = if let Some(s) = http_sessions().remove(&key) {
+        let ctx = s
             .options
             .get(&WINHTTP_OPTION_CONTEXT_VALUE)
             .and_then(|v| v.get(..size_of::<usize>()))
             .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
-        let mut closed = handle;
-        // SAFETY: the callback the title registered for this session.
-        let callback: WinHttpCallback = unsafe { std::mem::transmute(session.callback) };
-        // SAFETY: as Windows calls it: the handle, its context, the status and the handle as info.
-        unsafe {
-            callback(
-                handle,
-                context,
-                WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
-                (&raw mut closed).cast(),
-                size_of::<HANDLE>() as u32,
-            )
-        };
+        Some((s.async_mode, s.callback, s.notify, ctx))
+    } else if let Some(c) = http_connects().remove(&key) {
+        let ctx = c
+            .options
+            .get(&WINHTTP_OPTION_CONTEXT_VALUE)
+            .and_then(|v| v.get(..size_of::<usize>()))
+            .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
+        Some((c.async_mode, c.callback, c.notify, ctx))
+    } else if let Some(r) = http_requests().remove(&key) {
+        Some((r.async_mode, r.callback, r.notify, r.context))
+    } else {
+        None
+    };
+    let Some((async_mode, callback, notify, context)) = closed_info else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if callback != 0 && notify & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING != 0 {
+        if async_mode {
+            // SAFETY: queued on the FIFO worker so it runs after prior request callbacks.
+            unsafe {
+                enqueue_winhttp_job(WinHttpJob {
+                    handle: key,
+                    dispatch_request: false,
+                    callback,
+                    notify,
+                    context,
+                    status: WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                    info: WinHttpInfo::Handle(key),
+                });
+            }
+        } else {
+            let mut closed = handle;
+            // SAFETY: invokes caller's registered status callback in sync mode.
+            unsafe {
+                fire_winhttp_cb(
+                    handle,
+                    callback,
+                    notify,
+                    context,
+                    WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                    (&raw mut closed).cast(),
+                    size_of::<HANDLE>() as u32,
+                );
+            }
+        }
     }
     1
 }
@@ -2381,15 +2994,24 @@ pub(crate) unsafe extern "win64" fn WinHttpSetStatusCallback(
     flags: u32,
     _reserved: usize,
 ) -> *mut c_void {
-    let mut sessions = http_sessions();
-    let Some(session) = sessions.get_mut(&(handle as usize)) else {
-        drop(sessions);
-        winhttp_bad_handle(handle);
-        return WINHTTP_INVALID_STATUS_CALLBACK;
-    };
-    let before = std::mem::replace(&mut session.callback, callback as usize);
-    session.notify = flags;
-    before as *mut c_void
+    let key = handle as usize;
+    if let Some(session) = http_sessions().get_mut(&key) {
+        let before = std::mem::replace(&mut session.callback, callback as usize);
+        session.notify = flags;
+        return before as *mut c_void;
+    }
+    if let Some(conn) = http_connects().get_mut(&key) {
+        let before = std::mem::replace(&mut conn.callback, callback as usize);
+        conn.notify = flags;
+        return before as *mut c_void;
+    }
+    if let Some(req) = http_requests().get_mut(&key) {
+        let before = std::mem::replace(&mut req.callback, callback as usize);
+        req.notify = flags;
+        return before as *mut c_void;
+    }
+    winhttp_bad_handle(handle);
+    WINHTTP_INVALID_STATUS_CALLBACK
 }
 
 const ICU_DECODE: u32 = 0x1000_0000;
@@ -2827,7 +3449,8 @@ fn host_env_var(key: &str) -> Option<String> {
 }
 
 fn find_env(mut vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>, key: &str) -> Option<String> {
-    vars.find(|(k, _)| k.to_string_lossy().to_uppercase() == key)?.1.into_string().ok()
+    vars.find(|(k, _)| k.to_string_lossy().to_uppercase() == key)?.1
+        .into_string().ok()
 }
 
 /// Sets (or with `None` removes) the title's environment variable `key`; false for a name
@@ -3110,6 +3733,9 @@ pub fn exports(dll: &str, name: &str) -> bool {
         "winhttp.dll" => has(&["WinHttp"]),
         "crypt32.dll" => has(&["Cert", "Crypt"]),
         "bcrypt.dll" => has(&["BCrypt"]),
+        "bcryptprimitives.dll" => name == "ProcessPrng",
+        "d3d12.dll" => name == "D3D12CreateDevice",
+        "oleaut32.dll" => crate::com::resolve(dll, name).is_some(),
         "advapi32.dll" => has(&["Event", "Reg"]),
         "dbghelp.dll" => has(&["Sym", "MiniDump"]),
         "iphlpapi.dll" => name == "GetAdaptersAddresses",
@@ -3118,8 +3744,1189 @@ pub fn exports(dll: &str, name: &str) -> bool {
     }
 }
 
+/// LCID form of [`CompareStringEx`]; user-default locale.
+pub(crate) unsafe extern "win64" fn CompareStringW(
+    _locale: u32,
+    flags: u32,
+    s1: *const u16,
+    c1: c_int,
+    s2: *const u16,
+    c2: c_int,
+) -> c_int {
+    // SAFETY: forwarded unchanged.
+    unsafe { CompareStringEx(null(), flags, s1, c1, s2, c2, null(), null(), 0) }
+}
+
+/// LCID form of [`LCMapStringEx`]; user-default locale.
+pub(crate) unsafe extern "win64" fn LCMapStringW(
+    _locale: u32,
+    flags: u32,
+    src: *const u16,
+    src_len: c_int,
+    dst: *mut u16,
+    dst_len: c_int,
+) -> c_int {
+    // SAFETY: forwarded unchanged.
+    unsafe { LCMapStringEx(null(), flags, src, src_len, dst, dst_len, null(), null(), 0) }
+}
+
+/// LCID form of [`GetLocaleInfoEx`]. Only the user default, en-US and the
+/// invariant locale are named; anything else is ERR_INVALID_PARAMETER.
+pub(crate) unsafe extern "win64" fn GetLocaleInfoW(
+    lcid: u32,
+    lctype: u32,
+    buf: *mut u16,
+    len: c_int,
+) -> c_int {
+    const EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
+    const INVARIANT: [u16; 1] = [0];
+    let name: *const u16 = if lcid == 0 {
+        null()
+    } else if lcid & 0x3FF == 0x09 {
+        EN_US.as_ptr()
+    } else if lcid == 0x7F {
+        INVARIANT.as_ptr()
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    // SAFETY: forwarded; the name buffers outlive the call.
+    unsafe { GetLocaleInfoEx(name, lctype, buf, len) }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> BOOL {
+    BOOL::from(lcid == 0 || lcid == 0x7F || lcid & 0x3FF != 0)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn GetUserDefaultLCID() -> u32 {
+    0x0409
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn GetUserDefaultUILanguage() -> u16 {
+    0x0409
+}
+
+/// # Safety
+/// `proc` is a valid `ENUMLOCALESPROC` when non-null.
+pub(crate) unsafe extern "win64" fn EnumSystemLocalesW(proc_: usize, _flags: u32) -> BOOL {
+    if proc_ == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    const EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
+    type EnumProc = unsafe extern "win64" fn(*mut u16) -> BOOL;
+    // SAFETY: the caller's callback; the wide name outlives the call.
+    let callback: EnumProc = unsafe { std::mem::transmute(proc_) };
+    // SAFETY: forwarded per the caller's contract.
+    unsafe { callback(EN_US.as_ptr() as *mut u16) };
+    1
+}
+
+/// The whole environment as one double-NUL-terminated wide block. The block
+/// is leaked (bounded by call count); freeing is a no-op success.
+pub(crate) unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
+    let mut units: Vec<u16> = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        units.extend(
+            format!("{}={}", key.to_string_lossy(), value.to_string_lossy()).encode_utf16(),
+        );
+        units.push(0);
+    }
+    units.push(0);
+    Box::leak(units.into_boxed_slice()).as_mut_ptr()
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn FreeEnvironmentStringsW(_strings: *mut u16) -> BOOL {
+    1
+}
+
+/// LCID form of `crate::time::GetDateFormatEx`; user-default locale.
+pub(crate) unsafe extern "win64" fn GetDateFormatW(
+    _locale: u32,
+    flags: u32,
+    date: *const crate::time::SYSTEMTIME,
+    format: *const u16,
+    out: *mut u16,
+    out_len: c_int,
+) -> c_int {
+    // SAFETY: forwarded unchanged.
+    unsafe { crate::time::GetDateFormatEx(null(), flags, date, format, out, out_len, null()) }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
+    let valid = matches!(
+        code_page,
+        37 | 437 | 708 | 720 | 737 | 775 | 850 | 852 | 855 | 857 | 858 | 860 | 861 | 862 | 863
+            | 864 | 865 | 866 | 869 | 874 | 932 | 936 | 949 | 950 | 1250..=1258 | 20866 | 21866
+            | 10000..=10010 | 28591..=28605 | 50220..=50222 | 57002..=57011 | 65000 | 65001
+    );
+    BOOL::from(valid)
+}
+
+/// x86 cache coherence is hardware-enforced and our mappings are already
+/// executable-visible; there is nothing to flush.
+pub(crate) unsafe extern "win64" fn FlushInstructionCache(
+    _process: *mut c_void,
+    _base: *const c_void,
+    _size: usize,
+) -> BOOL {
+    1
+}
+
+/// No search is ever live behind this handle type, so closing succeeds
+/// (invalid handles still fail as on Windows).
+pub(crate) unsafe extern "win64" fn FindClose(handle: *mut c_void) -> BOOL {
+    if handle.is_null() || handle as usize == usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    1
+}
+
+enum GdiObj {
+    Dc {
+        bitmap: Option<usize>,
+        stretch: i32,
+        font: Option<usize>,
+        text_color: u32,
+        bk_mode: i32,
+    },
+    Dib {
+        data: Box<[u8]>,
+        width: i32,
+        height: i32,
+        top_down: bool,
+        bit_count: u16,
+    },
+    Font {
+        em_px: i32,
+    },
+}
+
+static GDI_OBJECTS: LazyLock<Mutex<HashMap<usize, Box<GdiObj>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn gdi_insert(obj: GdiObj) -> usize {
+    let boxed = Box::new(obj);
+    let handle = &*boxed as *const GdiObj as usize;
+    GDI_OBJECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, boxed);
+    handle
+}
+
+fn dib_stride(width: i32, bit_count: u16) -> Option<usize> {
+    (width > 0).then(|| (width as usize * bit_count as usize).div_ceil(32) * 4)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn CreateCompatibleDC(_existing: *mut c_void) -> *mut c_void {
+    gdi_insert(GdiObj::Dc {
+        bitmap: None,
+        stretch: 1,
+        font: None,
+        text_color: 0,
+        bk_mode: 2,
+    }) as *mut c_void
+}
+
+pub(crate) fn create_dc_for_window(_hwnd: usize) -> usize {
+    gdi_insert(GdiObj::Dc {
+        bitmap: None,
+        stretch: 1,
+        font: None,
+        text_color: 0,
+        bk_mode: 2,
+    })
+}
+
+pub(crate) fn delete_dc(handle: usize) -> bool {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(objects.get(&handle).map(|b| &**b), Some(GdiObj::Dc { .. })) {
+        objects.remove(&handle);
+        true
+    } else {
+        false
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn CreateCompatibleBitmap(
+    _dc: *mut c_void,
+    width: i32,
+    height: i32,
+) -> *mut c_void {
+    if width <= 0 || height == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(stride) = dib_stride(width, 32) else {
+        return std::ptr::null_mut();
+    };
+    let Some(total) = stride.checked_mul(height.unsigned_abs() as usize) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    gdi_insert(GdiObj::Dib {
+        data: vec![0u8; total].into_boxed_slice(),
+        width,
+        height,
+        top_down: false,
+        bit_count: 32,
+    }) as *mut c_void
+}
+
+/// # Safety
+/// `info` is a readable `BITMAPINFO` (40-byte header at minimum);
+/// `bits_out` is null or writable.
+pub(crate) unsafe extern "win64" fn CreateDIBSection(
+    _dc: *mut c_void,
+    info: *const u8,
+    _usage: u32,
+    bits_out: *mut *mut c_void,
+    _section: *mut c_void,
+    _offset: u32,
+) -> *mut c_void {
+    if info.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller's contract (BITMAPINFOHEADER at `info`).
+    let (header_size, width, height, bit_count) = unsafe {
+        (
+            (info as *const u32).read_unaligned(),
+            (info.add(4) as *const i32).read_unaligned(),
+            (info.add(8) as *const i32).read_unaligned(),
+            (info.add(14) as *const u16).read_unaligned(),
+        )
+    };
+    if header_size < 40 || width <= 0 || height == 0 || bit_count != 32 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let Some(stride) = dib_stride(width, bit_count) else {
+        return std::ptr::null_mut();
+    };
+    let Some(total) = stride.checked_mul(height.unsigned_abs() as usize) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    let data = vec![0u8; total].into_boxed_slice();
+    if !bits_out.is_null() {
+        // SAFETY: the caller's contract.
+        unsafe { *bits_out = data.as_ptr() as *mut c_void };
+    }
+    gdi_insert(GdiObj::Dib {
+        data,
+        width,
+        height,
+        top_down: height < 0,
+        bit_count,
+    }) as *mut c_void
+}
+
+/// # Safety
+/// `dc` is a DC from this slice; `obj` is a DIB from this slice.
+pub(crate) unsafe extern "win64" fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let is_font = matches!(
+        objects.get(&(obj as usize)).map(|b| &**b),
+        Some(GdiObj::Font { .. })
+    );
+    let is_dib = matches!(
+        objects.get(&(obj as usize)).map(|b| &**b),
+        Some(GdiObj::Dib { .. })
+    );
+    if !is_font && !is_dib {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    let Some(GdiObj::Dc { bitmap, font, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b)
+    else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    };
+    if is_font {
+        font.replace(obj as usize)
+            .map_or(std::ptr::null_mut(), |prev| prev as *mut c_void)
+    } else {
+        bitmap
+            .replace(obj as usize)
+            .map_or(std::ptr::null_mut(), |prev| prev as *mut c_void)
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`. Only the em height is kept:
+/// one embedded face serves every request (see `crate::dwrite`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn CreateFontW(
+    height: i32,
+    _width: i32,
+    _escapement: i32,
+    _orientation: i32,
+    _weight: i32,
+    _italic: u8,
+    _underline: u8,
+    _strikeout: u8,
+    _charset: u8,
+    _out_precision: u8,
+    _clip_precision: u8,
+    _quality: u8,
+    _pitch_and_family: u8,
+    _face: *const u16,
+) -> *mut c_void {
+    let em_px = if height < 0 {
+        -height
+    } else {
+        ((height as f32) * 0.8) as i32
+    }
+    .max(1);
+    gdi_insert(GdiObj::Font { em_px }) as *mut c_void
+}
+
+fn dc_font_em(objects: &HashMap<usize, Box<GdiObj>>, dc: usize) -> i32 {
+    let Some(GdiObj::Dc {
+        font: Some(font), ..
+    }) = objects.get(&dc).map(|b| &**b)
+    else {
+        return 16;
+    };
+    match objects.get(font).map(|b| &**b) {
+        Some(GdiObj::Font { em_px }) => *em_px,
+        _ => 16,
+    }
+}
+
+/// # Safety
+/// `dc` is a DC from this slice; `string` holds `count` UTF-16 units.
+pub(crate) unsafe extern "win64" fn GetTextExtentPoint32W(
+    dc: *mut c_void,
+    string: *const u16,
+    count: i32,
+    size: *mut [i32; 2],
+) -> BOOL {
+    if string.is_null() || size.is_null() || count < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let em = dc_font_em(&objects, dc as usize);
+    drop(objects);
+    // SAFETY: the caller's contract.
+    let slice = unsafe { std::slice::from_raw_parts(string, count as usize) };
+    let text = String::from_utf16_lossy(slice);
+    let raster = crate::dwrite::rasterize(&text, em as f32, [0, 0, 0, 0]);
+    // SAFETY: the caller's contract.
+    unsafe { *size = [raster.width, raster.height] };
+    1
+}
+
+/// # Safety
+/// `dc` carries a selected DIB from this slice; `string` follows `TextOutW`.
+pub(crate) unsafe extern "win64" fn TextOutW(
+    dc: *mut c_void,
+    x: i32,
+    y: i32,
+    string: *const u16,
+    count: i32,
+) -> BOOL {
+    if string.is_null() || count < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    let text = unsafe { std::slice::from_raw_parts(string, count as usize) };
+    BOOL::from(draw_text(dc as usize, x, y, text, None, false))
+}
+
+/// A `COLORREF` (red in the low byte) as an opaque pixel of a DIB.
+fn color_to_bgra(color: u32) -> [u8; 4] {
+    let [red, green, blue, _] = color.to_le_bytes();
+    [blue, green, red, 0xFF]
+}
+
+const BK_TRANSPARENT: i32 = 1;
+
+/// Draws one line with its cell's corner at (`x`, `y`), only inside `clip` when there is one. It
+/// goes over what is there when the DC's mode says so or `filled`: the background is drawn.
+fn draw_text(
+    dc: usize,
+    x: i32,
+    y: i32,
+    text: &[u16],
+    clip: Option<[i32; 4]>,
+    filled: bool,
+) -> bool {
+    let (em, color, transparent) = {
+        let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        let em = dc_font_em(&objects, dc);
+        match objects.get(&dc).map(|b| &**b) {
+            Some(GdiObj::Dc {
+                text_color,
+                bk_mode,
+                ..
+            }) => (em, *text_color, filled || *bk_mode == BK_TRANSPARENT),
+            _ => return false,
+        }
+    };
+    let text = String::from_utf16_lossy(text);
+    let raster = crate::dwrite::rasterize(&text, em as f32, color_to_bgra(color));
+    let Some([left, top, right, bottom]) = dc_clip(dc, clip) else {
+        return false;
+    };
+    let cell = raster.pixels.as_chunks::<4>().0;
+    edit_dc_pixels(
+        dc,
+        [
+            left.max(x),
+            top.max(y),
+            right.min(x.saturating_add(raster.width)),
+            bottom.min(y.saturating_add(raster.height)),
+        ],
+        |at_x, at_y, pixel| {
+            let drawn = cell[((at_y - y) * raster.width + at_x - x) as usize];
+            if !transparent {
+                *pixel = drawn;
+                return;
+            }
+            // The cell is premultiplied.
+            let rest = 255 - u32::from(drawn[3]);
+            for (under, over) in pixel.iter_mut().zip(drawn) {
+                *under = over.saturating_add(((u32::from(*under) * rest + 127) / 255) as u8);
+            }
+        },
+    )
+}
+
+/// `clip` (left, top, right, bottom) within a DC's selected DIB.
+fn dc_clip(dc: usize, clip: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let (width, height) = dc_bitmap_size(dc)?;
+    let [left, top, right, bottom] = clip.unwrap_or([0, 0, width, height]);
+    Some([
+        left.max(0),
+        top.max(0),
+        right.min(width),
+        bottom.min(height),
+    ])
+}
+
+/// Calls `edit` with each pixel of `area` (left, top, right, bottom), which lies within the DC's
+/// selected 32-bit DIB. An empty area is none.
+fn edit_dc_pixels(
+    dc: usize,
+    [left, top, right, bottom]: [i32; 4],
+    mut edit: impl FnMut(i32, i32, &mut [u8; 4]),
+) -> bool {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(GdiObj::Dc {
+        bitmap: Some(bitmap),
+        ..
+    }) = objects.get(&dc).map(|b| &**b)
+    else {
+        return false;
+    };
+    let bitmap = *bitmap;
+    let Some(GdiObj::Dib {
+        data,
+        width,
+        height,
+        top_down,
+        bit_count: 32,
+    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
+    else {
+        return false;
+    };
+    let rows = height.unsigned_abs() as i32;
+    let pixels = data.as_chunks_mut::<4>().0;
+    for y in top..bottom {
+        let row = if *top_down { y } else { rows - 1 - y };
+        for x in left..right {
+            edit(x, y, &mut pixels[(row * *width + x) as usize]);
+        }
+    }
+    true
+}
+
+const ETO_OPAQUE: u32 = 0x0002;
+const ETO_CLIPPED: u32 = 0x0004;
+const ETO_GLYPH_INDEX: u32 = 0x0010;
+
+/// `spacing` is not used: the text keeps its font's own advances. Glyph indices are refused, as
+/// they name glyphs of a font we do not have.
+///
+/// # Safety
+/// `dc` carries a selected DIB from this slice; `rect` is null or four readable `i32`s; `string`
+/// holds `count` UTF-16 units, and may be null when that is 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn ExtTextOutW(
+    dc: *mut c_void,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: *const [i32; 4],
+    string: *const u16,
+    count: u32,
+    _spacing: *const i32,
+) -> BOOL {
+    if options & ETO_GLYPH_INDEX != 0 || (string.is_null() && count > 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    let rect = unsafe { rect.as_ref() }.copied();
+    let fill = rect.filter(|_| options & ETO_OPAQUE != 0);
+    if let Some(rect) = fill {
+        // A DC's background color is white until it is set, which nothing here does.
+        let filled = dc_clip(dc as usize, Some(rect)).is_some_and(|area| {
+            edit_dc_pixels(dc as usize, area, |_, _, pixel| *pixel = [0xFF; 4])
+        });
+        if !filled {
+            return 0;
+        }
+    }
+    if count == 0 {
+        return 1;
+    }
+    // SAFETY: the caller's contract; checked non-null.
+    let text = unsafe { std::slice::from_raw_parts(string, count as usize) };
+    let clip = rect.filter(|_| options & ETO_CLIPPED != 0);
+    BOOL::from(draw_text(dc as usize, x, y, text, clip, fill.is_some()))
+}
+
+/// # Safety
+/// `dc` came from this slice.
+pub(crate) unsafe extern "win64" fn SetBkMode(dc: *mut c_void, mode: i32) -> i32 {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(GdiObj::Dc { bk_mode, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
+        let previous = *bk_mode;
+        *bk_mode = mode;
+        previous
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `dc` came from this slice.
+pub(crate) unsafe extern "win64" fn SetTextColor(dc: *mut c_void, color: u32) -> u32 {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(GdiObj::Dc { text_color, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
+        let previous = *text_color;
+        *text_color = color;
+        previous
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn GdiFlush() {}
+
+/// (width, height) of a DC's selected DIB, for render-target binding.
+pub(crate) fn dc_bitmap_size(dc: usize) -> Option<(i32, i32)> {
+    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let GdiObj::Dc {
+        bitmap: Some(bitmap),
+        ..
+    } = objects.get(&dc).map(|b| &**b)?
+    else {
+        return None;
+    };
+    match objects.get(bitmap).map(|b| &**b) {
+        Some(GdiObj::Dib { width, height, .. }) => Some((*width, height.unsigned_abs() as i32)),
+        _ => None,
+    }
+}
+
+/// Copy top-down rows into a DC's selected DIB at a display offset.
+pub(crate) fn blit_to_dc_at(
+    dc: usize,
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    origin_x: i32,
+    origin_y: i32,
+) -> bool {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&bitmap) = objects.get(&dc).and_then(|obj| match &**obj {
+        GdiObj::Dc {
+            bitmap: Some(bitmap),
+            ..
+        } => Some(bitmap),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(GdiObj::Dib {
+        data,
+        width: dw,
+        height: dh,
+        top_down,
+        ..
+    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
+    else {
+        return false;
+    };
+    let rows = dh.unsigned_abs() as i32;
+    let stride = dib_stride(*dw, 32).unwrap_or(0);
+    let src_stride = dib_stride(width, 32).unwrap_or(0);
+    if stride == 0 || src_stride == 0 {
+        return false;
+    }
+    for row in 0..height {
+        let target_y = origin_y + row;
+        if target_y < 0 || target_y >= rows {
+            continue;
+        }
+        let memory_row = if *top_down {
+            target_y
+        } else {
+            rows - 1 - target_y
+        };
+        let copy = (width.min(*dw - origin_x.max(0))).max(0) as usize * 4;
+        if copy == 0 {
+            continue;
+        }
+        let from = row as usize * src_stride;
+        let to = memory_row as usize * stride + origin_x.max(0) as usize * 4;
+        if from + copy <= pixels.len() && to + copy <= data.len() {
+            data[to..to + copy].copy_from_slice(&pixels[from..from + copy]);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// `obj` came from `CreateDIBSection`/`CreateCompatibleBitmap`.
+pub(crate) unsafe extern "win64" fn DeleteObject(obj: *mut c_void) -> BOOL {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(
+        objects.get(&(obj as usize)).map(|b| &**b),
+        Some(GdiObj::Dib { .. })
+    ) {
+        objects.remove(&(obj as usize));
+        1
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `dc` came from `CreateCompatibleDC`/`GetDC`.
+pub(crate) unsafe extern "win64" fn DeleteDC(dc: *mut c_void) -> BOOL {
+    BOOL::from(delete_dc(dc as usize))
+}
+
+/// Top-down BGRA rows of a DC's selected DIB, cloned for presentation.
+pub(crate) fn dc_pixels(dc: usize) -> Option<(Vec<u8>, i32, i32)> {
+    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let GdiObj::Dc {
+        bitmap: Some(bitmap),
+        ..
+    } = objects.get(&dc).map(|b| &**b)?
+    else {
+        return None;
+    };
+    let GdiObj::Dib {
+        data,
+        width,
+        height,
+        top_down,
+        bit_count,
+    } = &**objects.get(bitmap)?
+    else {
+        return None;
+    };
+    if *bit_count != 32 {
+        return None;
+    }
+    let (width, rows) = (*width, height.unsigned_abs() as i32);
+    let stride = dib_stride(width, 32)?;
+    let mut out = vec![0u8; (stride * rows as usize).min(data.len())];
+    for row in 0..rows as usize {
+        let src_row = if *top_down {
+            row
+        } else {
+            rows as usize - 1 - row
+        };
+        let copy = stride.min(data.len().saturating_sub(src_row * stride));
+        out[row * stride..row * stride + copy]
+            .copy_from_slice(&data[src_row * stride..src_row * stride + copy]);
+    }
+    Some((out, width, rows))
+}
+
+/// Copy top-down rows into a DC's selected DIB (alpha included verbatim).
+pub(crate) fn blit_to_dc(dc: usize, pixels: &[u8], width: i32, height: i32) -> bool {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&bitmap) = objects.get(&dc).and_then(|obj| match &**obj {
+        GdiObj::Dc {
+            bitmap: Some(bitmap),
+            ..
+        } => Some(bitmap),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(GdiObj::Dib {
+        data,
+        width: dw,
+        height: dh,
+        top_down,
+        ..
+    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
+    else {
+        return false;
+    };
+    let rows = (*dh).unsigned_abs() as i32;
+    let stride = dib_stride(*dw, 32).unwrap_or(0);
+    let src_stride = dib_stride(width, 32).unwrap_or(0);
+    if stride == 0 || src_stride == 0 {
+        return false;
+    }
+    for row in 0..height.min(rows) {
+        let dst_row = if *top_down { row } else { rows - 1 - row };
+        let copy = (width.min(*dw) as usize * 4).min(stride).min(src_stride);
+        let from = row as usize * src_stride;
+        let to = dst_row as usize * stride;
+        if from + copy <= pixels.len() && to + copy <= data.len() {
+            data[to..to + copy].copy_from_slice(&pixels[from..from + copy]);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// `info` is null or a writable `BITMAPINFO`; `bits_out` follows `GetDIBits`.
+pub(crate) unsafe extern "win64" fn GetDIBits(
+    _dc: *mut c_void,
+    bitmap: *mut c_void,
+    start_line: u32,
+    lines: u32,
+    bits_out: *mut c_void,
+    info: *mut u8,
+    _usage: u32,
+) -> i32 {
+    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(GdiObj::Dib {
+        data,
+        width,
+        height,
+        top_down,
+        bit_count,
+    }) = objects.get(&(bitmap as usize)).map(|b| &**b)
+    else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let rows = height.unsigned_abs() as usize;
+    let stride = dib_stride(*width, *bit_count).unwrap_or(0);
+    if !info.is_null() {
+        // SAFETY: the caller guarantees a BITMAPINFO at `info`.
+        unsafe {
+            (info.cast::<u32>()).write_unaligned(40);
+            (info.add(4) as *mut i32).write_unaligned(*width);
+            (info.add(8) as *mut i32).write_unaligned(*height);
+            (info.add(12) as *mut u16).write_unaligned(1);
+            (info.add(14) as *mut u16).write_unaligned(*bit_count);
+            (info.add(16) as *mut u32).write_unaligned(0);
+            (info.add(20) as *mut u32).write_unaligned((stride * rows) as u32);
+        }
+    }
+    if bits_out.is_null() {
+        return rows as i32;
+    }
+    let wanted = if lines == 0 { rows } else { lines as usize };
+    let count = wanted.min(rows.saturating_sub(start_line as usize));
+    // Orientation: stored rows are bottom-up unless top_down; the output
+    // follows the sign of the height we just wrote into `info`.
+    let flip = !info.is_null() && ((*top_down && *height >= 0) || (!*top_down && *height < 0));
+    for row in 0..count {
+        let src = if flip {
+            rows - 1 - (start_line as usize + row)
+        } else {
+            start_line as usize + row
+        };
+        let from = src * stride;
+        let copy = stride.min(data.len().saturating_sub(from));
+        // SAFETY: the caller guarantees `count` rows of stride at `bits_out`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr().add(from),
+                bits_out.cast::<u8>().add(row * stride),
+                copy,
+            );
+        }
+    }
+    count as i32
+}
+
+/// # Safety
+/// `dc` came from this slice.
+pub(crate) unsafe extern "win64" fn SetStretchBltMode(dc: *mut c_void, mode: i32) -> i32 {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(GdiObj::Dc { stretch, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
+        let previous = *stretch;
+        *stretch = mode;
+        previous
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// Both DCs carry selected DIBs from this slice; rects follow `StretchBlt`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn StretchBlt(
+    dst_dc: *mut c_void,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_dc: *mut c_void,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    _rop: u32,
+) -> BOOL {
+    let Some((pixels, sw, sh)) = dc_pixels(src_dc as usize) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 {
+        return 0;
+    }
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&dst_bitmap) = objects
+        .get(&(dst_dc as usize))
+        .and_then(|obj| match &**obj {
+            GdiObj::Dc {
+                bitmap: Some(bitmap),
+                ..
+            } => Some(bitmap),
+            _ => None,
+        })
+    else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let Some(GdiObj::Dib {
+        data,
+        width: dw,
+        height: dh,
+        top_down,
+        ..
+    }) = objects.get_mut(&dst_bitmap).map(|b| &mut **b)
+    else {
+        return 0;
+    };
+    let dst_rows = dh.unsigned_abs() as i32;
+    for dy in 0..dst_h {
+        let sy = src_y + (dy * src_h / dst_h.max(1));
+        if sy < 0 || sy >= sh {
+            continue;
+        }
+        for dx in 0..dst_w {
+            let sx = src_x + (dx * src_w / dst_w.max(1));
+            if sx < 0 || sx >= sw {
+                continue;
+            }
+            let at = (sy as usize * sw as usize + sx as usize) * 4;
+            let target_x = dst_x + dx;
+            let target_y = dst_y + dy;
+            if target_x < 0 || target_y < 0 || target_x >= *dw || target_y >= dst_rows {
+                continue;
+            }
+            let memory_row = if *top_down {
+                target_y
+            } else {
+                dst_rows - 1 - target_y
+            } as usize;
+            let stride = dib_stride(*dw, 32).unwrap_or(0);
+            let to = memory_row * stride + target_x as usize * 4;
+            if at + 4 <= pixels.len() && to + 4 <= data.len() {
+                let pixel = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
+                data[to..to + 4].copy_from_slice(&pixel);
+            }
+        }
+    }
+    1
+}
+
+/// # Safety
+/// `out` holds `size` bytes when non-null.
+pub(crate) unsafe extern "win64" fn DwmGetWindowAttribute(
+    _hwnd: usize,
+    _attribute: u32,
+    out: *mut c_void,
+    size: u32,
+) -> i32 {
+    if out.is_null() || size == 0 {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    // SAFETY: the caller guarantees `size` writable bytes at `out`.
+    unsafe { std::ptr::write_bytes(out.cast::<u8>(), 0, size.min(64) as usize) };
+    0
+}
+
+/// The guest SEH machinery owns real exception codes; filters that read
+/// this (ViceHook's fault logs) get the access-violation code they expect
+/// for the common case.
+pub(crate) unsafe extern "win64" fn GetExceptionCode() -> u32 {
+    0xC000_0005
+}
+
+/// No HID devices are enumerated on this host: the GUID query is answered
+/// (it is a constant), device opens fail as "no more items".
+pub(crate) unsafe extern "win64" fn HidD_GetHidGuid(out: *mut u8) {
+    if !out.is_null() {
+        // GUID {4D1E55B2-F16F-11CF-88CB-001111000030} in memory layout.
+        const HID_GUID: [u8; 16] = [
+            0xB2, 0x55, 0x1E, 0x4D, 0x6F, 0xF1, 0xCF, 0x11, 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00,
+            0x00, 0x30,
+        ];
+        // SAFETY: the caller guarantees 16 writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(HID_GUID.as_ptr(), out, 16) };
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn HidD_GetAttributes(_handle: *mut c_void, _attrs: *mut u8) -> BOOL {
+    set_last_error(259); // ERROR_NO_MORE_ITEMS: no device behind the handle
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn HidD_GetPreparsedData(
+    _handle: *mut c_void,
+    out: *mut *mut c_void,
+) -> BOOL {
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    set_last_error(259);
+    0
+}
+
+/// # Safety
+/// `preparsed` came from `HidD_GetPreparsedData`; nothing was allocated.
+pub(crate) unsafe extern "win64" fn HidD_FreePreparsedData(_preparsed: *mut c_void) -> BOOL {
+    1
+}
+
+/// # Safety
+/// `caps` holds a 36-byte `HIDP_CAPS` when non-null.
+pub(crate) unsafe extern "win64" fn HidP_GetCaps(preparsed: *mut c_void, caps: *mut u8) -> u32 {
+    if preparsed.is_null() || caps.is_null() {
+        return 0xC000_000D; // STATUS_INVALID_PARAMETER
+    }
+    // SAFETY: the caller guarantees the caps buffer.
+    unsafe { std::ptr::write_bytes(caps, 0, 36) };
+    0
+}
+
+/// SetupAPI device enumeration is empty on this host (pads come through
+/// evdev/gameinput, not SetupAPI): every query ends immediately.
+pub(crate) unsafe extern "win64" fn SetupDiGetClassDevsW(
+    _guid: *const c_void,
+    _enumerator: *const u16,
+    _hwnd: usize,
+    _flags: u32,
+) -> *mut c_void {
+    set_last_error(259);
+    usize::MAX as *mut c_void
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn SetupDiEnumDeviceInterfaces(
+    _devinfo: *mut c_void,
+    _instance: *mut c_void,
+    _guid: *const c_void,
+    _member_index: u32,
+    _interface_data: *mut u8,
+) -> BOOL {
+    set_last_error(259);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn SetupDiGetDeviceInterfaceDetailW(
+    _devinfo: *mut c_void,
+    _interface_data: *const u8,
+    _detail: *mut u8,
+    _required: *mut u32,
+    _device_info_data: *mut u8,
+) -> BOOL {
+    set_last_error(259);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub(crate) unsafe extern "win64" fn SetupDiDestroyDeviceInfoList(_devinfo: *mut c_void) -> BOOL {
+    1
+}
+
+// Aligning trampolines for the GDI/window exports guests call from
+// tick and fiber contexts. Same hazard as printf.rs: guests reached
+// through fiber switches can enter with the stack off by 8, and the
+// implementations' aligned SSE spills then fault. The trampoline
+// snapshots all eight stack-argument slots (down to the copies it
+// pushed below rbp, descending so destinations never clobber unread
+// copies), aligns rsp, and calls the implementation through a
+// resolve-filled slot. Register arguments pass through untouched.
+macro_rules! align_trampoline8 {
+    ($label:literal, $slot:literal) => {
+        std::arch::global_asm!(concat!(
+            ".text\n",
+            ".globl ", $label, "\n",
+            $label, ":\n",
+            "push rbp\n",
+            "mov rbp, rsp\n",
+            "push qword ptr [rbp + 0x68]\n",
+            "push qword ptr [rbp + 0x60]\n",
+            "push qword ptr [rbp + 0x58]\n",
+            "push qword ptr [rbp + 0x50]\n",
+            "push qword ptr [rbp + 0x48]\n",
+            "push qword ptr [rbp + 0x40]\n",
+            "push qword ptr [rbp + 0x38]\n",
+            "push qword ptr [rbp + 0x30]\n",
+            "and rsp, -16\n",
+            "sub rsp, 0x20\n",
+            "mov rax, qword ptr [rbp - 64]\n",
+            "mov qword ptr [rsp + 0x20], rax\n",
+            "mov rax, qword ptr [rbp - 56]\n",
+            "mov qword ptr [rsp + 0x28], rax\n",
+            "mov rax, qword ptr [rbp - 48]\n",
+            "mov qword ptr [rsp + 0x30], rax\n",
+            "mov rax, qword ptr [rbp - 40]\n",
+            "mov qword ptr [rsp + 0x38], rax\n",
+            "mov rax, qword ptr [rbp - 32]\n",
+            "mov qword ptr [rsp + 0x40], rax\n",
+            "mov rax, qword ptr [rbp - 24]\n",
+            "mov qword ptr [rsp + 0x48], rax\n",
+            "mov rax, qword ptr [rbp - 16]\n",
+            "mov qword ptr [rsp + 0x50], rax\n",
+            "mov rax, qword ptr [rbp - 8]\n",
+            "mov qword ptr [rsp + 0x58], rax\n",
+            "mov rax, qword ptr [rip + ", $slot, "]\n",
+            "call rax\n",
+            "mov rsp, rbp\n",
+            "pop rbp\n",
+            "ret\n",
+        ));
+    };
+}
+
+std::arch::global_asm!(
+    ".data\n",
+    ".balign 8\n",
+    ".globl pengvin_gdi_settextcolor_impl_slot\npengvin_gdi_settextcolor_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_setbkmode_impl_slot\npengvin_gdi_setbkmode_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_textoutw_impl_slot\npengvin_gdi_textoutw_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_exttextoutw_impl_slot\npengvin_gdi_exttextoutw_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_gettextextent_impl_slot\npengvin_gdi_gettextextent_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_selectobject_impl_slot\npengvin_gdi_selectobject_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_createdibsection_impl_slot\npengvin_gdi_createdibsection_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_createcompatibledc_impl_slot\npengvin_gdi_createcompatibledc_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_deleteobject_impl_slot\npengvin_gdi_deleteobject_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_deletedc_impl_slot\npengvin_gdi_deletedc_impl_slot: .quad 0\n",
+    ".globl pengvin_win_registerclassw_impl_slot\npengvin_win_registerclassw_impl_slot: .quad 0\n",
+    ".globl pengvin_win_createwindowexw_impl_slot\npengvin_win_createwindowexw_impl_slot: .quad 0\n",
+    ".globl pengvin_win_showwindow_impl_slot\npengvin_win_showwindow_impl_slot: .quad 0\n",
+    ".globl pengvin_win_destroywindow_impl_slot\npengvin_win_destroywindow_impl_slot: .quad 0\n",
+    ".globl pengvin_win_updatelayeredwindow_impl_slot\npengvin_win_updatelayeredwindow_impl_slot: .quad 0\n",
+    ".globl pengvin_win_updatelayeredwindowindirect_impl_slot\npengvin_win_updatelayeredwindowindirect_impl_slot: .quad 0\n",
+    ".globl pengvin_win_getasynckeystate_impl_slot\npengvin_win_getasynckeystate_impl_slot: .quad 0\n",
+);
+
+align_trampoline8!("pengvin_gdi_settextcolor_align", "pengvin_gdi_settextcolor_impl_slot");
+align_trampoline8!("pengvin_gdi_setbkmode_align", "pengvin_gdi_setbkmode_impl_slot");
+align_trampoline8!("pengvin_gdi_textoutw_align", "pengvin_gdi_textoutw_impl_slot");
+align_trampoline8!("pengvin_gdi_exttextoutw_align", "pengvin_gdi_exttextoutw_impl_slot");
+align_trampoline8!("pengvin_gdi_gettextextent_align", "pengvin_gdi_gettextextent_impl_slot");
+align_trampoline8!("pengvin_gdi_selectobject_align", "pengvin_gdi_selectobject_impl_slot");
+align_trampoline8!("pengvin_gdi_createdibsection_align", "pengvin_gdi_createdibsection_impl_slot");
+align_trampoline8!("pengvin_gdi_createcompatibledc_align", "pengvin_gdi_createcompatibledc_impl_slot");
+align_trampoline8!("pengvin_gdi_deleteobject_align", "pengvin_gdi_deleteobject_impl_slot");
+align_trampoline8!("pengvin_gdi_deletedc_align", "pengvin_gdi_deletedc_impl_slot");
+align_trampoline8!("pengvin_win_registerclassw_align", "pengvin_win_registerclassw_impl_slot");
+align_trampoline8!("pengvin_win_createwindowexw_align", "pengvin_win_createwindowexw_impl_slot");
+align_trampoline8!("pengvin_win_showwindow_align", "pengvin_win_showwindow_impl_slot");
+align_trampoline8!("pengvin_win_destroywindow_align", "pengvin_win_destroywindow_impl_slot");
+align_trampoline8!("pengvin_win_updatelayeredwindow_align", "pengvin_win_updatelayeredwindow_impl_slot");
+align_trampoline8!("pengvin_win_updatelayeredwindowindirect_align", "pengvin_win_updatelayeredwindowindirect_impl_slot");
+align_trampoline8!("pengvin_win_getasynckeystate_align", "pengvin_win_getasynckeystate_impl_slot");
+
+unsafe extern "C" {
+    fn pengvin_gdi_settextcolor_align();
+    fn pengvin_gdi_setbkmode_align();
+    fn pengvin_gdi_textoutw_align();
+    fn pengvin_gdi_exttextoutw_align();
+    fn pengvin_gdi_gettextextent_align();
+    fn pengvin_gdi_selectobject_align();
+    fn pengvin_gdi_createdibsection_align();
+    fn pengvin_gdi_createcompatibledc_align();
+    fn pengvin_gdi_deleteobject_align();
+    fn pengvin_gdi_deletedc_align();
+    pub(crate) fn pengvin_win_registerclassw_align();
+    pub(crate) fn pengvin_win_createwindowexw_align();
+    pub(crate) fn pengvin_win_showwindow_align();
+    pub(crate) fn pengvin_win_destroywindow_align();
+    pub(crate) fn pengvin_win_updatelayeredwindow_align();
+    pub(crate) fn pengvin_win_updatelayeredwindowindirect_align();
+    pub(crate) fn pengvin_win_getasynckeystate_align();
+    static mut pengvin_gdi_settextcolor_impl_slot: usize;
+    static mut pengvin_gdi_setbkmode_impl_slot: usize;
+    static mut pengvin_gdi_textoutw_impl_slot: usize;
+    static mut pengvin_gdi_exttextoutw_impl_slot: usize;
+    static mut pengvin_gdi_gettextextent_impl_slot: usize;
+    static mut pengvin_gdi_selectobject_impl_slot: usize;
+    static mut pengvin_gdi_createdibsection_impl_slot: usize;
+    static mut pengvin_gdi_createcompatibledc_impl_slot: usize;
+    static mut pengvin_gdi_deleteobject_impl_slot: usize;
+    static mut pengvin_gdi_deletedc_impl_slot: usize;
+    pub(crate) static mut pengvin_win_registerclassw_impl_slot: usize;
+    pub(crate) static mut pengvin_win_createwindowexw_impl_slot: usize;
+    pub(crate) static mut pengvin_win_showwindow_impl_slot: usize;
+    pub(crate) static mut pengvin_win_destroywindow_impl_slot: usize;
+    pub(crate) static mut pengvin_win_updatelayeredwindow_impl_slot: usize;
+    pub(crate) static mut pengvin_win_updatelayeredwindowindirect_impl_slot: usize;
+    pub(crate) static mut pengvin_win_getasynckeystate_impl_slot: usize;
+}
+
+/// Publish `imp` in a trampoline slot and export the trampoline.
+pub(crate) fn aligned_export(slot: *mut usize, imp: usize, trampoline: usize) -> usize {
+    // SAFETY: the slot is this module's own .data quad, written before
+    // the trampoline address is handed to any guest binding.
+    unsafe { *slot = imp };
+    trampoline
+}
+
 pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     if let Some(address) = crate::winsock::resolve(dll, name) {
+        return Some(address);
+    }
+    if let Some(address) = crate::wic::resolve(dll, name) {
         return Some(address);
     }
     if name.starts_with('#') {
@@ -3147,8 +4954,100 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         "GetCPInfo" => GetCPInfo as *const () as usize,
         "LCMapStringEx" => LCMapStringEx as *const () as usize,
         "GetLocaleInfoEx" => GetLocaleInfoEx as *const () as usize,
+        "CompareStringW" => CompareStringW as *const () as usize,
+        "LCMapStringW" => LCMapStringW as *const () as usize,
+        "GetLocaleInfoW" => GetLocaleInfoW as *const () as usize,
+        "IsValidLocale" => IsValidLocale as *const () as usize,
+        "GetUserDefaultLCID" => GetUserDefaultLCID as *const () as usize,
+        "GetUserDefaultUILanguage" => GetUserDefaultUILanguage as *const () as usize,
+        "EnumSystemLocalesW" => EnumSystemLocalesW as *const () as usize,
+        "GetEnvironmentStringsW" => GetEnvironmentStringsW as *const () as usize,
+        "FreeEnvironmentStringsW" => FreeEnvironmentStringsW as *const () as usize,
+        "GetDateFormatW" => GetDateFormatW as *const () as usize,
+        "IsValidCodePage" => IsValidCodePage as *const () as usize,
+        "FindClose" => FindClose as *const () as usize,
+        "FlushInstructionCache" => FlushInstructionCache as *const () as usize,
+        "CreateCompatibleDC" => aligned_export(
+            &raw mut pengvin_gdi_createcompatibledc_impl_slot,
+            CreateCompatibleDC as *const () as usize,
+            pengvin_gdi_createcompatibledc_align as *const () as usize,
+        ),
+        "CreateCompatibleBitmap" => CreateCompatibleBitmap as *const () as usize,
+        "CreateDIBSection" => aligned_export(
+            &raw mut pengvin_gdi_createdibsection_impl_slot,
+            CreateDIBSection as *const () as usize,
+            pengvin_gdi_createdibsection_align as *const () as usize,
+        ),
+        "DeleteObject" => aligned_export(
+            &raw mut pengvin_gdi_deleteobject_impl_slot,
+            DeleteObject as *const () as usize,
+            pengvin_gdi_deleteobject_align as *const () as usize,
+        ),
+        "DeleteDC" => aligned_export(
+            &raw mut pengvin_gdi_deletedc_impl_slot,
+            DeleteDC as *const () as usize,
+            pengvin_gdi_deletedc_align as *const () as usize,
+        ),
+        "SelectObject" => aligned_export(
+            &raw mut pengvin_gdi_selectobject_impl_slot,
+            SelectObject as *const () as usize,
+            pengvin_gdi_selectobject_align as *const () as usize,
+        ),
+        "GetDIBits" => GetDIBits as *const () as usize,
+        "SetStretchBltMode" => SetStretchBltMode as *const () as usize,
+        "StretchBlt" => StretchBlt as *const () as usize,
+        "CreateFontW" => CreateFontW as *const () as usize,
+        "GetTextExtentPoint32W" => aligned_export(
+            &raw mut pengvin_gdi_gettextextent_impl_slot,
+            GetTextExtentPoint32W as *const () as usize,
+            pengvin_gdi_gettextextent_align as *const () as usize,
+        ),
+        "TextOutW" => aligned_export(
+            &raw mut pengvin_gdi_textoutw_impl_slot,
+            TextOutW as *const () as usize,
+            pengvin_gdi_textoutw_align as *const () as usize,
+        ),
+        "ExtTextOutW" => aligned_export(
+            &raw mut pengvin_gdi_exttextoutw_impl_slot,
+            ExtTextOutW as *const () as usize,
+            pengvin_gdi_exttextoutw_align as *const () as usize,
+        ),
+        "SetBkMode" => aligned_export(
+            &raw mut pengvin_gdi_setbkmode_impl_slot,
+            SetBkMode as *const () as usize,
+            pengvin_gdi_setbkmode_align as *const () as usize,
+        ),
+        "SetTextColor" => aligned_export(
+            &raw mut pengvin_gdi_settextcolor_impl_slot,
+            SetTextColor as *const () as usize,
+            pengvin_gdi_settextcolor_align as *const () as usize,
+        ),
+        "GdiFlush" => GdiFlush as *const () as usize,
+        "DwmGetWindowAttribute" => DwmGetWindowAttribute as *const () as usize,
+        "HidD_GetHidGuid" => HidD_GetHidGuid as *const () as usize,
+        "HidD_GetAttributes" => HidD_GetAttributes as *const () as usize,
+        "HidD_GetPreparsedData" => HidD_GetPreparsedData as *const () as usize,
+        "HidD_FreePreparsedData" => HidD_FreePreparsedData as *const () as usize,
+        "HidP_GetCaps" => HidP_GetCaps as *const () as usize,
+        "SetupDiGetClassDevsW" => SetupDiGetClassDevsW as *const () as usize,
+        "SetupDiEnumDeviceInterfaces" => SetupDiEnumDeviceInterfaces as *const () as usize,
+        "SetupDiGetDeviceInterfaceDetailW" => {
+            SetupDiGetDeviceInterfaceDetailW as *const () as usize
+        }
+        "SetupDiDestroyDeviceInfoList" => SetupDiDestroyDeviceInfoList as *const () as usize,
+        "GetExceptionCode" => GetExceptionCode as *const () as usize,
+        // psapi names are the K32 implementations under their unprefixed imports.
+        "EnumProcessModules" => crate::thread::K32EnumProcessModules as *const () as usize,
+        "EnumProcessModulesEx" => crate::thread::K32EnumProcessModules as *const () as usize,
+        "GetModuleBaseNameW" => crate::thread::K32GetModuleBaseNameW as *const () as usize,
+        "GetModuleBaseNameA" => crate::thread::K32GetModuleBaseNameA as *const () as usize,
+        "GetModuleFileNameExW" => crate::thread::K32GetModuleFileNameExW as *const () as usize,
+        "GetModuleFileNameExA" => crate::thread::K32GetModuleFileNameExA as *const () as usize,
+        "GetModuleInformation" => crate::thread::K32GetModuleInformation as *const () as usize,
         "GetStringTypeW" => GetStringTypeW as *const () as usize,
         "BCryptGenRandom" => BCryptGenRandom as *const () as usize,
+        "ProcessPrng" => ProcessPrng as *const () as usize,
+        "D3D12CreateDevice" => D3D12CreateDevice as *const () as usize,
         "BCryptOpenAlgorithmProvider" => BCryptOpenAlgorithmProvider as *const () as usize,
         "BCryptCloseAlgorithmProvider" => BCryptCloseAlgorithmProvider as *const () as usize,
         "BCryptGetProperty" => BCryptGetProperty as *const () as usize,
@@ -3298,5 +5197,455 @@ mod tests {
         let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), at, 32, 0) };
         assert_eq!(status, STATUS_SUCCESS);
         assert_eq!(pages.listed(), [2 * PAGE]);
+    }
+
+    #[test]
+    fn set_text_color_trampoline_survives_a_misaligned_caller() {
+        // Same fiber-entered misalignment as the printf trampolines:
+        // enter the exported SetTextColor trampoline off by 8 and
+        // require the previous color back.
+        let trampoline = resolve("gdi32.dll", "SetTextColor")
+            .expect("SetTextColor resolves to its trampoline");
+        // SAFETY: a fresh DC owned by this test.
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        assert!(!dc.is_null());
+        // SAFETY: the DC above accepts a text color.
+        let _ = unsafe { SetTextColor(dc, 0x112233) };
+        let mut prev: u32 = 0;
+        // SAFETY: rcx/rdx carry dc/color in win64 order; the manual
+        // sub/add keeps rsp balanced around the misaligned call.
+        unsafe {
+            std::arch::asm!(
+                "sub rsp, 8",
+                "call {f}",
+                "add rsp, 8",
+                f = in(reg) trampoline,
+                inout("rcx") dc => _,
+                inout("rdx") 0x445566u32 => _,
+                out("rax") prev,
+                out("r10") _,
+                out("r11") _,
+            );
+        }
+        assert_eq!(prev, 0x112233);
+    }
+
+    #[test]
+    fn text_out_trampoline_delivers_the_stack_count_when_misaligned() {
+        // TextOutW's count is the first stack argument; a trampoline
+        // reading stack slots at the wrong rbp offset delivers garbage
+        // there and the host reads past the guest string (live crash).
+        let trampoline = resolve("gdi32.dll", "TextOutW")
+            .expect("TextOutW resolves to its trampoline");
+        // SAFETY: DC and DIB owned by this test.
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        assert!(!dc.is_null());
+        let mut info = [0u8; 40];
+        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        info[4..8].copy_from_slice(&64i32.to_ne_bytes());
+        info[8..12].copy_from_slice(&(-32i32).to_ne_bytes());
+        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = unsafe {
+            CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0)
+        };
+        assert!(!bmp.is_null());
+        unsafe { SelectObject(dc, bmp) };
+        let wide: [u16; 2] = [u16::from(b'A'), u16::from(b'B')];
+        let mut drawn: i32 = 0;
+        // SAFETY: rcx/rdx/r8/r9 carry dc/x/y/string; the count stack
+        // slot is written at the offset the misaligned call frame
+        // implies (arg5 after the extra 8), rsp balanced after.
+        unsafe {
+            std::arch::asm!(
+                "sub rsp, 8",
+                "mov qword ptr [rsp + 32], {count}",
+                "call {f}",
+                "add rsp, 8",
+                f = in(reg) trampoline,
+                count = in(reg) 2usize,
+                inout("rcx") dc => _,
+                inout("rdx") 0usize => _,
+                inout("r8") 0usize => _,
+                inout("r9") wide.as_ptr() => _,
+                out("rax") drawn,
+                out("r10") _,
+                out("r11") _,
+            );
+        }
+        assert_eq!(drawn, 1, "TextOutW drew via the trampoline");
+        let (pixels, w, h) = dc_pixels(dc as usize).expect("selected DIB readable");
+        assert_eq!((w, h), (64, 32));
+        assert!(pixels.iter().any(|&b| b != 0), "glyph pixels landed");
+    }
+
+    /// A DC with a selected top-down 32-bit DIB.
+    fn dc_with_dib(width: i32, height: i32) -> *mut c_void {
+        let mut info = [0u8; 40];
+        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        info[4..8].copy_from_slice(&width.to_ne_bytes());
+        info[8..12].copy_from_slice(&(-height).to_ne_bytes());
+        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a fresh DC and a DIB described by `info`.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let bitmap = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            SelectObject(dc, bitmap);
+            dc
+        }
+    }
+
+    fn ext_text_out(dc: *mut c_void, options: u32, rect: [i32; 4], text: &str) -> BOOL {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the DC of the test and locals that outlive the call.
+        unsafe {
+            ExtTextOutW(
+                dc,
+                0,
+                0,
+                options,
+                &rect,
+                text.as_ptr(),
+                text.len() as u32,
+                std::ptr::null(),
+            )
+        }
+    }
+
+    fn pixels(dc: *mut c_void) -> Vec<[u8; 4]> {
+        dc_pixels(dc as usize)
+            .unwrap()
+            .0
+            .as_chunks::<4>()
+            .0
+            .to_vec()
+    }
+
+    #[test]
+    fn ext_text_out_keeps_to_its_rectangle_and_colors() {
+        let dc = dc_with_dib(64, 32);
+        // SAFETY: the DC above.
+        unsafe { SetTextColor(dc, 0x0000FF) };
+        assert_eq!(ext_text_out(dc, ETO_CLIPPED, [4, 0, 12, 32], "MMMM"), 1);
+        let drawn = pixels(dc);
+        let lit = |x: usize| (0..32).any(|y| drawn[y * 64 + x] != [0; 4]);
+        assert!((4..12).any(lit), "text inside the rectangle");
+        assert!(!(0..4).chain(12..64).any(lit), "none outside it");
+        assert!(
+            drawn.iter().all(|p| p[0] == 0 && p[1] == 0),
+            "0x0000FF is red, the third byte"
+        );
+        assert!(drawn.iter().any(|p| p[2] > 0x80));
+
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], ""), 1);
+        assert!(
+            pixels(dc).iter().all(|&p| p == [0xFF; 4]),
+            "the rectangle is filled"
+        );
+        assert_eq!(
+            ext_text_out(dc, ETO_CLIPPED, [-50, -50, 500, 500], "M"),
+            1,
+            "larger than the DIB"
+        );
+        assert_eq!(ext_text_out(dc, ETO_GLYPH_INDEX, [0, 0, 64, 32], "M"), 0);
+    }
+
+    #[test]
+    fn text_left_of_the_bitmap_is_cut_off() {
+        let text: Vec<u16> = "HELLO".encode_utf16().collect();
+        let draw = |x: i32| {
+            let dc = dc_with_dib(64, 32);
+            // SAFETY: the DC above and a text that outlives the call.
+            assert_eq!(
+                unsafe { TextOutW(dc, x, 0, text.as_ptr(), text.len() as i32) },
+                1
+            );
+            pixels(dc)
+        };
+        let (whole, cut) = (draw(0), draw(-5));
+        assert!(whole.iter().any(|&p| p != [0; 4]));
+        for row in 0..32 {
+            assert_eq!(
+                cut[row * 64..][..59],
+                whole[row * 64 + 5..][..59],
+                "row {row}"
+            );
+        }
+        draw(i32::MAX);
+        draw(i32::MIN);
+    }
+
+    #[test]
+    fn text_leaves_what_is_behind_it_when_transparent_or_on_its_own_rectangle() {
+        let dc = dc_with_dib(64, 32);
+        let text_on_white = |what: &str| {
+            let drawn = pixels(dc);
+            assert!(
+                drawn.iter().all(|p| p[3] == 0xFF),
+                "{what}: the white behind the text is still there"
+            );
+            assert!(drawn.iter().any(|p| p[0] < 0x80), "{what}: black text");
+            assert!(drawn.iter().filter(|&&p| p == [0xFF; 4]).count() > drawn.len() / 2);
+        };
+        // SAFETY: the DC above.
+        unsafe { SetTextColor(dc, 0) };
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], "M"), 1);
+        text_on_white("in one call");
+
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], ""), 1);
+        // SAFETY: as above.
+        unsafe { SetBkMode(dc, BK_TRANSPARENT) };
+        assert_eq!(ext_text_out(dc, 0, [0, 0, 64, 32], "M"), 1);
+        text_on_white("transparent");
+    }
+
+    #[test]
+    fn process_prng_fills_the_buffer() {
+        let mut bytes = [0u8; 64];
+        // SAFETY: a local buffer, and none for no bytes.
+        unsafe {
+            assert_eq!(ProcessPrng(bytes.as_mut_ptr(), bytes.len()), 1);
+            assert_eq!(ProcessPrng(std::ptr::null_mut(), 0), 1);
+        }
+        assert_ne!(bytes, [0; 64]);
+    }
+
+    #[test]
+    fn a_desktop_d3d12_device_is_refused() {
+        let mut device = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: a local to write.
+        let answer = unsafe {
+            D3D12CreateDevice(std::ptr::null_mut(), 0xB000, std::ptr::null(), &mut device)
+        };
+        assert_eq!(answer as u32, 0x887A_0004);
+        assert!(device.is_null());
+    }
+
+    #[test]
+    fn dib_section_select_getbits_round_trip() {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut info = [0u8; 40];
+            info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+            info[4..8].copy_from_slice(&2i32.to_ne_bytes());
+            info[8..12].copy_from_slice(&2i32.to_ne_bytes());
+            info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+            info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            for i in 0..16u8 {
+                *bits.cast::<u8>().add(i as usize) = i;
+            }
+            assert!(SelectObject(dc, bmp).is_null());
+            let mut out_info = [0u8; 40];
+            let mut out_bits = [0u8; 32];
+            let lines = GetDIBits(
+                dc,
+                bmp,
+                0,
+                2,
+                out_bits.as_mut_ptr().cast(),
+                out_info.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(lines, 2);
+            // Selection is load-bearing: the DC serves the selected DIB, in
+            // display (top-down) order — the positive-height source DIB
+            // stores rows bottom-up, so the halves swap.
+            let (px, w, h) = dc_pixels(dc as usize).expect("selected DIB readable via DC");
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(&px[..16], &[8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
+            // GetDIBits filled the BITMAPINFO header it was handed.
+            assert_eq!(u32::from_ne_bytes(out_info[0..4].try_into().unwrap()), 40);
+            assert_eq!(i32::from_ne_bytes(out_info[4..8].try_into().unwrap()), 2);
+            assert_eq!(i32::from_ne_bytes(out_info[8..12].try_into().unwrap()), 2);
+            assert_eq!(u16::from_ne_bytes(out_info[12..14].try_into().unwrap()), 1);
+            assert_eq!(u16::from_ne_bytes(out_info[14..16].try_into().unwrap()), 32);
+            assert_eq!(&out_bits[..16], &(0u8..16).collect::<Vec<_>>()[..]);
+            assert_eq!(DeleteObject(bmp), 1);
+            assert_eq!(DeleteDC(dc), 1);
+        }
+    }
+
+    #[test]
+    fn create_dib_section_refuses_non_32_bit_depths() {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut info = [0u8; 40];
+            info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+            info[4..8].copy_from_slice(&10i32.to_ne_bytes());
+            info[8..12].copy_from_slice(&(-10i32).to_ne_bytes());
+            info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+            info[14..16].copy_from_slice(&8u16.to_ne_bytes());
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            crate::thread::set_last_error(0);
+            let bmp = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(bmp.is_null(), "8-bit DIB must be refused");
+            assert!(bits.is_null(), "no pixel pointer may be handed out");
+            assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+
+            // A stored non-32-bit DIB is also refused by dc_pixels instead of
+            // indexing past its buffer.
+            let dib = gdi_insert(GdiObj::Dib {
+                data: vec![0u8; 100].into_boxed_slice(),
+                width: 10,
+                height: 10,
+                top_down: false,
+                bit_count: 8,
+            });
+            let bad_dc = gdi_insert(GdiObj::Dc {
+                bitmap: Some(dib),
+                stretch: 1,
+                font: None,
+                text_color: 0,
+                bk_mode: 2,
+            });
+            assert!(dc_pixels(bad_dc).is_none());
+            {
+                let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+                objects.remove(&bad_dc);
+                objects.remove(&dib);
+            }
+            assert_eq!(DeleteDC(dc), 1);
+        }
+    }
+
+    #[test]
+    fn winhttp_async_uses_sendrequest_complete_constant_and_dispatches_off_caller_stack() {
+        assert_eq!(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, 0x0040_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, 0x0010_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, 0x0008_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, 0x0004_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, 0x0002_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, 0x0000_0800);
+
+        struct Driver {
+            statuses: Vec<u32>,
+            body: Vec<u8>,
+            chunk: [u8; 32],
+            callback_depth: usize,
+            max_depth: usize,
+            done: std::sync::mpsc::Sender<Box<Driver>>,
+        }
+
+        unsafe extern "win64" fn cb(
+            req: HANDLE,
+            ctx: usize,
+            status: u32,
+            info: *mut c_void,
+            info_len: u32,
+        ) {
+            let state = unsafe { &mut *(ctx as *mut Driver) };
+            state.callback_depth += 1;
+            state.max_depth = state.max_depth.max(state.callback_depth);
+            state.statuses.push(status);
+
+            match status {
+                0x0040_0000 => {
+                    // WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE -> WinHttpReceiveResponse
+                    assert_eq!(unsafe { WinHttpReceiveResponse(req, null_mut()) }, 1);
+                }
+                0x0002_0000 => {
+                    // WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE -> QueryHeaders + QueryDataAvailable
+                    let mut code: u32 = 0;
+                    let mut len: u32 = size_of::<u32>() as u32;
+                    assert_eq!(
+                        unsafe {
+                            WinHttpQueryHeaders(
+                                req,
+                                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                null(),
+                                (&raw mut code).cast(),
+                                &raw mut len,
+                                null_mut(),
+                            )
+                        },
+                        1
+                    );
+                    assert_eq!(code, 200);
+                    assert_eq!(unsafe { WinHttpQueryDataAvailable(req, null_mut()) }, 1);
+                }
+                0x0004_0000 => {
+                    let avail = unsafe { *(info as *const u32) };
+                    if avail > 0 {
+                        let to_read = (avail as usize).min(state.chunk.len()) as u32;
+                        assert_eq!(
+                            unsafe {
+                                WinHttpReadData(
+                                    req,
+                                    state.chunk.as_mut_ptr().cast(),
+                                    to_read,
+                                    null_mut(),
+                                )
+                            },
+                            1
+                        );
+                    } else {
+                        assert_eq!(unsafe { WinHttpCloseHandle(req) }, 1);
+                    }
+                }
+                0x0008_0000 => {
+                    let n = info_len as usize;
+                    state.body.extend_from_slice(&state.chunk[..n]);
+                    assert_eq!(unsafe { WinHttpQueryDataAvailable(req, null_mut()) }, 1);
+                }
+                0x0000_0800 => {
+                    state.callback_depth -= 1;
+                    let finished = unsafe { Box::from_raw(ctx as *mut Driver) };
+                    let _ = finished.done.clone().send(finished);
+                    return;
+                }
+                other => panic!("unexpected WinHTTP status {other:#x}"),
+            }
+
+            state.callback_depth -= 1;
+        }
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let driver = Box::new(Driver {
+            statuses: Vec::new(),
+            body: Vec::new(),
+            chunk: [0; 32],
+            callback_depth: 0,
+            max_depth: 0,
+            done,
+        });
+        let ctx_ptr = Box::into_raw(driver) as usize;
+
+        let driver = unsafe {
+            let session = WinHttpOpen(w("Test").as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), WINHTTP_FLAG_ASYNC);
+            assert!(!session.is_null());
+            let conn = WinHttpConnect(session, w("achievements.xboxlive.com").as_ptr(), 443, 0);
+            assert!(!conn.is_null());
+            let req = WinHttpOpenRequest(conn, w("GET").as_ptr(), w("/users/xuid(0)/achievements").as_ptr(), null(), null(), null(), 0);
+            assert!(!req.is_null());
+            let dir = tempfile::tempdir().unwrap();
+            http_requests().get_mut(&(req as usize)).unwrap().state_home = dir.path().to_owned();
+            assert_eq!(
+                WinHttpSetStatusCallback(req, cb as *mut c_void, u32::MAX, 0),
+                null_mut()
+            );
+            assert_eq!(WinHttpSendRequest(req, null(), 0, null_mut(), 0, 0, ctx_ptr), 1);
+
+            let driver = finished.recv_timeout(std::time::Duration::from_secs(5)).expect("async WinHTTP sequence must complete");
+            assert_eq!(WinHttpCloseHandle(conn), 1);
+            assert_eq!(WinHttpCloseHandle(session), 1);
+            driver
+        };
+
+        assert_eq!(
+            driver.max_depth, 1,
+            "async WinHTTP callbacks must unwind instead of recursing on the same stack"
+        );
+        assert_eq!(driver.statuses.first().copied(), Some(0x0040_0000));
+        assert_eq!(driver.statuses.last().copied(), Some(0x0000_0800));
+        assert!(driver.body.len() > 200, "multi-chunk GET body must stream completely");
     }
 }

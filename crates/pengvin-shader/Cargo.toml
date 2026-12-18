@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
 
@@ -21,3 +23,6 @@ pengvin-core.workspace = true
 
 [lints]
 workspace = true
+
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }

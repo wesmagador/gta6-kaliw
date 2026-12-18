@@ -1,95 +1,37 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use pengvin_core::config::Source;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
-use crate::settings::{Family, Resolved, Settings, Vulkan};
+use crate::settings::{Family, Settings, Vulkan};
 
 pub const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
+const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
-#[derive(Debug, Clone)]
-pub struct Gpu {
-    pub sysfs: PathBuf,
-    pub vendor: u32,
-    pub device: String,
-    pub revision: String,
-    pub boot: bool,
-    pub memory: u64,
+pub use pengvin_core::gpu::{Gpu, gpus};
+pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
+    gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
 }
 
-fn read(path: PathBuf) -> Option<String> {
-    Some(std::fs::read_to_string(path).ok()?.trim().to_owned())
+pub(crate) fn rdna4(gpu: &Gpu) -> bool {
+    gpu.device_id()
+        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
 }
 
-fn hex(text: &str) -> Option<u64> {
-    u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+pub(crate) fn rdna3(gpu: &Gpu) -> bool {
+    gpu.device_id()
+        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
 }
 
-fn memory(dir: &Path) -> u64 {
-    let reported = read(dir.join("mem_info_vram_total"))
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0);
-    let largest_bar = read(dir.join("resource"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace().map(hex);
-            let (start, end, flags) = (words.next()??, words.next()??, words.next()??);
-            (flags & 0x200 != 0 && end >= start).then(|| end - start + 1)
-        })
-        .max()
-        .unwrap_or(0);
-    reported.max(largest_bar)
-}
-
-pub fn gpus() -> Vec<Gpu> {
-    let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
-        return Vec::new();
-    };
-    let mut found: Vec<Gpu> = devices
-        .flatten()
-        .filter_map(|entry| {
-            let dir = entry.path();
-            if !read(dir.join("class"))?.starts_with("0x03") {
-                return None;
-            }
-            Some(Gpu {
-                vendor: u32::try_from(hex(&read(dir.join("vendor"))?)?).ok()?,
-                device: read(dir.join("device")).unwrap_or_default(),
-                revision: read(dir.join("revision")).unwrap_or_default(),
-                boot: read(dir.join("boot_vga")).is_some_and(|flag| flag == "1"),
-                memory: memory(&dir),
-                sysfs: dir,
-            })
-        })
-        .collect();
-    found.sort_by(|a, b| a.sysfs.cmp(&b.sysfs));
-    found
-}
-
-impl Gpu {
-    pub fn device_id(&self) -> Option<u32> {
-        hex(&self.device).and_then(|id| u32::try_from(id).ok())
-    }
-
-    fn rdna4(&self) -> bool {
-        self.device_id().is_some_and(|id| MenuFacts::resolve(self.vendor, id, "").rdna == Rdna::Rdna4)
-    }
-}
-
-/// Whether `dev.shadow_batch` starts on: an AMD card is RDNA 4. Other AMD cards beside it, such as a Ryzen
-/// processor's integrated graphics, don't turn it off: the GPU side batches only once the Vulkan device it runs on
-/// is GFX12 on RADV with indirect mesh draws, so a run that lands on another card never batches.
-fn batches_shadows(gpus: &[Gpu]) -> bool {
-    gpus.iter().any(|gpu| gpu.vendor == AMD && gpu.rdna4())
+pub(crate) fn nvidia_version_text() -> Option<String> {
+    std::fs::read_to_string(NVIDIA_VERSION).ok()
 }
 
 fn nvidia_version() -> Option<String> {
-    let text = std::fs::read_to_string(NVIDIA_VERSION).ok()?;
+    let text = nvidia_version_text()?;
     let line = text
         .lines()
         .find_map(|line| line.strip_prefix("NVRM version:"))
@@ -105,30 +47,55 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn for_run(resolved: &mut Resolved, gpus: &[Gpu]) -> Self {
-        let driver = Self::choose(&resolved.settings, gpus);
-        if matches!(resolved.origins.of("dev.shadow_batch"), Source::Default) {
-            let overridden = resolved.settings.driver.env.keys().any(|key| {
-                matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
-            });
-            resolved.settings.dev.shadow_batch = driver.family == Family::Radv && !overridden && batches_shadows(gpus);
-        }
-        driver
+    pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
+        self.family == Family::Radv && gpus.iter().any(rdna4)
     }
 
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
+        let preferred = Self::preferred(settings, gpus);
+        if settings.driver.vulkan != Vulkan::Auto
+            || settings.driver.gpu.is_some()
+            || settings.driver.overrides_icd()
+            || preferred.family != Family::Radv
+            || preferred.icd.as_ref().is_none_or(|icd| icd.is_file())
+        {
+            return preferred;
+        }
+        let bound = gpus.iter().any(|gpu| {
+            gpu.vendor == NVIDIA
+                && gpu.sysfs.join("driver").read_link().is_ok_and(|path| path.ends_with("nvidia"))
+        });
+        let fallback = Self::nvidia("patched RADV missing, NVIDIA driver available");
+        if bound && fallback.icd.is_some() { fallback } else { preferred }
+    }
+
+    fn nvidia(reason: &str) -> Self {
+        Self {
+            family: Family::Nvidia,
+            icd: Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()),
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub fn preferred(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,
             icd,
             reason: reason.to_owned(),
         };
+        let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
         match &settings.driver.vulkan {
             Vulkan::Radv => named(Family::Radv, patched, "driver.vulkan"),
-            Vulkan::Host => host(gpus, "driver.vulkan"),
+            Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
+            Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
-                let has = |vendor| gpus.iter().any(|gpu| gpu.vendor == vendor);
+                match settings.driver.gpu.map(|card| card.vendor) {
+                    Some(NVIDIA) => return Self::nvidia("driver.gpu"),
+                    Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
+                    _ => {}
+                }
                 let boot = gpus.iter().find(|gpu| gpu.boot).map(|gpu| gpu.vendor);
                 let largest = gpus
                     .iter()
@@ -136,14 +103,12 @@ impl Driver {
                     .max_by_key(|gpu| gpu.memory)
                     .map(|gpu| gpu.vendor);
                 match (boot, largest) {
-                    (Some(NVIDIA), _) => host(gpus, "primary NVIDIA GPU"),
+                    (Some(NVIDIA), _) => Self::nvidia("primary NVIDIA GPU"),
                     (Some(AMD), _) => named(Family::Radv, patched, "primary AMD GPU"),
-                    (_, Some(NVIDIA)) => host(gpus, "largest GPU is NVIDIA"),
+                    (_, Some(NVIDIA)) => Self::nvidia("largest GPU is NVIDIA"),
                     (_, Some(AMD)) => named(Family::Radv, patched, "largest GPU is AMD"),
-                    _ if has(NVIDIA) || nvidia_version().is_some() => host(gpus, "NVIDIA GPU detected"),
-                    _ if has(AMD) => named(Family::Radv, patched, "AMD GPU detected"),
-                    _ if settings.paths.radv_icd().is_file() => named(Family::Radv, patched, "patched RADV installed"),
-                    _ => host(gpus, "no AMD or NVIDIA GPU detected"),
+                    _ if has_nvidia() => Self::nvidia("NVIDIA GPU detected"),
+                    _ => named(Family::Radv, patched, "no NVIDIA GPU detected"),
                 }
             }
         }
@@ -156,10 +121,7 @@ impl Driver {
         }
         Some(match (&settings.driver.vulkan, self.family) {
             (Vulkan::Manifest { .. }, _) => format!("no Vulkan driver manifest at {}", icd.display()),
-            (_, Family::Radv) => format!(
-                "no patched RADV at {}: pengvin setup builds it, or set driver.vulkan = \"host\" to run on the system's driver",
-                icd.display()
-            ),
+            (_, Family::Radv) => format!("no patched RADV at {}: pengvin setup builds it", icd.display()),
             _ => format!("no Vulkan driver manifest at {}", icd.display()),
         })
     }
@@ -173,14 +135,12 @@ impl Driver {
             set("VK_DRIVER_FILES", icd.to_string_lossy().into_owned());
         }
         match self.family {
-            Family::Radv | Family::Mesa => {
+            Family::Radv => {
                 set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
                 set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
                 set("RADV_EXPERIMENTAL", "transfer_queue".to_owned());
                 set("radv_gfx12_hiz_wa", "partial".to_owned());
-                if self.family == Family::Radv {
-                    set("RADV_PERFTEST", "localbos".to_owned());
-                }
+                set("RADV_PERFTEST", "localbos".to_owned());
             }
             Family::Nvidia => {
                 let cache = settings.paths.nvidia_cache().to_string_lossy().into_owned();
@@ -196,7 +156,7 @@ impl Driver {
 
     pub fn cache(&self, settings: &Settings) -> PathBuf {
         match self.family {
-            Family::Radv | Family::Mesa => settings.paths.mesa_cache(),
+            Family::Radv => settings.paths.mesa_cache(),
             Family::Nvidia => settings.paths.nvidia_cache(),
         }
     }
@@ -212,6 +172,10 @@ impl Driver {
                 .collect();
             return Ok(format!("nvidia {version} {}", devices.join(",")));
         }
+        self.icd_identity()
+    }
+
+    pub(crate) fn icd_identity(&self) -> std::io::Result<String> {
         let Some(library) = self.icd.as_deref().and_then(library_of) else {
             let manifest = self.icd.as_deref().unwrap_or(Path::new("system"));
             return Ok(format!("{} {}", pengvin_core::config::name(&self.family), manifest.display()));
@@ -219,20 +183,6 @@ impl Driver {
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(std::fs::File::open(&library)?)?;
         Ok(format!("library {}", hasher.finalize().to_hex()))
-    }
-}
-
-fn host(gpus: &[Gpu], reason: &str) -> Driver {
-    let nvidia = gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
-    let (family, icd) = if nvidia {
-        (Family::Nvidia, Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()))
-    } else {
-        (Family::Mesa, None)
-    };
-    Driver {
-        family,
-        icd,
-        reason: reason.to_owned(),
     }
 }
 
@@ -247,6 +197,11 @@ fn library_of(manifest: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+pub fn cpu_page_tables() -> Option<i32> {
+    let mode: i32 = std::fs::read_to_string(VM_UPDATE_MODE).ok()?.trim().parse().ok()?;
+    (mode > 0 && mode & 1 == 1).then_some(mode)
 }
 
 pub fn mangohud_layer() -> bool {
@@ -266,37 +221,4 @@ pub fn mangohud_layer() -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             name.contains("mangohud") && name.ends_with(".json")
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn card(vendor: u32, device: &str) -> Gpu {
-        Gpu {
-            sysfs: PathBuf::new(),
-            vendor,
-            device: device.to_owned(),
-            revision: String::new(),
-            boot: false,
-            memory: 0,
-        }
-    }
-
-    #[test]
-    fn shadow_batching_starts_on_with_an_rdna4_card_whatever_sits_beside_it() {
-        let rx_9070_xt = || card(AMD, "0x7550");
-        let radeon_610m = || card(AMD, "0x13c0");
-        let rx_7900_xtx = || card(AMD, "0x744c");
-        let cases = [
-            ("RDNA 4 alone", vec![rx_9070_xt()], true),
-            ("RDNA 4 beside a Ryzen's integrated graphics", vec![radeon_610m(), rx_9070_xt()], true),
-            ("integrated graphics alone", vec![radeon_610m()], false),
-            ("RDNA 3 alone", vec![rx_7900_xtx()], false),
-            ("no GPU found", vec![], false),
-        ];
-        for (case, gpus, want) in cases {
-            assert_eq!(batches_shadows(&gpus), want, "{case}");
-        }
-    }
 }

@@ -8,8 +8,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod downtown;
 pub(crate) mod flight;
+pub(crate) mod hold;
+pub(crate) mod rush_hour;
+pub use rush_hour::driver_pad;
 pub mod scene;
 pub(crate) mod tour;
+
+// A scripted heading alone leaves the player idle. Brief right-stick input
+// keeps the title from taking the camera for a cinematic shot.
+fn camera_nudge_due(elapsed_ms: u128) -> bool {
+    elapsed_ms % 10_000 < 200
+}
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
 
@@ -17,6 +26,7 @@ pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
 #[serde(rename_all = "snake_case")]
 pub enum Route<F> {
     Here,
+    RushHour,
     Downtown,
     Teleport(Spot),
     Tour(Text<Tours>),
@@ -35,6 +45,7 @@ impl<F> Route<F> {
     pub fn split(self) -> Result<Route<std::convert::Infallible>, F> {
         Ok(match self {
             Self::Here => Route::Here,
+            Self::RushHour => Route::RushHour,
             Self::Downtown => Route::Downtown,
             Self::Teleport(spot) => Route::Teleport(spot),
             Self::Tour(text) => Route::Tour(text),
@@ -144,8 +155,81 @@ pub enum End {
     Lost(String),
 }
 
+use pengvin_core::measurement::view::{Scene, View};
+
+static VIEW: OnceLock<fn(View)> = OnceLock::new();
+static PROGRESS: OnceLock<fn(u32)> = OnceLock::new();
+static POSITION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn checking_view() -> bool {
+    VIEW.get().is_some()
+}
+
+pub fn on_view(listener: fn(View)) {
+    let _ = VIEW.set(listener);
+}
+
+fn advance(permille: u32) -> bool {
+    let permille = permille.min(1000);
+    let previous = POSITION.fetch_max(permille, Ordering::Relaxed);
+    if permille <= previous {
+        return false;
+    }
+    if let Some(report) = PROGRESS.get() {
+        report(permille);
+    }
+    previous / 50 != permille / 50
+}
+
+fn observe(n: &crate::script_hook::Natives<'_>, scene: Scene, target: Option<[f32; 3]>) -> Result<(), String> {
+    use tour::World;
+    let Some(report) = VIEW.get() else { return Ok(()) };
+    if !downtown::visible(n, scene != Scene::Flight) {
+        return Err("The route lost the gameplay camera".into());
+    }
+    let [camera, _, _, forward] = crate::script_hook::rendered_camera(n)
+        .ok_or("The camera position was unavailable")?;
+    let player = n.coords(n.player());
+    let view = View {
+        at_us: 0,
+        scene,
+        player,
+        camera,
+        forward,
+        target,
+        nearby_vehicles: None,
+        police_engaged: None,
+    };
+    if !view.valid() {
+        return Err("The camera left the requested scene".into());
+    }
+    report(view);
+    Ok(())
+}
+
+pub fn on_progress(listener: fn(u32)) {
+    let _ = PROGRESS.set(listener);
+}
+
+static MARKER: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_marker(listener: fn()) {
+    let _ = MARKER.set(listener);
+}
+
+fn marker() {
+    if let Some(f) = MARKER.get() {
+        f();
+    }
+}
+
 static LISTENER: OnceLock<fn(&End)> = OnceLock::new();
 static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The aim presses the running route has made so far (0 without one).
+pub fn aim_presses() -> u64 {
+    tour::AIM_PRESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn on_end(listener: fn(&End)) {
     let _ = LISTENER.set(listener);

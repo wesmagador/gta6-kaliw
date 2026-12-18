@@ -39,11 +39,20 @@ pub(crate) extern "win64" fn GetModuleFileNameW(
     out: *mut u16,
     size: u32,
 ) -> u32 {
-    let Some(path) = title_path(module) else {
-        return host::get_module_file_name_w(module, out, size);
+    let written = match title_path(module) {
+        Some(path) => {
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            copy_truncated(&wide, title_buffer(out, size))
+        }
+        None => host::get_module_file_name_w(module, out, size),
     };
-    let wide: Vec<u16> = path.encode_utf16().collect();
-    copy_truncated(&wide, title_buffer(out, size))
+    if written == 0 && !out.is_null() && size > 0 {
+        // Leave an empty string rather than untouched garbage for callers
+        // that ignore the return value (Windows leaves it undefined).
+        // SAFETY: the caller's buffer holds `size` elements.
+        unsafe { *out = 0 };
+    }
+    written
 }
 
 pub(crate) extern "win64" fn GetModuleFileNameA(
@@ -51,10 +60,15 @@ pub(crate) extern "win64" fn GetModuleFileNameA(
     out: *mut u8,
     size: u32,
 ) -> u32 {
-    let Some(path) = title_path(module) else {
-        return host::get_module_file_name_a(module, out, size);
+    let written = match title_path(module) {
+        Some(path) => copy_truncated(path.as_bytes(), title_buffer(out, size)),
+        None => host::get_module_file_name_a(module, out, size),
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    if written == 0 && !out.is_null() && size > 0 {
+        // SAFETY: the caller's buffer holds `size` bytes; see W above.
+        unsafe { *out = 0 };
+    }
+    written
 }
 
 fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
@@ -71,7 +85,9 @@ fn title_path(module: *mut c_void) -> Option<String> {
     } else {
         module as usize
     };
-    Some(pengvin_win32::fs::host_to_win_path(&runtime::image_path(base)?))
+    let path = runtime::image_path(base)
+        .or_else(|| pengvin_win32::loader::module_path(base))?;
+    Some(pengvin_win32::fs::host_to_win_path(&path))
 }
 
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
@@ -283,7 +299,8 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     let host_dll = HostPolicy::default().allows(&file)
-        || (file.eq_ignore_ascii_case("vulkan-1.dll") && super::fidelityfx::xess::requested());
+        || (file.eq_ignore_ascii_case("vulkan-1.dll")
+            && (super::fidelityfx::xess::requested() || pengvin_gpu::vk::dlssg::apex::available()));
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -377,40 +394,33 @@ fn side_of(mask: usize) -> Side {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AffinityMode {
-    Masked,
-    Sides {
-        sim: Option<&'static pengvin_linux::cpu::CpuSet>,
-        render: Option<&'static pengvin_linux::cpu::CpuSet>,
-    },
+struct Sides {
+    sim: Option<&'static pengvin_linux::cpu::CpuSet>,
+    render: Option<&'static pengvin_linux::cpu::CpuSet>,
 }
 
-impl AffinityMode {
+impl Sides {
     fn cpus(&self, side: Side) -> Option<&'static pengvin_linux::cpu::CpuSet> {
-        match (*self, side) {
-            (AffinityMode::Masked, _) => None,
-            (AffinityMode::Sides { sim, .. }, Side::Sim) => sim,
-            (AffinityMode::Sides { render, .. }, Side::Render) => render,
+        match side {
+            Side::Sim => self.sim,
+            Side::Render => self.render,
         }
     }
 }
 
-fn affinity_mode_from(plan: &'static pengvin_gpu::topology::Plan) -> AffinityMode {
-    match plan.affinity {
-        pengvin_gpu::topology::Affinity::Title => AffinityMode::Masked,
-        _ => AffinityMode::Sides {
-            sim: plan.sim.as_ref(),
-            render: plan.render.as_ref(),
-        },
+fn sides_from(plan: &'static pengvin_gpu::topology::Plan) -> Sides {
+    Sides {
+        sim: plan.sim.as_ref(),
+        render: plan.render.as_ref(),
     }
 }
 
-fn affinity_mode() -> AffinityMode {
-    static MODE: std::sync::OnceLock<AffinityMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
+fn sides() -> Sides {
+    static SIDES: std::sync::OnceLock<Sides> = std::sync::OnceLock::new();
+    *SIDES.get_or_init(|| {
         let plan = pengvin_gpu::topology::plan();
         tracing::info!("title.affinity: {plan}");
-        affinity_mode_from(plan)
+        sides_from(plan)
     })
 }
 
@@ -427,6 +437,9 @@ fn pin_worker_core(
 
     let cores = CORES
         .get_or_init(|| {
+            if let Some(groups) = pengvin_gpu::topology::plan().sim_groups {
+                return Some(std::array::from_fn(|i| groups[i / (WORKERS / 2)]));
+            }
             let mut cores = Vec::new();
             let mut covered = cpu::CpuSet::new();
             for cpu in cpu::host().0.cpus.iter().filter(|c| sim.contains(c.id)) {
@@ -546,25 +559,22 @@ pub extern "win64" fn SetThreadGroupAffinity(
     affinity: *const GroupAffinity,
     previous: *mut GroupAffinity,
 ) -> i32 {
-    set_thread_group_affinity(affinity_mode(), thread, affinity, previous)
+    set_thread_group_affinity(sides(), thread, affinity, previous)
 }
 
 fn set_thread_group_affinity(
-    mode: AffinityMode,
+    sides: Sides,
     thread: *mut c_void,
     affinity: *const GroupAffinity,
     previous: *mut GroupAffinity,
 ) -> i32 {
-    if mode == AffinityMode::Masked {
-        return host::set_thread_group_affinity(thread, affinity, previous);
-    }
     if affinity.is_null() {
         host::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     // SAFETY: the title passes a GROUP_AFFINITY.
     let asked = unsafe { affinity.read_unaligned() };
-    let Some(had) = move_to_side(mode, "SetThreadGroupAffinity", thread, asked.mask) else {
+    let Some(had) = move_to_side(sides, "SetThreadGroupAffinity", thread, asked.mask) else {
         return 0;
     };
     if !previous.is_null() {
@@ -574,14 +584,14 @@ fn set_thread_group_affinity(
     1
 }
 
-fn move_to_side(mode: AffinityMode, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
+fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
         return None;
     }
     let side = side_of(mask);
-    let cpus = mode.cpus(side);
-    let workers = mask == FIRST_COMPLEX && cpus != mode.cpus(Side::Render);
+    let cpus = sides.cpus(side);
+    let workers = mask == FIRST_COMPLEX && cpus != sides.cpus(Side::Render);
     let applied = match cpus {
         Some(cpus) => Some(host::set_thread_cpus(thread, cpus, workers)?),
         None => None,
@@ -591,14 +601,11 @@ fn move_to_side(mode: AffinityMode, call: &str, thread: *mut c_void, mask: usize
 }
 
 pub extern "win64" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
-    set_thread_affinity_mask(affinity_mode(), thread, mask)
+    set_thread_affinity_mask(sides(), thread, mask)
 }
 
-fn set_thread_affinity_mask(mode: AffinityMode, thread: *mut c_void, mask: usize) -> usize {
-    if mode == AffinityMode::Masked {
-        return host::set_thread_affinity_mask(thread, mask);
-    }
-    move_to_side(mode, "SetThreadAffinityMask", thread, mask).map_or(0, |had| had.mask)
+fn set_thread_affinity_mask(sides: Sides, thread: *mut c_void, mask: usize) -> usize {
+    move_to_side(sides, "SetThreadAffinityMask", thread, mask).map_or(0, |had| had.mask)
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -720,50 +727,6 @@ mod host {
 
     // `GroupAffinity` has `GROUP_AFFINITY`'s layout.
 
-    pub(super) fn set_thread_group_affinity(
-        thread: *mut c_void,
-        affinity: *const super::GroupAffinity,
-        previous: *mut super::GroupAffinity,
-    ) -> i32 {
-        let mut prev = pengvin_win32::thread::GROUP_AFFINITY {
-            Mask: 0,
-            Group: 0,
-            Reserved: [0; 3],
-        };
-        let asked = if affinity.is_null() {
-            None
-        } else {
-            // SAFETY: non-null pointer from the title (or test) to a `GroupAffinity`.
-            let a = unsafe { affinity.read_unaligned() };
-            Some(pengvin_win32::thread::GROUP_AFFINITY {
-                Mask: a.mask,
-                Group: a.group,
-                Reserved: a.reserved,
-            })
-        };
-        let asked_ptr = asked.as_ref().map_or(std::ptr::null(), |a| a as *const _);
-        let prev_ptr = if previous.is_null() {
-            std::ptr::null_mut()
-        } else {
-            &raw mut prev
-        };
-        // SAFETY: `asked_ptr` is null or points to `asked`, `prev_ptr` is null or points to `prev`.
-        let ok = unsafe {
-            pengvin_win32::thread::SetThreadGroupAffinity(thread, asked_ptr, prev_ptr)
-        };
-        if ok != 0 && !previous.is_null() {
-            // SAFETY: caller guarantees `previous` is writable when non-null.
-            unsafe {
-                previous.write_unaligned(super::GroupAffinity {
-                    mask: prev.Mask,
-                    group: prev.Group,
-                    reserved: prev.Reserved,
-                });
-            }
-        }
-        ok
-    }
-
     pub(super) fn get_thread_group_affinity(
         thread: *mut c_void,
         affinity: &mut super::GroupAffinity,
@@ -783,10 +746,6 @@ mod host {
             };
         }
         ok
-    }
-
-    pub(super) fn set_thread_affinity_mask(thread: *mut c_void, mask: usize) -> usize {
-        pengvin_win32::thread::SetThreadAffinityMask(thread, mask)
     }
 
     pub(super) fn set_thread_cpus(
@@ -861,7 +820,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
-        std::process::abort()
+        pengvin_linux::sys::abort_now()
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
@@ -907,7 +866,7 @@ mod tests {
         assert_eq!(pengvin_win32::thread::last_error(), super::ERROR_PROC_NOT_FOUND);
     }
 
-    const LEFT: AffinityMode = AffinityMode::Sides {
+    const LEFT: Sides = Sides {
         sim: None,
         render: None,
     };
@@ -916,9 +875,9 @@ mod tests {
         (0..usize::BITS as usize).filter(|bit| mask >> bit & 1 == 1).collect()
     }
 
-    fn pinned(mask: usize) -> AffinityMode {
+    fn pinned(mask: usize) -> Sides {
         let cpus: &'static _ = Box::leak(Box::new(cpus(mask)));
-        AffinityMode::Sides {
+        Sides {
             sim: Some(cpus),
             render: Some(cpus),
         }
@@ -938,16 +897,14 @@ mod tests {
         let ccd = placed(Why::Domain(0), 0x00ff_00ff, 0xff00_ff00);
         let one = placed(Why::OneDomain, 0xffff_ffff, 0xffff_ffff);
         let cases = [
-            (Affinity::Ccd, one, LEFT),
-            (Affinity::Ccd, ccd, pinned(0x00ff_00ff)),
-            (Affinity::Title, ccd, AffinityMode::Masked),
-            (Affinity::Title, one, AffinityMode::Masked),
+            (Affinity::Split, one, LEFT),
+            (Affinity::Split, ccd, pinned(0x00ff_00ff)),
             (Affinity::All, ccd, LEFT),
             (Affinity::All, one, LEFT),
         ];
         for (affinity, placement, expected) in cases {
             assert_eq!(
-                affinity_mode_from(Box::leak(Box::new(Plan::from(affinity, &placement)))),
+                sides_from(Box::leak(Box::new(Plan::from(affinity, &placement)))),
                 expected,
                 "{affinity:?} with {:?}",
                 placement.why
@@ -1008,7 +965,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ccd_and_masked_affinity_move_the_thread() {
+    fn pinned_affinity_moves_the_thread() {
         std::thread::spawn(|| {
             let thread = pengvin_win32::thread::GetCurrentThread();
             let read = || {
@@ -1026,10 +983,6 @@ mod tests {
             assert_eq!((previous, read()), (before, one));
             assert_eq!(set_thread_affinity_mask(pinned(before.mask), thread, one.mask), one.mask);
             assert_eq!(read(), before);
-            assert_eq!(set_thread_group_affinity(AffinityMode::Masked, thread, &one, &mut previous), 1);
-            assert_eq!((previous, read()), (before, one));
-            assert_eq!(set_thread_affinity_mask(AffinityMode::Masked, thread, before.mask), one.mask);
-            assert_eq!(read(), before);
             pengvin_win32::thread::set_last_error(0);
             let none = 0x1234 as *mut c_void;
             assert_eq!(set_thread_group_affinity(pinned(one.mask), none, &one, std::ptr::null_mut()), 0);
@@ -1037,53 +990,6 @@ mod tests {
         })
         .join()
         .unwrap();
-    }
-
-    #[test]
-    fn affinity_on_a_created_thread_s_handle_moves_that_thread() {
-        use pengvin_win32::{sync, thread};
-
-        unsafe extern "win64" fn report(out: *mut c_void) -> u32 {
-            let mut now = GroupAffinity::default();
-            assert_ne!(
-                host::get_thread_group_affinity(thread::GetCurrentThread(), &mut now),
-                0
-            );
-            // SAFETY: `out` is the test's `usize`, read only after this thread has ended.
-            unsafe { out.cast::<usize>().write(now.mask) };
-            0
-        }
-
-        let mut had = GroupAffinity::default();
-        assert_ne!(
-            host::get_thread_group_affinity(thread::GetCurrentThread(), &mut had),
-            0
-        );
-        let mut ran_on = 0usize;
-        // SAFETY: `report` takes the `usize` it is given, which outlives the thread.
-        let made = unsafe {
-            thread::CreateThread(
-                std::ptr::null(),
-                0,
-                Some(report),
-                (&raw mut ran_on).cast(),
-                thread::CREATE_SUSPENDED,
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(!made.is_null());
-        let one = GroupAffinity {
-            mask: had.mask & had.mask.wrapping_neg(),
-            ..Default::default()
-        };
-        assert_eq!(
-            set_thread_group_affinity(AffinityMode::Masked, made, &one, std::ptr::null_mut()),
-            1
-        );
-        assert_eq!(thread::ResumeThread(made), 1);
-        assert_eq!(sync::WaitForSingleObject(made, u32::MAX), 0);
-        assert_eq!(sync::CloseHandle(made), 1);
-        assert_eq!(ran_on, one.mask);
     }
 
     #[test]
@@ -1191,6 +1097,38 @@ mod tests {
     }
 
     #[test]
+    fn a_late_module_path_answers_and_a_failed_lookup_nuls_the_buffer() {
+        let base = 0x7400_0000_0000usize;
+        pengvin_win32::loader::register_module_path(
+            base,
+            std::path::PathBuf::from("/title/late/Late.dll"),
+        );
+        let mut wide = [0xFFFFu16; 64];
+        let n = GetModuleFileNameW(base as *mut c_void, wide.as_mut_ptr(), wide.len() as u32);
+        assert_eq!(
+            String::from_utf16_lossy(&wide[..n as usize]),
+            r"Z:\title\late\Late.dll"
+        );
+        assert_eq!(wide[n as usize], 0);
+        let mut narrow = [0xFFu8; 64];
+        let n = GetModuleFileNameA(
+            base as *mut c_void,
+            narrow.as_mut_ptr(),
+            narrow.len() as u32,
+        );
+        assert_eq!(&narrow[..n as usize], br"Z:\title\late\Late.dll");
+        pengvin_win32::loader::forget_module_path(base);
+
+        let unknown = 0x7400_1000_0000usize as *mut c_void;
+        let mut wide = [0xFFFFu16; 8];
+        assert_eq!(GetModuleFileNameW(unknown, wide.as_mut_ptr(), 8), 0);
+        assert_eq!(wide[0], 0, "failure must leave an empty string");
+        let mut narrow = [0xFFu8; 8];
+        assert_eq!(GetModuleFileNameA(unknown, narrow.as_mut_ptr(), 8), 0);
+        assert_eq!(narrow[0], 0, "failure must leave an empty string");
+    }
+
+    #[test]
     fn the_title_gets_its_own_arguments() {
         let read = |made: &TitleArgv| {
             // SAFETY: made above, kept for the whole run.
@@ -1221,48 +1159,6 @@ mod tests {
             pengvin_win32::thread::last_error(),
             ERROR_INSUFFICIENT_BUFFER
         );
-    }
-
-    #[test]
-    fn host_affinity_setters_apply_and_read_back_masks() {
-        std::thread::spawn(|| {
-            let thread = (-2isize) as *mut c_void;
-            let mut before = GroupAffinity::default();
-            assert_ne!(host::get_thread_group_affinity(thread, &mut before), 0);
-            assert_ne!(before.mask, 0);
-
-            let first_cpu = 1usize << before.mask.trailing_zeros();
-            let asked = GroupAffinity {
-                mask: first_cpu,
-                group: before.group,
-                reserved: [0; 3],
-            };
-            let mut prev = GroupAffinity::default();
-            assert_eq!(
-                set_thread_group_affinity(AffinityMode::Masked, thread, &asked, &mut prev),
-                1
-            );
-            assert_eq!(prev, before);
-
-            let mut after_group = GroupAffinity::default();
-            assert_ne!(host::get_thread_group_affinity(thread, &mut after_group), 0);
-            assert_eq!(after_group.mask, first_cpu);
-
-            let remaining = before.mask & !first_cpu;
-            let target_mask = if remaining != 0 {
-                1usize << remaining.trailing_zeros()
-            } else {
-                before.mask
-            };
-            let prev_mask = set_thread_affinity_mask(AffinityMode::Masked, thread, target_mask);
-            assert_eq!(prev_mask, first_cpu);
-
-            let mut after_mask = GroupAffinity::default();
-            assert_ne!(host::get_thread_group_affinity(thread, &mut after_mask), 0);
-            assert_eq!(after_mask.mask, target_mask);
-        })
-        .join()
-        .unwrap();
     }
 
     #[test]

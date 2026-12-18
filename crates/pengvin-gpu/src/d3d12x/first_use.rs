@@ -602,7 +602,7 @@ pub(crate) fn rewrite_uses(
         if masked.len() > MASKED_MAGIC.len() || dir.join(MASKED).exists() {
             replace(dir, MASKED, &masked)?;
         }
-        keep_stamp(cache, USES_STAMP, &uses_stamp_in(dir, seed)?, descriptors)?;
+        keep_stamp(cache, USES_STAMP, seed, descriptors)?;
         Ok(true)
     })?
 }
@@ -633,53 +633,56 @@ fn against_precompiled(before: Option<&[u8]>, built: &[[u8; 32]]) -> (Option<usi
     (new, out)
 }
 
-const USES_STAMP: &str = "first-uses.stamp";
+pub(super) const USES_STAMP: &str = "first";
 
-fn uses_stamp_in(dir: &Path, seed: &[u8; 32]) -> std::io::Result<[u8; 32]> {
-    let mut h = blake3::Hasher::new();
-    h.update(seed);
-    for (name, magic) in [(USES, USES_MAGIC), (MASKED, MASKED_MAGIC)] {
-        let data = match std::fs::read(dir.join(name)) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        match data.strip_prefix(magic.as_slice()) {
-            Some(body) => {
-                let whole = &body[..fixed(USE_RECORD)(body)];
-                if !whole.is_empty() {
-                    h.update(name.as_bytes());
-                    h.update(&(whole.len() as u64).to_le_bytes());
-                    h.update(whole);
-                }
-            }
-            None if data.is_empty() => {}
-            None => {
-                h.update(b"unknown ");
-                h.update(name.as_bytes());
-                h.update(&(data.len() as u64).to_le_bytes());
-                h.update(&data);
-            }
+fn journal_bytes(dir: &Path) -> Option<[Vec<u8>; 2]> {
+    let snapshot = raw_uses(dir);
+    let mut parts = [snapshot.plain?, snapshot.masked?];
+    for (bytes, magic) in parts.iter_mut().zip([USES_MAGIC, MASKED_MAGIC]) {
+        if bytes.is_empty() {
+            continue;
         }
+        if !bytes.starts_with(magic) {
+            return None;
+        }
+        bytes.drain(..magic.len());
+        bytes.truncate(bytes.len() / USE_RECORD * USE_RECORD);
     }
-    Ok(*h.finalize().as_bytes())
+    Some(parts)
 }
 
 pub(crate) fn unchanged_in(cache: &Path, seed: &[u8; 32]) -> bool {
     let dir = &object_store::shaders_in(cache);
     locked(dir, || {
-        uses_stamp_in(dir, seed).is_ok_and(|stamp| stamp_matches(cache, USES_STAMP, &stamp))
+        object_store::catalog::matches(cache, USES_STAMP, seed, |snapshot| {
+            let mut extra = Vec::new();
+            if snapshot.len() != 80 {
+                return None;
+            }
+            for ((bytes, proof), name) in journal_bytes(dir)?
+                .into_iter()
+                .zip(snapshot.chunks_exact(40))
+                .zip([USES, MASKED])
+            {
+                let end = u64::from_le_bytes(proof[..8].try_into().ok()?) as usize;
+                let (before, after) = bytes.split_at_checked(end)?;
+                if blake3::hash(before).as_bytes() != &proof[8..] {
+                    return None;
+                }
+                let start = extra.len();
+                extra.extend(parse_uses(name, after).map(|u| u.key));
+                if extra.len() - start != after.len() / USE_RECORD {
+                    return None;
+                }
+            }
+            Some(extra)
+        })
     })
     .unwrap_or(false)
 }
 
 pub(super) fn stamp_matches(cache: &Path, name: &str, stamp: &[u8; 32]) -> bool {
-    let Ok(data) = std::fs::read(object_store::objects_in(cache).join(name)) else { return false };
-    match data.strip_prefix(stamp) {
-        Some([0]) => true,
-        Some([1]) => super::descriptors::indexed::literals_intact(&object_store::shaders_in(cache)),
-        _ => false,
-    }
+    object_store::catalog::matches(cache, name, stamp, |_| Some(Vec::new()))
 }
 
 pub(super) fn keep_stamp(
@@ -689,9 +692,16 @@ pub(super) fn keep_stamp(
     descriptors: Option<Descriptors>,
 ) -> std::io::Result<()> {
     let Some(mode) = descriptors else { return Ok(()) };
-    let mut data = stamp.to_vec();
-    data.push(u8::from(mode == Descriptors::Indexed));
-    replace(&object_store::objects_in(cache), name, &data)
+    let mut snapshot = Vec::new();
+    if name == USES_STAMP {
+        for bytes in journal_bytes(&object_store::shaders_in(cache))
+            .ok_or_else(|| std::io::Error::other("invalid first-use journal"))?
+        {
+            snapshot.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            snapshot.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        }
+    }
+    object_store::catalog::keep(cache, name, stamp, mode == Descriptors::Indexed, &snapshot)
 }
 
 // Console 16-bit depth+stencil (DXGI 118..=120) maps to D16_UNORM_S8_UINT where supported and falls back
@@ -1025,10 +1035,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn shipped_roots(data: &[u8]) -> HashMap<[u8; 32], Option<u32>> {
+    use_body(data, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect()
+}
+
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    let shipped = use_body(SHIPPED_ROOTS, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r));
-    shipped.chain(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r))).collect()
+    let mut roots = shipped_roots(SHIPPED_ROOTS);
+    roots.extend(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)));
+    roots
+}
+
+pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
+    roots_stamp_with(local, SHIPPED_ROOTS)
+}
+
+fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
+    // The build already stamps shipped roots. Check every local row, even overrides later undone.
+    if let Some(body) = local.strip_prefix(ROOTS_MAGIC)
+        && let (rows, []) = body.as_chunks::<ROOT_RECORD>()
+    {
+        let shipped = shipped_roots(shipped);
+        if rows.iter().all(|row| {
+            let (source, flags) = parse_root(row);
+            shipped.get(&source) == Some(&flags)
+        }) {
+            return None;
+        }
+    }
+    Some(blake3::hash(local))
 }
 
 pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
@@ -1046,13 +1081,45 @@ mod tests {
     use crate::d3d12x::precompile;
 
     #[test]
+    fn only_complete_repeats_of_shipped_roots_leave_the_stamp_unchanged() {
+        let journal = |rows: &[(u8, Option<u32>)]| {
+            let mut bytes = ROOTS_MAGIC.to_vec();
+            for &(source, flags) in rows {
+                bytes.extend([source; 32]);
+                bytes.push(u8::from(flags.is_some()));
+                bytes.extend(flags.unwrap_or_default().to_le_bytes());
+            }
+            bytes
+        };
+        let shipped = journal(&[(1, Some(7)), (2, None), (1, Some(0))]);
+        let stamp = |local: &[u8]| roots_stamp_with(local, &shipped);
+        for local in [journal(&[(1, Some(0))]), journal(&[(2, None), (1, Some(0)), (2, None)])] {
+            assert_eq!(stamp(&local), None, "{local:?}");
+        }
+
+        let mut torn = journal(&[(2, None)]);
+        torn.push(0);
+        for local in [
+            journal(&[(3, None)]),
+            journal(&[(1, None)]),
+            journal(&[(2, Some(0))]),
+            journal(&[(1, Some(0)), (1, Some(7))]),
+            journal(&[(1, Some(7)), (1, Some(0))]),
+            b"badmagic".to_vec(),
+            torn,
+        ] {
+            assert_eq!(stamp(&local), Some(blake3::hash(&local)), "{local:?}");
+        }
+    }
+
+    #[test]
     fn precompile_skips_only_while_the_store_will_survive_opening() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path();
         let dir = object_store::shaders_in(cache);
         let objects = object_store::objects_in(cache);
         let literals = dir.join("literal-samplers.bin");
-        let seed = *blake3::hash(b"pass").as_bytes();
+        let seed = precompile::Inputs::new("pass", None).seed;
         let check = |first, all| {
             let left = precompile::left(cache, precompile::Inputs::new("pass", None));
             assert_eq!((left.first_uses, left.all), (first, all));

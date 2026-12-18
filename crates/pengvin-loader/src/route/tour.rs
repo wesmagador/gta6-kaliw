@@ -11,15 +11,13 @@ use crate::script_hook::{Cells, Native, Natives};
 pub(crate) type Ped = [u64; 2];
 
 pub(crate) trait World {
+    fn scene_wait(&self) -> Option<&'static str> { None }
+    fn observe(&self, _scene: super::Scene) -> Result<(), String> { Ok(()) }
     fn player(&self) -> Ped;
     fn coords(&self, ped: Ped) -> [f32; 3];
     fn freeze(&self, ped: Ped, on: bool);
     fn request_collision(&self, at: [f32; 3]);
     fn max_wanted_level(&self, level: i32);
-    fn wanted_level(&self) -> i32 {
-        0
-    }
-    fn clear_wanted_level(&self) {}
     fn invincible(&self, ped: Ped, on: bool);
     fn start_teleport(&self, _at: [f32; 3], _radians: f32) {}
     fn teleport_active(&self) -> bool {
@@ -33,7 +31,9 @@ pub(crate) trait World {
         (0, 0)
     }
     fn set_clock(&self, _h: u32, _m: u32) {}
-    fn cam_relative(&self, _heading: f32, _pitch: f32) {}
+    fn player_heading(&self) -> f32 { 0.0 }
+    fn camera_forward(&self) -> Option<[f32; 3]> { None }
+    fn cam_relative(&self, _heading: f32, _pitch: f32, _rate: f32) {}
     fn set_weather(&self, _name: u32) {}
     fn collision_loaded(&self) -> bool {
         true
@@ -42,6 +42,20 @@ pub(crate) trait World {
     fn unshown(&self) -> Option<u64> {
         None
     }
+    /// The simulation's speed: 1 is normal, 0 stands it still.
+    fn time_scale(&self, _scale: f32) {}
+    /// The wind's speed; a negative one hands the wind back to the title.
+    fn wind_speed(&self, _speed: f32) {}
+    /// For a ped, the title keeps one hiding per script that asked (+0x3c259a0 keys it by the calling
+    /// script), and the tick runs on whichever script calls first in a frame.
+    fn player_visible(&self, _ped: Ped, _on: bool) {}
+    fn player_shown(&self, _ped: Ped) -> bool {
+        true
+    }
+    /// No new pedestrians or traffic this frame; the title asks again every frame.
+    fn no_population(&self) {}
+    /// Removes what the title may remove (its own pedestrians and traffic) within `radius` of `at`.
+    fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
 }
 
 pub(crate) fn vector(at: [f32; 3]) -> [u64; 2] {
@@ -58,6 +72,12 @@ pub(crate) fn cells(values: &[u64]) -> Cells {
 }
 
 impl World for Natives<'_> {
+    fn scene_wait(&self) -> Option<&'static str> {
+        super::downtown::scene_wait(self)
+    }
+    fn observe(&self, scene: super::Scene) -> Result<(), String> {
+        super::observe(self, scene, None)
+    }
     fn player(&self) -> Ped {
         let r = self.call(Native::PlayerPedId, &mut cells(&[]), 0, 2);
         [r.0[0], r.0[1]]
@@ -94,14 +114,6 @@ impl World for Natives<'_> {
             1,
             0,
         );
-    }
-    fn wanted_level(&self) -> i32 {
-        let ped = self.player();
-        self.call(Native::GetWantedLevel, &mut cells(&ped), 2, 1).0[0] as i32
-    }
-    fn clear_wanted_level(&self) {
-        let ped = self.player();
-        self.call(Native::ClearWantedLevel, &mut cells(&ped), 2, 0);
     }
     fn invincible(&self, ped: Ped, on: bool) {
         self.call(
@@ -169,10 +181,48 @@ impl World for Natives<'_> {
     fn unshown(&self) -> Option<u64> {
         super::unshown()
     }
-    fn cam_relative(&self, heading: f32, pitch: f32) {
+    fn time_scale(&self, scale: f32) {
+        self.call(Native::SetTimeScale, &mut cells(&[u64::from(scale.to_bits())]), 1, 0);
+    }
+    fn wind_speed(&self, speed: f32) {
+        self.call(Native::SetWindSpeed, &mut cells(&[u64::from(speed.to_bits())]), 1, 0);
+    }
+    fn player_visible(&self, ped: Ped, on: bool) {
+        self.call(Native::SetEntityVisible, &mut cells(&[ped[0], ped[1], u64::from(on)]), 3, 0);
+    }
+    fn player_shown(&self, ped: Ped) -> bool {
+        self.call(Native::IsEntityVisible, &mut cells(&ped), 2, 1).0[0] & 0xFF != 0
+    }
+    fn no_population(&self) {
+        for native in [
+            Native::SetPedDensityThisFrame,
+            Native::SetScenarioPedDensityThisFrame,
+            Native::SetVehicleDensityThisFrame,
+            Native::SetRandomVehicleDensityThisFrame,
+            Native::SetParkedVehicleDensityThisFrame,
+        ] {
+            self.call(native, &mut cells(&[u64::from(0f32.to_bits())]), 1, 0);
+        }
+    }
+    /// The vector in two cells, then the radius and the flag (`0x0B5C0583`, the one seen to clear vehicles).
+    fn clear_area(&self, at: [f32; 3], radius: f32) {
+        let v = vector(at);
+        self.call(Native::ClearArea, &mut cells(&[v[0], v[1], u64::from(radius.to_bits()), 0x0B5C_0583]), 4, 0);
+    }
+    fn camera_forward(&self) -> Option<[f32; 3]> {
+        crate::script_hook::rendered_camera(self).map(|axes| axes[3])
+    }
+    fn player_heading(&self) -> f32 {
+        f32::from_bits(self.call(Native::GetHeading, &mut cells(&self.player()), 2, 1).0[0] as u32)
+    }
+    fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
         self.call(
             Native::SetCamRelative,
-            &mut cells(&[u64::from(heading.to_bits()), u64::from(pitch.to_bits()), 0]),
+            &mut cells(&[
+                u64::from(heading.to_bits()),
+                u64::from(pitch.to_bits()),
+                u64::from(rate.to_bits()),
+            ]),
             3,
             0,
         );
@@ -485,7 +535,7 @@ impl Switches {
         self.aim != Aim::Off
     }
     pub(crate) fn sets_camera(&self) -> bool {
-        self.aims() || self.look_down > 0
+        self.spin > 0 || self.aims() || self.look_down > 0
     }
     pub(crate) fn asked() -> Option<Switches> {
         Self::from(crate::settings::settings().script.as_ref()?)
@@ -516,7 +566,9 @@ impl Switches {
                 let stops = file.read().and_then(|text| parse_tour(&text));
                 (stops.map_err(|e| format!("{file}: {e}"))?, "tour")
             }
-            Route::Downtown | Route::Flight(_) | Route::Scene(_) => return Ok(None),
+            Route::RushHour | Route::Downtown | Route::Flight(_) | Route::Scene(_) => {
+                return Ok(None);
+            }
             Route::Fly(never) => match *never {},
         };
         Ok(Some(Switches {
@@ -540,6 +592,7 @@ enum Phase {
         stop: usize,
         waited: u32,
         begun: bool,
+        recovered: bool,
         asked: u32,
         /// The machine's clock at the first ask.
         since: u128,
@@ -562,7 +615,43 @@ enum Phase {
     Done,
 }
 
+#[derive(Default)]
+pub(crate) struct Opening {
+    visible_since: Option<u128>,
+    waiting: Option<&'static str>,
+    opened: Option<u128>,
+}
+
+impl Opening {
+    pub(super) fn reset(&mut self) {
+        self.visible_since = None;
+    }
+
+    pub(super) fn ready(
+        &mut self,
+        waiting: Option<&'static str>,
+        now: u128,
+    ) -> Result<bool, String> {
+        let elapsed = now.saturating_sub(*self.opened.get_or_insert(now));
+        if elapsed > 240_000 {
+            let reason = waiting.unwrap_or("a stable gameplay camera");
+            return Err(format!("Timed out waiting for {reason}"));
+        }
+        if let Some(reason) = waiting {
+            if self.waiting != waiting {
+                tracing::info!("script route: waiting for {reason}");
+            }
+            self.waiting = waiting;
+            self.reset();
+            return Ok(false);
+        }
+        self.waiting = None;
+        Ok(now.saturating_sub(*self.visible_since.get_or_insert(now)) >= 3000)
+    }
+}
+
 pub(crate) struct Machine {
+    opening: Opening,
     sw: Switches,
     ms: fn() -> u128,
     ready: u32,
@@ -591,6 +680,8 @@ static TOURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 static STICK_Y: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LEFT_TRIGGER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The aim presses a route has made so far.
+pub(crate) static AIM_PRESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RIGHT_TRIGGER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LEFT_SHOULDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -817,6 +908,7 @@ fn at(p: [f32; 3]) -> String {
 impl Machine {
     pub(crate) fn new(sw: Switches) -> Machine {
         Machine {
+            opening: Opening::default(),
             sw,
             ms: crate::script_hook::process_ms,
             ready: 0,
@@ -881,9 +973,8 @@ impl Machine {
         }
     }
 
-    /// The spin pans the camera from here unless the stop aims: aiming turns the player with the camera, so the stick turns it there.
     fn pans(&self) -> bool {
-        self.sw.spin > 0 && self.sw.aim == Aim::Off
+        self.sw.spin > 0 && (self.sw.aim == Aim::Off || super::checking_view())
     }
 
     /// Runs one of the tour's own calls into the title and counts its time, for the stop's line of added work.
@@ -918,6 +1009,27 @@ impl Machine {
                 stamp(frame)
             );
         }
+    }
+
+    fn pan_camera(&mut self, world: &dyn World, i: usize, heading: f32, rate: f32) {
+        let origin = self.sw.stops[i].heading.unwrap_or(0.0).to_radians();
+        self.timed(|| {
+            let relative = if super::checking_view() {
+                use std::f32::consts::{PI, TAU};
+                (origin + heading - world.player_heading() + PI).rem_euclid(TAU) - PI
+            } else {
+                heading
+            };
+            world.cam_relative(relative, AIM_PITCH, rate);
+        });
+    }
+
+    fn aligned(&self, world: &dyn World, i: usize) -> bool {
+        let (sin, cos) = self.sw.stops[i].heading.unwrap_or(0.0).to_radians().sin_cos();
+        let (up, level) = AIM_PITCH.sin_cos();
+        world.camera_forward().is_some_and(|[x, y, z]| {
+            level * (cos * y - sin * x) + up * z >= 5f32.to_radians().cos()
+        })
     }
 
     fn fixed_pan(&self, i: usize) -> bool {
@@ -982,6 +1094,7 @@ impl Machine {
                     stamp(frame)
                 );
             }
+            self.opening.reset();
             self.ready = 0;
             return;
         }
@@ -995,6 +1108,17 @@ impl Machine {
                 self.sw.what,
                 stamp(frame)
             );
+        }
+        if self.phase == Phase::Wait && super::checking_view() {
+            match self.opening.ready(world.scene_wait(), (self.ms)()) {
+                Ok(true) => (),
+                Ok(false) => return,
+                Err(reason) => {
+                    self.phase = Phase::Done;
+                    super::lost(reason);
+                    return;
+                }
+            }
         }
         self.ticks += 1;
         self.step(frame, world);
@@ -1047,6 +1171,7 @@ impl Machine {
                     stop: i,
                     waited: 0,
                     begun: false,
+                    recovered: false,
                     asked: 0,
                     since: (self.ms)(),
                 };
@@ -1055,6 +1180,7 @@ impl Machine {
                 stop: i,
                 waited,
                 begun,
+                recovered,
                 asked: asked_at,
                 since,
             } => {
@@ -1073,6 +1199,7 @@ impl Machine {
                     stop: i,
                     waited,
                     begun,
+                    recovered,
                     asked: asked_at,
                     since,
                 };
@@ -1084,6 +1211,18 @@ impl Machine {
                 let there = away <= ARRIVE_M;
                 // Under way, the player is at the place for a few ticks and then put back, so a place reached meanwhile is not an arrival.
                 if active && waiting {
+                    if !there && !recovered && elapsed >= TELEPORT_WAIT_MS / 2 {
+                        world.stop_teleport();
+                        world.request_collision(asked);
+                        self.phase = Phase::Teleport {
+                            stop: i,
+                            waited,
+                            begun,
+                            recovered: true,
+                            asked: waited.saturating_sub(TELEPORT_RETRY_TICKS),
+                            since,
+                        };
+                    }
                     return;
                 }
                 if there {
@@ -1143,11 +1282,13 @@ impl Machine {
                             stamp(frame)
                         );
                         let heading = stop.heading.unwrap_or(0.0).to_radians();
+                        world.request_collision(asked);
                         world.start_teleport(asked, heading);
                         self.phase = Phase::Teleport {
                             stop: i,
                             waited,
                             begun,
+                            recovered,
                             asked: waited,
                             since,
                         };
@@ -1169,7 +1310,8 @@ impl Machine {
                     at(asked),
                     stamp(frame)
                 );
-                crate::route::lost(format_args!("{} did not arrive", self.label(i)));
+                let state = if active { "still moving" } else if begun { "stopped short" } else { "never started" };
+                crate::route::lost(format_args!("Stop {} {}: {state} after {elapsed} ms, {away:.1} m from target", i + 1, stop.name));
                 self.phase = Phase::Done;
             }
             Phase::Fall {
@@ -1234,7 +1376,7 @@ impl Machine {
                     self.set_clock_once(frame, world);
                     self.cost = Cost::default();
                     if self.pans() {
-                        self.timed(|| world.cam_relative(0.0, AIM_PITCH));
+                        self.pan_camera(world, i, 0.0, 0.0);
                     }
                     let unshown = self.timed(|| world.unshown());
                     self.load = Some(Load::new(now, unshown));
@@ -1246,6 +1388,10 @@ impl Machine {
                     );
                     return;
                 };
+                let align = self.pans() && super::checking_view();
+                if align {
+                    self.pan_camera(world, i, 0.0, 1.0);
+                }
                 let collision = self.timed(|| world.collision_loaded());
                 let unshown = self.timed(|| world.unshown());
                 let (closed, verdict) = load.tick(now, unshown, collision);
@@ -1264,6 +1410,14 @@ impl Machine {
                     Loaded::Ready => "loaded",
                     Loaded::TimedOut => "NOT loaded",
                 };
+                if align && !self.aligned(world, i) {
+                    if now.saturating_sub(load.from_ms) >= LOAD_MOST_MS {
+                        release_pad();
+                        self.phase = Phase::Done;
+                        super::lost(format_args!("{} the camera did not align before the turn", self.label(i)));
+                    }
+                    return;
+                }
                 tracing::info!(
                     "{} {done} after {} ms over {} frames (collision {}, last window {} reads of unshown texture memory), {}",
                     self.label(i),
@@ -1277,6 +1431,7 @@ impl Machine {
                 if self.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
                     return;
                 }
+                super::marker();
                 checkpoint(i, &self.sw.stops[i].name, RouteStep::Arrived);
                 self.phase = Phase::Dwell { stop: i, waited: 0 };
             }
@@ -1332,6 +1487,23 @@ impl Machine {
                         !self.pan.is_some_and(|p| p.done())
                     }
                 });
+                if super::VIEW.get().is_some() && self.sw.what == "tour" && self.sw.spin > 0
+                    && let Some(e) = elapsed
+                {
+                    let fraction = self.pan.filter(|p| p.goal > 0.0).map_or_else(
+                        || (e.saturating_sub(wheel_ms + look_all) as f64 / f64::from(self.sw.spin)).min(1.0),
+                        |p| p.turned / p.goal,
+                    );
+                    let part = ((i as f64 + fraction) * 1000.0 / self.sw.stops.len() as f64) as u32;
+                    let scene = if self.sw.aim == Aim::Off { super::Scene::Spin } else { super::Scene::Aim };
+                    let boundary = self.sw.stops.len() <= 50 && (waited == 1 || !spinning);
+                    if (super::advance(part) || boundary) && let Err(reason) = world.observe(scene) {
+                        release_pad();
+                        self.phase = Phase::Done;
+                        super::lost(reason);
+                        return;
+                    }
+                }
                 if let Some(e) = elapsed.filter(|_| spinning) {
                     if e < wheel_ms {
                         let (x, y) = self.sw.wheel.map_or((0.0, 0.0), |w| w.at(i));
@@ -1348,7 +1520,7 @@ impl Machine {
                         RIGHT_TRIGGER.store(0f32.to_bits(), Ordering::Relaxed);
                         if !self.looked_down {
                             self.looked_down = true;
-                            world.cam_relative(0.0, LOOK_DOWN_PITCH);
+                            world.cam_relative(0.0, LOOK_DOWN_PITCH, 0.0);
                             tracing::info!("{} looks at the ground for {look_ms} ms, {}", self.label(i), stamp(frame));
                         }
                     } else if e < wheel_ms + look_all {
@@ -1359,40 +1531,49 @@ impl Machine {
                         let due = (e - wheel_ms - look_ms) / RELEVEL_EVERY_MS + 1;
                         if self.relevels < due {
                             self.relevels = due;
-                            world.cam_relative(0.0, AIM_PITCH);
+                            world.cam_relative(0.0, AIM_PITCH, 0.0);
                         }
-                    } else if pans {
-                        LEFT_SHOULDER.store(false, Ordering::Relaxed);
-                        STICK_Y.store(0f32.to_bits(), Ordering::Relaxed);
-                        STICK.store(0f32.to_bits(), Ordering::Relaxed);
-                        let now = (self.us)();
-                        let (stick, spin) = (self.sw.stick, self.sw.spin);
-                        let pan = self.pan.get_or_insert_with(|| Pan::new(stick, spin, now));
-                        let heading = pan.step(now);
-                        let spin_ms = pan.as_ms();
-                        self.timed(|| world.cam_relative(heading, AIM_PITCH));
-                        self.advance_spin_turns(i, frame, spin_ms);
                     } else {
                         LEFT_SHOULDER.store(false, Ordering::Relaxed);
                         STICK_Y.store(0f32.to_bits(), Ordering::Relaxed);
-                        STICK.store(self.sw.stick.to_bits(), Ordering::Relaxed);
-                        let spin_ms = e - wheel_ms - look_all;
+                        let spin_ms = if pans {
+                            let now = (self.us)();
+                            let (stick, spin) = (self.sw.stick, self.sw.spin);
+                            let pan = self.pan.get_or_insert_with(|| Pan::new(stick, spin, now));
+                            let elapsed_ms = u128::from(now.saturating_sub(pan.started_us) / 1000);
+                            let (input, blend) = if super::checking_view() && self.sw.aim == Aim::Off {
+                                (stick, 0.01)
+                            } else if stick != 0.0 && super::camera_nudge_due(elapsed_ms) {
+                                (0.5 * stick.signum(), 1.0)
+                            } else {
+                                (0.0, 1.0)
+                            };
+                            STICK.store(input.to_bits(), Ordering::Relaxed);
+                            let heading = pan.step(now);
+                            let spin_ms = pan.as_ms();
+                            self.pan_camera(world, i, heading, blend);
+                            spin_ms
+                        } else {
+                            STICK.store(self.sw.stick.to_bits(), Ordering::Relaxed);
+                            e - wheel_ms - look_all
+                        };
                         self.advance_spin_turns(i, frame, spin_ms);
                         if self.sw.aim != Aim::Off {
-                            if !self.leveled {
+                            if !pans && !self.leveled {
                                 self.leveled = true;
-                                world.cam_relative(0.0, AIM_PITCH);
+                                world.cam_relative(0.0, AIM_PITCH, 0.0);
                                 tracing::info!("{} levels the camera before aiming, {}", self.label(i), stamp(frame));
                             }
-                            let aimed = e - wheel_ms - look_all;
                             let (aiming, into, dx) = match self.sw.aim {
-                                Aim::Random => random_aim(i, aimed),
-                                _ => (true, aimed, 0.0),
+                                Aim::Random => random_aim(i, spin_ms),
+                                _ => (true, spin_ms, 0.0),
                             };
-                            if self.sw.aim == Aim::Random {
+                            if !pans && self.sw.aim == Aim::Random {
                                 STICK.store((self.sw.stick + dx).clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
                             }
                             if aiming && !self.aim_down {
+                                super::marker();
+                                AIM_PRESSES.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!("{} aims, {}", self.label(i), stamp(frame));
                             }
                             self.aim_down = aiming;
@@ -1425,7 +1606,7 @@ impl Machine {
                     }
                     if self.looked_down && !self.leveled {
                         self.leveled = true;
-                        world.cam_relative(0.0, AIM_PITCH);
+                        world.cam_relative(0.0, AIM_PITCH, 0.0);
                         tracing::info!("{} looks straight again, {}", self.label(i), stamp(frame));
                     }
                     release_pad();
@@ -1613,7 +1794,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        cams: RefCell<Vec<(u64, f32, f32)>>,
+        cams: RefCell<Vec<(u64, f32, f32, f32)>>,
         collision: Cell<bool>,
         unshown: Cell<u64>,
     }
@@ -1629,10 +1810,10 @@ mod tests {
         fn request_collision(&self, _at: [f32; 3]) {}
         fn max_wanted_level(&self, _level: i32) {}
         fn invincible(&self, _ped: Ped, _on: bool) {}
-        fn cam_relative(&self, heading: f32, pitch: f32) {
+        fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
             self.cams
                 .borrow_mut()
-                .push((TOUR_US.with(Cell::get), heading, pitch));
+                .push((TOUR_US.with(Cell::get), heading, pitch, rate));
         }
         fn collision_loaded(&self) -> bool {
             self.collision.get()
@@ -1668,12 +1849,14 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_waits_for_loading_then_pans_once_around_without_the_stick() {
+    fn a_stop_waits_for_loading_then_pans_once_around_with_brief_stick_nudges() {
         let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
         TOUR_US.with(|c| c.set(0));
         let world = Fake::default();
         let mut m = here(Aim::Off);
         let mut loaded_at = None;
+        let mut nudges = 0;
+        let mut held = false;
         let mut frame = 0;
         while m.phase != Phase::Done {
             frame += 1;
@@ -1691,24 +1874,31 @@ mod tests {
                 loaded_at = Some(now);
             }
             m.tick(frame, true, &world);
-            if matches!(m.phase, Phase::Dwell { .. }) {
-                assert_eq!(
-                    STICK.load(Ordering::Relaxed),
-                    0f32.to_bits(),
-                    "the stick was held"
-                );
+            let active = f32::from_bits(STICK.load(Ordering::Relaxed)) > 0.0;
+            if active && !held {
+                assert!(m.pan.is_some(), "input before the pan");
+                nudges += 1;
             }
+            held = active;
             // One stall of 1.5 s in the middle of the spin.
             let stall = m.pan.is_some_and(|p| p.frames == 150);
             TOUR_US.with(|c| c.set(now + if stall { 1_500_000 } else { FRAME_US }));
         }
         let loaded_at = loaded_at.expect("never loaded");
+        assert_eq!(nudges, 2, "one turn needs an initial and a later nudge");
+        assert!(!held, "the route left the stick held");
         let cams = world.cams.borrow();
-        let (before, during): (Vec<&(u64, f32, f32)>, Vec<_>) =
-            cams.iter().partition(|c| c.0 < loaded_at);
+        let (before, during) = cams.split_at(cams.partition_point(|c| c.0 < loaded_at));
         // Before the spin: only the one level of the camera at arrival.
         assert_eq!(before.len(), 1, "{before:?}");
-        assert_eq!((before[0].1, before[0].2), (0.0, AIM_PITCH));
+        assert_eq!(
+            (before[0].1, before[0].2, before[0].3),
+            (0.0, AIM_PITCH, 0.0)
+        );
+        assert!(
+            during.iter().all(|c| c.3 > 0.0),
+            "the pan requested a camera cut"
+        );
         // The wait: at least the quiet window after 4 s of streaming, before any pan.
         assert!(loaded_at >= 5_000_000, "loaded at {loaded_at} us");
         let mut turned = 0.0;

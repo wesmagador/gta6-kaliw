@@ -3,9 +3,24 @@
 //! its own special queue, never through [`Display::wait_event`] (other
 //! drivers not checked).
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use pengvin_probe::Mutex;
+
+/// Whether `keymap()` may serve the 8 ms cache. Off by default (every
+/// call round-trips, the historical behaviour for the title's own
+/// input); the loader enables it only when an ASI root is configured,
+/// whose plugin polls are the cache's whole reason to exist.
+static KEYMAP_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_keymap_cache_enabled(enabled: bool) {
+    KEYMAP_CACHE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+fn keymap_cache_enabled() -> bool {
+    KEYMAP_CACHE_ENABLED.load(Ordering::Relaxed)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +96,41 @@ struct GetInputFocusReply {
     sequence: u16,
     length: u32,
     focus: u32,
+}
+
+#[repr(C)]
+struct QueryTreeReply {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    length: u32,
+    root: u32,
+    parent: u32,
+    children_len: u16,
+    pad1: [u8; 14],
+}
+
+#[repr(C)]
+struct GetWindowAttributesReply {
+    response_type: u8,
+    backing_store: u8,
+    sequence: u16,
+    length: u32,
+    visual: u32,
+    class: u16,
+    bit_gravity: u8,
+    win_gravity: u8,
+    backing_planes: u32,
+    backing_pixel: u32,
+    save_under: u8,
+    map_is_installed: u8,
+    map_state: u8,
+    override_redirect: u8,
+    colormap: u32,
+    all_event_masks: u32,
+    your_event_mask: u32,
+    do_not_propagate_mask: u16,
+    pad0: [u8; 2],
 }
 
 #[repr(C)]
@@ -172,6 +222,7 @@ const SUBSTRUCTURE_REDIRECT_MASK: u32 = 1 << 20;
 const FOCUS_CHANGE_MASK: u32 = 1 << 21;
 
 const CW_BACK_PIXEL: u32 = 1 << 1;
+const CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
 const CW_EVENT_MASK: u32 = 1 << 11;
 const CW_CURSOR: u32 = 1 << 14;
 const GC_FOREGROUND: u32 = 1 << 2;
@@ -181,6 +232,10 @@ const BUTTON_1: u16 = 1 << 8;
 const BUTTON_2: u16 = 1 << 9;
 const BUTTON_3: u16 = 1 << 10;
 const WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
+const WINDOW_CLASS_INPUT_ONLY: u16 = 2;
+/// `PointerRoot` as a focus window: the keyboard follows the pointer.
+const POINTER_ROOT: u32 = 1;
+const REVERT_TO_POINTER_ROOT: u8 = 1;
 const PROP_MODE_REPLACE: u8 = 0;
 
 const ATOM_ATOM: u32 = 4;
@@ -203,9 +258,20 @@ fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
 fn choose_monitor<'a>(
     monitors: &'a [(Monitor, String)],
     wanted: Option<&str>,
+    pointer: Option<(i16, i16)>,
 ) -> Option<&'a (Monitor, String)> {
     wanted
         .and_then(|w| monitors.iter().find(|(_, name)| name == w))
+        .or_else(|| {
+            let (px, py) = pointer?;
+            let (px, py) = (i32::from(px), i32::from(py));
+            monitors.iter().find(|(m, _)| {
+                px >= m.x
+                    && px < m.x + m.width
+                    && py >= m.y
+                    && py < m.y + m.height
+            })
+        })
         .or_else(|| monitors.iter().find(|(m, _)| m.primary))
         .or(monitors.first())
 }
@@ -293,6 +359,16 @@ struct Xcb {
     get_input_focus: unsafe extern "C" fn(*mut c_void) -> Cookie,
     get_input_focus_reply:
         unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut GetInputFocusReply,
+    set_input_focus_checked: unsafe extern "C" fn(*mut c_void, u8, u32, u32) -> Cookie,
+    query_tree: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
+    query_tree_reply:
+        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut QueryTreeReply,
+    get_window_attributes: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
+    get_window_attributes_reply: unsafe extern "C" fn(
+        *mut c_void,
+        Cookie,
+        *mut *mut RawEvent,
+    ) -> *mut GetWindowAttributesReply,
     get_geometry: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
     get_geometry_reply:
         unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut GetGeometryReply,
@@ -335,6 +411,160 @@ struct Xcb {
 
 /// A reply whose length is in it: 32 bytes and `length` words more.
 type RawReply = unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut u8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XAnyEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    window: c_ulong,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XInputEvent {
+    any: XAnyEvent,
+    root: c_ulong,
+    subwindow: c_ulong,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    code: c_uint,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XFocusChangeEvent {
+    any: XAnyEvent,
+    mode: c_int,
+    detail: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XClientMessageEvent {
+    any: XAnyEvent,
+    message_type: c_ulong,
+    format: c_int,
+    data: [c_long; 5],
+}
+
+#[repr(C)]
+union XEvent {
+    any: XAnyEvent,
+    input: XInputEvent,
+    focus: XFocusChangeEvent,
+    client: XClientMessageEvent,
+    pad: [c_long; 24],
+}
+
+#[repr(C)]
+struct XErrorEvent {
+    kind: c_int,
+    display: *mut c_void,
+    resourceid: c_ulong,
+    serial: c_ulong,
+    error_code: u8,
+    request_code: u8,
+    minor_code: u8,
+}
+
+const _: () = assert!(
+    size_of::<XEvent>() == 192
+        && std::mem::offset_of!(XInputEvent, time) == 56
+        && std::mem::offset_of!(XInputEvent, state) == 80
+        && std::mem::offset_of!(XInputEvent, code) == 84
+        && std::mem::offset_of!(XFocusChangeEvent, detail) == 44
+        && std::mem::offset_of!(XClientMessageEvent, data) == 56
+        && std::mem::offset_of!(XErrorEvent, error_code) == 32
+);
+
+type ErrorHandler = unsafe extern "C" fn(*mut c_void, *const XErrorEvent) -> c_int;
+type IoErrorHandler = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+struct Xlib {
+    init_threads: unsafe extern "C" fn() -> c_int,
+    open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
+    next_event: unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int,
+    set_error_handler: unsafe extern "C" fn(Option<ErrorHandler>) -> Option<ErrorHandler>,
+    set_io_error_handler: unsafe extern "C" fn(Option<IoErrorHandler>) -> Option<IoErrorHandler>,
+    xcb_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+}
+
+fn xlib() -> Option<&'static Xlib> {
+    static XLIB: OnceLock<Option<Xlib>> = OnceLock::new();
+    XLIB.get_or_init(|| {
+        load_xlib()
+            .inspect_err(|error| {
+                tracing::info!(%error, "X11 events read through libxcb: the Steam overlay will not see the keyboard")
+            })
+            .ok()
+    })
+    .as_ref()
+}
+
+fn load_xlib() -> Result<Xlib, String> {
+    let open = |name: &CStr| {
+        let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if lib.is_null() {
+            Err(format!("{} not found", name.to_string_lossy()))
+        } else {
+            Ok(lib)
+        }
+    };
+    let x11 = open(c"libX11.so.6")?;
+    let x11_xcb = open(c"libX11-xcb.so.1")?;
+    let sym = |lib: *mut c_void, name: &CStr| {
+        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+        if p.is_null() {
+            Err(format!("no {}", name.to_string_lossy()))
+        } else {
+            Ok(p)
+        }
+    };
+    unsafe fn function<F>(p: *mut c_void) -> F {
+        assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
+        unsafe { std::mem::transmute_copy(&p) }
+    }
+    unsafe {
+        Ok(Xlib {
+            init_threads: function(sym(x11, c"XInitThreads")?),
+            open_display: function(sym(x11, c"XOpenDisplay")?),
+            close_display: function(sym(x11, c"XCloseDisplay")?),
+            default_screen: function(sym(x11, c"XDefaultScreen")?),
+            next_event: function(sym(x11, c"XNextEvent")?),
+            set_error_handler: function(sym(x11, c"XSetErrorHandler")?),
+            set_io_error_handler: function(sym(x11, c"XSetIOErrorHandler")?),
+            xcb_connection: function(sym(x11_xcb, c"XGetXCBConnection")?),
+        })
+    }
+}
+
+unsafe extern "C" fn refused(_: *mut c_void, error: *const XErrorEvent) -> c_int {
+    let error = unsafe { &*error };
+    tracing::warn!(
+        code = error.error_code,
+        request = error.request_code,
+        serial = error.serial,
+        "X request refused"
+    );
+    0
+}
+
+unsafe extern "C" fn lost(_: *mut c_void) -> c_int {
+    crate::psm::end_title("lost the X connection");
+    loop {
+        std::thread::park();
+    }
+}
 
 struct Randr {
     id: *mut c_void,
@@ -566,6 +796,11 @@ fn load() -> Result<Xcb, String> {
             query_pointer_reply: function(sym(c"xcb_query_pointer_reply")?),
             get_input_focus: function(sym(c"xcb_get_input_focus")?),
             get_input_focus_reply: function(sym(c"xcb_get_input_focus_reply")?),
+            set_input_focus_checked: function(sym(c"xcb_set_input_focus_checked")?),
+            query_tree: function(sym(c"xcb_query_tree")?),
+            query_tree_reply: function(sym(c"xcb_query_tree_reply")?),
+            get_window_attributes: function(sym(c"xcb_get_window_attributes")?),
+            get_window_attributes_reply: function(sym(c"xcb_get_window_attributes_reply")?),
             get_geometry: function(sym(c"xcb_get_geometry")?),
             get_geometry_reply: function(sym(c"xcb_get_geometry_reply")?),
             translate_coordinates: function(sym(c"xcb_translate_coordinates")?),
@@ -642,6 +877,7 @@ struct Atoms {
 pub struct Display {
     xcb: &'static Xcb,
     connection: *mut c_void,
+    xlib: Option<(&'static Xlib, *mut c_void)>,
     root: u32,
     root_visual: u32,
     black_pixel: u32,
@@ -651,6 +887,8 @@ pub struct Display {
     target: Option<(Monitor, u32)>,
     fullscreen_window: std::sync::atomic::AtomicU32,
     blank: pengvin_probe::Mutex<u32>,
+    keymap_cache: pengvin_probe::Mutex<Option<([u8; 32], std::time::Instant)>>,
+    held_at_focus: pengvin_probe::Mutex<[u8; 32]>,
 }
 
 // SAFETY: libxcb connections are thread-safe; everything else is plain data.
@@ -658,8 +896,57 @@ unsafe impl Send for Display {}
 // SAFETY: as above.
 unsafe impl Sync for Display {}
 
+impl Drop for Display {
+    fn drop(&mut self) {
+        // SAFETY: the connection this display owns, used by nothing once it is dropped.
+        match self.xlib {
+            Some((xlib, display)) => unsafe {
+                (xlib.close_display)(display);
+            },
+            None => unsafe { (self.xcb.disconnect)(self.connection) },
+        }
+    }
+}
+
 impl Display {
     pub fn open() -> Result<Self, String> {
+        let mut display = match xlib() {
+            Some(xlib) => Self::through_xlib(xlib)?,
+            None => Self::connect()?,
+        };
+        display.target = display.choose_target();
+        Ok(display)
+    }
+
+    fn through_xlib(xlib: &'static Xlib) -> Result<Self, String> {
+        let xcb = xcb()?;
+        unsafe {
+            (xlib.init_threads)();
+            (xlib.set_error_handler)(Some(refused));
+            (xlib.set_io_error_handler)(Some(lost));
+            let display = (xlib.open_display)(std::ptr::null());
+            if display.is_null() {
+                return Err(format!(
+                    "cannot connect to the X server ({:?})",
+                    std::env::var_os("DISPLAY")
+                ));
+            }
+            let connection = (xlib.xcb_connection)(display);
+            match Self::on(xcb, connection, (xlib.default_screen)(display)) {
+                Ok(mut opened) => {
+                    opened.xlib = Some((xlib, display));
+                    Ok(opened)
+                }
+                Err(error) => {
+                    (xlib.close_display)(display);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// A connection that places no windows, so it neither picks nor logs a fullscreen monitor.
+    pub fn connect() -> Result<Self, String> {
         let xcb = xcb()?;
         let mut screen_number = 0;
         // SAFETY: a null name means `$DISPLAY`.
@@ -727,9 +1014,10 @@ impl Display {
             net_supported: intern("_NET_SUPPORTED")?,
             net_wm_fullscreen_monitors: intern("_NET_WM_FULLSCREEN_MONITORS")?,
         };
-        let mut display = Self {
+        Ok(Self {
             xcb,
             connection,
+            xlib: None,
             root: screen.root,
             root_visual: screen.root_visual,
             black_pixel: screen.black_pixel,
@@ -739,9 +1027,9 @@ impl Display {
             target: None,
             fullscreen_window: std::sync::atomic::AtomicU32::new(0),
             blank: pengvin_probe::Mutex::new(0),
-        };
-        display.target = display.choose_target();
-        Ok(display)
+            keymap_cache: pengvin_probe::Mutex::new(None),
+            held_at_focus: pengvin_probe::Mutex::new([0; 32]),
+        })
     }
 
     fn choose_target(&self) -> Option<(Monitor, u32)> {
@@ -769,7 +1057,17 @@ impl Display {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let chosen = choose_monitor(&monitors, wanted.as_deref());
+        let pointer = if wanted.is_none() {
+            // SAFETY: `self.connection` and `self.root` are live X11 handles.
+            unsafe {
+                let cookie = (self.xcb.query_pointer)(self.connection, self.root);
+                self.reply(cookie, self.xcb.query_pointer_reply)
+            }
+            .map(|r| (r.root_x, r.root_y))
+        } else {
+            None
+        };
+        let chosen = choose_monitor(&monitors, wanted.as_deref(), pointer);
         let missed = wanted
             .as_deref()
             .filter(|w| !monitors.iter().any(|(_, name)| name == w));
@@ -984,7 +1282,7 @@ impl Display {
                 name.len(),
                 name.as_ptr().cast(),
             );
-            let class = b"pengvin\0PengVIn\0";
+            let class = b"pengvin-title\0pengvin-title\0";
             property(
                 ATOM_WM_CLASS,
                 ATOM_STRING,
@@ -1206,16 +1504,55 @@ impl Display {
         cardinals(self.atoms.net_workarea, 4 * desktop, 4)?.try_into().ok()
     }
 
+    /// A physical gameplay key translated using the current server layout.
+    pub fn key_character(&self, vk: u8) -> Option<u32> {
+        // SAFETY: this display owns a live, thread-safe XCB connection.
+        unsafe { crate::keyboard_layout::x11_character(self.connection, vk) }
+    }
+
     /// The keyboard: bit `k % 8` of byte `k / 8` is set while key code `k` is down
     /// (`xcb_query_keymap`). Xwayland knows keys only while one of its windows
     /// has the compositor's keyboard focus.
     pub fn keymap(&self) -> Option<[u8; 32]> {
+        let mut keys = self.raw_keymap()?;
+        let mut stale = self.held_at_focus.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, held) in keys.iter_mut().zip(stale.iter_mut()) {
+            *held &= *key;
+            *key &= !*held;
+        }
+        Some(keys)
+    }
+
+    pub fn ignore_held_keys(&self) {
+        *self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(keys) = self.raw_keymap() {
+            *self.held_at_focus.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+        }
+    }
+
+    fn raw_keymap(&self) -> Option<[u8; 32]> {
+        // Short-TTL cache: plugin input polls call this hundreds of times
+        // per frame; a round-trip per call would dominate. 8 ms is far
+        // below any poll cadence that can observe the difference.
+        const TTL: std::time::Duration = std::time::Duration::from_millis(8);
+        let cache_enabled = keymap_cache_enabled();
+        if cache_enabled {
+            let cache = self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((keys, at)) = &*cache && at.elapsed() < TTL {
+                return Some(*keys);
+            }
+        }
         // SAFETY: a request on a live connection, and its own reply.
-        unsafe {
+        let keys = unsafe {
             let cookie = (self.xcb.query_keymap)(self.connection);
             self.reply(cookie, self.xcb.query_keymap_reply)
                 .map(|r| r.keys)
+        };
+        if cache_enabled && let Some(keys) = keys {
+            *self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((keys, std::time::Instant::now()));
         }
+        keys
     }
 
     pub fn focus(&self) -> Option<u32> {
@@ -1225,6 +1562,130 @@ impl Display {
             self.reply(cookie, self.xcb.get_input_focus_reply)
                 .map(|r| r.focus)
         }
+    }
+
+    /// An invisible window that only takes the X11 input focus: 1x1 off screen, input-only and
+    /// override-redirect, so the window manager neither shows nor manages it, with the title's
+    /// `WM_CLASS` and this process's `_NET_WM_PID`. Steam reads the game it routes Steam Input to
+    /// from the focused X11 window's process; see [`crate::steam_focus`].
+    pub fn create_focus_target(&self) -> Result<u32, String> {
+        let xcb = self.xcb;
+        let c = self.connection;
+        // SAFETY: requests on a live connection; every pointer outlives its call.
+        unsafe {
+            let window = (xcb.generate_id)(c);
+            let values = [1u32];
+            let cookie = (xcb.create_window_checked)(
+                c,
+                0,
+                window,
+                self.root,
+                -1,
+                -1,
+                1,
+                1,
+                0,
+                WINDOW_CLASS_INPUT_ONLY,
+                0,
+                CW_OVERRIDE_REDIRECT,
+                values.as_ptr().cast(),
+            );
+            let error = (xcb.request_check)(c, cookie);
+            if !error.is_null() {
+                let code = (*error)[1];
+                libc::free(error.cast());
+                return Err(format!("the X server refused the focus window (error {code})"));
+            }
+            if self.has_error() {
+                return Err("lost the X server".into());
+            }
+            let class = b"pengvin-title\0pengvin-title\0";
+            (xcb.change_property)(
+                c,
+                PROP_MODE_REPLACE,
+                window,
+                ATOM_WM_CLASS,
+                ATOM_STRING,
+                8,
+                class.len() as u32,
+                class.as_ptr().cast(),
+            );
+            let pid = std::process::id();
+            (xcb.change_property)(
+                c,
+                PROP_MODE_REPLACE,
+                window,
+                self.atoms.net_wm_pid,
+                ATOM_CARDINAL,
+                32,
+                1,
+                (&raw const pid).cast(),
+            );
+            (xcb.map_window)(c, window);
+            (xcb.flush)(c);
+            Ok(window)
+        }
+    }
+
+    /// Gives `window` the X11 input focus; false when the server refused it (the window is
+    /// gone, or not viewable yet).
+    pub fn set_focus(&self, window: u32) -> bool {
+        // SAFETY: a request on a live connection; its error, if any, is freed here.
+        unsafe {
+            // If the window goes away with the focus on it (the title ended), the window under
+            // the pointer gets it, as after `release_focus`.
+            let cookie = (self.xcb.set_input_focus_checked)(
+                self.connection,
+                REVERT_TO_POINTER_ROOT,
+                window,
+                0,
+            );
+            let error = (self.xcb.request_check)(self.connection, cookie);
+            // A lost connection answers no request and reports no error either.
+            let accepted = error.is_null() && !self.has_error();
+            libc::free(error.cast());
+            accepted
+        }
+    }
+
+    /// The connection is gone (the X server ended or broke it); every request now fails.
+    pub fn has_error(&self) -> bool {
+        // SAFETY: a connection this display owns.
+        unsafe { (self.xcb.connection_has_error)(self.connection) != 0 }
+    }
+
+    /// Hands the X11 input focus back to whichever window the pointer is over.
+    pub fn release_focus(&self) {
+        self.set_focus(POINTER_ROOT);
+    }
+
+    /// Whether `focus` is a window some X11 client shows, such as the Steam client, as opposed
+    /// to no window or the override-redirect window Xwayland and compositors park the focus on
+    /// while a Wayland window has the keyboard. A window that vanished counts as shown, so a
+    /// race never takes the focus from a real one.
+    pub fn focus_is_on_app(&self, focus: u32) -> bool {
+        if focus == 0 || focus == POINTER_ROOT || focus == self.root {
+            return false;
+        }
+        let mut top = focus;
+        for _ in 0..64 {
+            // SAFETY: a request on a live connection, and its own reply.
+            let tree = unsafe {
+                let cookie = (self.xcb.query_tree)(self.connection, top);
+                self.reply(cookie, self.xcb.query_tree_reply)
+            };
+            let Some(tree) = tree else { return true };
+            if tree.parent == self.root || tree.parent == 0 {
+                break;
+            }
+            top = tree.parent;
+        }
+        // SAFETY: a request on a live connection, and its own reply.
+        let attributes = unsafe {
+            let cookie = (self.xcb.get_window_attributes)(self.connection, top);
+            self.reply(cookie, self.xcb.get_window_attributes_reply)
+        };
+        attributes.is_none_or(|a| a.override_redirect == 0)
     }
 
     pub fn pointer(&self, window: u32) -> Option<Pointer> {
@@ -1301,6 +1762,11 @@ impl Display {
     }
 
     pub fn wait_event(&self) -> Option<Event> {
+        if let Some((xlib, display)) = self.xlib {
+            let mut event = XEvent { pad: [0; 24] };
+            unsafe { (xlib.next_event)(display, &mut event) };
+            return Some(self.decode_xlib(&event));
+        }
         // SAFETY: a live connection; the event is malloc'd and freed here.
         unsafe {
             let raw = (self.xcb.wait_for_event)(self.connection);
@@ -1310,6 +1776,55 @@ impl Display {
             let event = self.decode(&*raw);
             libc::free(raw.cast());
             Some(event)
+        }
+    }
+
+    fn decode_xlib(&self, event: &XEvent) -> Event {
+        let any = unsafe { event.any };
+        let kind = u8::try_from(any.kind).unwrap_or(u8::MAX);
+        let window = any.window as u32;
+        match kind {
+            KEY_PRESS | KEY_RELEASE | BUTTON_PRESS | BUTTON_RELEASE => {
+                let input = unsafe { event.input };
+                match kind {
+                    KEY_PRESS => Event::KeyPress {
+                        window,
+                        keycode: input.code as u8,
+                        state: input.state as u16,
+                        time: input.time as u32,
+                    },
+                    KEY_RELEASE => Event::KeyRelease {
+                        window,
+                        keycode: input.code as u8,
+                        time: input.time as u32,
+                    },
+                    _ => Event::Button {
+                        window,
+                        button: input.code as u8,
+                        pressed: kind == BUTTON_PRESS,
+                    },
+                }
+            }
+            FOCUS_IN | FOCUS_OUT
+                if unsafe { event.focus }.detail != c_int::from(NOTIFY_POINTER) =>
+            {
+                Event::Focus {
+                    window,
+                    focused: kind == FOCUS_IN,
+                }
+            }
+            CLIENT_MESSAGE => {
+                let m = unsafe { event.client };
+                if m.format == 32
+                    && m.message_type as u32 == self.atoms.wm_protocols
+                    && m.data[0] as u32 == self.atoms.wm_delete_window
+                {
+                    Event::Close(window)
+                } else {
+                    Event::Other(kind)
+                }
+            }
+            _ => Event::Other(kind),
         }
     }
 
@@ -1372,10 +1887,41 @@ mod tests {
         assert_eq!(size_of::<QueryPointerReply>(), 28);
         assert_eq!(size_of::<GetInputFocusReply>(), 12);
         assert_eq!(size_of::<GetGeometryReply>(), 24);
+        assert_eq!(size_of::<QueryTreeReply>(), 32);
+        assert_eq!(size_of::<GetWindowAttributesReply>(), 44);
+        assert_eq!(std::mem::offset_of!(GetWindowAttributesReply, override_redirect), 27);
         assert_eq!(size_of::<Rectangle>(), 8);
         assert_eq!(size_of::<TranslateCoordinatesReply>(), 16);
         assert_eq!(std::mem::offset_of!(QueryExtensionReply, present), 8);
         assert_eq!(size_of::<RandrQueryVersionReply>(), 16);
+    }
+
+    #[test]
+    fn choose_monitor_prefers_wanted_then_pointer_then_primary() {
+        let mon = |x, y, width, height, primary| Monitor {
+            name: 0,
+            primary,
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitors = vec![
+            (mon(0, 0, 1920, 1080, true), "DP-1".to_owned()),
+            (mon(1920, 0, 3440, 1440, false), "HDMI-A-1".to_owned()),
+        ];
+
+        // Pointer inside monitor 2 beats primary monitor 1 when wanted is unset.
+        let picked = choose_monitor(&monitors, None, Some((2500, 500)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("HDMI-A-1"));
+
+        // Explicit display.monitor beats pointer position on another monitor.
+        let picked = choose_monitor(&monitors, Some("DP-1"), Some((2500, 500)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
+
+        // Pointer in a gap or off all monitors falls back to primary.
+        let picked = choose_monitor(&monitors, None, Some((200, 1200)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
     }
 
 }

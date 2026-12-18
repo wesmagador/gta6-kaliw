@@ -1,4 +1,4 @@
-//! Card memory for the NV05 pager's blocks of placed chunks (`dev.pager_vram`).
+//! Card memory for the NV05 pager's blocks of placed chunks.
 //!
 //! A block of placed chunks (2 MiB, the pager backing's block) has its window-B view moved to card
 //! memory once, when the block is made or first holds placed chunks ([`bind`]), and kept so for as
@@ -43,6 +43,11 @@ pub const BLOCK: usize = 2 << 20;
 pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
+const GTT_BIND_FLOOR: u64 = 512 << 20;
+const REUSE_HEADROOM: u64 = 1 << 30;
+const REUSE_LIMIT: u64 = 2 << 30;
+/// Minimum evicted VRAM before `Pressure::Drain` evicts slabs (matches `slot_map`'s threshold).
+const EVICTED_DRAIN: u64 = SLAB as u64;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
@@ -50,54 +55,104 @@ const STAGING_MIN: u64 = 4 << 20;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pressure {
     Open,
+    OnDemand,
     #[default]
     Tight,
     Drain,
 }
 
 #[derive(Default)]
+struct Growth {
+    paused: bool,
+    recovering: Option<Instant>,
+}
+
+impl Growth {
+    fn limit(&mut self, now: Instant, room: u64) -> u64 {
+        if room < BLOCK as u64 || (self.paused && room / GROWTH <= 2) {
+            self.paused = true;
+            self.recovering = None;
+            return 0;
+        }
+        if self.paused {
+            let since = *self.recovering.get_or_insert(now);
+            if now.duration_since(since) < Duration::from_secs(1) {
+                return 0;
+            }
+            self.paused = false;
+        }
+        if self.recovering.is_some_and(|t| now.duration_since(t) < Duration::from_secs(3)) {
+            return room.min(GROWTH);
+        }
+        self.recovering = None;
+        room
+    }
+}
+
+#[derive(Default)]
 struct Budget {
     pressure: Pressure,
     sampled: Option<Instant>,
-    recovering: Option<Instant>,
+    preallocation: Growth,
+    placement: Growth,
+    above_floor: bool,
     ceiling: u64,
+    retain: u64,
 }
 
 impl Budget {
-    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64) {
-        let cold = self.sampled.replace(now).is_none();
+    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64, pager_card: bool) {
+        let previous = self.sampled.replace(now);
+        let recently_above = std::mem::take(&mut self.above_floor)
+            && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200));
         self.ceiling = issued;
-        let (room, urgent) = heap.map_or((0, false), |heap| {
+        self.retain = 0;
+        let gtt_tight = sample.gtt_deficit() != 0;
+        let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
+        let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
             } else {
                 heap.free.min(sample.vram_total.saturating_sub(sample.vram_used))
             };
-            (free.saturating_sub(heap.reserve), free < heap.headroom + GROWTH)
+            let room = free.saturating_sub(heap.reserve);
+            let floor = heap.headroom + GROWTH;
+            self.above_floor = free >= floor;
+            let urgent = free < floor
+                && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || gtt_tight);
+            // Evicted bytes can stay charged long after a slab is freed. Leave room to page
+            // them back in, then stay Tight. Chasing the growth reserve evicts live chunks
+            // that cannot move back to the card until the title releases them.
+            let evicting = sample.evicted_vram >= EVICTED_DRAIN
+                && free < heap.reserve
+                && free.saturating_sub(sample.evicted_vram) < floor;
+            (if free < floor { 0 } else { room }, urgent, evicting)
         });
-        if sample.evicted_vram != 0 || urgent {
-            self.pressure = Pressure::Drain;
-            self.recovering = None;
-            return;
+        if gtt_tight
+            && sample.gtt_total <= 16 << 30
+            && gtt_free >= REUSE_HEADROOM
+            && sample.vram_total >= 11 << 30
+            && sample.evicted_vram == 0
+            && room >= REUSE_HEADROOM + GROWTH
+            && heap.is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
+        {
+            self.retain = issued.min(REUSE_LIMIT.saturating_sub(issued)) / GROWTH * GROWTH;
         }
-        let restart = !cold && self.pressure != Pressure::Open;
-        if room < BLOCK as u64 || sample.gtt_deficit() != 0 || (restart && room / GROWTH <= 2) {
-            self.pressure = Pressure::Tight;
-            self.recovering = None;
-            return;
-        }
-        if restart {
-            self.pressure = Pressure::Tight;
-            let since = *self.recovering.get_or_insert(now);
-            if now.duration_since(since) < Duration::from_secs(1) {
-                return;
-            }
-        }
-        self.pressure = Pressure::Open;
-        if self.recovering.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3)) {
-            self.recovering = None;
-        }
-        self.ceiling += if self.recovering.is_some() { room.min(GROWTH) } else { room };
+        let room = if sample.evicted_vram == 0 { room } else { 0 };
+        let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
+        let can_bind = pager_card && (!gtt_tight || gtt_free >= GTT_BIND_FLOOR);
+        let place = self.placement.limit(now, if can_bind { room } else { 0 });
+        self.pressure = if urgent || evicting {
+            Pressure::Drain
+        } else if preallocate != 0 {
+            self.ceiling += preallocate;
+            Pressure::Open
+        } else if place != 0 {
+            self.ceiling += place;
+            Pressure::OnDemand
+        } else {
+            Pressure::Tight
+        };
     }
 
     fn admits(&self, after: u64) -> bool {
@@ -124,6 +179,8 @@ struct Slab {
     /// Given back to the driver ([`release_free_slabs`]): its memory and buffer are gone and none
     /// of its blocks is free, bound or retiring.
     gone: bool,
+    /// A bind or unbind in this slab was refused by the driver, so its card memory can never be freed.
+    stuck: bool,
 }
 
 const _: () = assert!(BLOCKS_PER_SLAB <= u32::BITS, "a bit of `Slab::faulted` per block");
@@ -273,6 +330,9 @@ struct Store {
     parked: Vec<(Grant, u64)>,
     /// Staging buffers free for the next upload.
     staging: Vec<crate::vk::VkBufferAlloc>,
+    /// Slab currently being evacuated under `Pressure::Drain`, one slab at a time so we wait for
+    /// it to retire and free before touching another.
+    draining_slab: Option<u32>,
     counts: Counts,
 }
 
@@ -318,10 +378,19 @@ impl Store {
         self.issued += bytes;
     }
 
+    fn retained_bytes(&self) -> u64 {
+        if self.budget.retain != 0 && self.budget.admits(self.issued) {
+            self.budget.retain
+        } else {
+            0
+        }
+    }
+
     fn take(&mut self, pressure: Pressure) -> Option<Grant> {
         if pressure == Pressure::Drain {
             return None;
         }
+        let skip_empty = pressure == Pressure::Tight && self.counts.slab_bytes > self.retained_bytes();
         let mut best = None;
         let mut free = self.free.iter().map(|&(slab, _)| slab).peekable();
         while let Some(slab) = free.next() {
@@ -330,7 +399,7 @@ impl Store {
                 n += 1;
             }
             let empty = n == self.slabs[slab as usize].blocks;
-            if empty && pressure == Pressure::Tight {
+            if empty && skip_empty {
                 continue;
             }
             let rank = (empty, n, slab);
@@ -355,8 +424,61 @@ impl Store {
             assert!(self.bound.insert(b, g).is_none(), "pager vram: {b:#x} bound twice");
             self.counts.binds += 1;
         } else {
+            self.slabs[g.slab as usize].stuck = true;
             self.counts.refused += 1;
         }
+    }
+
+    /// Window-B addresses of bound blocks in the one slab currently chosen for evacuation under
+    /// `Pressure::Drain`. Picks the sparsest cleanly-drainable slab (fewest bound blocks, no stuck
+    /// blocks, preferring slabs with no pending title writes) and holds onto it until its blocks
+    /// have all been unbound, then waits while it retires and is freed before picking another.
+    fn drain_slab_blocks(&mut self) -> Vec<usize> {
+        if self.budget.pressure != Pressure::Drain {
+            self.draining_slab = None;
+            return Vec::new();
+        }
+        if let Some(id) = self.draining_slab {
+            let slab = &self.slabs[id as usize];
+            if slab.gone || slab.stuck {
+                self.draining_slab = None;
+            } else {
+                let bound: Vec<usize> = self.bound.iter().filter(|&(_, g)| g.slab == id).map(|(&b, _)| b).collect();
+                // Still draining this slab, or waiting for its unbound blocks to finish retiring and free.
+                return bound;
+            }
+        }
+        if self.counts.retiring != 0 {
+            return Vec::new();
+        }
+        // If any slab is already completely free, `release_free_slabs` can return it with zero live evictions.
+        if self.slabs.iter().enumerate().any(|(id, slab)| {
+            !slab.gone && self.free.range((id as u32, 0)..(id as u32 + 1, 0)).count() == slab.blocks as usize
+        }) {
+            return Vec::new();
+        }
+        let mut bound_counts = vec![0u32; self.slabs.len()];
+        for g in self.bound.values() {
+            bound_counts[g.slab as usize] += 1;
+        }
+        let mut best: Option<(bool, u32, std::cmp::Reverse<u32>, u32)> = None;
+        for (id, slab) in self.slabs.iter().enumerate() {
+            let n = bound_counts[id];
+            if slab.gone || slab.stuck || n == 0 {
+                continue;
+            }
+            let id = id as u32;
+            let has_staged_write = self.pending.iter().any(|w| w.slab == id && !w.is_title());
+            let rank = (has_staged_write, n, std::cmp::Reverse(id), id);
+            if best.is_none_or(|cur| rank < cur) {
+                best = Some(rank);
+            }
+        }
+        let Some((_, _, _, id)) = best else {
+            return Vec::new();
+        };
+        self.draining_slab = Some(id);
+        self.bound.iter().filter(|&(_, g)| g.slab == id).map(|(&b, _)| b).collect()
     }
 
     fn give(&mut self, g: Grant) {
@@ -550,7 +672,7 @@ fn make_slab(bytes: usize) -> Option<Slab> {
     let (memory, cpu) = crate::um::pager_memory(bytes)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false }),
+        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
         None => {
             crate::um::free_card_memory_for_keep_cpu(memory);
             None
@@ -573,14 +695,21 @@ pub enum Bind {
     Refused,
 }
 
-pub fn refresh_budget() -> Pressure {
+pub fn refresh_budget(pager_card: bool) -> Pressure {
     let issued = store(|s| s.issued);
     let sample = crate::d3d12x::slot_map::refresh_budget();
     let heap = crate::um::pager_heap();
     store(|s| {
-        s.budget.update(Instant::now(), sample, heap, issued);
+        s.budget.update(Instant::now(), sample, heap, issued, pager_card);
+        if s.budget.pressure != Pressure::Drain {
+            s.draining_slab = None;
+        }
         s.budget.pressure
     })
+}
+
+pub fn drain_slab_blocks() -> Vec<usize> {
+    store(Store::drain_slab_blocks)
 }
 
 pub fn can_pregrow() -> bool {
@@ -674,8 +803,9 @@ pub fn keep_free(blocks: usize) -> u64 {
 /// gone; their memory and buffer are returned for the caller to free.
 fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
+    let retain = s.retained_bytes();
     for id in (0..s.slabs.len() as u32).rev() {
-        if out.len() == most || s.free.len() <= keep {
+        if out.len() == most || s.free.len() <= keep || s.counts.slab_bytes <= retain {
             break;
         }
         let blocks = s.slabs[id as usize].blocks;
@@ -690,6 +820,9 @@ fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
         }
         let slab = &mut s.slabs[id as usize];
         slab.gone = true;
+        if s.draining_slab == Some(id) {
+            s.draining_slab = None;
+        }
         out.push((slab.memory, slab.buffer));
         s.counts.slabs_freed += 1;
         s.counts.slab_bytes -= u64::from(blocks) * BLOCK as u64;
@@ -738,24 +871,27 @@ pub enum Unbound {
 /// card memory is reused once the submissions active now have finished and the uploads taken by
 /// now are done. A refused unbind is counted and logged.
 pub fn unbind(b: usize) -> Unbound {
-    let Some(g) = store(|s| {
+    // Keep `b` in `bound` until `restore_gpu_identity` finishes so concurrent `place()` / `stage()`
+    // on a live block continues mirroring to VRAM while window B still points there.
+    if !store(|s| s.bound.contains_key(&b)) {
+        return Unbound::NotBound;
+    }
+    let restored = crate::um::restore_gpu_identity(b, BLOCK);
+    let Some((g, upto)) = store(|s| {
         let g = s.bound.remove(&b)?;
         s.cancel(b, BLOCK);
         STAGED.store(!s.pending.is_empty(), Ordering::Release);
-        Some(g)
-    }) else {
-        return Unbound::NotBound;
-    };
-    let restored = crate::um::restore_gpu_identity(b, BLOCK);
-    let upto = store(|s| {
         s.counts.unbinds += 1;
         if restored {
             s.counts.retiring += 1;
         } else {
+            s.slabs[g.slab as usize].stuck = true;
             s.counts.stuck += 1;
         }
-        s.next_upload
-    });
+        Some((g, s.next_upload))
+    }) else {
+        return Unbound::NotBound;
+    };
     if restored {
         crate::d3d12x::sync::retire_after_active_submits(Retired(g, upto));
         Unbound::Restored
@@ -954,8 +1090,11 @@ impl std::fmt::Debug for Upload {
 /// One step of an upload's recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// A barrier: every earlier command's writes before every later command.
-    Barrier,
+    /// A full memory barrier: every earlier command's reads/writes before copies (leading), or
+    /// copies before every later command's reads/writes (trailing).
+    FullBarrier,
+    /// A copy-to-copy barrier between overlapping writes into the same slab range.
+    CopyBarrier,
     /// A copy of `len` bytes from `src` into slab `slab` at `to`.
     Copy { src: Src, slab: u32, to: u64, len: u64 },
 }
@@ -975,14 +1114,14 @@ enum Src {
 /// copies before the work after). The staging buffer holds the title writes' bytes back to back;
 /// the second number is their total, the third every byte copied.
 fn plan(writes: &[Write]) -> (Vec<Step>, u64, u64) {
-    let mut steps = vec![Step::Barrier];
+    let mut steps = vec![Step::FullBarrier];
     let mut since: Vec<(u32, u64, u64)> = Vec::new();
     let (mut from, mut all) = (0u64, 0u64);
     for w in writes {
         let len = w.len() as u64;
         let end = w.offset + len;
         if since.iter().any(|&(slab, at, e)| slab == w.slab && at < end && w.offset < e) {
-            steps.push(Step::Barrier);
+            steps.push(Step::CopyBarrier);
             since.clear();
         }
         since.push((w.slab, w.offset, end));
@@ -996,7 +1135,7 @@ fn plan(writes: &[Write]) -> (Vec<Step>, u64, u64) {
         steps.push(Step::Copy { src, slab: w.slab, to: w.offset, len });
         all += len;
     }
-    steps.push(Step::Barrier);
+    steps.push(Step::FullBarrier);
     (steps, from, all)
 }
 
@@ -1034,7 +1173,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         None => {
             use crate::vk::ffi::{VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT};
             let size = total.max(STAGING_MIN).next_power_of_two();
-            match vk.ctx.create_buffer(
+            match vk.ctx.create_shared_buffer(
                 size,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1068,21 +1207,50 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
             }
         }
     }
+    let mut regions: Vec<crate::d3d12x::backend::VkBufferCopy> = Vec::with_capacity(steps.len().min(32));
+    let mut cur_pair: Option<(u64, u64)> = None;
+    let flush_copies = |pair: &mut Option<(u64, u64)>, regs: &mut Vec<crate::d3d12x::backend::VkBufferCopy>| {
+        if let Some((src_buf, dst_buf)) = pair.take()
+            && !regs.is_empty()
+        {
+            // SAFETY: every buffer lives past the prologue (slabs and identity buffers for the
+            // process, the staging buffer in the upload), and every region lies in each.
+            unsafe { (vk.fns.cmd_copy_buffer)(cmd, src_buf, dst_buf, regs.len() as u32, regs.as_ptr()) };
+            regs.clear();
+        }
+    };
     for step in steps {
         match step {
-            Step::Barrier => crate::d3d12x::sync::memory_barrier(cmd),
+            Step::FullBarrier => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::sync::memory_barrier(cmd);
+            }
+            Step::CopyBarrier => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::barriers::emit(
+                    cmd,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_READ_BIT
+                        | crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                );
+            }
             Step::Copy { src, slab, to, len } => {
-                let (buffer, src_offset) = match src {
+                let (src_buf, src_offset) = match src {
                     Src::Staging(from) => (staging.as_ref().expect("a staging buffer for staged bytes").buffer, from),
                     Src::Title { buffer, offset } => (buffer, offset),
                 };
-                let region = crate::d3d12x::backend::VkBufferCopy { src_offset, dst_offset: to, size: len };
-                // SAFETY: every buffer lives past the prologue (slabs and identity buffers for the
-                // process, the staging buffer in the upload), and the region lies in each.
-                unsafe { (vk.fns.cmd_copy_buffer)(cmd, buffer, buffers[slab as usize], 1, &region) };
+                let dst_buf = buffers[slab as usize];
+                if cur_pair != Some((src_buf, dst_buf)) {
+                    flush_copies(&mut cur_pair, &mut regions);
+                    cur_pair = Some((src_buf, dst_buf));
+                }
+                regions.push(crate::d3d12x::backend::VkBufferCopy { src_offset, dst_offset: to, size: len });
             }
         }
     }
+    flush_copies(&mut cur_pair, &mut regions);
     store(|s| {
         s.counts.uploads += 1;
         s.counts.uploaded_bytes += all;
@@ -1096,9 +1264,13 @@ mod tests {
 
     const B: usize = 0x1_8000_0000;
 
+    fn slab(memory: u64, buffer: u64) -> Slab {
+        Slab { blocks: BLOCKS_PER_SLAB, memory, cpu: 0x7000_0000, buffer, faulted: 0, gone: false, stuck: false }
+    }
+
     fn store_with(bound: &[usize]) -> Store {
         let mut s = Store::default();
-        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 1, cpu: 0x7000_0000, buffer: 9, faulted: 0, gone: false });
+        s.add_slab(slab(1, 9));
         for &b in bound {
             let g = s.take(Pressure::Open).unwrap();
             s.bound.insert(b, g);
@@ -1110,7 +1282,7 @@ mod tests {
     fn a_bind_takes_a_block_of_the_fullest_slab() {
         let mut s = Store::default();
         for m in 1..=3 {
-            s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: m, cpu: 0x7000_0000, buffer: m + 100, faulted: 0, gone: false });
+            s.add_slab(slab(m, m + 100));
         }
         let per = BLOCKS_PER_SLAB;
         // Slab 1 with 2 blocks left, slab 2 with 1, slab 0 all free.
@@ -1131,10 +1303,9 @@ mod tests {
 
     #[test]
     fn only_slabs_with_every_block_free_go_back_and_the_kept_free_blocks_stay() {
-        let slab = |memory| Slab { blocks: BLOCKS_PER_SLAB, memory, cpu: 0x7000_0000, buffer: memory + 100, faulted: 0, gone: false };
         let mut s = Store::default();
         for m in 1..=3 {
-            s.add_slab(slab(m));
+            s.add_slab(slab(m, m + 100));
         }
         let per = BLOCKS_PER_SLAB as usize;
         // A block of slab 0 bound, one of slab 2 retiring (out of the free list): only slab 1 is
@@ -1168,7 +1339,7 @@ mod tests {
         // A second slab with a block bound: free blocks are then plenty to give a slab back, so only
         // the rule that a slab goes with every block free decides. Slab 0 lacks only the refused
         // block, whose redirect may still land under B, and stays.
-        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false });
+        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false, stuck: false });
         assert!(s.free.remove(&(1, 0)));
         s.after_bind(B + BLOCK, Grant { slab: 1, index: 0 }, true);
         assert!(take_free_slabs(&mut s, 0, 8).is_empty());
@@ -1246,15 +1417,15 @@ mod tests {
         assert_eq!(
             steps,
             [
-                Barrier,
+                FullBarrier,
                 Copy { src: Src::Staging(0), slab: 0, to: 0, len: 16 },
                 Copy { src: t, slab: 1, to: 0, len: 16 },
                 Copy { src: Src::Staging(16), slab: 0, to: 32, len: 8 },
-                Barrier,
+                CopyBarrier,
                 Copy { src: t, slab: 0, to: 8, len: 8 },
                 Copy { src: Src::Staging(24), slab: 0, to: 100, len: 4 },
                 Copy { src: Src::Staging(28), slab: 1, to: 4, len: 4 },
-                Barrier,
+                FullBarrier,
             ]
         );
         assert_eq!((total, all), (32, 56), "only title writes take staging room");
@@ -1443,5 +1614,102 @@ mod tests {
         assert!(s.done_through(6));
         s.outstanding.insert(6);
         assert!(s.done_through(6), "an upload taken after does not hold it");
+    }
+
+    #[test]
+    fn budget_pressure_drains_on_urgent_or_significant_tight_evictions_and_stays_tight_on_cold_or_small_evictions() {
+        const MIB: u64 = 1 << 20;
+        let now = Instant::now();
+        let heap = |free_mib: u64| Some(PagerHeap {
+            rdna: crate::vk::host::Rdna::Rdna2,
+            free: free_mib * MIB,
+            reserve: 2048 * MIB,
+            headroom: 512 * MIB,
+        });
+        let sample = |evicted_mib: u64| BudgetSample {
+            vram_used: 0,
+            vram_total: 0,
+            gtt_used: 0,
+            gtt_total: 0,
+            evicted_vram: evicted_mib * MIB,
+        };
+        let cases = [
+            ("low free below headroom + slab", 500, 0, Pressure::Drain),
+            ("page-in would consume headroom", 703, 128, Pressure::Drain),
+            ("small transient eviction below slab floor", 580, 32, Pressure::Tight),
+            ("cold eviction with VRAM above reserve", 3000, 128, Pressure::Tight),
+            ("below reserve with zero eviction", 1000, 0, Pressure::Tight),
+            ("plenty of free VRAM and zero eviction", 3000, 0, Pressure::Open),
+        ];
+        for (name, free_mib, evicted_mib, want) in cases {
+            let mut b = Budget::default();
+            b.update(now, sample(evicted_mib), heap(free_mib), 0, false);
+            assert_eq!(b.pressure, want, "case: {name}");
+        }
+
+        // A slab came back, but the kernel still reports the same 128 MiB evicted.
+        let mut b = Budget::default();
+        b.update(now, sample(128), heap(640), 0, false);
+        assert_eq!(b.pressure, Pressure::Drain);
+        b.update(now, sample(128), heap(704), 0, false);
+        assert_eq!(b.pressure, Pressure::Tight);
+        assert!(!b.admits(BLOCK as u64));
+    }
+
+    #[test]
+    fn drain_picks_the_sparsest_clean_slab_and_waits_for_retirement_before_starting_another() {
+        let mut s = Store::default();
+        for m in 1..=3 {
+            s.add_slab(slab(m, m + 100));
+        }
+        s.budget.pressure = Pressure::Drain;
+
+        // Slab 0: 1 bound + 1 stuck (cannot ever be freed).
+        // Slab 1: 3 bound blocks.
+        // Slab 2: 2 bound blocks (sparsest cleanly-drainable slab).
+        let bind_from = |s: &mut Store, slab_id: u32, idx: u32, addr: usize| {
+            assert!(s.free.remove(&(slab_id, idx)));
+            s.after_bind(addr, Grant { slab: slab_id, index: idx }, true);
+        };
+        bind_from(&mut s, 0, 0, B);
+        assert!(s.free.remove(&(0, 1)));
+        s.after_bind(B + BLOCK, Grant { slab: 0, index: 1 }, false); // marks slab 0 stuck
+        for i in 0..3 {
+            bind_from(&mut s, 1, i, B + (2 + i as usize) * BLOCK);
+        }
+        for i in 0..2 {
+            bind_from(&mut s, 2, i, B + (10 + i as usize) * BLOCK);
+        }
+
+        // Picks slab 2 (2 bound), skipping stuck slab 0 (1 bound) and fuller slab 1 (3 bound).
+        let first = s.drain_slab_blocks();
+        assert_eq!(first, vec![B + 10 * BLOCK, B + 11 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(2));
+
+        // Unbind one block of slab 2 (chunked reclaim): still returns the remaining block of slab 2.
+        let g0 = s.bound.remove(&(B + 10 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert_eq!(s.drain_slab_blocks(), vec![B + 11 * BLOCK]);
+
+        // Unbind the second block of slab 2: now slab 2 has 0 bound blocks and is retiring.
+        // Must wait rather than starting slab 1.
+        let g1 = s.bound.remove(&(B + 11 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert!(s.drain_slab_blocks().is_empty(), "waits while slab 2 retires");
+
+        // Both blocks retire to free: slab 2 is 100% free, still waits for `take_free_slabs`.
+        s.counts.retiring = 0;
+        s.give(g0);
+        s.give(g1);
+        assert!(s.drain_slab_blocks().is_empty(), "waits for free slab 2 to be released");
+
+        // Release slab 2: frees 64 MiB and clears `draining_slab`.
+        assert_eq!(take_free_slabs(&mut s, 0, 8), [(3, 103)]);
+        assert_eq!(s.draining_slab, None);
+
+        // If still in Drain after budget refresh, now picks slab 1 (never stuck slab 0).
+        let next = s.drain_slab_blocks();
+        assert_eq!(next, vec![B + 2 * BLOCK, B + 3 * BLOCK, B + 4 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(1));
     }
 }

@@ -77,6 +77,10 @@ pub(crate) struct Changes {
 }
 
 impl DrawState {
+    pub(super) fn can_expand_cables(&self) -> bool {
+        self.depth_test != 0 && self.depth_write != 0 && self.conservative == 0
+    }
+
     /// What of this state `was` (the state last set on the command buffer) does not set: all of it when nothing is known; an attachment `was` lacked is set whatever came before.
     pub(crate) fn changes(&self, was: Option<&DrawState>) -> Changes {
         let Some(was) = was else {
@@ -100,20 +104,23 @@ impl DrawState {
                 logic_op: true,
             };
         };
-        let face = |differs: &dyn Fn(&Face, &Face) -> bool| {
-            [differs(&was.stencil[0], &self.stencil[0]), differs(&was.stencil[1], &self.stencil[1])]
-        };
+        let face = |f0: bool, f1: bool| [f0, f1];
         let mut differing =
             (0..self.attachments).filter(|&k| was.attachments <= k || was.blend[k] != self.blend[k]);
         let blend = differing.next().map(|first| (first, differing.next_back().unwrap_or(first) - first + 1));
+        let (o0, o1) = (&was.stencil[0], &was.stencil[1]);
+        let (s0, s1) = (&self.stencil[0], &self.stencil[1]);
         Changes {
             depth_test: was.depth_test != self.depth_test,
             depth_write: was.depth_write != self.depth_write,
             depth_compare_op: was.depth_compare_op != self.depth_compare_op,
             stencil_test: was.stencil_test != self.stencil_test,
-            stencil_op: face(&|o, f| (o.fail, o.pass, o.depth_fail, o.compare) != (f.fail, f.pass, f.depth_fail, f.compare)),
-            stencil_compare_mask: face(&|o, f| o.compare_mask != f.compare_mask),
-            stencil_write_mask: face(&|o, f| o.write_mask != f.write_mask),
+            stencil_op: face(
+                (o0.fail, o0.pass, o0.depth_fail, o0.compare) != (s0.fail, s0.pass, s0.depth_fail, s0.compare),
+                (o1.fail, o1.pass, o1.depth_fail, o1.compare) != (s1.fail, s1.pass, s1.depth_fail, s1.compare),
+            ),
+            stencil_compare_mask: face(o0.compare_mask != s0.compare_mask, o1.compare_mask != s1.compare_mask),
+            stencil_write_mask: face(o0.write_mask != s0.write_mask, o1.write_mask != s1.write_mask),
             depth_bias: was.depth_bias != self.depth_bias,
             polygon_mode: was.polygon_mode != self.polygon_mode,
             depth_clamp: was.depth_clamp != self.depth_clamp,
@@ -165,6 +172,9 @@ impl DrawState {
     }
 
     pub(crate) fn apply(&self, cmd: VkCommandBuffer, applied: &mut Option<DrawState>) {
+        if applied.as_ref() == Some(self) {
+            return;
+        }
         let Some(vk) = backend::get() else {
             return;
         };
@@ -273,21 +283,13 @@ mod tests {
 
     fn desc() -> GraphicsPipelineDesc {
         GraphicsPipelineDesc {
-            stages: Vec::new(),
-            topology: 3,
             polygon_mode: 0,
-            cull_mode: 0,
-            front_face: 0,
             depth_clamp: false,
             conservative: false,
             depth_bias: false,
-            depth_bias_constant: 0.0,
-            depth_bias_clamp: 0.0,
-            depth_bias_slope: 0.0,
             depth_test: true,
             depth_write: true,
             depth_compare_op: 3,
-            depth_bounds_test: false,
             stencil_test: false,
             stencil_front: VkStencilOpState::default(),
             stencil_back: VkStencilOpState::default(),
@@ -295,9 +297,6 @@ mod tests {
             logic_op_enable: false,
             logic_op: 3,
             blend_attachments: vec![VkPipelineColorBlendAttachmentState { color_write_mask: 0xf, ..Default::default() }; 2],
-            color_formats: vec![37, 37],
-            depth_format: 126,
-            stencil_format: 0,
             samples: 1,
             sample_mask: !0,
         }

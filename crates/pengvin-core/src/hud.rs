@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const F3: u8 = 0x72;
+const F9: u8 = 0x78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +19,17 @@ pub enum Level {
 
 impl Level {
     pub const ALL: [Level; 6] = [Level::Off, Level::Mini, Level::Fps, Level::Frame, Level::Full, Level::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Mini => "Mini",
+            Self::Fps => "FPS",
+            Self::Frame => "Frame timing",
+            Self::Full => "Full",
+            Self::Ultra => "Ultra",
+        }
+    }
 }
 
 crate::choices!(Level {
@@ -61,6 +73,8 @@ crate::choices!(Corner {
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Off as u8);
 static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static FG_CAPTURE_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static FG_CAPTURE_TOGGLES: AtomicU8 = AtomicU8::new(0);
 static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
 
 struct Flight {
@@ -93,11 +107,15 @@ fn change(next: impl FnOnce(Level) -> Level) -> (Level, bool) {
     (at, flight.is_none())
 }
 
-pub fn start_flight(now: fn() -> u64) {
+pub fn start_flight(now: fn() -> u64, initial: Level) {
     let mut flight = FLIGHT.lock().unwrap_or_else(|error| error.into_inner());
     let previous = level();
-    LEVEL.store(Level::Ultra as u8, Ordering::Relaxed);
-    *flight = Some(Flight { previous, now, changes: vec![(now(), Level::Ultra)] });
+    LEVEL.store(initial as u8, Ordering::Relaxed);
+    *flight = Some(Flight {
+        previous,
+        now,
+        changes: vec![(now(), initial)],
+    });
 }
 
 pub fn flight_changes() -> Vec<(u64, Level)> {
@@ -128,24 +146,48 @@ pub fn on_press(keep: fn(Level)) {
     let _ = ON_PRESS.set(keep);
 }
 
+pub fn fg_capture_toggles() -> u8 {
+    FG_CAPTURE_TOGGLES.load(Ordering::Relaxed)
+}
+
 pub fn poll_keys(down: &[u8]) {
     poll(down, ON_PRESS.get().copied());
 }
 
+/// Steps the performance HUD by `delta` (wrapping through [`Level::ALL`]) and saves the choice
+/// outside a benchmark flight, as F3 does.
+pub fn step(delta: i32) -> Level {
+    step_with(delta, ON_PRESS.get().copied())
+}
+
+fn step_with(delta: i32, keep: Option<fn(Level)>) -> Level {
+    let (now, players) = change(|level| {
+        let next = (level as i32 + delta).rem_euclid(Level::ALL.len() as i32) as usize;
+        Level::ALL[next]
+    });
+    tracing::info!(level = ?now, "performance HUD");
+    if players && let Some(keep) = keep {
+        keep(now);
+    }
+    now
+}
+
 fn poll(down: &[u8], keep: Option<fn(Level)>) {
+    let shift = down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1));
+    let fg_down = shift && down.contains(&F9);
+    if !FG_CAPTURE_WAS_DOWN.swap(fg_down, Ordering::Relaxed) && fg_down {
+        let n = FG_CAPTURE_TOGGLES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        tracing::info!(toggles = n, "Frame generation capture hotkey (Shift+F9)");
+    }
     let is_down = down.contains(&F3);
     if !WAS_DOWN.swap(is_down, Ordering::Relaxed) && is_down {
-        if down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1))
+        if shift
             && let Some(capture) = ON_CAPTURE.get()
         {
             capture();
             return;
         }
-        let (now, players) = change(|level| Level::ALL[(level as usize + 1) % Level::ALL.len()]);
-        tracing::info!(level = ?now, "performance HUD");
-        if players && let Some(keep) = keep {
-            keep(now);
-        }
+        step_with(1, keep);
     }
 }
 
@@ -159,7 +201,7 @@ mod tests {
             panic!("display.perf_hud is not a choice");
         };
         assert_eq!(options.len(), Level::ALL.len(), "one choice per HUD level");
-        let labels: Vec<&str> = options.iter().map(|choice| choice.label).collect();
+        let labels: Vec<&str> = options.iter().map(|choice| choice.label.as_ref()).collect();
         assert!(labels.contains(&"Ultra"), "the config does not offer the Ultra level: {labels:?}");
     }
 
@@ -182,7 +224,7 @@ mod tests {
         }
         assert_eq!(*KEPT.lock().unwrap(), steps, "each press outside a flight is kept once");
         assert!(set(Level::Full), "a level set outside a flight is the player's");
-        start_flight(|| 42);
+        start_flight(|| 42, Level::Ultra);
         assert_eq!(level(), Level::Ultra);
         poll(&[F3], Some(keep));
         poll(&[], Some(keep));
@@ -191,6 +233,9 @@ mod tests {
         assert!(!set(Level::Fps), "a level set in a flight is the flight's");
         finish_flight();
         assert_eq!(level(), Level::Full);
+        assert_eq!(step_with(-1, None), Level::Frame);
+        set(Level::Off);
+        assert_eq!(step_with(-1, None), Level::Ultra);
         set(start);
     }
 }

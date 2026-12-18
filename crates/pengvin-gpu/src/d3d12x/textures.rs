@@ -181,6 +181,20 @@ enum SourceReach {
     Unshown,
 }
 
+fn source_reach(at: u64, len: u64) -> SourceReach {
+    let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
+    if shown == 0 && cpu_alone(at, len) {
+        return SourceReach::Whole;
+    }
+    classify_reach(shown, total)
+}
+
+fn cpu_alone(at: u64, len: u64) -> bool {
+    len != 0
+        && pengvin_linux::mem::readable(at as usize, len as usize)
+        && !pengvin_linux::mem::shown_any(at as usize, len as usize)
+}
+
 fn classify_reach(shown: usize, total: usize) -> SourceReach {
     if total == 0 || shown >= total {
         SourceReach::Whole
@@ -310,6 +324,23 @@ mod retile_reach_stats {
     }
 }
 
+// Readback moves a whole 2 MiB page to RAM. For R32 float targets this costs GPU
+// time even when restricted to the 256×256 grid. Keep the two smaller simulation
+// grids CPU-local when they allow both render-target and unordered access.
+fn linear_2d_keep(format: crate::vk::ffi::VkFormat, width: u64, height: u32, flags: u32) -> crate::um::Keep {
+    use crate::um::Keep;
+    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32G32_SFLOAT};
+
+    const TARGET_AND_UAV: u32 = 0x1 | 0x4;
+    if flags & TARGET_AND_UAV != TARGET_AND_UAV {
+        return Keep::Card;
+    }
+    match (format, width, height) {
+        (VK_FORMAT_R16G16_UINT, 128, 128) | (VK_FORMAT_R32G32_SFLOAT, 64, 64) => Keep::LinearReadback,
+        _ => Keep::Card,
+    }
+}
+
 pub(crate) struct TrackedTexture {
     pub va: u64,
     pub size: u64,
@@ -322,6 +353,7 @@ pub(crate) struct TrackedTexture {
     pub vk_image: Option<Arc<NativeImage>>,
     twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
     stencil_twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
+    shared_shadow: bool,
     packed4: Option<Packed4>,
     views: HashMap<ImageViewKey, View>,
     unmade_aliases: HashSet<ImageViewKey>,
@@ -369,6 +401,14 @@ pub(crate) struct TrackedTexture {
 }
 
 impl TrackedTexture {
+    /// The title let go of the texture (`on`) or took it up again: its card-only memory is on its way back.
+    fn set_returning(&self, on: bool) {
+        let twins = self.twin.iter().chain(&self.stencil_twin).map(|(_, image)| image);
+        for image in self.vk_image.iter().chain(twins) {
+            image.set_returning(on);
+        }
+    }
+
     fn new(va: u64, desc: &ResourceDesc) -> TrackedTexture {
         let console_layout = resource::texture_layout(desc);
         let size = compute_size(desc, console_layout.as_deref());
@@ -385,6 +425,7 @@ impl TrackedTexture {
             vk_image: None,
             twin: None,
             stencil_twin: None,
+            shared_shadow: false,
             packed4: None,
             views: HashMap::new(),
             unmade_aliases: HashSet::new(),
@@ -476,7 +517,23 @@ impl TrackedTexture {
     }
 
     fn keep(&self) -> crate::um::Keep {
-        if self.vk_image.as_ref().is_some_and(|i| i.owns_memory()) { crate::um::Keep::Host } else { crate::um::Keep::Card }
+        use crate::um::Keep;
+
+        let Some(image) = &self.vk_image else { return Keep::Card };
+        if image.owns_memory() {
+            return Keep::Host;
+        }
+        if !image.linear || self.desc.dimension != resource::TEXTURE_2D {
+            return Keep::Card;
+        }
+        let format = image.format_info.vk_format;
+        if format == crate::vk::ffi::VK_FORMAT_R32_SFLOAT
+            && self.desc.flags & 0x4 != 0
+            && crate::settings::settings().linear_readback
+        {
+            return Keep::LinearReadback;
+        }
+        linear_2d_keep(format, self.desc.width, self.desc.height, self.desc.flags)
     }
 
     fn touch_audit(&self, frame: u64) {
@@ -564,6 +621,7 @@ impl TrackedTexture {
         eligible.then_some((self.va, self.size))
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "says where its texels come from, not a conversion")]
     fn from_memory(&self) -> bool {
         self.desc.flags & 0x3 == 0
             && !self.depth
@@ -825,10 +883,7 @@ impl TrackedTexture {
                 if !self.dirty_bit(bit) {
                     continue;
                 }
-                let reach = self.source_span(mip, layer).map_or(SourceReach::Whole, |(at, len)| {
-                    let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
-                    classify_reach(shown, total)
-                });
+                let reach = self.source_span(mip, layer).map_or(SourceReach::Whole, |(at, len)| source_reach(at, len));
                 if reach != SourceReach::Unshown {
                     return Some(mip);
                 }
@@ -842,10 +897,7 @@ impl TrackedTexture {
         let mut unknown = false;
         let runs = self.take_dirty_with_defer(
             paged,
-            |at, len| {
-                let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
-                classify_reach(shown, total)
-            },
+            source_reach,
             || {
                 let floor = slot_floor(image, va);
                 unknown |= floor == Err(defer_finer::NotDeferred::FloorUnknown);
@@ -1050,14 +1102,20 @@ impl Drop for SourceCopy {
     }
 }
 
-/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), yet the title
-/// makes textures there (the phone's photos): the CPU copies such a source into a buffer the card reads.
-fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u64) -> Option<SourceCopy> {
+/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), and committed title
+/// memory no store backs has no page on the card, yet the title makes textures in both (the phone's photos, the HUD's
+/// tint ramps): the CPU copies such a source into a buffer the card reads.
+fn source_from_cpu(
+    ctx: &'static crate::vk::VkContext,
+    src_va: u64,
+    len: u64,
+    what: &'static str,
+) -> Option<SourceCopy> {
     use crate::vk::ffi::{
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
     };
     static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if len > isize::MAX as u64 || !crate::um::mapped(src_va as usize, len as usize) {
+    if len > isize::MAX as u64 || !pengvin_linux::mem::readable(src_va as usize, len as usize) {
         return None;
     }
     let buffer = ctx
@@ -1086,7 +1144,8 @@ fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u6
             at = format_args!("{src_va:#x}"),
             len = format_args!("{len:#x}"),
             times,
-            "a retile's source is in title memory asked for without GPU access: retiled from a CPU copy"
+            what,
+            "a retile's source is in title memory the card does not read: retiled from a CPU copy"
         );
     }
     Some(copy)
@@ -1110,6 +1169,8 @@ pub(crate) struct RetileJob {
 
 #[derive(Default)]
 struct Store {
+    mapping_generation: u64,
+    sweep: OnceLock<BTreeMap<u64, u64>>,
     next: u64,
     entries: crate::d3d12x::slot_map::FastMap<u64, TrackedTexture>,
     at: BTreeMap<u64, Vec<u64>>,
@@ -1181,6 +1242,11 @@ fn relation(dead: &TrackedTexture, witness: &TrackedTexture) -> u8 {
 }
 
 const BUCKET: u32 = 21;
+const SWEEP_PARTITION_BITS: u32 = 6;
+
+fn sweep_key(id: u64) -> u64 {
+    id.rotate_right(SWEEP_PARTITION_BITS)
+}
 
 fn buckets(at: u64, size: u64) -> std::ops::RangeInclusive<u64> {
     (at >> BUCKET)..=(at.saturating_add(size.max(1) - 1) >> BUCKET)
@@ -1191,27 +1257,71 @@ impl Store {
         let ids = self.at.get(&va)?;
         let want = shape(desc);
         let want_depth = wants_depth(desc);
-        let pick = |test: &dyn Fn(&TrackedTexture) -> bool| {
-            ids.iter().copied().find(|id| self.entries.get(id).is_some_and(|e| e.shape == want && test(e)))
-        };
-        pick(&|e| e.desc.flags == desc.flags && e.desc.format == desc.format)
-            .or_else(|| pick(&|e| e.depth == want_depth && refusal(&e.desc, desc).is_none()))
-            .or_else(|| pick(&|e| refusal(&e.desc, desc).is_none()))
+        let mut depth_match = None;
+        let mut any_match = None;
+        for &id in ids {
+            let Some(e) = self.entries.get(&id) else {
+                continue;
+            };
+            if e.shape != want {
+                continue;
+            }
+            if e.desc.flags == desc.flags && e.desc.format == desc.format {
+                return Some(id);
+            }
+            if refusal(&e.desc, desc).is_none() {
+                if depth_match.is_none() && e.depth == want_depth {
+                    depth_match = Some(id);
+                }
+                if any_match.is_none() {
+                    any_match = Some(id);
+                }
+            }
+        }
+        depth_match.or(any_match)
+    }
+
+    fn mapping_added(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.mapping_generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn visit_overlapping(&self, at: u64, len: u64, mut visit: impl FnMut(u64, &TrackedTexture)) {
+        use std::cell::Cell;
+        thread_local! {
+            static MISSES: [Cell<(u64, u64, u64)>; 64] = const { [const { Cell::new((0, 0, 0)) }; 64] };
+        }
+        if len == 0 || self.buckets.is_empty() {
+            return;
+        }
+        let end = at.saturating_add(len);
+        let slot = ((at >> 12) ^ (at >> BUCKET)) as usize & 63;
+        let generation = self.mapping_generation;
+        let (seen, start, stop) = MISSES.with(|slots| slots[slot].get());
+        if generation == seen && start <= at && end <= stop {
+            return;
+        }
+        let mut found = false;
+        for b in buckets(at, len) {
+            let Some(list) = self.buckets.get(&b) else { continue };
+            for &id in list {
+                let Some(e) = self.entries.get(&id) else { continue };
+                if e.va < end && e.va.saturating_add(e.size) > at && b == e.va.max(at) >> BUCKET {
+                    found = true;
+                    visit(id, e);
+                }
+            }
+        }
+        if !found {
+            MISSES.with(|slots| slots[slot].set((generation, at, end)));
+        }
     }
 
     fn overlapping(&self, at: u64, len: u64) -> Vec<u64> {
-        if len == 0 {
-            return Vec::new();
-        }
-        let end = at.saturating_add(len);
-        let mut ids: Vec<u64> = buckets(at, len)
-            .filter_map(|b| self.buckets.get(&b))
-            .flatten()
-            .copied()
-            .filter(|id| self.entries.get(id).is_some_and(|e| e.va < end && e.va.saturating_add(e.size) > at))
-            .collect();
+        let mut ids = Vec::new();
+        self.visit_overlapping(at, len, |id, _| ids.push(id));
         ids.sort_unstable();
-        ids.dedup();
         ids
     }
 
@@ -1421,7 +1531,7 @@ impl Store {
 
     fn collect_unmapped_sweep_candidates(
         &self,
-        cursor: &std::sync::atomic::AtomicUsize,
+        cursor: &std::sync::atomic::AtomicU64,
         budget: usize,
         now: u64,
         idle_frames: u64,
@@ -1431,23 +1541,23 @@ impl Store {
         if budget == 0 {
             return Vec::new();
         }
-        let len = self.entries.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        let start = cursor.load(Ordering::Relaxed) % len;
-        let next = if start.saturating_add(budget) >= len {
-            0
-        } else {
-            start + budget
-        };
-        cursor.store(next, Ordering::Relaxed);
+        let index = self.sweep.get_or_init(|| {
+            self.entries.iter().map(|(&id, e)| (sweep_key(id), e.va)).collect()
+        });
+        let start = cursor.load(Ordering::Relaxed);
+        let mut range = index.range(start..);
         let mut evict = Vec::new();
-        for (&id, e) in self.entries.iter().skip(start).take(budget) {
+        for (&key, &va) in range.by_ref().take(budget) {
+            if has_shown_pages(va, 1) {
+                continue;
+            }
+            let id = key.rotate_left(SWEEP_PARTITION_BITS);
+            let e = &self.entries[&id];
             if is_unmapped_sweep_candidate(e, now, idle_frames, &has_shown_pages) {
                 evict.push(id);
             }
         }
+        cursor.store(range.next().map_or(0, |(&key, _)| key), Ordering::Relaxed);
         evict
     }
 
@@ -1535,6 +1645,7 @@ impl Store {
     }
 
     fn bucket_insert(&mut self, id: u64, va: u64, size: u64) {
+        self.mapping_added();
         for b in buckets(va, size) {
             let list = self.buckets.entry(b).or_default();
             if !list.contains(&id) {
@@ -1601,9 +1712,13 @@ impl Store {
         self.at.entry(entry.va).or_default().push(id);
         spans::set(id, entry.va, Some(entry.size));
         if !entry.husk {
+            self.mapping_added();
             for b in buckets(entry.va, entry.size) {
                 self.buckets.entry(b).or_default().push(id);
             }
+        }
+        if let Some(index) = self.sweep.get_mut() {
+            index.insert(sweep_key(id), entry.va);
         }
         self.entries.insert(id, entry);
         id
@@ -1662,6 +1777,10 @@ impl Store {
         let Some(e) = self.entries.remove(&id) else {
             return;
         };
+        if let Some(index) = self.sweep.get_mut() {
+            index.remove(&sweep_key(id));
+        }
+        e.set_returning(true);
         if e.released {
             RELEASED
                 .lock()
@@ -1719,6 +1838,7 @@ impl Store {
 }
 
 static TEXTURES: OnceLock<RwLock<Store>> = OnceLock::new();
+static STORE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_RETILES: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 static PENDING_RETILES_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DIRTY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -1852,8 +1972,36 @@ fn read_store() -> std::sync::RwLockReadGuard<'static, Store> {
     textures().read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_store() -> std::sync::RwLockWriteGuard<'static, Store> {
-    textures().write().unwrap_or_else(|e| e.into_inner())
+struct WriteStoreGuard(std::sync::RwLockWriteGuard<'static, Store>);
+
+impl std::ops::Deref for WriteStoreGuard {
+    type Target = Store;
+    #[inline]
+    fn deref(&self) -> &Store {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WriteStoreGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.0
+    }
+}
+
+impl Drop for WriteStoreGuard {
+    fn drop(&mut self) {
+        STORE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn write_store() -> WriteStoreGuard {
+    WriteStoreGuard(textures().write().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[inline]
+pub(crate) fn store_gen() -> u64 {
+    STORE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn visit_entries_chunked(step: usize, mut visit: impl FnMut(u64, &TrackedTexture)) {
@@ -2083,6 +2231,24 @@ fn stencil_twin_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     }
 }
 
+fn shadow_storage(desc: &ResourceDesc, siblings: &[ResourceDesc]) -> Option<ResourceDesc> {
+    // The pair has no allocation a later owned sibling can inherit. Keep the
+    // whole group on the alias path if any of its shapes needs a separate twin.
+    let eligible = |d: &ResourceDesc| {
+        d.flags & 0x6 == 0x6
+            && crate::vk::image::depth_family(d.format) == Some(55)
+            && d.dimension == 3
+            && mip_count(d) == 1
+            && d.sample_count <= 1
+            && d.layout != texture::LAYOUT_ROW_MAJOR
+            && d.layout != (texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0)
+    };
+    if !eligible(desc) || !siblings.iter().all(eligible) {
+        return None;
+    }
+    twin_desc(desc)
+}
+
 fn finish_native_image(
     desc: &ResourceDesc,
     mut img: Arc<NativeImage>,
@@ -2193,6 +2359,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
             e.reach = e.reach.min(room);
         }
         if std::mem::take(&mut e.released) {
+            e.set_returning(false);
             spans::set(id, e.va, Some(e.size));
             RELEASED
                 .lock()
@@ -2299,6 +2466,7 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
             }
             let e = store.entries.get_mut(&id).unwrap();
             e.released = true;
+            e.set_returning(true);
             spans::set(id, e.va, None);
             RELEASED
                 .lock()
@@ -2548,29 +2716,47 @@ fn ensure_reaching_urgent(
         }
         (id, image_desc, place, by_level, alias_primary, alias_twin, sib_descs, sib_twin_descs)
     };
-    let made_with_reason = if let Some(alloc) = alias_primary
-        && let Some((h, i, init)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
+    // Several array shapes can name this address. An existing allocation wins:
+    // neither member of a pair may silently leave an owned alias group.
+    let pair = if alias_primary.is_none()
+        && alias_twin.is_none()
+        && let Some(storage) = shadow_storage(&image_desc, &sib_descs)
+        && let Some([depth, twin]) = backend::get()?.bound_shadow_pair(&image_desc, &storage, place)
     {
-        Some((h, i, init, "aliased_dsv"))
-    } else if !sib_descs.is_empty() {
-        allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
+        Some((finish_native_image(&image_desc, Arc::new(depth), false),
+            finish_native_image(&storage, Arc::new(twin), true)))
     } else {
-        allocate_native_image_with_reason(&image_desc, place, by_level, false)
+        None
     };
-    let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, _, r)| *r);
-    let made = made_with_reason.map(|(h, i, init, _)| (h, i, init));
-    let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
-        if let Some(alloc) = alias_twin
-            && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+    let shared_shadow = pair.is_some();
+    let (made, twin, bound_reason) = if let Some((depth, twin)) = pair {
+        (Some(depth), Some(twin), "bound")
+    } else {
+        let made_with_reason = if let Some(alloc) = alias_primary
+            && let Some((h, i, init)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
         {
-            return Some(aliased);
-        }
-        if !sib_twin_descs.is_empty() {
-            allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, init, _)| (h, i, init))
+            Some((h, i, init, "aliased_dsv"))
+        } else if !sib_descs.is_empty() {
+            allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
         } else {
-            allocate_native_image(&d, None, false, true)
-        }
-    });
+            allocate_native_image_with_reason(&image_desc, place, by_level, false)
+        };
+        let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, _, r)| *r);
+        let made = made_with_reason.map(|(h, i, init, _)| (h, i, init));
+        let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
+            if let Some(alloc) = alias_twin
+                && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+            {
+                return Some(aliased);
+            }
+            if !sib_twin_descs.is_empty() {
+                allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, init, _)| (h, i, init))
+            } else {
+                allocate_native_image(&d, None, false, true)
+            }
+        });
+        (made, twin, bound_reason)
+    };
     let stencil_twin =
         made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true));
     let mut store = write_store();
@@ -2618,6 +2804,7 @@ fn ensure_reaching_urgent(
     e.mark_unsynced();
     e.twin = twin;
     e.stencil_twin = stencil_twin;
+    e.shared_shadow = shared_shadow;
     e.residency = crate::um::keep(e.va as usize, e.reach as usize, e.keep());
     if e.written_by_gpu() || e.desc.flags & 0x4 != 0 {
         let mirrors = e
@@ -2727,15 +2914,15 @@ pub(crate) fn target_memory(va: u64, image: VkImage) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn sweep_unmapped(budget: usize, idle_frames: u64) -> usize {
-    use std::sync::atomic::AtomicUsize;
-    static CURSOR: AtomicUsize = AtomicUsize::new(0);
+    use std::sync::atomic::AtomicU64;
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
 
     if budget == 0 {
         return 0;
     }
     let now = crate::frame::current();
     let has_shown = |va: u64, len: u64| {
-        crate::um::shown_page_counts(va as usize, len as usize).0 != 0
+        crate::um::has_shown_pages(va as usize, len as usize)
     };
     let candidates = {
         let store = read_store();
@@ -2748,13 +2935,7 @@ pub(crate) fn sweep_unmapped(budget: usize, idle_frames: u64) -> usize {
     store.retire_unmapped_sweep_candidates(&candidates, now, idle_frames, has_shown)
 }
 
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Unowned {
-    pub images: u64,
-    pub bytes: u64,
-    pub unmapped: u64,
-    pub unmapped_bytes: u64,
-}
+pub(crate) use crate::console_side::Unowned;
 
 pub(crate) fn unowned() -> Unowned {
     let store = read_store();
@@ -3016,6 +3197,17 @@ fn make_view(
 ) -> Option<(VkImageView, VkFormat)> {
     let vk = backend::get()?;
     let (vk_format, aspect_mask) = crate::vk::image::view_format(&image.format_info, key.dxgi_format, attachment, stencil);
+    // A1R5G5B5 can be sampled even when the driver lacks storage support for it. Keep the
+    // same texel bytes and let the indexed shader pack and unpack the storage view.
+    let vk_format = if vk_format == crate::vk::ffi::VK_FORMAT_A1R5G5B5_UNORM_PACK16
+        && key.usage == crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT
+        && matches!(vk.descriptors, super::descriptors::DescriptorBackend::Indexed(_))
+        && crate::vk::image::view_usage(vk.ctx, vk_format, key.usage, image.linear) != key.usage
+    {
+        crate::vk::ffi::VK_FORMAT_R16_UINT
+    } else {
+        vk_format
+    };
     if !image.allows_view_format(vk_format) {
         tracing::warn!(
             res_dxgi = image.desc.dxgi_format,
@@ -3176,17 +3368,17 @@ pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImag
     Some(view)
 }
 
-pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>) {
+pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>, bool) {
     let store = read_store();
     let Some(entry) = store
         .at
         .get(&va)
         .and_then(|ids| ids.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image)))
     else {
-        return (None, None);
+        return (None, None, false);
     };
     entry.touch_audit(crate::frame::current());
-    (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h))
+    (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h), entry.shared_shadow)
 }
 
 pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
@@ -3257,6 +3449,15 @@ pub(crate) fn twin_for_plane(va: u64, image: VkImage, stencil: bool) -> Option<N
     entry.twin.as_ref().map(|(handle, _)| *handle).inspect(|_| entry.note_twin_uav(false))
 }
 
+pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
+    if id == 0 {
+        return None;
+    }
+    let store = read_store();
+    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key)?.vk_image.as_ref())
+        .find(|native| super::slot_map::image_id(native.image) == id).cloned()
+}
+
 pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64)> {
     let store = read_store();
     let e = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;
@@ -3264,10 +3465,24 @@ pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u6
 }
 
 pub(crate) fn lookup(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc)> {
+    lookup_with_shadow(va, desc).map(|(image, desc, _)| (image, desc))
+}
+
+pub(crate) fn lookup_with_shadow(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc, bool)> {
+    lookup_with_shadow_gen(va, desc).0
+}
+
+pub(crate) fn lookup_with_shadow_gen(va: u64, desc: &ResourceDesc) -> (Option<(NativeImageHandle, ResourceDesc, bool)>, u64) {
     let store = read_store();
-    let entry = store.entries.get(&store.find(va, desc)?)?;
-    entry.touch_audit(crate::frame::current());
-    Some((entry.native?, entry.desc))
+    let gen_now = STORE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let found = store
+        .find(va, desc)
+        .and_then(|id| store.entries.get(&id))
+        .and_then(|entry| {
+            entry.touch_audit(crate::frame::current());
+            Some((entry.native?, entry.desc, entry.shared_shadow))
+        });
+    (found, gen_now)
 }
 
 pub(crate) fn lookup_kept(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
@@ -3725,11 +3940,18 @@ fn record_retile_job(
     let three_d = job.desc.dimension == 4;
     let reach_source = |at: u64, len: u64| crate::um::reach("a retile's source", at, len);
     let mut unshown_span: Option<(u64, u64)> = None;
-    let copy_source = job.gpu_write.is_none() && src_va != 0
-        && crate::um::cpu_only_holds(src_va as usize, source_len as usize);
+    let copy_source = if job.gpu_write.is_some() || src_va == 0 {
+        None
+    } else if crate::um::cpu_only_holds(src_va as usize, source_len as usize) {
+        Some("asked for without GPU access")
+    } else if cpu_alone(src_va, source_len) {
+        Some("committed with no store behind it")
+    } else {
+        None
+    };
     let mut copied = None;
-    if copy_source {
-        let Some(copy) = source_from_cpu_only(vk.ctx, src_va, source_len) else {
+    if let Some(what) = copy_source {
+        let Some(copy) = source_from_cpu(vk.ctx, src_va, source_len, what) else {
             requeue_runs(job.va, &job.image, &job.runs);
             return;
         };
@@ -4023,34 +4245,19 @@ impl Store {
     fn notify_mapped_spans_counted(&self, spans: &[(u64, u64, u64)], marked: &mut u64) -> Vec<u64> {
         let mut queued = Vec::new();
         for &(at, len, seq) in spans {
-            if len == 0 {
-                continue;
-            }
-            let end = at.saturating_add(len);
-            for b in buckets(at, len) {
-                let Some(list) = self.buckets.get(&b) else {
-                    continue;
-                };
-                for &id in list {
-                    let Some(e) = self.entries.get(&id) else {
-                        continue;
-                    };
-                    if e.va >= end || e.va.saturating_add(e.size) <= at {
-                        continue;
-                    }
-                    e.told_rewritten(at, len, seq);
-                    if e.from_memory() {
-                        e.mark_bytes(at, len);
-                        *marked += u64::from(e.vk_image.is_some() && b == e.va.max(at) >> BUCKET);
-                        if e.vk_image.is_some()
-                            && !e.evicted.load(std::sync::atomic::Ordering::Relaxed)
-                            && e.try_queue()
-                        {
-                            queued.push(id);
-                        }
+            self.visit_overlapping(at, len, |id, e| {
+                e.told_rewritten(at, len, seq);
+                if e.from_memory() {
+                    e.mark_bytes(at, len);
+                    *marked += u64::from(e.vk_image.is_some());
+                    if e.vk_image.is_some()
+                        && !e.evicted.load(std::sync::atomic::Ordering::Relaxed)
+                        && e.try_queue()
+                    {
+                        queued.push(id);
                     }
                 }
-            }
+            });
         }
         queued
     }
@@ -4063,28 +4270,13 @@ impl Store {
         let mut seen = BTreeSet::new();
         let mut whole_gone = BTreeSet::new();
         for &(at, len) in gone {
-            if len == 0 {
-                continue;
-            }
-            let end = at.saturating_add(len);
-            for b in buckets(at, len) {
-                let Some(list) = self.buckets.get(&b) else {
-                    continue;
-                };
-                for &id in list {
-                    let Some(e) = self.entries.get(&id) else {
-                        continue;
-                    };
-                    if e.va >= end || e.va.saturating_add(e.size) <= at {
-                        continue;
-                    }
-                    if !e.whole && e.vk_image.as_ref().is_some_and(|i| i.paged()) {
-                        seen.insert(id);
-                    } else if !rules && whole_unmapped(e) {
-                        whole_gone.insert(id);
-                    }
+            self.visit_overlapping(at, len, |id, e| {
+                if !e.whole && e.vk_image.as_ref().is_some_and(|i| i.paged()) {
+                    seen.insert(id);
+                } else if !rules && whole_unmapped(e) {
+                    whole_gone.insert(id);
                 }
-            }
+            });
         }
         (seen, whole_gone)
     }
@@ -5412,28 +5604,44 @@ pub fn read(at: u64, dst: &mut [u8]) -> bool {
 }
 
 pub fn write(at: u64, src: &[u8]) -> bool {
-    use pengvin_linux::mem::{Access, Refused, SPACE, pin};
-    if src.is_empty() || at == 0 {
+    if at == 0 {
         return true;
     }
+    fill(at, src.len(), |to| {
+        to.copy_from_slice(src);
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .is_some()
+}
+
+/// Has `produce` write `len` bytes of title memory in place, a system call's writes included. `None` where the memory
+/// is not the title's to write, with nothing run. The memory stays mapped until `produce` returns, and what watches it
+/// is told whether or not it failed, as a failed one may have written some.
+pub fn fill<E>(at: u64, len: usize, produce: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Option<Result<(), E>> {
+    use pengvin_linux::mem::{Access, Refused, SPACE, dirty, pin};
+    if len == 0 || at == 0 {
+        return Some(produce(&mut []));
+    }
     let to = at as usize;
-    let pinned = match pin(to, src.len(), Access::ReadWrite) {
+    let pinned = match pin(to, len, Access::ReadWrite) {
         Ok(pinned) => Some(pinned),
-        Err(Refused::NotReserved) if to.saturating_add(src.len()) <= SPACE.start || to >= SPACE.end => {
-            refused(2, to, src.len(), &Refused::NotReserved);
+        Err(Refused::NotReserved) if to.saturating_add(len) <= SPACE.start || to >= SPACE.end => {
+            refused(2, to, len, &Refused::NotReserved);
             None
         }
         Err(why) => {
-            refused(1, to, src.len(), &why);
-            return false;
+            refused(1, to, len, &why);
+            return None;
         }
     };
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), to as *mut u8, src.len());
-    }
+    let opened = dirty::open(to, len);
+    // SAFETY: pinned above, or memory outside the title's space that the caller owns; the title hands the range over
+    // for the write.
+    let done = produce(unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) });
+    drop(opened);
     drop(pinned);
-    notify_mapped(at, src.len() as u64);
-    true
+    notify_mapped(at, len as u64);
+    Some(done)
 }
 
 pub fn rewritten(at: u64, len: u64) -> [u64; 2] {
@@ -6805,6 +7013,30 @@ mod retile_ownership_tests {
     }
 
     #[test]
+    fn shadow_storage_keeps_incompatible_depth_siblings_together_in_either_order() {
+        let depth = ResourceDesc {
+            dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
+            mip_levels: 1, format: 55, sample_count: 1, sample_quality: 0, layout: 0, flags: 0x6,
+        };
+        let array = ResourceDesc { depth_or_array_size: 6, ..depth };
+        let storage = shadow_storage(&array, &[depth]).unwrap();
+        assert_eq!((storage.format, storage.depth_or_array_size), (56, 6));
+        for sibling in [
+            ResourceDesc { mip_levels: 2, ..depth },
+            ResourceDesc { mip_levels: 0, ..depth },
+            ResourceDesc { sample_count: 4, ..depth },
+            ResourceDesc { dimension: 4, ..depth },
+            ResourceDesc { layout: texture::LAYOUT_ROW_MAJOR, ..depth },
+            ResourceDesc { layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0, ..depth },
+            ResourceDesc { flags: 0x2, ..depth },
+            ResourceDesc { format: 40, ..depth },
+        ] {
+            assert!(shadow_storage(&depth, &[array, sibling]).is_none(), "{sibling:?}");
+            assert!(shadow_storage(&sibling, &[depth, array]).is_none(), "{sibling:?}");
+        }
+    }
+
+    #[test]
     fn stencil_twin_desc_and_view_formats_match_depth_stencil_uav_planes() {
         let _isolation = isolate();
         use crate::vk::ffi::{
@@ -6836,8 +7068,8 @@ mod retile_ownership_tests {
         assert!(stencil_twin_desc(&make_desc(40, 0x6)).is_none());
         assert!(stencil_twin_desc(&make_desc(55, 0x6)).is_none());
 
-        let native = FormatSupport { d16_unorm_s8_uint: true };
-        let fallback = FormatSupport { d16_unorm_s8_uint: false };
+        let native = FormatSupport::default();
+        let fallback = FormatSupport { d16_unorm_s8_uint: false, ..native };
         for (support, ds_format) in
             [(native, VK_FORMAT_D16_UNORM_S8_UINT), (fallback, VK_FORMAT_D32_SFLOAT_S8_UINT)]
         {
@@ -7284,6 +7516,30 @@ mod retile_ownership_tests {
         });
         assert_eq!(runs, vec![(0, 0, 1), (2, 0, 1)]);
         assert_eq!(asked, vec![1, 2], "only the levels the job does not name are asked about");
+    }
+}
+
+#[cfg(test)]
+mod linear_placement_tests {
+    use super::linear_2d_keep;
+    use crate::um::Keep::{Card, LinearReadback};
+    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
+
+    #[test]
+    fn linear_r32_stays_on_card_while_small_simulation_grids_keep_readback() {
+        let cases = [
+            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, Card),
+            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x4, Card),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, LinearReadback),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, LinearReadback),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x4, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x1, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 128, 0x5, Card),
+        ];
+        for (format, width, height, flags, expected) in cases {
+            let actual = linear_2d_keep(format, width, height, flags);
+            assert_eq!(actual, expected, "format {format}, {width}×{height}, flags {flags:#x}");
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
+use pengvin_probe::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
@@ -7,15 +8,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, RwLock};
-use pengvin_probe::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::sync::{
     BOOL, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, CreateEventW, FALSE, HANDLE, HandleEntry,
     MAXIMUM_WAIT_OBJECTS, SetEvent, TRUE, WAIT_ABANDONED, WAIT_ABANDONED_0, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject, WaitableObject, WaitableState,
-    abandon_current_thread_mutexes, decode_wide_name, insert_handle,
-    lookup_thread_handle,
+    abandon_current_thread_mutexes, decode_wide_name, insert_handle, lookup_thread_handle,
 };
 use crate::time::FILETIME;
 use pengvin_linux::clock::Deadline;
@@ -303,7 +302,13 @@ fn invoke_on_thread_start(tid: u32, stack_low: usize, stack_high: usize) {
 }
 
 pub fn clear_gs() {
-    unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001 as libc::c_long, 0 as libc::c_long) };
+    unsafe {
+        libc::syscall(
+            libc::SYS_arch_prctl,
+            0x1001 as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
 }
 
 fn invoke_on_thread_exit(tid: u32, exit_code: u32) {
@@ -630,6 +635,37 @@ pub unsafe extern "win64" fn GetCurrentThreadStackLimits(
     }
 }
 
+thread_local! {
+    static STACK_GUARANTEE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Remembers the size for the next call to answer and reserves nothing: an exception is given to
+/// its handlers on the stack it was raised on, and one raised for want of stack ends the process
+/// without reaching them.
+///
+/// # Safety
+///
+/// `StackSizeInBytes` must be null or valid to read and write.
+pub unsafe extern "win64" fn SetThreadStackGuarantee(StackSizeInBytes: *mut u32) -> BOOL {
+    if StackSizeInBytes.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // SAFETY: checked non-null; the caller promises the rest.
+    let wanted = unsafe { StackSizeInBytes.read_unaligned() };
+    let before = STACK_GUARANTEE.get();
+    let (low, high) = current_stack_limits();
+    if wanted as usize >= high - low {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // 0 only asks, and a guarantee never shrinks.
+    STACK_GUARANTEE.set(before.max(wanted));
+    // SAFETY: as above.
+    unsafe { StackSizeInBytes.write_unaligned(before) };
+    TRUE
+}
+
 const STACK_RESERVE_GRANULARITY: usize = 64 * 1024;
 const STACK_COMMIT_RESERVE_ROUNDING: usize = 1024 * 1024;
 const UNSET_DEFAULT_STACK_RESERVE: usize = 2 * 1024 * 1024;
@@ -682,17 +718,37 @@ pub unsafe extern "win64" fn CreateThread(
     dwCreationFlags: u32,
     lpThreadId: *mut u32,
 ) -> HANDLE {
-    // SAFETY: forwarding the caller's arguments.
-    unsafe {
-        create_thread_with(
-            lpThreadAttributes,
-            dwStackSize,
-            lpStartAddress,
-            lpParameter,
-            dwCreationFlags,
-            lpThreadId,
-            ThreadStartAttrs::default(),
-        )
+    let mut attempt = 0u32;
+    loop {
+        // SAFETY: forwarding the caller's arguments.
+        let handle = unsafe {
+            create_thread_with(
+                lpThreadAttributes,
+                dwStackSize,
+                lpStartAddress,
+                lpParameter,
+                dwCreationFlags,
+                lpThreadId,
+                ThreadStartAttrs::default(),
+            )
+        };
+        if !handle.is_null() {
+            return handle;
+        }
+        let error = last_error();
+        if error != ERROR_NOT_ENOUGH_MEMORY || attempt >= 2 {
+            if attempt > 0 || error == ERROR_NOT_ENOUGH_MEMORY {
+                tracing::error!(
+                    error,
+                    stack = dwStackSize,
+                    attempt,
+                    "CreateThread: the title's thread could not be started"
+                );
+            }
+            return handle;
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -1043,7 +1099,9 @@ fn linux_tid_for_handle(hThread: HANDLE) -> Option<libc::pid_t> {
 }
 
 fn get_affinity_mask_tid(tid: libc::pid_t) -> Option<usize> {
-    pengvin_linux::sys::affinity(tid).ok().map(|mask| mask[0] as usize)
+    pengvin_linux::sys::affinity(tid)
+        .ok()
+        .map(|mask| mask[0] as usize)
 }
 
 fn set_affinity_mask_tid(tid: libc::pid_t, mask: usize) -> bool {
@@ -1052,6 +1110,23 @@ fn set_affinity_mask_tid(tid: libc::pid_t, mask: usize) -> bool {
     }
     let mut set: pengvin_linux::sys::CpuMask = [0; _];
     set[0] = mask as u64;
+    if pengvin_linux::sys::set_affinity(tid, &set).is_ok() {
+        return true;
+    }
+    let allowed = pengvin_linux::cpu::host()
+        .1
+        .all()
+        .iter()
+        .filter(|&cpu| cpu < 64)
+        .fold(0u64, |bits, cpu| bits | 1 << cpu);
+    let chosen = match allowed & mask as u64 {
+        0 => allowed,
+        some => some,
+    };
+    if chosen == 0 {
+        return false;
+    }
+    set[0] = chosen;
     pengvin_linux::sys::set_affinity(tid, &set).is_ok()
 }
 
@@ -1258,7 +1333,11 @@ pub unsafe extern "win64" fn SetThreadDescription(
     // SAFETY: caller guarantees `lpThreadDescription` is null or NUL-terminated UTF-16.
     let desc = unsafe { decode_wide_name(lpThreadDescription) }.unwrap_or_default();
     *obj.description.lock().unwrap_or_else(|e| e.into_inner()) = desc.clone();
-    pengvin_probe::name(pengvin_probe::NAME_THREAD, u64::from(obj.tid.load(Ordering::Acquire)), &desc);
+    pengvin_probe::name(
+        pengvin_probe::NAME_THREAD,
+        u64::from(obj.tid.load(Ordering::Acquire)),
+        &desc,
+    );
 
     // Linux `pthread_setname_np` limits names to 15 bytes + NUL.
     let mut trunc = desc.as_bytes();
@@ -1730,6 +1809,7 @@ fn parse_proc_meminfo_bytes() -> Option<(u64, u64, u64, u64)> {
 /// `lpBuffer` must be null or point to a writable [`MEMORYSTATUSEX`] whose
 /// `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
 pub unsafe extern "win64" fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL {
+    pengvin_probe::tally!("memory: the title asks GlobalMemoryStatusEx", 1);
     if lpBuffer.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2697,17 +2777,33 @@ pub struct TP_TIMER {
     done_cv: Condvar,
 }
 
+/// What [`TimerService`] serves. An arm is named by its due time and the timer's generation then.
+pub(crate) trait Armed: Send + Sync {
+    /// Whether that arm still stands. Called with the service's queue locked.
+    fn is_current(&self, due: Instant, generation: u64) -> bool;
+    /// Its time has come. Called on the service's thread, with nothing locked.
+    fn fire(self: Arc<Self>, due: Instant, generation: u64);
+}
+
 struct TimerEntry {
     due: Instant,
     generation: u64,
-    timer: Arc<TP_TIMER>,
+    timer: Arc<dyn Armed>,
 }
 
 impl TimerEntry {
     fn is_current(&self) -> bool {
-        let st = self.timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        !st.closed && st.armed_gen == self.generation && st.due_at == Some(self.due)
+        self.timer.is_current(self.due, self.generation)
     }
+}
+
+/// Must not be called with a lock held that [`Armed::is_current`] takes.
+pub(crate) fn schedule_timer(due: Instant, generation: u64, timer: Arc<dyn Armed>) {
+    TIMERS.schedule(TimerEntry {
+        due,
+        generation,
+        timer,
+    });
 }
 
 impl PartialEq for TimerEntry {
@@ -2736,8 +2832,8 @@ struct TimerQueue {
     thread_started: bool,
 }
 
-/// The single OS thread that serves every `TP_TIMER` from a deadline heap.
-/// Lock order: `TIMERS.queue` before any `TP_TIMER::state`.
+/// The single OS thread that serves every timer from a deadline heap.
+/// Lock order: `TIMERS.queue` before any timer's state.
 struct TimerService {
     queue: Mutex<TimerQueue>,
     cv: Condvar,
@@ -2757,7 +2853,7 @@ static TIMERS: LazyLock<Arc<TimerService>> = LazyLock::new(|| {
 });
 
 impl TimerService {
-    /// Adds an arm. Must not be called with a `TP_TIMER::state` lock held.
+    /// Adds an arm. Must not be called with a timer's state locked.
     fn schedule(self: &Arc<Self>, entry: TimerEntry) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.heap.push(entry);
@@ -2798,7 +2894,7 @@ impl TimerService {
                 Some(_) => {
                     let entry = q.heap.pop().expect("peeked entry");
                     drop(q);
-                    fire_timer(entry);
+                    entry.timer.fire(entry.due, entry.generation);
                     q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
@@ -2806,10 +2902,21 @@ impl TimerService {
     }
 }
 
-fn fire_timer(entry: TimerEntry) {
+impl Armed for TP_TIMER {
+    fn is_current(&self, due: Instant, generation: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.closed && st.armed_gen == generation && st.due_at == Some(due)
+    }
+
+    fn fire(self: Arc<Self>, due: Instant, generation: u64) {
+        fire_timer(self, due, generation);
+    }
+}
+
+fn fire_timer(timer: Arc<TP_TIMER>, due: Instant, generation: u64) {
     let next = {
-        let mut st = entry.timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed || st.armed_gen != entry.generation || st.due_at != Some(entry.due) {
+        let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.armed_gen != generation || st.due_at != Some(due) {
             return;
         }
         if let Some(period) = st.period {
@@ -2821,13 +2928,8 @@ fn fire_timer(entry: TimerEntry) {
         st.running += 1;
         st.due_at
     };
-    let timer = Arc::clone(&entry.timer);
     if let Some(due) = next {
-        TIMERS.schedule(TimerEntry {
-            due,
-            generation: entry.generation,
-            timer: entry.timer,
-        });
+        schedule_timer(due, generation, Arc::clone(&timer) as Arc<dyn Armed>);
     }
     GLOBAL_POOL.submit(Box::new(move |instance| {
         let done = Arc::clone(&timer);
@@ -2849,7 +2951,7 @@ fn fire_timer(entry: TimerEntry) {
     }));
 }
 
-fn filetime_to_due_instant(ft: FILETIME) -> Instant {
+pub(crate) fn filetime_to_due_instant(ft: FILETIME) -> Instant {
     let raw = ft.to_ticks() as i64;
     if raw == 0 {
         return Instant::now();
@@ -2935,11 +3037,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
             Arc::increment_strong_count(pti);
             Arc::from_raw(pti)
         };
-        TIMERS.schedule(TimerEntry {
-            due,
-            generation,
-            timer,
-        });
+        schedule_timer(due, generation, timer);
     }
 }
 
@@ -3409,8 +3507,1406 @@ pub extern "win64" fn DisassociateCurrentThreadFromCallback(pci: *mut c_void) {
 
 pub extern "win64" fn FreeLibraryWhenCallbackReturns(_pci: *mut c_void, _mod_handle: HANDLE) {}
 
+// SAFETY: fibers only ever run (and are only switched) on their owning OS
+// thread; the registry mutex guards the transfer between threads.
+unsafe impl Send for Fiber {}
+
+struct GuardedFiberStack {
+    base: *mut u8,
+    total: usize,
+    guard: usize,
+}
+
+// SAFETY: `GuardedFiberStack` exclusively owns a private anonymous mapping.
+unsafe impl Send for GuardedFiberStack {}
+
+impl GuardedFiberStack {
+    fn new(usable: usize) -> Option<Self> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let guard = if page > 0 { page as usize } else { 4096 };
+        let usable = usable.max(1 << 16).next_multiple_of(guard);
+        let total = guard.checked_add(usable)?;
+        // SAFETY: fresh private anonymous mapping for a fiber stack + low guard page.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return None;
+        }
+        // SAFETY: `raw` is page-aligned and `guard` covers the bottom page of the mapping.
+        if unsafe { libc::mprotect(raw, guard, libc::PROT_NONE) } != 0 {
+            let _ = unsafe { libc::munmap(raw, total) };
+            return None;
+        }
+        Some(Self {
+            base: raw.cast::<u8>(),
+            total,
+            guard,
+        })
+    }
+
+    fn usable_ptr(&self) -> *mut u8 {
+        // SAFETY: `self.guard < self.total` inside the owned mapping.
+        unsafe { self.base.add(self.guard) }
+    }
+
+    fn usable_len(&self) -> usize {
+        self.total - self.guard
+    }
+}
+
+impl Drop for GuardedFiberStack {
+    fn drop(&mut self) {
+        // SAFETY: `base` and `total` came from `mmap` in `GuardedFiberStack::new`.
+        let _ = unsafe { libc::munmap(self.base.cast(), self.total) };
+    }
+}
+
+struct Fiber {
+    ctx: libc::ucontext_t,
+    stack: Option<GuardedFiberStack>,
+    entry: usize,
+    param: usize,
+    return_to: usize,
+    started: bool,
+    stack_lo: usize,
+    stack_hi: usize,
+    // Registry ownership (1) plus one per in-flight switch.
+    refs: AtomicU32,
+}
+
+fn teb_base() -> usize {
+    let mut gs = 0usize;
+    // SAFETY: arch_prctl writes the current GS base through the pointer.
+    // Read fresh every call: a cached base would lie forever if this OS
+    // thread's GS ever changed after the first fiber operation.
+    unsafe {
+        libc::syscall(
+            libc::SYS_arch_prctl,
+            0x1004 as libc::c_long, // ARCH_GET_GS
+            &mut gs as *mut usize as libc::c_ulong,
+        );
+    }
+    gs
+}
+
+/// The GS base only counts as this thread's TEB when the stack fields read
+/// back through it look like a stack (ordered, bounded, inside one mapped
+/// region). Stale GS values inherited from earlier work on this OS thread
+/// (test harnesses reuse threads) must never be dereferenced or written.
+fn teb_usable(teb: usize) -> bool {
+    if teb == 0 {
+        return false;
+    }
+    // Validated once per OS thread: production writers set GS once at
+    // thread start and the TEB mapping outlives the thread, so a changed
+    // GS base simply misses this cache and revalidates fully.
+    if TEB_VALIDATED_BASE.with(|base| base.get()) == teb {
+        return true;
+    }
+    // One 16-byte probe covers StackBase/StackLimit; a same-bytes writev
+    // then proves the page writable before any direct write is trusted.
+    let mut fields = [0usize; 2];
+    let local = libc::iovec {
+        iov_base: fields.as_mut_ptr().cast::<c_void>(),
+        iov_len: 16,
+    };
+    let remote = libc::iovec {
+        iov_base: (teb + 8) as *mut c_void,
+        iov_len: 16,
+    };
+    // SAFETY: process_vm_readv/writev copy through the iovecs; `fields`
+    // holds the same 16 bytes for the write-back probe.
+    let copied = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if copied != 16 {
+        return false;
+    }
+    let (hi, lo) = (fields[0], fields[1]);
+    if !teb_range_ok(teb, lo, hi) {
+        return false;
+    }
+    let written = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if written != 16 {
+        return false;
+    }
+    TEB_VALIDATED_BASE.with(|base| base.set(teb));
+    true
+}
+
+thread_local! {
+    /// (teb, lo, hi) triples this thread's maps check already passed. A
+    /// thread's GS base and a fiber's stack bounds never move once set, so
+    /// revalidating on every switch would reparse /proc/self/maps (tens of
+    /// thousands of lines once the title streams in) per switch.
+    static TEB_VALIDATED: RefCell<Vec<(usize, usize, usize)>> =
+        const { RefCell::new(Vec::new()) };
+    static TEB_VALIDATED_BASE: Cell<usize> = const { Cell::new(0) };
+}
+
+fn teb_range_ok(teb: usize, lo: usize, hi: usize) -> bool {
+    if !(lo < hi && hi - lo < (1 << 31)) {
+        return false;
+    }
+    if TEB_VALIDATED.with(|ranges| ranges.borrow().contains(&(teb, lo, hi))) {
+        return true;
+    }
+    let ok = memory_regions()
+        .iter()
+        .any(|(start, end, _)| lo >= *start && hi <= *end);
+    if ok {
+        TEB_VALIDATED.with(|ranges| {
+            let mut ranges = ranges.borrow_mut();
+            // Evict one, never clear-all: a clear would make every known
+            // fiber reparse /proc/self/maps on its next switch.
+            if ranges.len() >= 1024 {
+                ranges.remove(0);
+            }
+            ranges.push((teb, lo, hi));
+        });
+    }
+    ok
+}
+
+/// Point the thread's TEB NtTib at a fiber, as Windows does on fiber switch
+/// and thread conversion: StackBase/StackLimit (+0x08/+0x10) so __chkstk
+/// probes the fiber's stack, and FiberData (+0x20) so the SDK-inline
+/// GetCurrentFiber (`mov rax, gs:[0x20]`) — which has no import to resolve —
+/// returns the running fiber. `lo == 0` publishes only FiberData (conversion
+/// onto the thread's existing stack).
+fn teb_set_stack(lo: usize, hi: usize, fiber: usize) {
+    let teb = teb_base();
+    if teb_usable(teb) {
+        // SAFETY: TEB+0x08/+0x10/+0x20 are the stack and FiberData slots, and
+        // teb_usable just proved the mapping readable and stack-shaped.
+        unsafe {
+            if lo != 0 {
+                (teb as *mut usize).add(1).write(hi);
+                (teb as *mut usize).add(2).write(lo);
+            }
+            (teb as *mut usize).add(4).write(fiber);
+        }
+    }
+}
+
+fn teb_stack() -> (usize, usize) {
+    let teb = teb_base();
+    if !teb_usable(teb) {
+        return (0, 0);
+    }
+    // SAFETY: the TEB fields above.
+    unsafe {
+        (
+            (teb as *const usize).add(2).read(),
+            (teb as *const usize).add(1).read(),
+        )
+    }
+}
+
+/// Drop one reference; reclaim the allocation at zero (removing it from the
+/// registry first when it is still there).
+fn fiber_release_ref(handle: usize) {
+    let fiber = unsafe { &*(handle as *const Fiber) };
+    if fiber.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let taken = FIBERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+        match taken {
+            Some(boxed) => drop(boxed),
+            // Orphaned by DeleteFiber: reclaim the leaked allocation.
+            None => drop(unsafe { Box::from_raw(handle as *mut Fiber) }),
+        }
+    }
+}
+
+static FIBERS: LazyLock<Mutex<HashMap<usize, Box<Fiber>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+thread_local! {
+    static FIBER_STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static FIBER_NEXT: Cell<usize> = const { Cell::new(0) };
+}
+
+extern "C" fn fiber_trampoline() {
+    let handle = FIBER_NEXT.with(|next| next.get());
+    let (entry, param) = {
+        let fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
+        fibers
+            .get(&handle)
+            .map(|fiber| (fiber.entry, fiber.param))
+            .unwrap_or((0, 0))
+    };
+    if entry != 0 {
+        let entry_fn: unsafe extern "win64" fn(*mut c_void) = unsafe { std::mem::transmute(entry) };
+        unsafe { entry_fn(param as *mut c_void) };
+    }
+    // The entry returned: bounce back to whoever switched to us. A later
+    // switch into this finished fiber resumes here; bounce again rather
+    // than falling through (return_to is refreshed by each switch).
+    loop {
+        let back = FIBERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .map(|fiber| fiber.return_to)
+            .unwrap_or(0);
+        if back == 0 || !fiber_switch(back) {
+            ExitProcess(0);
+        }
+    }
+}
+
+fn convert_current_thread(param: usize) -> usize {
+    let (stack_lo, stack_hi) = teb_stack();
+    let mut fiber = Box::new(Fiber {
+        ctx: unsafe { std::mem::zeroed() },
+        stack: None,
+        entry: 0,
+        param,
+        return_to: 0,
+        started: true,
+        stack_lo,
+        stack_hi,
+        refs: AtomicU32::new(1),
+    });
+    unsafe { libc::getcontext(&mut fiber.ctx) };
+    let handle = &*fiber as *const Fiber as usize;
+    FIBERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, fiber);
+    FIBER_STACK.with(|stack| stack.borrow_mut().push(handle));
+    teb_set_stack(0, 0, handle);
+    handle
+}
+
+fn fiber_switch(target: usize) -> bool {
+    let current = FIBER_STACK
+        .with(|stack| stack.borrow().last().copied())
+        .unwrap_or(0);
+    let current = if current == 0 {
+        convert_current_thread(0)
+    } else {
+        current
+    };
+    if current == target {
+        return true;
+    }
+    FIBER_NEXT.with(|next| next.set(target));
+    let (cur_ctx, tgt_ctx, tgt_bounds) = {
+        let mut fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
+        let ((tgt_ctx, tgt_ptr), tgt_bounds) = {
+            let Some(tgt) = fibers.get_mut(&target) else {
+                return false;
+            };
+            tgt.return_to = current;
+            if !tgt.started {
+                unsafe { libc::getcontext(&mut tgt.ctx) };
+                if let Some(stack) = tgt.stack.as_ref() {
+                    tgt.ctx.uc_stack.ss_sp = stack.usable_ptr() as *mut c_void;
+                    tgt.ctx.uc_stack.ss_size = stack.usable_len();
+                    tgt.ctx.uc_stack.ss_flags = 0;
+                }
+                tgt.ctx.uc_link = std::ptr::null_mut();
+                unsafe { libc::makecontext(&mut tgt.ctx, fiber_trampoline, 0) };
+                tgt.started = true;
+            }
+            tgt.refs.fetch_add(1, Ordering::Relaxed);
+            let tgt_ptr: *const Fiber = &**tgt;
+            let tgt_bounds = (tgt.stack_lo, tgt.stack_hi);
+            ((&raw mut tgt.ctx, tgt_ptr as usize), tgt_bounds)
+        };
+        let Some(cur) = fibers.get_mut(&current) else {
+            unsafe { &*(tgt_ptr as *const Fiber) }
+                .refs
+                .fetch_sub(1, Ordering::Relaxed);
+            return false;
+        };
+        cur.refs.fetch_add(1, Ordering::Relaxed);
+        (&raw mut cur.ctx, tgt_ctx, tgt_bounds)
+    };
+    FIBER_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        stack.retain(|handle| *handle != target);
+        stack.push(target);
+    });
+    teb_set_stack(tgt_bounds.0, tgt_bounds.1, target);
+    unsafe { libc::swapcontext(cur_ctx, tgt_ctx) };
+    fiber_release_ref(target);
+    fiber_release_ref(current);
+    true
+}
+
+/// # Safety
+/// `entry` is a valid fiber entry point when non-null.
+pub unsafe extern "win64" fn CreateFiber(
+    stack_size: usize,
+    entry: usize,
+    param: *mut c_void,
+) -> HANDLE {
+    if entry == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    if stack_size > (256 << 20) {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    }
+    let Some(stack) = GuardedFiberStack::new(stack_size) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    let stack_lo = stack.usable_ptr() as usize;
+    let stack_hi = stack_lo + stack.usable_len();
+    let fiber = Box::new(Fiber {
+        ctx: unsafe { std::mem::zeroed() },
+        stack: Some(stack),
+        entry,
+        param: param as usize,
+        return_to: 0,
+        started: false,
+        stack_lo,
+        stack_hi,
+        refs: AtomicU32::new(1),
+    });
+    let handle = &*fiber as *const Fiber as usize;
+    FIBERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, fiber);
+    handle as HANDLE
+}
+
+/// # Safety
+/// `fiber` came from `CreateFiber`/`ConvertThreadToFiber` on this thread family.
+pub unsafe extern "win64" fn DeleteFiber(fiber: HANDLE) {
+    let handle = fiber as usize;
+    let is_current =
+        FIBER_STACK.with(|stack| stack.borrow().last().is_some_and(|top| *top == handle));
+    if is_current {
+        // Deleting the running fiber is undefined on Windows; refuse it.
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    let taken = FIBERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    FIBER_STACK.with(|stack| stack.borrow_mut().retain(|candidate| *candidate != handle));
+    if let Some(boxed) = taken {
+        let ptr = Box::into_raw(boxed);
+        let fiber_ref = unsafe { &*ptr };
+        if fiber_ref.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+        // Otherwise orphaned: the last in-flight switch release reclaims it.
+    }
+}
+
+/// # Safety
+/// `fiber` came from `CreateFiber`/`ConvertThreadToFiber`.
+pub unsafe extern "win64" fn SwitchToFiber(fiber: HANDLE) {
+    if !fiber_switch(fiber as usize) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn ConvertThreadToFiber(param: *mut c_void) -> HANDLE {
+    let current = FIBER_STACK
+        .with(|stack| stack.borrow().last().copied())
+        .unwrap_or(0);
+    let handle = if current == 0 {
+        convert_current_thread(param as usize)
+    } else {
+        current
+    };
+    handle as HANDLE
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetCurrentFiber() -> HANDLE {
+    FIBER_STACK.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .map_or(std::ptr::null_mut(), |&handle| handle as HANDLE)
+    })
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn IsThreadAFiber() -> BOOL {
+    BOOL::from(FIBER_STACK.with(|stack| !stack.borrow().is_empty()))
+}
+
+struct ModuleSnap {
+    base: usize,
+    size: u32,
+    name: String,
+    path: String,
+}
+
+fn module_snap(image: crate::loader::ModuleImage) -> ModuleSnap {
+    let path = module_full_path(image.base).unwrap_or_else(|| image.name.clone());
+    ModuleSnap {
+        base: image.base,
+        size: image.size,
+        name: image.name,
+        path,
+    }
+}
+
+enum SnapshotData {
+    Threads(Vec<u32>, usize),
+    Modules(Vec<ModuleSnap>, usize),
+}
+
+static SNAPSHOTS: LazyLock<std::sync::Mutex<HashMap<usize, SnapshotData>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE {
+    if pid != 0 && pid != std::process::id() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return usize::MAX as HANDLE;
+    }
+    let data = if flags & 0x8 != 0 {
+        // TH32CS_SNAPMODULE: PE images in this process.
+        let modules = module_images().into_iter().map(module_snap).collect();
+        SnapshotData::Modules(modules, 0)
+    } else {
+        let mut tids: Vec<u32> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            for entry in entries.flatten() {
+                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    tids.push(tid);
+                }
+            }
+        }
+        tids.sort_unstable();
+        SnapshotData::Threads(tids, 0)
+    };
+    let handle = Box::leak(Box::new(0u64)) as *mut u64 as usize;
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    snapshots.insert(handle, data);
+    // Bound the table: snapshot handles cannot be closed through CloseHandle
+    // (they are not sync-table handles), so evict old snapshots instead of
+    // leaking without limit. An evicted handle then reads as invalid.
+    while snapshots.len() > 8 {
+        let victim = *snapshots.keys().next().expect("non-empty above 8");
+        if victim == handle {
+            break;
+        }
+        snapshots.remove(&victim);
+    }
+    handle as HANDLE
+}
+
+unsafe fn thread_entry_next(snapshot: HANDLE, entry: *mut u8, rewind: bool) -> BOOL {
+    if entry.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller guarantees a THREADENTRY32 (dwSize first member).
+    let size = unsafe { (entry as *const u32).read_unaligned() };
+    if size < 28 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(SnapshotData::Threads(threads, index)) = snapshots.get_mut(&(snapshot as usize))
+    else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if rewind {
+        *index = 0;
+    }
+    let Some(&tid) = threads.get(*index) else {
+        set_last_error(18); // ERROR_NO_MORE_FILES
+        return 0;
+    };
+    *index += 1;
+    // SAFETY: the caller guarantees at least `dwSize` writable bytes.
+    unsafe {
+        (entry.add(4) as *mut u32).write_unaligned(0);
+        (entry.add(8) as *mut u32).write_unaligned(tid);
+        (entry.add(12) as *mut u32).write_unaligned(std::process::id());
+        (entry.add(16) as *mut i32).write_unaligned(8);
+        (entry.add(20) as *mut i32).write_unaligned(0);
+        (entry.add(24) as *mut u32).write_unaligned(0);
+    }
+    1
+}
+
+/// # Safety
+/// `entry` points to a `THREADENTRY32` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Thread32First(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { thread_entry_next(snapshot, entry, true) }
+}
+
+/// # Safety
+/// `entry` points to a `THREADENTRY32` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Thread32Next(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { thread_entry_next(snapshot, entry, false) }
+}
+
+/// # Safety
+/// `context` holds a 1232-byte x64 `CONTEXT` when `thread` is the caller.
+pub unsafe extern "win64" fn GetThreadContext(thread: HANDLE, context: *mut c_void) -> BOOL {
+    if context.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if thread != GetCurrentThread() {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::getcontext(&mut uc) };
+    let gregs = &uc.uc_mcontext.gregs;
+    // SAFETY: the caller guarantees 1232 writable bytes at `context`.
+    unsafe {
+        std::ptr::write_bytes(context.cast::<u8>(), 0, 1232);
+        let put = |offset: usize, value: u64| {
+            (context.cast::<u8>().add(offset) as *mut u64).write_unaligned(value);
+        };
+        (context.cast::<u8>().add(48) as *mut u32).write_unaligned(0x100003);
+        put(120, gregs[libc::REG_RAX as usize] as u64);
+        put(128, gregs[libc::REG_RCX as usize] as u64);
+        put(136, gregs[libc::REG_RDX as usize] as u64);
+        put(144, gregs[libc::REG_RBX as usize] as u64);
+        put(152, gregs[libc::REG_RSP as usize] as u64);
+        put(160, gregs[libc::REG_RBP as usize] as u64);
+        put(168, gregs[libc::REG_RSI as usize] as u64);
+        put(176, gregs[libc::REG_RDI as usize] as u64);
+        for slot in 0..8 {
+            put(184 + slot * 8, gregs[libc::REG_R8 as usize + slot] as u64);
+        }
+        put(248, gregs[libc::REG_RIP as usize] as u64);
+    }
+    1
+}
+
+/// `CONTEXT` application to a running thread is not attempted: the caller
+/// (self) succeeds as a no-op, others are refused.
+///
+/// # Safety
+/// `context` is null or a readable `CONTEXT` (1232 bytes).
+pub unsafe extern "win64" fn SetThreadContext(thread: HANDLE, context: *const c_void) -> BOOL {
+    if context.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if thread == GetCurrentThread() {
+        return 1;
+    }
+    set_last_error(ERROR_ACCESS_DENIED);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn OpenProcess(_access: u32, _inherit: BOOL, pid: u32) -> HANDLE {
+    if pid == std::process::id() {
+        return GetCurrentProcess();
+    }
+    set_last_error(ERROR_ACCESS_DENIED);
+    std::ptr::null_mut()
+}
+
+/// # Safety
+/// `buffer`/`size` follow the `QueryFullProcessImageNameW` contract.
+pub unsafe extern "win64" fn QueryFullProcessImageNameW(
+    process: HANDLE,
+    _flags: u32,
+    buffer: *mut u16,
+    size: *mut u32,
+) -> BOOL {
+    if size.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let text = std::fs::read_link("/proc/self/exe")
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let needed = units.len() + 1;
+    if buffer.is_null() || (unsafe { *size } as usize) < needed {
+        // SAFETY: the caller's promise.
+        unsafe { *size = needed as u32 };
+        set_last_error(122);
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len());
+        *buffer.add(units.len()) = 0;
+        *size = units.len() as u32;
+    }
+    1
+}
+
+fn memory_regions() -> Vec<(usize, usize, String)> {
+    let mut regions = Vec::new();
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return regions;
+    };
+    for line in maps.lines() {
+        let Some((range, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        if rest.contains("---p") {
+            continue;
+        }
+        let path = rest
+            .rsplit_once("  ")
+            .map(|(_, path)| path.trim().to_string())
+            .unwrap_or_default();
+        regions.push((start, end, path));
+    }
+    regions.sort_unstable_by_key(|&(start, _, _)| start);
+    regions
+}
+
+/// Whether `len` bytes from `addr` lie inside one region. `regions` is sorted by start and does
+/// not overlap, as `memory_regions` leaves it, so only the last region that starts at or before
+/// `addr` can hold them. A module scan asks this for every region, so searching the whole list
+/// each time made the scan quadratic.
+fn region_holds(regions: &[(usize, usize, String)], addr: usize, len: usize) -> bool {
+    let after = regions.partition_point(|&(start, _, _)| start <= addr);
+    after > 0
+        && addr
+            .checked_add(len)
+            .is_some_and(|last| last <= regions[after - 1].1)
+}
+
+fn pe_info_at(
+    base: usize,
+    regions: &[(usize, usize, String)],
+) -> Option<(u32, u32, Option<String>)> {
+    fn read<T: Copy>(regions: &[(usize, usize, String)], addr: usize) -> Option<T> {
+        if !region_holds(regions, addr, std::mem::size_of::<T>()) {
+            return None;
+        }
+        // process_vm_readv, not a direct deref: the maps snapshot can lag a
+        // concurrent munmap (the loader maps/unmaps during startup), and a
+        // direct read would fault the host instead of reporting no image.
+        let mut value = std::mem::MaybeUninit::<T>::uninit();
+        let local = libc::iovec {
+            iov_base: value.as_mut_ptr().cast::<c_void>(),
+            iov_len: std::mem::size_of::<T>(),
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut c_void,
+            iov_len: std::mem::size_of::<T>(),
+        };
+        let copied = unsafe {
+            libc::process_vm_readv(
+                libc::getpid(),
+                &local,
+                1,
+                &remote,
+                1,
+                0,
+            )
+        };
+        if copied == std::mem::size_of::<T>() as isize {
+            // SAFETY: process_vm_readv filled the whole value.
+            Some(unsafe { value.assume_init() })
+        } else {
+            None
+        }
+    }
+    if read::<u16>(regions, base)? != 0x5A4D {
+        return None;
+    }
+    let lfanew = read::<i32>(regions, base + 0x3C)? as usize;
+    if lfanew > 4096 {
+        return None;
+    }
+    if read::<u32>(regions, base + lfanew)? != 0x0000_4550 {
+        return None;
+    }
+    if read::<u16>(regions, base + lfanew + 4)? != 0x8664 {
+        return None;
+    }
+    let opt = base + lfanew + 24;
+    let entry = read::<u32>(regions, opt + 16)?;
+    let size_of_image = read::<u32>(regions, opt + 56)?;
+    if size_of_image == 0 {
+        return None;
+    }
+    // CodeView PDB path from the debug directory (entry 6 at opt+160).
+    let mut pdb = None;
+    if let (Some(debug_rva), Some(debug_size)) = (
+        read::<u32>(regions, opt + 160),
+        read::<u32>(regions, opt + 164),
+    ) && debug_rva != 0
+        && debug_size >= 28
+    {
+        let count = (debug_size / 28) as usize;
+        for index in 0..count.min(64) {
+            let entry_at = base + debug_rva as usize + index * 28;
+            let Some(kind) = read::<u32>(regions, entry_at + 12) else {
+                break;
+            };
+            if kind != 2 {
+                continue;
+            }
+            let Some(data_rva) = read::<u32>(regions, entry_at + 20) else {
+                break;
+            };
+            let at = base + data_rva as usize;
+            if read::<u32>(regions, at) == Some(0x5344_5352) {
+                let mut path = String::new();
+                for offset in 24..24 + 1024 {
+                    match read::<u8>(regions, at + offset) {
+                        Some(0) | None => break,
+                        Some(byte) => path.push(byte as char),
+                    }
+                }
+                pdb = Some(path);
+            }
+            break;
+        }
+    }
+    Some((size_of_image, entry, pdb))
+}
+
+/// Windows places every image on a 64 KiB boundary and the loader maps them that way, so a region
+/// starting anywhere else is not worth a read: most regions are skipped without a system call.
+const IMAGE_ALIGNMENT: usize = 64 << 10;
+
+fn module_bases(regions: &[(usize, usize, String)]) -> Vec<usize> {
+    let mut bases: Vec<usize> = regions
+        .iter()
+        .map(|&(start, _, _)| start)
+        .filter(|&start| start % IMAGE_ALIGNMENT == 0 && pe_info_at(start, regions).is_some())
+        .collect();
+    bases.sort_unstable();
+    bases.dedup();
+    bases
+}
+
+fn module_images_with(
+    registered: Option<Vec<crate::loader::ModuleImage>>,
+    regions: &[(usize, usize, String)],
+) -> Vec<crate::loader::ModuleImage> {
+    let mut images: Vec<crate::loader::ModuleImage> = match registered {
+        Some(images) => images,
+        None => module_bases(regions)
+            .into_iter()
+            .filter_map(|base| {
+                let (size, entry, _) = pe_info_at(base, regions)?;
+                let (name, _) = module_display_name(base, regions);
+                Some(crate::loader::ModuleImage {
+                    base,
+                    size,
+                    entry,
+                    name,
+                })
+            })
+            .collect(),
+    };
+    images.sort_unstable_by_key(|image| image.base);
+    images.dedup_by_key(|image| image.base);
+    images
+}
+
+fn module_images() -> Vec<crate::loader::ModuleImage> {
+    let Some(images) = crate::loader::images() else {
+        return module_images_with(None, &memory_regions());
+    };
+    let mut images = module_images_with(Some(images), &[]);
+    if let Some(main) = crate::loader::main()
+        && let Some(at) = images.iter().position(|image| image.base == main)
+    {
+        images[..=at].rotate_right(1);
+    }
+    images
+}
+
+fn module_name(base: usize) -> Option<String> {
+    if let Some(image) = crate::loader::image(base)
+        && !image.name.is_empty()
+    {
+        return Some(image.name);
+    }
+    if let Some(path) = crate::loader::module_path(base)
+        && let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    let regions = memory_regions();
+    let (name, _) = module_display_name(base, &regions);
+    (!name.is_empty()).then_some(name)
+}
+
+/// # Safety
+/// Buffer pointers follow the `K32EnumProcessModules` contract.
+pub unsafe extern "win64" fn K32EnumProcessModules(
+    process: HANDLE,
+    modules: *mut usize,
+    cb: u32,
+    needed: *mut u32,
+) -> BOOL {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let bases: Vec<usize> = module_images()
+        .into_iter()
+        .map(|image| image.base)
+        .collect();
+    if !needed.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *needed = (bases.len() * std::mem::size_of::<usize>()) as u32 };
+    }
+    if modules.is_null() {
+        return 1;
+    }
+    let count = ((cb as usize) / std::mem::size_of::<usize>()).min(bases.len());
+    // SAFETY: the caller guarantees `cb` bytes at `modules`.
+    unsafe { std::ptr::copy_nonoverlapping(bases.as_ptr(), modules, count) };
+    1
+}
+
+/// # Safety
+/// `info` holds a 24-byte `MODULEINFO` when `size` >= 24.
+pub unsafe extern "win64" fn K32GetModuleInformation(
+    process: HANDLE,
+    module: *mut c_void,
+    info: *mut u8,
+    size: u32,
+) -> BOOL {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if info.is_null() || size < 24 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let base = module as usize;
+    let image = crate::loader::image(base).or_else(|| {
+        if crate::loader::images().is_some() {
+            return None;
+        }
+        let regions = memory_regions();
+        module_images_with(None, &regions)
+            .into_iter()
+            .find(|image| image.base == base)
+    });
+    let Some(image) = image else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let entry = match image.entry {
+        0 => 0,
+        rva => base + rva as usize,
+    };
+    // SAFETY: the caller's promise.
+    unsafe {
+        (info as *mut usize).write_unaligned(base);
+        (info.add(8) as *mut u32).write_unaligned(image.size);
+        (info.add(16) as *mut usize).write_unaligned(entry);
+    }
+    1
+}
+
+/// (display name, exe path) for a module base: CodeView PDB stem with an
+/// `.exe` suffix wins, then the mapped file's basename; the path is the
+/// mapped pathname, falling back to the name for anonymous images.
+fn module_display_name(base: usize, regions: &[(usize, usize, String)]) -> (String, String) {
+    let pdb_name = pe_info_at(base, regions)
+        .and_then(|(_, _, pdb)| pdb)
+        .map(|pdb| {
+            let file = pdb.rsplit(['\\', '/']).next().unwrap_or(&pdb);
+            file.strip_suffix(".pdb")
+                .map(|stem| format!("{stem}.exe"))
+                .unwrap_or_else(|| file.to_string())
+        });
+    let mapped_path = regions
+        .iter()
+        .find(|(start, end, path)| !path.is_empty() && base >= *start && base < *end)
+        .map(|(_, _, path)| path.clone())
+        .unwrap_or_default();
+    // The registered module path's real file name wins: it is the name the
+    // guest loaded the image by, unlike the PDB stem (a title DLL would
+    // otherwise present as `<stem>.exe`).
+    let registered = crate::loader::module_path(base)
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .filter(|name| !name.is_empty());
+    let name = registered
+        .or_else(|| pdb_name.filter(|name| !name.is_empty()))
+        .or_else(|| {
+            mapped_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let path = if mapped_path.is_empty() { name.clone() } else { mapped_path };
+    (name, path)
+}
+
+unsafe fn module_entry_next(snapshot: HANDLE, entry: *mut u8, wide: bool, rewind: bool) -> BOOL {
+    if entry.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller guarantees a MODULEENTRY32 (dwSize first member);
+    // the wide layout needs 1080 bytes, the ANSI one 564.
+    let size = unsafe { (entry as *const u32).read_unaligned() };
+    if size < if wide { 1080 } else { 564 } {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(SnapshotData::Modules(modules, index)) = snapshots.get_mut(&(snapshot as usize))
+    else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if rewind {
+        *index = 0;
+    }
+    let Some(module) = modules.get(*index) else {
+        set_last_error(18); // ERROR_NO_MORE_FILES
+        return 0;
+    };
+    *index += 1;
+    let (base, image_size, name, path) = (module.base, module.size, module.name.clone(), module.path.clone());
+    drop(snapshots);
+    let write_wide = |offset: usize, text: &str, cap: usize| {
+        let units: Vec<u16> = text.encode_utf16().take(cap - 1).collect();
+        // SAFETY: the caller guarantees `dwSize` writable bytes at `entry`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), entry.add(offset) as *mut u16, units.len());
+            *entry.add(offset + units.len() * 2) = 0;
+        }
+    };
+    // SAFETY: as above.
+    unsafe {
+        (entry.add(4) as *mut u32).write_unaligned(0);
+        (entry.add(8) as *mut u32).write_unaligned(std::process::id());
+        (entry.add(12) as *mut u32).write_unaligned(0);
+        (entry.add(16) as *mut u32).write_unaligned(0);
+        (entry.add(24) as *mut usize).write_unaligned(base);
+        (entry.add(32) as *mut u32).write_unaligned(image_size);
+        (entry.add(40) as *mut usize).write_unaligned(base);
+    }
+    if wide {
+        write_wide(48, &name, 256);
+        write_wide(560, &path, 260);
+    } else {
+        // MODULEENTRY32A: szModule[256] at 48, szExePath[260] at 304.
+        let write_narrow = |offset: usize, text: &str, cap: usize| {
+            let bytes: Vec<u8> = text.bytes().take(cap - 1).collect();
+            // SAFETY: the caller guarantees `dwSize` writable bytes at `entry`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.add(offset), bytes.len());
+                *entry.add(offset + bytes.len()) = 0;
+            }
+        };
+        write_narrow(48, &name, 256);
+        write_narrow(304, &path, 260);
+    }
+    1
+}
+
+/// # Safety
+/// `entry` points to a `MODULEENTRY32W` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Module32FirstW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { module_entry_next(snapshot, entry, true, true) }
+}
+
+/// # Safety
+/// `entry` points to a `MODULEENTRY32W` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Module32NextW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { module_entry_next(snapshot, entry, true, false) }
+}
+
+/// # Safety
+/// `entry` points to a `MODULEENTRY32A` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Module32FirstA(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { module_entry_next(snapshot, entry, false, true) }
+}
+
+/// # Safety
+/// `entry` points to a `MODULEENTRY32A` whose `dwSize` is set by the caller.
+pub unsafe extern "win64" fn Module32NextA(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+    unsafe { module_entry_next(snapshot, entry, false, false) }
+}
+
+/// # Safety
+/// `buffer` holds `nchars` UTF-16 units when non-null.
+pub unsafe extern "win64" fn K32GetModuleBaseNameW(
+    process: HANDLE,
+    module: *mut c_void,
+    buffer: *mut u16,
+    nchars: u32,
+) -> u32 {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if buffer.is_null() || nchars == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let base = module as usize;
+    let name = module_name(base).unwrap_or_default();
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let count = ((nchars as usize).saturating_sub(1)).min(units.len());
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as u32
+}
+
+fn module_full_path(base: usize) -> Option<String> {
+    if let Some(path) = crate::loader::module_path(base) {
+        return Some(crate::fs::host_to_win_path(&path));
+    }
+    if let Some(image) = crate::loader::image(base)
+        && !image.name.is_empty()
+    {
+        return Some(image.name);
+    }
+    let (_, path) = module_display_name(base, &memory_regions());
+    (!path.is_empty()).then_some(path)
+}
+
+/// # Safety
+/// `buffer` holds `size` UTF-16 units when non-null.
+pub unsafe extern "win64" fn K32GetModuleFileNameExW(
+    process: HANDLE,
+    module: *mut c_void,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if buffer.is_null() || size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(path) = module_full_path(module as usize) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let count = ((size as usize).saturating_sub(1)).min(units.len());
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as u32
+}
+
+/// # Safety
+/// `buffer` holds `size` bytes when non-null.
+pub unsafe extern "win64" fn K32GetModuleFileNameExA(
+    process: HANDLE,
+    module: *mut c_void,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if buffer.is_null() || size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(path) = module_full_path(module as usize) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let bytes: Vec<u8> = path.bytes().collect();
+    let count = ((size as usize).saturating_sub(1)).min(bytes.len());
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as u32
+}
+
+/// # Safety
+/// `buffer` holds `nchars` bytes when non-null.
+pub unsafe extern "win64" fn K32GetModuleBaseNameA(
+    process: HANDLE,
+    module: *mut c_void,
+    buffer: *mut u8,
+    nchars: u32,
+) -> u32 {
+    if process != GetCurrentProcess() && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if buffer.is_null() || nchars == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let name = module_name(module as usize).unwrap_or_default();
+    let bytes: Vec<u8> = name.bytes().collect();
+    let count = ((nchars as usize).saturating_sub(1)).min(bytes.len());
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as u32
+}
+
+/// # Safety
+/// `buffer` holds `size` bytes and `base_address` is writable for `size`
+/// bytes in this process (the only process accepted).
+pub unsafe extern "win64" fn WriteProcessMemory(
+    process: HANDLE,
+    base_address: *mut c_void,
+    buffer: *const c_void,
+    size: usize,
+    bytes_written: *mut usize,
+) -> BOOL {
+    let current = GetCurrentProcess();
+    if process != current && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if base_address.is_null() || buffer.is_null() {
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    if size == 0 || size > isize::MAX as usize {
+        if !bytes_written.is_null() {
+            // SAFETY: caller passed a writable out-pointer.
+            unsafe { *bytes_written = 0 };
+        }
+        if size == 0 {
+            return 1;
+        }
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    let base = base_address as usize;
+    let mut copied = 0;
+    while copied < size {
+        let at = base.wrapping_add(copied);
+        let wrote = write_self_piece(at, buffer.wrapping_byte_add(copied), size - copied);
+        if wrote == 0 {
+            break;
+        }
+        copied += wrote;
+    }
+    if !bytes_written.is_null() {
+        // SAFETY: caller passed a writable out-pointer.
+        unsafe { *bytes_written = copied };
+    }
+    if copied < size {
+        tracing::warn!(
+            address = base,
+            size,
+            copied,
+            "WriteProcessMemory refused: the destination is not writable"
+        );
+        set_last_error(if copied == 0 { 998 } else { 299 });
+        return 0;
+    }
+    1
+}
+
+fn write_self(at: usize, from: *const c_void, len: usize) -> usize {
+    // The kernel and the guard write there: write-watched card pages are opened for them.
+    let _opened = pengvin_linux::mem::dirty::open(at, len);
+    // SAFETY: the caller of `WriteProcessMemory` promised `len` bytes at `from`, and that the
+    // memory at `at` is its own to write.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(from.cast::<u8>(), len);
+        pengvin_linux::mem::copy_to(at, bytes)
+    }
+}
+
+fn write_self_piece(at: usize, from: *const c_void, len: usize) -> usize {
+    use pengvin_linux::mem::{self, Access, PAGE, State};
+    let run = mem::query(at).filter(|run| run.state == State::Committed && run.run.end > at);
+    let Some(run) = run else {
+        return write_self(at, from, len);
+    };
+    let len = len.min(run.run.end - at);
+    if run.access != Access::ReadExecute {
+        return write_self(at, from, len);
+    }
+    let page = at - at % PAGE;
+    let span = (at + len).next_multiple_of(PAGE) - page;
+    if mem::protect(page, span, Access::ReadWriteExecute).is_err() {
+        return 0;
+    }
+    let wrote = write_self(at, from, len);
+    if let Err(why) = mem::protect(page, span, Access::ReadExecute) {
+        tracing::warn!(address = page, size = span, %why, "WriteProcessMemory left code writable");
+    }
+    wrote
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn CreateProcessW(
+    _application_name: *const u16,
+    _command_line: *mut u16,
+    _process_attributes: *const c_void,
+    _thread_attributes: *const c_void,
+    _inherit_handles: BOOL,
+    _creation_flags: u32,
+    _environment: *mut c_void,
+    _current_directory: *const u16,
+    _startup_info: *const c_void,
+    _process_information: *mut c_void,
+) -> BOOL {
+    // A mod spawning an arbitrary host process is not part of this runtime's
+    // guest contract; refuse explicitly rather than reporting success.
+    tracing::warn!("CreateProcessW refused: the host does not spawn guest processes");
+    set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}
+
+/// # Safety
+/// `exit_code` is null or writable.
+pub unsafe extern "win64" fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> BOOL {
+    if exit_code.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if process == GetCurrentProcess() || process as usize == usize::MAX {
+        // SAFETY: checked non-null; caller passes writable storage.
+        unsafe { exit_code.write_unaligned(STILL_ACTIVE) };
+        return 1;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+/// # Safety
+/// `buffer` holds `size` bytes and `base_address` is readable for `size`
+/// bytes in this process (the only process accepted).
+pub unsafe extern "win64" fn ReadProcessMemory(
+    process: HANDLE,
+    base_address: *const c_void,
+    buffer: *mut c_void,
+    size: usize,
+    bytes_read: *mut usize,
+) -> BOOL {
+    let current = GetCurrentProcess();
+    if process != current && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if base_address.is_null() || buffer.is_null() {
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    if size == 0 {
+        if !bytes_read.is_null() {
+            // SAFETY: caller passed a writable out-pointer.
+            unsafe { *bytes_read = 0 };
+        }
+        return 1;
+    }
+    // Probing unmapped or `PROT_NONE` pages returns `FALSE` (`ERROR_PARTIAL_COPY`) instead of
+    // raising `SIGSEGV`, matching Windows `ReadProcessMemory` semantics.
+    let copied = if size > isize::MAX as usize {
+        0
+    } else {
+        // SAFETY: the caller's `buffer` holds `size` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+        // As in `write_self`.
+        let _opened = pengvin_linux::mem::dirty::open(buffer as usize, size);
+        pengvin_linux::mem::copy_from(base_address as usize, into)
+    };
+    if !bytes_read.is_null() {
+        // SAFETY: caller passed a writable out-pointer.
+        unsafe { *bytes_read = copied };
+    }
+    if copied < size {
+        set_last_error(299); // ERROR_PARTIAL_COPY
+        return 0;
+    }
+    1
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
+        "ReadProcessMemory" => ReadProcessMemory as *const () as usize,
+        "WriteProcessMemory" => WriteProcessMemory as *const () as usize,
+        "CreateProcessW" => CreateProcessW as *const () as usize,
+        "GetExitCodeProcess" => GetExitCodeProcess as *const () as usize,
+        "CreateFiber" => CreateFiber as *const () as usize,
+        "DeleteFiber" => DeleteFiber as *const () as usize,
+        "SwitchToFiber" => SwitchToFiber as *const () as usize,
+        "ConvertThreadToFiber" => ConvertThreadToFiber as *const () as usize,
+        "IsThreadAFiber" => IsThreadAFiber as *const () as usize,
+        "GetCurrentFiber" => GetCurrentFiber as *const () as usize,
+        "CreateToolhelp32Snapshot" => CreateToolhelp32Snapshot as *const () as usize,
+        "Thread32First" => Thread32First as *const () as usize,
+        "Thread32Next" => Thread32Next as *const () as usize,
+        "Module32FirstW" => Module32FirstW as *const () as usize,
+        "Module32NextW" => Module32NextW as *const () as usize,
+        "Module32FirstA" => Module32FirstA as *const () as usize,
+        "Module32NextA" => Module32NextA as *const () as usize,
+        "GetThreadContext" => GetThreadContext as *const () as usize,
+        "SetThreadContext" => SetThreadContext as *const () as usize,
+        "OpenProcess" => OpenProcess as *const () as usize,
+        "QueryFullProcessImageNameW" => QueryFullProcessImageNameW as *const () as usize,
+        "K32EnumProcessModules" => K32EnumProcessModules as *const () as usize,
+        "K32GetModuleInformation" => K32GetModuleInformation as *const () as usize,
+        "K32GetModuleBaseNameW" => K32GetModuleBaseNameW as *const () as usize,
+        "K32GetModuleBaseNameA" => K32GetModuleBaseNameA as *const () as usize,
+        "K32GetModuleFileNameExW" => K32GetModuleFileNameExW as *const () as usize,
+        "K32GetModuleFileNameExA" => K32GetModuleFileNameExA as *const () as usize,
+        // The extra filter-flag argument sits past the four the K32 form
+        // reads, so the Ex entry-point aliases safely.
+        "K32EnumProcessModulesEx" => K32EnumProcessModules as *const () as usize,
         "GetCurrentProcess" => GetCurrentProcess as *const () as usize,
         "GetCurrentProcessId" => GetCurrentProcessId as *const () as usize,
         "GetProcessId" => GetProcessId as *const () as usize,
@@ -3418,6 +4914,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "GetCurrentThreadId" => GetCurrentThreadId as *const () as usize,
         "GetThreadId" => GetThreadId as *const () as usize,
         "OpenThread" => OpenThread as *const () as usize,
+        "SetThreadStackGuarantee" => SetThreadStackGuarantee as *const () as usize,
         "GetCurrentThreadStackLimits" => GetCurrentThreadStackLimits as *const () as usize,
         "CreateThread" => CreateThread as *const () as usize,
         "CreateRemoteThreadEx" => CreateRemoteThreadEx as *const () as usize,
@@ -3444,9 +4941,11 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "FlsGetValue" => FlsGetValue as *const () as usize,
         "FlsSetValue" => FlsSetValue as *const () as usize,
         "GetNativeSystemInfo" => GetNativeSystemInfo as *const () as usize,
+        // api-ms-win-core-sysinfo routes to this slice (N04); the winmem
+        // arm serves kernel32's mixed-DLL route (N03). Both delegate here.
+        "GlobalMemoryStatusEx" => GlobalMemoryStatusEx as *const () as usize,
         "IsProcessorFeaturePresent" => IsProcessorFeaturePresent as *const () as usize,
         "FlushProcessWriteBuffers" => FlushProcessWriteBuffers as *const () as usize,
-        "GlobalMemoryStatusEx" => GlobalMemoryStatusEx as *const () as usize,
         "GetStartupInfoW" => GetStartupInfoW as *const () as usize,
         "InitializeProcThreadAttributeList" => {
             InitializeProcThreadAttributeList as *const () as usize
@@ -3483,7 +4982,9 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{CloseHandle, CreateEventW, SetEvent, WAIT_OBJECT_0, WaitForSingleObject, parked};
+    use crate::sync::{
+        CloseHandle, CreateEventW, SetEvent, WAIT_OBJECT_0, WaitForSingleObject, parked,
+    };
     use crate::time::INFINITE;
 
     static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -3675,12 +5176,19 @@ mod tests {
         assert_eq!(description_for_tid(tid), None);
 
         let description: Vec<u16> = "gust of wind\0".encode_utf16().collect();
-        assert_eq!(unsafe { SetThreadDescription(th, description.as_ptr()) }, S_OK);
+        assert_eq!(
+            unsafe { SetThreadDescription(th, description.as_ptr()) },
+            S_OK
+        );
         assert_eq!(description_for_tid(tid).as_deref(), Some("gust of wind"));
 
         GO.store(1, Ordering::SeqCst);
         assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-        assert_eq!(description_for_tid(tid), None, "an exited thread has no description");
+        assert_eq!(
+            description_for_tid(tid),
+            None,
+            "an exited thread has no description"
+        );
         assert_eq!(CloseHandle(th), TRUE);
     }
 
@@ -3708,7 +5216,11 @@ mod tests {
             pengvin_linux::thread::info(tid).is_none(),
             "the registration outlived ExitThread"
         );
-        assert_eq!(GIVEN_BACK.load(Ordering::SeqCst), 0x0E71, "FLS callbacks ran");
+        assert_eq!(
+            GIVEN_BACK.load(Ordering::SeqCst),
+            0x0E71,
+            "FLS callbacks ran"
+        );
         assert!(!THREADS_BY_TID.read().unwrap().contains_key(&tid));
         assert_eq!(FlsFree(idx), TRUE);
     }
@@ -3716,9 +5228,12 @@ mod tests {
     #[test]
     fn a_thread_started_on_a_teb_keeps_the_class_it_was_given() {
         let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let class = spawn_with_teb(pengvin_linux::thread::Class::Present, "host thread", 0, || {
-            pengvin_linux::thread::info(pengvin_linux::thread::tid()).map(|i| i.class)
-        })
+        let class = spawn_with_teb(
+            pengvin_linux::thread::Class::Present,
+            "host thread",
+            0,
+            || pengvin_linux::thread::info(pengvin_linux::thread::tid()).map(|i| i.class),
+        )
         .unwrap()
         .join()
         .unwrap();
@@ -3789,7 +5304,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(GIVEN_BACK.load(Ordering::SeqCst), 0x5EED);
-        assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), crate::sync::WAIT_ABANDONED);
+        assert_eq!(
+            WaitForSingleObject(mutex as HANDLE, 0),
+            crate::sync::WAIT_ABANDONED
+        );
         assert!(!THREADS_BY_TID.read().unwrap().contains_key(&tid));
         assert_eq!(FlsFree(idx), TRUE);
         assert_eq!(CloseHandle(mutex as HANDLE), TRUE);
@@ -3801,7 +5319,13 @@ mod tests {
         register_thread_hooks(None);
         let gs = || {
             let mut base = 0usize;
-            unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1004 as libc::c_long, &mut base as *mut usize) };
+            unsafe {
+                libc::syscall(
+                    libc::SYS_arch_prctl,
+                    0x1004 as libc::c_long,
+                    &mut base as *mut usize,
+                )
+            };
             base
         };
         let parent = std::thread::spawn(move || {
@@ -4094,6 +5618,65 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_held_only_by_one_region_whole() {
+        let regions: Vec<(usize, usize, String)> =
+            [(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)]
+                .map(|(start, end)| (start, end, String::new()))
+                .into();
+        let cases = [
+            ("the whole of a region", 0x1000, 0x1000, true),
+            ("up to a region's end", 0x1ff0, 0x10, true),
+            ("across two regions that touch", 0x1ff0, 0x11, false),
+            ("before the first", 0x0fff, 1, false),
+            ("in a gap", 0x3000, 1, false),
+            ("the last byte of the last", 0x5fff, 1, true),
+            ("past the last", 0x6000, 1, false),
+            ("nothing, inside a region", 0x2500, 0, true),
+            ("an address that wraps", usize::MAX - 1, 8, false),
+        ];
+        for (what, addr, len, want) in cases {
+            assert_eq!(region_holds(&regions, addr, len), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn only_images_on_a_64k_boundary_are_modules() {
+        const MAP: usize = 4 * IMAGE_ALIGNMENT;
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                MAP,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(map, libc::MAP_FAILED as usize);
+        let aligned = map.next_multiple_of(IMAGE_ALIGNMENT);
+        let off_boundary = aligned + IMAGE_ALIGNMENT + 0x1000;
+        for base in [aligned, off_boundary] {
+            // SAFETY: both lie inside the mapping above.
+            unsafe {
+                *(base as *mut u16) = 0x5A4D;
+                *((base + 0x3C) as *mut i32) = 0x80;
+                *((base + 0x80) as *mut u32) = 0x0000_4550;
+                *((base + 0x84) as *mut u16) = 0x8664;
+                // SizeOfImage, at 24 + 56 into the NT headers.
+                *((base + 0x80 + 24 + 56) as *mut u32) = 0x2000;
+            }
+        }
+        // A region of its own at each start, as the loader's per-section protections leave them.
+        for base in [aligned, off_boundary] {
+            unsafe { libc::mprotect(base as *mut c_void, 0x1000, libc::PROT_READ) };
+        }
+        let bases = module_bases(&memory_regions());
+        unsafe { libc::munmap(map as *mut c_void, MAP) };
+        assert!(bases.contains(&aligned), "the aligned image is a module");
+        assert!(!bases.contains(&off_boundary), "one off the boundary is not");
+    }
+
+    #[test]
     fn create_remote_thread_ex_refuses_group_affinity_it_cannot_apply() {
         unsafe extern "win64" fn must_not_run(param: *mut c_void) -> u32 {
             unsafe { &*(param as *const AtomicBool) }.store(true, Ordering::SeqCst);
@@ -4102,9 +5685,7 @@ mod tests {
 
         let allowed = get_affinity_mask_tid(0).unwrap();
         let in_set = allowed.isolate_lowest_one();
-        // A CPU number the machine does not have, so `sched_setaffinity` refuses it.
-        let configured = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as usize;
-        let mut cases = vec![
+        let cases = [
             GROUP_AFFINITY {
                 Mask: in_set,
                 Group: 1,
@@ -4121,13 +5702,6 @@ mod tests {
                 Reserved: [0; 3],
             },
         ];
-        if configured < usize::BITS as usize {
-            cases.push(GROUP_AFFINITY {
-                Mask: 1usize << (usize::BITS - 1),
-                Group: 0,
-                Reserved: [0; 3],
-            });
-        }
 
         for ga in cases {
             let mut list = new_attr_list(1);
@@ -4203,7 +5777,9 @@ mod tests {
         };
         assert!(!th.is_null());
 
-        parked::until("the spinner ticks", || shared.ticks.load(Ordering::Relaxed) >= 3);
+        parked::until("the spinner ticks", || {
+            shared.ticks.load(Ordering::Relaxed) >= 3
+        });
 
         assert_eq!(SuspendThread(th), 0);
         // The spinner makes no futex call of its own: this is the suspend handler holding it.
@@ -4286,6 +5862,59 @@ mod tests {
         assert_eq!(default_stack_reserve() % (64 * 1024), 0);
         set_default_stack_reserve(0);
         assert_eq!(default_stack_reserve(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn process_memory_calls_write_into_the_card_driver_s_watched_pages() {
+        use crate::winmem::tests::{DriverPages, serial};
+        const PAGE: usize = pengvin_linux::mem::PAGE;
+        let _serial = serial();
+        let pages = DriverPages::new();
+        let data: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+        let this = GetCurrentProcess();
+        let mut done = 0;
+        let (read, written) = (
+            pages.at as *mut c_void,
+            (pages.at + 2 * PAGE) as *mut c_void,
+        );
+        // SAFETY: committed read-write pages of the test and locals that outlive the calls.
+        unsafe {
+            let from = data.as_ptr().cast::<c_void>();
+            assert_eq!(ReadProcessMemory(this, from, read, PAGE, &mut done), 1);
+            assert_eq!(done, PAGE);
+            assert_eq!(WriteProcessMemory(this, written, from, PAGE, &mut done), 1);
+            assert_eq!(done, PAGE);
+            for at in [read, written] {
+                assert_eq!(std::slice::from_raw_parts(at.cast::<u8>(), PAGE), data);
+            }
+            assert_eq!(pages.listed(), [0, 2 * PAGE], "both read as written");
+
+            assert_eq!(
+                WriteProcessMemory(this, written, from, usize::MAX / 2 + 1, &mut done),
+                0
+            );
+            assert_eq!((done, last_error()), (0, 998), "no size of a buffer");
+        }
+    }
+
+    #[test]
+    fn a_stack_guarantee_answers_the_one_before() {
+        std::thread::spawn(|| {
+            let set = |size: u32| {
+                let mut size = size;
+                // SAFETY: a local to read and write.
+                let ok = unsafe { SetThreadStackGuarantee(&mut size) };
+                (ok, size)
+            };
+            assert_eq!(set(0x5000), (TRUE, 0));
+            assert_eq!(set(0), (TRUE, 0x5000));
+            assert_eq!(set(0x1000), (TRUE, 0x5000));
+            assert_eq!(set(0), (TRUE, 0x5000), "it did not shrink");
+            assert_eq!(set(u32::MAX).0, FALSE, "more than the stack");
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -4515,7 +6144,10 @@ mod tests {
             .map(|r| (r.ProcessorMask, r.Relationship, r.Payload))
             .collect();
         // CACHE_DESCRIPTOR: level, associativity, line size u16, size u32, then the type.
-        let cache = [u64::from_le_bytes([1, 12, 64, 0, 0, 0xC0, 0, 0]), CACHE_DATA as u64];
+        let cache = [
+            u64::from_le_bytes([1, 12, 64, 0, 0, 0xC0, 0, 0]),
+            CACHE_DATA as u64,
+        ];
         assert_eq!(
             got,
             [
@@ -4897,7 +6529,11 @@ mod tests {
             let gate = unsafe { &*(ctx as *const Gate) };
             DisassociateCurrentThreadFromCallback(inst);
             let _ = gate.started.send(());
-            let _ = gate.release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let _ = gate
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
         }
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -4910,7 +6546,9 @@ mod tests {
         let gate_ctx = Arc::into_raw(Arc::clone(&gate)) as *mut c_void;
         let work = unsafe { CreateThreadpoolWork(Some(detached), gate_ctx, ptr::null()) };
         unsafe { SubmitThreadpoolWork(work) };
-        started_rx.recv_timeout(Duration::from_secs(5)).expect("the callback starts");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the callback starts");
         let work_raw = work as usize;
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -4972,22 +6610,33 @@ mod tests {
                     )
                 };
                 assert_eq!(ok, TRUE);
-                worker.send((GetCurrentThreadId(), handle as usize)).unwrap();
+                worker
+                    .send((GetCurrentThreadId(), handle as usize))
+                    .unwrap();
                 rendezvous.wait();
             }));
         }
         let workers: Vec<(u32, usize)> = (0..JOBS)
-            .map(|_| worker_rx.recv_timeout(Duration::from_secs(5)).expect("a worker per job"))
+            .map(|_| {
+                worker_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("a worker per job")
+            })
             .collect();
         // A retiring worker signals its thread object after its hooks and its registry removal.
-        let retired = workers.iter().all(|&(_, h)| {
-            WaitForSingleObject(h as HANDLE, 5_000) == WAIT_OBJECT_0
-        });
+        let retired = workers
+            .iter()
+            .all(|&(_, h)| WaitForSingleObject(h as HANDLE, 5_000) == WAIT_OBJECT_0);
         register_thread_hooks(None);
         assert!(retired, "idle workers did not retire");
         assert_eq!(pool.lock_state().workers, 0);
         for &(tid, h) in &workers {
-            assert!(!THREADS_BY_TID.read().unwrap_or_else(|e| e.into_inner()).contains_key(&tid));
+            assert!(
+                !THREADS_BY_TID
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&tid)
+            );
             assert_eq!(CloseHandle(h as HANDLE), TRUE);
         }
 
@@ -4999,4 +6648,431 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fiber_switch_round_trip() {
+        static VALUE: AtomicU32 = AtomicU32::new(0);
+        static SELF_FIBER: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_SELF: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "win64" fn entry(param: *mut c_void) {
+            let host = param as usize;
+            VALUE.store(42, Ordering::Relaxed);
+            SEEN_SELF.store(unsafe { GetCurrentFiber() } as usize, Ordering::Relaxed);
+            unsafe { SwitchToFiber(host as HANDLE) };
+            VALUE.store(43, Ordering::Relaxed);
+            unsafe { SwitchToFiber(host as HANDLE) };
+        }
+
+        let host = unsafe { ConvertThreadToFiber(std::ptr::null_mut()) };
+        assert!(!host.is_null());
+        assert_eq!(unsafe { IsThreadAFiber() }, TRUE);
+        let fiber = unsafe { CreateFiber(0, entry as *const () as usize, host.cast::<c_void>()) };
+        assert!(!fiber.is_null());
+        SELF_FIBER.store(fiber as usize, Ordering::Relaxed);
+        unsafe { SwitchToFiber(fiber) };
+        assert_eq!(VALUE.load(Ordering::Relaxed), 42);
+        assert_eq!(SEEN_SELF.load(Ordering::Relaxed), SELF_FIBER.load(Ordering::Relaxed));
+        unsafe { SwitchToFiber(fiber) };
+        assert_eq!(VALUE.load(Ordering::Relaxed), 43);
+        unsafe { DeleteFiber(fiber) };
+    }
+
+    #[test]
+    fn fiber_data_published_in_teb() {
+        // The SDK-inline GetCurrentFiber reads TEB+0x20 (FiberData) directly
+        // — no import resolves it — so conversion and every switch must
+        // publish the running fiber there, not only host-side. The stack
+        // fields (+0x08/+0x10) follow the running fiber's stack likewise.
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_LO: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_HI: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "win64" fn entry(param: *mut c_void) {
+            let host = param as usize;
+            let teb = teb_base();
+            // SAFETY: the test TEB page stays mapped for the whole test.
+            unsafe {
+                SEEN.store((teb as *const usize).add(4).read(), Ordering::Relaxed);
+                SEEN_HI.store((teb as *const usize).add(1).read(), Ordering::Relaxed);
+                SEEN_LO.store((teb as *const usize).add(2).read(), Ordering::Relaxed);
+            }
+            unsafe { SwitchToFiber(host as HANDLE) };
+        }
+
+        // Restores this thread's GS on drop (including panic paths), so a
+        // failed assert cannot leave the harness thread with a dangling GS.
+        struct GsRestore(usize);
+        impl Drop for GsRestore {
+            fn drop(&mut self) {
+                // SAFETY: restoring the saved GS base of this test thread.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_arch_prctl,
+                        0x1001 as libc::c_long,
+                        self.0 as libc::c_ulong,
+                    );
+                }
+            }
+        }
+
+        let page = vec![0u8; 0x4_0000].into_boxed_slice();
+        let base = page.as_ptr() as usize;
+        let mut saved_gs = 0usize;
+        // SAFETY: get/set GS on this per-test thread; the guard restores it.
+        // The stand-in TEB's stack fields point inside the page mapping.
+        unsafe {
+            (base as *mut usize).add(1).write(base + 0x3_0000);
+            (base as *mut usize).add(2).write(base + 0x1000);
+            let rc = libc::syscall(
+                libc::SYS_arch_prctl,
+                0x1004 as libc::c_long,
+                &mut saved_gs as *mut usize as libc::c_ulong,
+            );
+            assert_eq!(rc, 0, "ARCH_GET_GS");
+            let rc =
+                libc::syscall(libc::SYS_arch_prctl, 0x1001 as libc::c_long, base as libc::c_ulong);
+            assert_eq!(rc, 0, "ARCH_SET_GS");
+        }
+        let _restore = GsRestore(saved_gs);
+        let read_field = |slot: usize| -> usize {
+            // SAFETY: the stand-in TEB page stays mapped.
+            unsafe { (base as *const usize).add(slot).read() }
+        };
+        let host = unsafe { ConvertThreadToFiber(std::ptr::null_mut()) };
+        assert!(!host.is_null());
+        assert_eq!(read_field(4), host as usize, "conversion publishes FiberData");
+        assert_eq!(read_field(1), base + 0x3_0000, "conversion keeps StackBase");
+        assert_eq!(read_field(2), base + 0x1000, "conversion keeps StackLimit");
+        let fiber =
+            unsafe { CreateFiber(0, entry as *const () as usize, host.cast::<c_void>()) };
+        assert!(!fiber.is_null());
+        unsafe { SwitchToFiber(fiber) };
+        assert_eq!(SEEN.load(Ordering::Relaxed), fiber as usize, "switch publishes FiberData");
+        assert_eq!(read_field(4), host as usize, "switch back restores FiberData");
+        let (lo, hi) = (SEEN_LO.load(Ordering::Relaxed), SEEN_HI.load(Ordering::Relaxed));
+        assert!(lo < hi, "fiber stack fields ordered: {lo:#x}..{hi:#x}");
+        assert_ne!(lo, base + 0x1000, "switch publishes the fiber stack, not the host stack");
+        assert_eq!(read_field(1), base + 0x3_0000, "switch back restores StackBase");
+        assert_eq!(read_field(2), base + 0x1000, "switch back restores StackLimit");
+        unsafe { DeleteFiber(fiber) };
+    }
+
+    #[test]
+    fn get_module_file_name_ex_returns_the_registered_path_truncated() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7ff0_1234_0000usize;
+        crate::loader::register_module_path(
+            base,
+            std::path::PathBuf::from("/mods/plugins/helper.dll"),
+        );
+        let process = GetCurrentProcess();
+        let mut buffer = [0xffffu16; 8];
+        let written = unsafe {
+            K32GetModuleFileNameExW(
+                process,
+                base as *mut c_void,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        };
+        let expected: Vec<u16> =
+            crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/helper.dll"))
+                .encode_utf16()
+                .collect();
+        assert_eq!(written as usize, buffer.len() - 1);
+        assert_eq!(&buffer[..buffer.len() - 1], &expected[..buffer.len() - 1]);
+        assert_eq!(buffer[buffer.len() - 1], 0);
+        // An unregistered, unmapped base is an invalid handle, not a path.
+        let mut narrow = [0u8; 16];
+        let missing = unsafe {
+            K32GetModuleFileNameExA(
+                process,
+                (base + 0x1000) as *mut c_void,
+                narrow.as_mut_ptr(),
+                narrow.len() as u32,
+            )
+        };
+        crate::loader::forget_module_path(base);
+        assert_eq!(missing, 0);
+    }
+
+    #[test]
+    fn module_snapshot_path_uses_the_full_module_path() {
+        let base = 0x7ff0_1234_0000usize;
+        crate::loader::register_module_path(
+            base,
+            std::path::PathBuf::from("/mods/plugins/ViceHook.dll"),
+        );
+        let snap = module_snap(crate::loader::ModuleImage {
+            base,
+            size: 0x100,
+            entry: 0x10,
+            name: "ViceHook.dll".into(),
+        });
+        crate::loader::forget_module_path(base);
+        assert_eq!(snap.name, "ViceHook.dll");
+        assert_eq!(
+            snap.path,
+            crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/ViceHook.dll"))
+        );
+    }
+
+    #[test]
+    fn module_images_prefer_the_loader_registry_and_parse_mapped_pe_fallback() {
+        let registered = vec![
+            crate::loader::ModuleImage {
+                base: 0x2000,
+                size: 0x200,
+                entry: 0x20,
+                name: "two.dll".into(),
+            },
+            crate::loader::ModuleImage {
+                base: 0x1000,
+                size: 0x100,
+                entry: 0x10,
+                name: "one.dll".into(),
+            },
+        ];
+        let images = module_images_with(Some(registered), &[]);
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| (image.base, image.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0x1000, "one.dll"), (0x2000, "two.dll")],
+            "the loader registry is used without a maps scan"
+        );
+
+        let mut storage = vec![0u8; IMAGE_ALIGNMENT + 0x2000];
+        let base = (storage.as_ptr() as usize).next_multiple_of(IMAGE_ALIGNMENT);
+        let offset = base - storage.as_ptr() as usize;
+        let pe = &mut storage[offset..offset + 0x2000];
+        pe[0..2].copy_from_slice(&0x5A4D_u16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x80_i32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        pe[opt + 16..opt + 20].copy_from_slice(&0x4321_u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
+        let regions = vec![(base, base + 0x2000, "/tmp/fake.exe".to_owned())];
+        let fallback = module_images_with(None, &regions);
+        assert_eq!(
+            fallback,
+            vec![crate::loader::ModuleImage {
+                base,
+                size: 0x3000,
+                entry: 0x4321,
+                name: "fake.exe".into(),
+            }],
+            "without a loader registry the maps fallback still finds a mapped PE"
+        );
+    }
+
+    #[test]
+    fn first_snapshot_entries_rewind_after_next() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let threads_handle = 0x7ff0_0000_1000usize as HANDLE;
+        let modules_handle = 0x7ff0_0000_2000usize as HANDLE;
+        {
+            let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+            snapshots.insert(
+                threads_handle as usize,
+                SnapshotData::Threads(vec![11, 22], 0),
+            );
+            snapshots.insert(
+                modules_handle as usize,
+                SnapshotData::Modules(
+                    vec![
+                        ModuleSnap {
+                            base: 0x1000,
+                            size: 0x100,
+                            name: "one.dll".into(),
+                            path: r"C:\one.dll".into(),
+                        },
+                        ModuleSnap {
+                            base: 0x2000,
+                            size: 0x200,
+                            name: "two.dll".into(),
+                            path: r"C:\two.dll".into(),
+                        },
+                    ],
+                    0,
+                ),
+            );
+        }
+        let mut thread_entry = [0u8; 28];
+        thread_entry[0..4].copy_from_slice(&28u32.to_ne_bytes());
+        let tid = |entry: &[u8]| u32::from_ne_bytes(entry[8..12].try_into().unwrap());
+        let mut wide_entry = [0u8; 1080];
+        wide_entry[0..4].copy_from_slice(&1080u32.to_ne_bytes());
+        let wide_name = |entry: &[u8]| {
+            let units: Vec<u16> = entry[48..560]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_ne_bytes(*pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            String::from_utf16_lossy(&units)
+        };
+        let mut ansi_entry = [0u8; 564];
+        ansi_entry[0..4].copy_from_slice(&564u32.to_ne_bytes());
+        let ansi_name = |entry: &[u8]| {
+            let bytes: Vec<u8> = entry[48..304]
+                .iter()
+                .copied()
+                .take_while(|&byte| byte != 0)
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        unsafe {
+            assert_eq!(Thread32First(threads_handle, thread_entry.as_mut_ptr()), 1);
+            assert_eq!(tid(&thread_entry), 11);
+            assert_eq!(Thread32Next(threads_handle, thread_entry.as_mut_ptr()), 1);
+            assert_eq!(tid(&thread_entry), 22);
+            assert_eq!(Thread32Next(threads_handle, thread_entry.as_mut_ptr()), 0);
+            assert_eq!(Thread32First(threads_handle, thread_entry.as_mut_ptr()), 1);
+            assert_eq!(tid(&thread_entry), 11, "First rewinds the thread snapshot");
+
+            assert_eq!(Module32FirstW(modules_handle, wide_entry.as_mut_ptr()), 1);
+            assert_eq!(wide_name(&wide_entry), "one.dll");
+            assert_eq!(Module32NextW(modules_handle, wide_entry.as_mut_ptr()), 1);
+            assert_eq!(wide_name(&wide_entry), "two.dll");
+            assert_eq!(Module32NextW(modules_handle, wide_entry.as_mut_ptr()), 0);
+            assert_eq!(Module32FirstW(modules_handle, wide_entry.as_mut_ptr()), 1);
+            assert_eq!(
+                wide_name(&wide_entry),
+                "one.dll",
+                "FirstW rewinds the snapshot"
+            );
+
+            assert_eq!(Module32FirstA(modules_handle, ansi_entry.as_mut_ptr()), 1);
+            assert_eq!(ansi_name(&ansi_entry), "one.dll");
+            assert_eq!(Module32NextA(modules_handle, ansi_entry.as_mut_ptr()), 1);
+            assert_eq!(ansi_name(&ansi_entry), "two.dll");
+            assert_eq!(Module32NextA(modules_handle, ansi_entry.as_mut_ptr()), 0);
+            assert_eq!(Module32FirstA(modules_handle, ansi_entry.as_mut_ptr()), 1);
+            assert_eq!(
+                ansi_name(&ansi_entry),
+                "one.dll",
+                "FirstA rewinds the snapshot"
+            );
+        }
+        let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        snapshots.remove(&(threads_handle as usize));
+        snapshots.remove(&(modules_handle as usize));
+    }
+
+    #[test]
+    fn create_fiber_places_a_prot_none_guard_page_below_usable_stack() {
+        unsafe extern "win64" fn noop_entry(_param: *mut c_void) {}
+        let handle = unsafe { CreateFiber(64 * 1024, noop_entry as *const () as usize, std::ptr::null_mut()) };
+        assert!(!handle.is_null());
+        let (stack_lo, stack_hi, guard_base) = {
+            let fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
+            let fiber = fibers.get(&(handle as usize)).expect("registered fiber");
+            let stack = fiber.stack.as_ref().expect("guarded stack");
+            (fiber.stack_lo, fiber.stack_hi, stack.base as usize)
+        };
+        assert!(stack_lo > guard_base, "guard page must precede stack_lo");
+        assert!(stack_hi >= stack_lo + 64 * 1024);
+        let mut byte = [0u8; 1];
+        let mut read = 0usize;
+        // Guard page is PROT_NONE so ReadProcessMemory must fail cleanly.
+        let guard_ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                guard_base as *const c_void,
+                byte.as_mut_ptr().cast(),
+                1,
+                &mut read,
+            )
+        };
+        assert_eq!(guard_ok, 0, "guard page must not be readable");
+        // Usable stack right above guard page is readable.
+        let stack_ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                stack_lo as *const c_void,
+                byte.as_mut_ptr().cast(),
+                1,
+                &mut read,
+            )
+        };
+        assert_ne!(stack_ok, 0, "usable fiber stack must be readable");
+        assert_eq!(read, 1);
+        let mut byte = 0u8;
+        let one = 1u8;
+        let mut written = 0usize;
+        // Usable stack is writable; the PROT_NONE guard refuses cleanly.
+        let write_ok = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                (&mut byte as *mut u8).cast(),
+                (&one as *const u8).cast(),
+                1,
+                &mut written,
+            )
+        };
+        assert_eq!(write_ok, 1);
+        assert_eq!((byte, written), (1, 1));
+        written = 0;
+        let guard_write = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                guard_base as *mut c_void,
+                (&one as *const u8).cast(),
+                1,
+                &mut written,
+            )
+        };
+        assert_eq!(guard_write, 0, "guard page must not be writable");
+        assert_eq!((last_error(), written), (998, 0));
+        unsafe { DeleteFiber(handle) };
+    }
+
+    #[test]
+    fn create_process_is_refused_and_current_process_reports_still_active() {
+        let mut code = 0u32;
+        assert_eq!(
+            unsafe { GetExitCodeProcess(GetCurrentProcess(), &mut code) },
+            1
+        );
+        assert_eq!(code, STILL_ACTIVE);
+        assert_eq!(
+            unsafe { GetExitCodeProcess(GetCurrentProcess(), std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        let refused = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(refused, 0);
+        assert_eq!(last_error(), 120);
+    }
+
+    #[test]
+    fn an_affinity_mask_naming_only_absent_processors_keeps_the_thread_alive() {
+        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if pengvin_linux::cpu::allowed().contains(63) {
+            return;
+        }
+        let before = get_affinity_mask_tid(0).expect("the calling thread has an affinity");
+        assert!(set_affinity_mask_tid(0, 1usize << 63), "the mask falls back to allowed processors");
+        let after = get_affinity_mask_tid(0).expect("the calling thread still has an affinity");
+        assert_ne!(after, 0);
+        assert_eq!(after & (1usize << 63), 0, "an absent processor was selected");
+        assert!(set_affinity_mask_tid(0, before), "the previous mask is restored");
+    }
 }

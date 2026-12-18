@@ -34,13 +34,6 @@ pub enum DenormIndependence {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopLevel {
-    TitleAddress,
-    /// In set 0's structure array (binding 65), in the row keyed by its title address (binding 64); needs indexed descriptors.
-    Slot,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LdsLimits {
     pub compute: u32,
@@ -73,11 +66,14 @@ impl Default for LdsLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub gfx: HostGfx,
+    pub mesh_via_compute: bool,
+    pub rdna1_compact_streams: bool,
+    pub rdna1_box_unroll: bool,
+    pub rdna1_box_keys: bool,
     pub descriptors: Descriptors,
     pub addresses: Addresses,
     pub wave64: Wave64,
     pub ray_nodes: RayNodes,
-    pub top_level: TopLevel,
     pub compute_derivative_groups: [bool; 2],
     /// `PackHalf2x16` may not round toward zero (Vulkan leaves it to the driver; RADV's does), so results are corrected.
     pub pack_half_not_rtz: bool,
@@ -106,6 +102,11 @@ pub struct Target {
     pub log2: bool,
     /// `shaderDenormFlushToZeroFloat32`; where it is missing or not settable for f32 alone, the translation flushes itself.
     pub flushes_f32_denormals: bool,
+    /// Startup-probed host hardware FTZ for f32 arithmetic/comparison/transcendental outputs when
+    /// `shaderDenormFlushToZeroFloat32` is false: dirty f32 inputs still flush via `fp_clean` (so
+    /// preserving ops and any driver constant-folding to algebraic identities never forward a
+    /// subnormal), while software output settles are elided.
+    pub partial_hw_f32_flush: bool,
     pub keeps_f32_denormals: bool,
     /// `denormBehaviorIndependence`: f32 flushes while halves and doubles keep denormals, as the console does.
     pub denorm_independence: DenormIndependence,
@@ -118,20 +119,31 @@ pub struct Target {
     pub split_utof: bool,
     /// RADV's saturating f32 to integer conversions (`RADV.alu`), defined for every source so no NIR pass folds them to poison.
     pub f2i_sat: bool,
+    /// RADV's single-precision add and multiply rounded toward zero (`RADV.alu`), which the console's ray nodes use;
+    /// without them [`RayNodes::Lowered`] works the rounding out. Hashed only with lowered nodes.
+    pub rtz_f32: bool,
+    /// Integer absolute values as `x < 0 ? -x : x` instead of GLSL `SAbs`: on Ada with driver 620.85.02, NVIDIA's
+    /// compiler leaves an all-zero instruction in the place of one `SAbs` of `TAA2`'s resolve (`7b1e86f0`), and the
+    /// card stops on it with Xid 13 "Illegal Instruction Encoding". Hashed only when set.
+    pub abs_as_select: bool,
     /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
+    pub fast_shaders: bool,
 }
 
 impl Default for Target {
     fn default() -> Self {
         Self {
             gfx: HostGfx::Gfx10_3,
+            mesh_via_compute: false,
+            rdna1_compact_streams: true,
+            rdna1_box_unroll: true,
+            rdna1_box_keys: true,
             descriptors: Descriptors::Raw,
             addresses: Addresses::Identity,
             wave64: Wave64::Native,
             ray_nodes: RayNodes::Native,
-            top_level: TopLevel::TitleAddress,
             compute_derivative_groups: [false; 2],
             pack_half_not_rtz: false,
             native_mix_f16: false,
@@ -148,17 +160,29 @@ impl Default for Target {
             turns: true,
             log2: true,
             flushes_f32_denormals: true,
+            partial_hw_f32_flush: false,
             keeps_f32_denormals: true,
             denorm_independence: DenormIndependence::Bits32Only,
             keeps_nan_payloads: true,
             split_utof: false,
             f2i_sat: false,
+            rtz_f32: false,
+            abs_as_select: false,
             quad_mask_word: false,
+            fast_shaders: true,
         }
     }
 }
 
 impl Target {
+    pub(super) fn rdna1_boxes(&self) -> bool {
+        self.gfx == HostGfx::Gfx10_1 && self.ray_nodes == RayNodes::Lowered && self.rtz_f32
+    }
+
+    pub(super) fn compact_mesh_streams(&self) -> bool {
+        self.gfx == HostGfx::Gfx10_1 && self.mesh_via_compute && self.rdna1_compact_streams
+    }
+
     pub fn native(&self) -> bool {
         self.native_lanes() && self.ray_nodes == RayNodes::Native
     }
@@ -173,9 +197,6 @@ impl Target {
         if self.addresses == Addresses::Rebased && self.descriptors == Descriptors::Raw {
             // The card reads title addresses in its own descriptor words unrebased; the arena's base and size are in set 0, which only indexed descriptors declare.
             Some("rebased addresses with raw descriptors (#755 U10: rebased takes indexed descriptors)")
-        } else if self.top_level == TopLevel::Slot && self.descriptors == Descriptors::Raw {
-            // The structure table is set 0's bindings 64 and 65, which raw descriptors do not have.
-            Some("structures bound by slot with raw descriptors (#1534 NV10b: slot takes indexed descriptors)")
         } else {
             None
         }
@@ -183,6 +204,10 @@ impl Target {
 
     pub fn declares_f32_flush(&self) -> bool {
         self.flushes_f32_denormals && self.denorm_independence != DenormIndependence::None
+    }
+
+    pub fn elides_arithmetic_f32_flush(&self) -> bool {
+        self.declares_f32_flush() || self.partial_hw_f32_flush
     }
 
     pub(super) fn hash_seams<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -198,24 +223,33 @@ impl Target {
         ]);
     }
 
-    /// Kept out of the extra facts, which are keyed whole and would change every key of a host with an extra fact set.
-    pub(super) fn hash_top_level<H: std::hash::Hasher>(&self, state: &mut H) {
-        if self.top_level == TopLevel::TitleAddress {
-            return;
-        }
-        state.write(b"pengvin-target-top-level-v1");
-        state.write(&[self.top_level as u8]);
-    }
-
     pub(super) fn hash_f2i_sat<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.f2i_sat {
             state.write(b"pengvin-target-f2i-sat-v1");
         }
     }
 
+    pub(super) fn hash_rtz_f32<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.rtz_f32 && self.ray_nodes == RayNodes::Lowered {
+            state.write(b"pengvin-target-rtz-f32-v1");
+        }
+    }
+
+    pub(super) fn hash_abs_as_select<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.abs_as_select {
+            state.write(b"pengvin-target-abs-as-select-v1");
+        }
+    }
+
     pub(super) fn hash_nvidia_shapes<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.nvidia_shapes {
             state.write(b"pengvin-target-nvidia-shapes-v1");
+        }
+    }
+
+    pub(super) fn hash_partial_hw_f32_flush<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.partial_hw_f32_flush {
+            state.write(b"pengvin-target-partial-hw-f32-flush-v1");
         }
     }
 
@@ -259,7 +293,7 @@ mod tests {
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
 
-    use super::{Addresses, Descriptors, HostGfx, RayNodes, Target, TopLevel, Wave64};
+    use super::{Addresses, Descriptors, HostGfx, RayNodes, Target, Wave64};
     use crate::harness::Mode;
     use crate::native::{ResourceType, RootType, UsedResource};
     use crate::spirv::{
@@ -433,9 +467,12 @@ mod tests {
             mesh_topology: MeshTopology::Lines,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_draws: false,
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
+            separate_sun_depth: false,
+            long_sun_depth: false,
             float_mode: 0xc3,
             entry_point: "entry".to_string(),
             strip_custom_ext_for_validation: true,
@@ -448,6 +485,7 @@ mod tests {
             })),
             card_formats: [271, 277],
             full_buffers: true,
+            gfx1151_buffers: false,
             card_missed: Some(281),
             card_range: Some((283, 293)),
             card_check: Some(307),
@@ -465,7 +503,10 @@ mod tests {
                 slot: 6,
             }]),
             rq_null_tlas_counter: None,
+            rq_part_off: None,
             variants: None,
+            pixel_offsets: None,
+            mesh_offset: None,
             pixel_reads: HashedPixelReads(None),
         }
     }
@@ -492,14 +533,29 @@ mod tests {
     }
 
     #[test]
-    fn native_targets_key_every_program_as_before() {
+    fn separate_sun_depth_does_not_reuse_the_atlas_translation() {
+        let original = ShaderOptions::default();
+        let separate = ShaderOptions { separate_sun_depth: true, ..original.clone() };
+        let keys = [original, separate].into_iter().flat_map(|opts| {
+            let extended = ShaderOptions { long_sun_depth: true, ..opts.clone() };
+            [bytes(&opts), bytes(&extended)]
+        });
+        assert_eq!(keys.collect::<HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn only_rdna3_programs_using_the_new_path_change_their_native_keys() {
         for program in [ShaderOptions::default(), every_field_set()] {
             let mut keys = HashSet::new();
             for target in native_targets() {
                 assert!(target.native());
                 let options = ShaderOptions { target, ..program.clone() };
                 let key = bytes(&options);
-                assert_eq!(key, bytes(&legacy(&options)), "{target:?}");
+                let mut expected = bytes(&legacy(&options));
+                if target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers && !program.full_buffers {
+                    expected.extend_from_slice(b"pengvin-rdna3-render-v1");
+                }
+                assert_eq!(key, expected, "{target:?}");
                 keys.insert(key);
             }
             assert_eq!(keys.len(), 3 * 256);
@@ -531,25 +587,14 @@ mod tests {
     }
 
     #[test]
-    fn top_level_by_slot_is_in_the_key_and_title_address_is_not() {
-        let nvidia = Target {
-            descriptors: Descriptors::Indexed,
-            addresses: Addresses::Rebased,
-            ray_nodes: RayNodes::Structures,
-            nvidia_shapes: true,
-            ..Target::default()
-        };
+    fn the_cards_toward_zero_arithmetic_keys_only_targets_that_lower_ray_nodes() {
+        let marker = b"pengvin-target-rtz-f32-v1".to_vec();
         for program in [ShaderOptions::default(), every_field_set()] {
-            assert_eq!(bytes(&program), bytes(&legacy(&program)));
-            for host in [Target::default(), nvidia] {
-                let off = ShaderOptions { target: Target { top_level: TopLevel::TitleAddress, ..host }, ..program.clone() };
-                let on = ShaderOptions { target: Target { top_level: TopLevel::Slot, ..host }, ..program.clone() };
-                assert_eq!(off.target, host);
-                assert_eq!(
-                    bytes(&on),
-                    [bytes(&off), b"pengvin-target-top-level-v1".to_vec(), vec![TopLevel::Slot as u8]].concat(),
-                    "{host:?}"
-                );
+            for ray_nodes in [RayNodes::Native, RayNodes::Lowered, RayNodes::Structures] {
+                let off = ShaderOptions { target: Target { ray_nodes, ..program.target }, ..program.clone() };
+                let on = ShaderOptions { target: Target { rtz_f32: true, ..off.target }, ..off.clone() };
+                let added = if ray_nodes == RayNodes::Lowered { marker.clone() } else { Vec::new() };
+                assert_eq!(bytes(&on), [bytes(&off), added].concat(), "{ray_nodes:?}");
             }
         }
     }

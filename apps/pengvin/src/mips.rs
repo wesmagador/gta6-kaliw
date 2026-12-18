@@ -1,7 +1,7 @@
 //! The mip functions run on the stream tick's thread under `g_tex_mip_lock`; the address getter and view writers on any thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -31,6 +31,7 @@ pub(crate) struct Layer {
     pub(crate) shown: fn(u64) -> Option<u32>,
     pub(crate) kind: fn(u64) -> Option<Kind>,
     pub(crate) release: fn(u64),
+    pub(crate) release_batch: fn(&[u64]),
     pub(crate) can_hold: fn(&streamed::Desc) -> bool,
     pub(crate) hand_out_loaded: fn(&Loaded) -> u64,
     pub(crate) level: fn(u64, u32, u32) -> Result<Plain, ReadError>,
@@ -52,6 +53,7 @@ impl Layer {
         shown: streamed::shown,
         kind: streamed::kind,
         release: streamed::release,
+        release_batch: streamed::release_batch,
         can_hold: streamed::can_hold,
         hand_out_loaded: streamed::hand_out_loaded,
         level: streamed::level,
@@ -62,12 +64,31 @@ impl Layer {
     };
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     small: Mutex<HashMap<u64, u32>>,
     cpu_read: Mutex<HashSet<u64>>,
     view_images: Mutex<Vec<Box<[u8]>>>,
     ramp: Mutex<HashMap<u64, Arc<[u8]>>>,
+    slot_drop: Box<[AtomicU8]>,
+    texinfo_drop: Mutex<HashMap<usize, u8>>,
+    texinfo_drop_len: AtomicUsize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            small: Mutex::default(),
+            cpu_read: Mutex::default(),
+            view_images: Mutex::default(),
+            ramp: Mutex::default(),
+            slot_drop: (0..=usize::from(u16::MAX))
+                .map(|_| AtomicU8::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            texinfo_drop: Mutex::default(),
+            texinfo_drop_len: AtomicUsize::new(0),
+        }
+    }
 }
 
 pub(crate) struct At {
@@ -80,7 +101,13 @@ pub(crate) struct At {
 
 static AT: OnceLock<At> = OnceLock::new();
 
-pub use lod_scale::set_lod_scale;
+/// The top levels every streamed texture goes without: 0 full detail, 1 half its size, 2 a quarter.
+static DETAIL_DROP: AtomicU8 = AtomicU8::new(0);
+
+/// `display.texture_detail`: requests the title makes from now on ask for `drop` fewer top levels.
+pub fn set_texture_detail(drop: u8) {
+    DETAIL_DROP.store(drop.min(2), Ordering::Relaxed);
+}
 
 fn at() -> &'static At {
     AT.get()
@@ -244,7 +271,9 @@ impl At {
             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
             let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(self.f(c.read));
-            f(file, file_offset, destination as u64, 0, u64::from(size));
+            pengvin_hle::modules::dstorage::texture_levels(|| {
+                f(file, file_offset, destination as u64, 0, u64::from(size))
+            });
         }
     }
     fn take_storage(&self, texture: u64, from: u64) {
@@ -551,7 +580,7 @@ fn stop<T>(done: Done<T>) -> T {
         if streamed::started() {
             tracing::info!("{}", streamed::stats().line());
         }
-        std::process::abort()
+        pengvin_linux::sys::abort_now()
     })
 }
 

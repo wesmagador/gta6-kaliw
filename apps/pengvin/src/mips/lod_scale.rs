@@ -1,5 +1,5 @@
-//! View Distance: writes the title's `advancedGraphics.lodScale` into its settings in memory. The pause menu's row
-//! sets it; `dev.lod_scale` overrides the row.
+//! Level of Detail: writes the title's `advancedGraphics.lodScale`, `graphics.lod_scale` or its preset's, into its
+//! settings in memory at launch. Once the pause menu's row changes it, `SettingsManager::set` carries it instead.
 //!
 //! The title keeps its settings manager behind `g_settings_manager_holder` (+8 the manager). The manager holds four
 //! copies of the settings, at +0xC98, +0x1390, +0x1A88 and +0x2180, each with `advancedGraphics` at +0x90; in it
@@ -10,31 +10,26 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{At, get};
+use crate::pengvin_menu::config;
 
 const HOLDER: usize = 0xAAD_3CE0;
 const COPIES: [usize; 4] = [0xC98, 0x1390, 0x1A88, 0x2180];
 const ADVANCED: usize = 0x90;
 
-static LOD_SCALE: AtomicU32 = AtomicU32::new(0);
 /// The value last logged, so each new one is logged once.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// Set once a value other than the title's own was written: from then on 1.0 is written back too.
 static WROTE: AtomicBool = AtomicBool::new(false);
 
-pub fn set_lod_scale(scale: Option<f32>) {
-    LOD_SCALE.store(scale.map_or(0, f32::to_bits), Ordering::Relaxed);
+/// The lodScale to write now: the launch value, until the row is changed.
+fn wanted(picked: bool, launch: f32) -> Option<f32> {
+    (!picked).then_some(launch)
 }
 
 pub(super) fn apply(t: &At) {
-    let bits = LOD_SCALE.load(Ordering::Relaxed);
-    let scale = if bits != 0 {
-        f32::from_bits(bits)
-    } else if crate::pengvin_menu::config::picked_view_distance() {
-        // The menu's change goes through `SettingsManager::set` (pengvin_menu::engine), which sees it only if the
-        // copies still hold the old value.
+    // A pick goes through `SettingsManager::set` (pengvin_menu::engine), which sees it only if the copies still hold the old value.
+    let Some(scale) = wanted(config::picked_lod_scale(), config::lod_scale()) else {
         return;
-    } else {
-        crate::pengvin_menu::config::view_distance()
     };
     if scale == 1.0 && !WROTE.load(Ordering::Relaxed) {
         return;
@@ -64,6 +59,19 @@ pub(super) fn apply(t: &At) {
                 ((advanced + 0x44) as *mut f32).write_unaligned(scale);
                 WROTE.store(true, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launch_value_gives_way_to_a_pick() {
+        let cases = [("the launch value", false, Some(2.0)), ("a pick goes through the settings manager", true, None)];
+        for (name, picked, want) in cases {
+            assert_eq!(wanted(picked, 2.0), want, "case {name}");
         }
     }
 }

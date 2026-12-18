@@ -5,15 +5,16 @@
 
 pub(crate) mod cli;
 pub(crate) mod export;
+pub(crate) mod matrix;
 pub(crate) mod provenance;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
+pub use pengvin_core::measurement::benchmark::Segment;
 pub(crate) mod stats;
-pub(crate) mod validity;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug)]
 pub enum Error {
@@ -64,14 +65,6 @@ pub struct MonotonicNs(pub u64);
 #[serde(rename_all = "snake_case")]
 pub enum Clock {
     Monotonic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Segment {
-    Warmup,
-    Measured,
-    Cooldown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +126,10 @@ pub enum EventKind {
     FocusRun {
         losses: Vec<FocusLoss>,
     },
+    ShownRun {
+        timestamps_ns: Vec<u64>,
+        generated_count: Option<u64>,
+    },
     CameraRetaken,
     RouteAborted,
     RunEnded {
@@ -158,30 +155,7 @@ impl FocusLoss {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PresentWork {
-    pub draws: u64,
-    pub urgent_compiles: u64,
-    pub urgent_links: u64,
-    pub hold_ns: u64,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PresentTiming {
-    pub cpu_busy_ns: Option<u64>,
-    pub gpu_busy_ns: Option<u64>,
-    pub gpu_span_ns: Option<u64>,
-    pub gfx_busy_ns: Option<u64>,
-    pub gpu_status: GpuTimingStatus,
-    pub title_queries_lost: u64,
-    pub composition_gpu_span_ns: Option<u64>,
-    pub composition_query_lost: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hud_cpu_present_ns: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hud_gpu_compose_ns: Option<u64>,
-}
+pub use pengvin_core::measurement::{GpuTimingStatus, PresentTiming, PresentWork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudLevel {
@@ -220,16 +194,6 @@ impl Evidence {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GpuTimingStatus {
-    Measured,
-    #[default]
-    IncompleteWindow,
-    MissingQuery,
-    NoCommonDomain,
-}
-
 impl From<pengvin_gpu::frame::PresentSample> for Event {
     fn from(sample: pengvin_gpu::frame::PresentSample) -> Self {
         use pengvin_gpu::frame::{GpuTimingStatus as RuntimeStatus, PresentOutcome as GpuOutcome};
@@ -252,6 +216,7 @@ impl From<pengvin_gpu::frame::PresentSample> for Event {
                     hold_ns: sample.hold_ns,
                 }),
                 timing: PresentTiming {
+                    sim_to_present_ns: sample.timing.sim_to_present_ns,
                     cpu_busy_ns: sample.timing.cpu_busy_ns,
                     gpu_busy_ns: sample.timing.gpu_busy_ns,
                     gpu_span_ns: sample.timing.gpu_span_ns,
@@ -271,156 +236,6 @@ impl From<pengvin_gpu::frame::PresentSample> for Event {
             },
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Gtt {
-    Measured { percent: f64 },
-    NotApplicable,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RunChecks {
-    pub instruments_off: Option<bool>,
-    pub card_faults: Option<u64>,
-    pub peak_psi_some_avg10: Option<f64>,
-    pub peak_vram_percent: Option<f64>,
-    pub peak_gtt: Option<Gtt>,
-    /// Whether the PengVIn page changed a shared display key between boot and this run's start.
-    #[serde(default)]
-    pub display_changed: Option<bool>,
-}
-
-impl RunChecks {
-    fn observed(self) -> Self {
-        let valid = |value: &f64| value.is_finite() && *value >= 0.0;
-        Self {
-            peak_psi_some_avg10: self.peak_psi_some_avg10.filter(valid),
-            peak_vram_percent: self.peak_vram_percent.filter(valid),
-            peak_gtt: self.peak_gtt.filter(|value| match value {
-                Gtt::Measured { percent } => valid(percent),
-                Gtt::NotApplicable => true,
-            }),
-            ..self
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Reason {
-    Interrupted,
-    TitleFailed,
-    DeviceLost,
-    RouteMismatch,
-    RouteAborted,
-    CameraRetaken,
-    PresentRejected,
-    SettingsMismatch,
-    Uncertified,
-    RouteUnqualified,
-    InstrumentsOn,
-    CardFault,
-    UrgentCompile,
-    MemoryPressure,
-    VramNearLimit,
-    GttNearLimit,
-    HudChanged,
-    DisplayChanged,
-    FocusLost,
-    MissingRunEnd,
-    MissingSamples,
-    MissingProvenance,
-    InvalidSegments,
-    InvalidPresentSequence,
-    EventLoss,
-    IncompleteFlush,
-    MissingLaunchSnapshot,
-    MissingInstruments,
-    MissingDisplayCheck,
-    MissingCardFaults,
-    MissingUrgentCompiles,
-    MissingMemoryPressure,
-    MissingVram,
-    MissingGtt,
-    MissingHudTiming,
-    ExportFailed,
-}
-
-impl Reason {
-    pub fn missing_evidence(self) -> bool {
-        matches!(
-            self,
-            Self::MissingRunEnd
-                | Self::MissingSamples
-                | Self::MissingProvenance
-                | Self::InvalidSegments
-                | Self::InvalidPresentSequence
-                | Self::EventLoss
-                | Self::IncompleteFlush
-                | Self::MissingLaunchSnapshot
-                | Self::MissingInstruments
-                | Self::MissingDisplayCheck
-                | Self::MissingCardFaults
-                | Self::MissingUrgentCompiles
-                | Self::MissingMemoryPressure
-                | Self::MissingVram
-                | Self::MissingGtt
-                | Self::MissingHudTiming
-        )
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Interrupted => "Run interrupted",
-            Self::TitleFailed => "The title stopped unexpectedly",
-            Self::DeviceLost => "GPU device lost",
-            Self::RouteMismatch => "Unexpected benchmark route",
-            Self::RouteAborted => "Route interrupted",
-            Self::CameraRetaken => "Camera control interrupted",
-            Self::PresentRejected => "Frame presentation failed",
-            Self::SettingsMismatch => "Benchmark settings mismatch",
-            Self::Uncertified => "Route not certified",
-            Self::RouteUnqualified => "Custom route",
-            Self::InstrumentsOn => "Diagnostics enabled",
-            Self::CardFault => "GPU fault detected",
-            Self::UrgentCompile => "Shader compilation during measurement",
-            Self::MemoryPressure => "High memory pressure",
-            Self::VramNearLimit => "VRAM usage near capacity",
-            Self::GttNearLimit => "GTT usage near capacity",
-            Self::HudChanged => "Performance HUD changed",
-            Self::DisplayChanged => "Display settings changed since launch",
-            Self::FocusLost => "Window lost focus",
-            Self::MissingRunEnd => "Run completion not recorded",
-            Self::MissingSamples => "Missing frame samples",
-            Self::MissingProvenance => "Incomplete run information",
-            Self::InvalidSegments => "Incomplete benchmark segments",
-            Self::InvalidPresentSequence => "Inconsistent frame sequence",
-            Self::EventLoss => "Missing benchmark events",
-            Self::IncompleteFlush => "Incomplete event recording",
-            Self::MissingLaunchSnapshot => "Launch settings unavailable",
-            Self::MissingInstruments => "Profiling status unknown",
-            Self::MissingDisplayCheck => "Display settings unavailable",
-            Self::MissingCardFaults => "GPU fault data unavailable",
-            Self::MissingUrgentCompiles => "Shader compilation data unavailable",
-            Self::MissingMemoryPressure => "Memory pressure data unavailable",
-            Self::MissingVram => "VRAM usage unavailable",
-            Self::MissingGtt => "GTT usage unavailable",
-            Self::MissingHudTiming => "HUD timing unavailable",
-            Self::ExportFailed => "Report not saved",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Verdict {
-    Yes,
-    #[serde(alias = "not_shown")]
-    No {
-        reasons: Vec<Reason>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,26 +302,7 @@ pub struct Evidence {
     pub clock: Clock,
     pub provenance: Provenance,
     pub launch_snapshot: Option<provenance::LaunchSnapshot>,
-    pub checks: RunChecks,
-    pub requirements: Requirements,
     pub events: Vec<Event>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Requirements {
-    pub route_hash: RouteHash,
-    pub qualification: RouteQualification,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum RouteQualification {
-    OfflineCertified { offline_report_digest: String },
-    Uncertified,
-    Manual,
-    Passed { geometry_hash: String },
-    Failed { geometry_hash: Option<String> },
-    NotShown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -524,9 +320,23 @@ pub struct Statistics {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShownStatistics {
+    pub interval_count: u64,
+    pub mean_fps: f64,
+    pub low_1_percent_fps: Option<f64>,
+    pub low_0_1_percent_fps: Option<f64>,
+    pub median_frame_ms: f64,
+    pub p99_frame_ms: Option<f64>,
+    pub p999_frame_ms: Option<f64>,
+    pub max_frame_ms: f64,
+    pub generated_frames: Option<u64>,
+    pub pacing_jitter_ms: f64,
+    pub pacing_p95_delta_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub schema_version: u32,
     pub evidence: Evidence,
-    pub verdict: Verdict,
     pub statistics: Option<Statistics>,
 }

@@ -7,19 +7,20 @@ pub use crate::modules::gameinput::KeyScript;
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub skip_bink: SkipBink,
+    /// `title.add_ons`: every add-on the title asks the store about is owned; off, none is.
+    pub add_ons: bool,
     pub text_entry: fn(&TextEntry) -> Option<String>,
     pub frame_generation: bool,
-    /// `display.dlss = "m"`: where d4r's engine and the preset M model are; `None` when off.
+    /// `display.upscaler = "dlss"`: where d4r's engine and the preset M model are; `None` when off.
     pub dlss: Option<pengvin_gpu::external::dlss::Files>,
     pub mute: bool,
     pub speakers: Speakers,
     pub keyboard_mouse: bool,
+    pub background_gamepad: bool,
     pub mouse_sensitivity: Sensitivity,
     pub mouse_aim_sensitivity: Sensitivity,
     pub fly: Option<Fly>,
     pub fly_where: bool,
-    /// `dev.fsr_sharpness`: the sharpening AMD's upscaler gets in place of the title's (none: the title's).
-    pub fsr_sharpness: Option<FsrSharpness>,
     pub keys: Keys,
 }
 
@@ -61,15 +62,24 @@ pub struct Keys {
 
 pengvin_core::bounded!(
     /// FSR's RCAS strength: 0 sharpens nothing, 1 the most.
-    pub struct FsrSharpness(f32),
+    pub struct FsrSharpness(f32) = 0.0,
     strength if (0.0..=1.0).contains(&strength),
-    "a strength from 0.0 to 1.0"
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
 );
 
 pengvin_core::bounded!(
     pub struct Sensitivity(f32) = 1.0,
     scale if scale.is_finite() && scale >= 0.05,
     "a scale from 0.05 up"
+);
+
+pengvin_core::bounded!(
+    /// Controller rumble motor strength: 0.0 turns rumble off, 1.0 leaves it at the title's level.
+    pub struct RumbleStrength(f32) = 1.0,
+    level if (0.0..=1.0).contains(&level),
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
 );
 
 static SETTINGS: Installed<Settings> = Installed::new();

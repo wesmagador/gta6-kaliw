@@ -1,20 +1,22 @@
-//! Words name one handle: the slot map tells copies apart only by their words, so placeholders get distinct `MIN_LOD` clamps ([`Placeholders`]) lest two handles' views share copies.
+//! A table write with no known source identifies a handle only by its words.
+//! Placeholders therefore get distinct `MIN_LOD` clamps ([`Placeholders`]).
+//! Within one handle, several views can clamp to the same words. Follow the
+//! view at each slot we publish or copy so they can separate on the next show.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::Arc;
 use pengvin_probe::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 
 use pengvin_linux::title::{self, Bits};
-use pengvin_shader::HostGfx;
 
 use super::HandleView;
-use super::seam::{Card, Gone, HandleViews};
+use super::seam::{BatchEndState, Card, Gone, HandleViews};
 use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::descriptors::native::NativeDescriptors;
 use crate::d3d12x::host_textures::{HostTexture, PreparedView};
-use crate::d3d12x::slot_map::FastMap;
+use crate::d3d12x::slot_map::{self, FastMap, HandleSlot, HeldSlot, HeldSlots};
 use crate::d3d12x::textures::ImageViewKey;
 use crate::resource::ResourceDesc;
 use crate::vk::NativeImage;
@@ -50,18 +52,17 @@ const COUNTS: usize = 10;
 
 const SWEEPS: usize = 2;
 
-type Holders = SmallVec<[u64; 4]>;
-
 struct Show {
-    by_words: Option<FastMap<[u32; 8], Holders>>,
-    moved: SmallVec<[Moved; 1]>,
+    holders: Option<HeldSlots>,
+    moved: SmallVec<[Moved; 4]>,
+    drained: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Moved {
     view: VkImageView,
     words: [u32; 8],
-    now: Option<(ImageSlotWords, u32)>,
+    now: Option<HandleSlot>,
 }
 
 struct Pin {
@@ -70,13 +71,19 @@ struct Pin {
     since: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct PendingEnd {
+    moved: SmallVec<[Moved; 4]>,
+    pins: Vec<Pin>,
+}
+
 pub(crate) struct NativeViews {
     ctx: &'static VkContext,
     native: &'static NativeDescriptors,
-    host_gfx: HostGfx,
     placeholders: Mutex<Placeholders>,
     shows: Mutex<FastMap<u64, Show>>,
     pins: Mutex<FastMap<u64, Vec<Pin>>>,
+    pins_len: AtomicUsize,
     counts: [AtomicU64; COUNTS],
     #[cfg(test)]
     after_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -87,18 +94,14 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NativeViews {
-    pub(crate) fn new(
-        ctx: &'static VkContext,
-        native: &'static NativeDescriptors,
-        host_gfx: HostGfx,
-    ) -> Self {
+    pub(crate) fn new(ctx: &'static VkContext, native: &'static NativeDescriptors) -> Self {
         Self {
             ctx,
             native,
-            host_gfx,
             placeholders: Mutex::new(Placeholders::default()),
             shows: Mutex::new(FastMap::default()),
             pins: Mutex::new(FastMap::default()),
+            pins_len: AtomicUsize::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             after_read: Mutex::new(None),
@@ -127,40 +130,35 @@ impl NativeViews {
 
     /// Drains the title's table-write log before the holders are read, so a slot its writers filled since the last drain is a holder too.
     fn drain(&self) {
-        crate::d3d12x::slot_map::drain_table_log();
+        slot_map::drain_table_log();
     }
 
     fn prepare(&self, view: VkImageView) -> PreparedView {
-        let words = self.native.sampled_image_tsharp(view).map(|host| self.host_gfx.title_tsharp(host));
+        let words = self.native.sampled_image_tsharp(view);
         PreparedView { view, words }
     }
 
-    fn holders(&self, handle: u64, words: &[u32; 8]) -> Holders {
-        let showing = {
+    fn holders(&self, handle: u64, words: &[u32; 8], view: VkImageView) -> HeldSlots {
+        let (showing, already_drained) = {
             let mut shows = locked(&self.shows);
             if let Some(show) = shows.get_mut(&handle) {
-                if let Some(by) = show.by_words.as_mut() {
-                    return by.remove(words).unwrap_or_default();
+                if let Some(by) = show.holders.as_mut() {
+                    return slot_map::take_view(by, words, view);
                 }
-                true
+                (true, show.drained)
             } else {
-                false
+                (false, false)
             }
         };
-        self.drain();
-        let mut out = Holders::new();
-        let mut rest = FastMap::<_, Holders>::default();
-        for (at, held) in crate::d3d12x::slot_map::held_by(handle) {
-            if held == *words {
-                out.push(at);
-            } else if showing {
-                rest.entry(held).or_default().push(at);
-            }
+        if !already_drained {
+            self.drain();
         }
+        let mut rest = slot_map::held_by(handle);
+        let out = slot_map::take_view(&mut rest, words, view);
         if showing {
             self.after_read();
             if let Some(show) = locked(&self.shows).get_mut(&handle) {
-                show.by_words = Some(rest);
+                show.holders = Some(rest);
             }
         }
         out
@@ -185,17 +183,16 @@ impl NativeViews {
     fn rewrite(
         &self,
         handle: u64,
-        holders: &[u64],
-        old: &[u32; 8],
-        now: Option<(ImageSlotWords, u32)>,
+        holders: &[HeldSlot],
+        now: Option<HandleSlot>,
     ) -> usize {
         let mut done = 0;
-        for &at in holders {
-            let slot = now.map_or([0; 8], |(w, _)| w.slot);
-            let wrote = crate::d3d12x::slot_map::rewrite_handle_slot(
-                at,
+        for old in holders {
+            let at = old.at;
+            let slot = now.map_or([0; 8], |s| s.words);
+            let wrote = slot_map::rewrite_handle_slot(
                 old,
-                now.map(|(w, first)| (w.slot, handle, first)),
+                now,
                 handle,
                 || {
                     // Guarded: the title may have made the holder's page read-only since it was
@@ -219,18 +216,25 @@ impl NativeViews {
         done
     }
 
-    fn sweep(&self, handle: u64, targets: &[Moved]) -> HashSet<[u32; 8]> {
+    fn sweep(&self, handle: u64, targets: &[Moved], already_drained: bool) -> HashSet<[u32; 8]> {
         for sweep in 0..=SWEEPS {
-            self.drain();
-            let (holders, complete) = crate::d3d12x::slot_map::read_holders(handle);
+            if !(already_drained && sweep == 0) {
+                self.drain();
+            }
+            let (holders, complete) = slot_map::read_holders(handle);
             if !complete {
                 return targets.iter().map(|m| m.words).collect();
             }
-            let found: SmallVec<[(u64, &Moved); 4]> = holders
+            let found: SmallVec<[(HeldSlot, &Moved); 2]> = holders
                 .into_iter()
-                .filter_map(|(at, held)| {
-                    let target = targets.iter().find(|m| m.words == held)?;
-                    Some((at, target))
+                .filter_map(|held| {
+                    // A late table copy can replace a direct store with different words.
+                    // Prefer its recorded view when both still agree.
+                    let target = targets
+                        .iter()
+                        .find(|m| m.words == held.words && m.view == held.view)
+                        .or_else(|| targets.iter().find(|m| m.words == held.words))?;
+                    Some((held, target))
                 })
                 .collect();
             self.after_read();
@@ -240,125 +244,46 @@ impl NativeViews {
             if sweep == SWEEPS {
                 return found.iter().map(|(_, m)| m.words).collect();
             }
-            for (at, m) in found {
-                let done = self.rewrite(handle, &[at], &m.words, m.now);
+            for (slot, m) in found {
+                let done = self.rewrite(handle, &[slot], m.now);
                 self.count(SWEPT, done as u64);
             }
         }
         HashSet::new()
     }
-}
 
-impl Card for NativeViews {
-    type Texture = HostTexture;
-    type View = PreparedView;
-
-    fn levels(&self, texture: &HostTexture) -> u32 {
-        texture.desc().mip_levels.max(1)
+    fn take_pins(&self, handle: u64) -> Vec<Pin> {
+        if self.pins_len.load(Acquire) != 0 {
+            let mut map = locked(&self.pins);
+            let removed = map.remove(&handle).unwrap_or_default();
+            self.pins_len.store(map.len(), Release);
+            removed
+        } else {
+            Vec::new()
+        }
     }
 
-    fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<PreparedView> {
-        texture.take_ready(key).or_else(|| {
-            super::card::sampled_view(self.ctx, texture.image()?, key).map(|view| self.prepare(view))
-        })
-    }
-
-    fn make_ready(&self, texture: &HostTexture, keys: &[ImageViewKey]) {
-        texture.make_ready(keys, |image, key| {
-            super::card::sampled_view(self.ctx, image, key).map(|view| self.prepare(view))
-        });
-    }
-
-    fn unused_ready(&self, texture: &HostTexture) -> Vec<PreparedView> {
-        texture.unused_ready()
-    }
-
-    fn placeholder(&self, key: &ImageViewKey) -> Option<PreparedView> {
-        let view = locked(&self.placeholders).make(self.ctx, key, &|what| self.count(what, 1))?;
-        self.count(PLACEHOLDERS, 1);
-        Some(self.prepare(view))
-    }
-
-    fn words(
-        &self,
-        host: PreparedView,
-        _: Option<&Arc<HostTexture>>,
-        _: &HandleView,
-        _: u64,
-    ) -> Option<ImageSlotWords> {
-        Some(ImageSlotWords { slot: host.words? })
-    }
-
-    /// The words are entered in the slot map under the handle's key, under its shard lock, with
-    /// the write.
-    fn store(
-        &self,
-        at: u64,
-        view: &HandleView,
-        texture: Option<&Arc<HostTexture>>,
-        words: &[u32; 8],
-        store: &mut dyn FnMut(),
-    ) {
-        let first = texture.map_or(0, |t| t.first());
-        crate::d3d12x::slot_map::publish_handle_view(
-            at,
-            *words,
-            view.handle,
-            first,
-            view.handle,
-            store,
-        );
-    }
-
-    fn repoint(
-        &self,
-        handle: u64,
-        old: PreparedView,
-        new: PreparedView,
-        _: Option<&Arc<HostTexture>>,
-        texture: &Arc<HostTexture>,
-    ) -> usize {
-        let (Some(was), Some(now)) = (old.words, new.words) else {
-            return 0;
-        };
-        let now = Some((ImageSlotWords { slot: now }, texture.first()));
-        let holders = self.holders(handle, &was);
-        let done = self.rewrite(handle, &holders, &was, now);
-        self.count(REWRITTEN, done as u64);
-        self.moved(handle, Moved { view: old.view, words: was, now });
-        done
-    }
-
-    fn unregister(&self, handle: u64, view: PreparedView) {
-        let Some(was) = view.words else {
-            return;
-        };
-        let holders = self.holders(handle, &was);
-        let done = self.rewrite(handle, &holders, &was, None);
-        self.count(CLEARED, done as u64);
-        self.moved(handle, Moved { view: view.view, words: was, now: None });
-    }
-
-    fn begin(&self, handle: u64) {
-        locked(&self.shows).insert(
-            handle,
-            Show {
-                by_words: None,
-                moved: SmallVec::new(),
-            },
-        );
-    }
-
-    fn end(&self, handle: u64, gone: &mut Gone<Self>) {
-        let mut targets = locked(&self.shows)
+    fn finish_show(&self, handle: u64, gone: &mut Gone<Self>) {
+        let targets = locked(&self.shows)
             .remove(&handle)
             .map(|show| show.moved)
             .unwrap_or_default();
-        let mut pins = locked(&self.pins).remove(&handle).unwrap_or_default();
+        let pins = self.take_pins(handle);
+        self.finish_targets(handle, targets, pins, gone, false);
+    }
+
+    fn finish_targets(
+        &self,
+        handle: u64,
+        mut targets: SmallVec<[Moved; 4]>,
+        mut pins: Vec<Pin>,
+        gone: &mut Gone<Self>,
+        already_drained: bool,
+    ) {
         let moved = targets.len();
         for pin in &mut pins {
-            if let Some((words, _)) = pin.moved.now
-                && let Some(next) = targets[..moved].iter().find(|m| m.words == words.slot)
+            if let Some(now) = pin.moved.now
+                && let Some(next) = targets[..moved].iter().find(|m| m.view == now.view)
             {
                 pin.moved.now = next.now;
             }
@@ -367,7 +292,7 @@ impl Card for NativeViews {
         if targets.is_empty() {
             return;
         }
-        let left = self.sweep(handle, &targets);
+        let left = self.sweep(handle, &targets, already_drained);
         if !left.is_empty() {
             gone.views.retain(|view| {
                 let Some(&target) = targets[..moved].iter().find(|m| m.view == view.view) else {
@@ -397,22 +322,250 @@ impl Card for NativeViews {
             }
         }
         if !pins.is_empty() {
-            locked(&self.pins).insert(handle, pins);
+            let mut map = locked(&self.pins);
+            map.entry(handle).or_default().extend(pins);
+            self.pins_len.store(map.len(), Release);
         }
+    }
+}
+
+impl Card for NativeViews {
+    type Texture = HostTexture;
+    type View = PreparedView;
+    type PendingEnd = PendingEnd;
+
+    fn levels(&self, texture: &HostTexture) -> u32 {
+        texture.desc().mip_levels.max(1)
+    }
+
+    fn make(&self, texture: &HostTexture, key: &ImageViewKey) -> Option<PreparedView> {
+        texture.take_ready(key).or_else(|| {
+            super::card::sampled_view(self.ctx, texture.image()?, key).map(|view| self.prepare(view))
+        })
+    }
+
+    fn make_ready(&self, texture: &HostTexture, keys: &[ImageViewKey]) {
+        texture.make_ready(keys, |image, key| {
+            super::card::sampled_view(self.ctx, image, key).map(|view| self.prepare(view))
+        });
+    }
+
+    fn unused_ready(&self, texture: &HostTexture) -> Vec<PreparedView> {
+        texture.unused_ready()
+    }
+
+    fn placeholder(&self, key: &ImageViewKey) -> Option<PreparedView> {
+        let reuse_key = PlaceholderKey::from_view_key(key);
+        let view = {
+            let mut placeholders = locked(&self.placeholders);
+            if let Some(prepared) = placeholders.take_reused(reuse_key) {
+                drop(placeholders);
+                self.count(PLACEHOLDERS, 1);
+                return Some(prepared);
+            }
+            placeholders.make(self.ctx, key, reuse_key, &|what| self.count(what, 1))?
+        };
+        self.count(PLACEHOLDERS, 1);
+        Some(self.prepare(view))
+    }
+
+    fn words(
+        &self,
+        host: PreparedView,
+        _: Option<&Arc<HostTexture>>,
+        _: &HandleView,
+        _: u64,
+    ) -> Option<ImageSlotWords> {
+        Some(ImageSlotWords { slot: host.words? })
+    }
+
+    /// The words are entered in the slot map under the handle's key, under its shard lock, with
+    /// the write.
+    fn store(
+        &self,
+        at: u64,
+        view: &HandleView,
+        host: Self::View,
+        texture: Option<&Arc<HostTexture>>,
+        words: &[u32; 8],
+        store: &mut dyn FnMut(),
+    ) {
+        let first = texture.map_or(0, |t| t.first());
+        slot_map::publish_handle_view(
+            at,
+            HandleSlot { words: *words, view: host.view, first },
+            view.handle,
+            store,
+        );
+    }
+
+    fn repoint(
+        &self,
+        handle: u64,
+        old: PreparedView,
+        new: PreparedView,
+        _: Option<&Arc<HostTexture>>,
+        texture: &Arc<HostTexture>,
+    ) -> usize {
+        let (Some(was), Some(now)) = (old.words, new.words) else {
+            return 0;
+        };
+        let now = Some(HandleSlot { words: now, view: new.view, first: texture.first() });
+        let holders = self.holders(handle, &was, old.view);
+        let done = self.rewrite(handle, &holders, now);
+        self.count(REWRITTEN, done as u64);
+        self.moved(handle, Moved { view: old.view, words: was, now });
+        done
+    }
+
+    fn unregister(&self, handle: u64, view: PreparedView) {
+        let Some(was) = view.words else {
+            return;
+        };
+        let (cached, already_drained) = {
+            let mut shows = locked(&self.shows);
+            if let Some(show) = shows.get_mut(&handle) {
+                if let Some(by) = show.holders.as_mut() {
+                    (Some(slot_map::take_view(by, &was, view.view)), show.drained)
+                } else {
+                    (None, show.drained)
+                }
+            } else {
+                (None, false)
+            }
+        };
+        if let Some(holders) = cached {
+            let done = self.rewrite(handle, &holders, None);
+            self.count(CLEARED, done as u64);
+            self.moved(handle, Moved { view: view.view, words: was, now: None });
+            return;
+        }
+        if !already_drained {
+            self.drain();
+        }
+        let zero = [0u32; 8];
+        let (cleared, refused) = slot_map::clear_handle_view(handle, &was, view.view, |at| {
+            // SAFETY: a holder is a descriptor slot of the title's, never a Rust object.
+            unsafe { title::write_unchecked(at as usize, zero.as_bytes()) }.is_ok()
+        });
+        if refused != 0 {
+            self.count(REFUSED, refused as u64);
+        }
+        if !cleared.is_empty() {
+            self.count(CLEARED, cleared.len() as u64);
+            if crate::d3d12x::bindless_split::mirrored() {
+                for at in cleared {
+                    crate::d3d12x::bindless_split::mark_dirty_slot(at);
+                }
+            } else {
+                self.count(UNMIRRORED, cleared.len() as u64);
+            }
+        }
+        self.moved(handle, Moved { view: view.view, words: was, now: None });
+    }
+
+    fn drain_once(&self) {
+        self.drain();
+    }
+
+    fn begin(&self, handle: u64) {
+        locked(&self.shows).insert(
+            handle,
+            Show {
+                holders: None,
+                moved: SmallVec::new(),
+                drained: false,
+            },
+        );
+    }
+
+    fn begin_drained(&self, handle: u64) {
+        locked(&self.shows).insert(
+            handle,
+            Show {
+                holders: None,
+                moved: SmallVec::new(),
+                drained: true,
+            },
+        );
+    }
+
+    fn end(&self, handle: u64, gone: &mut Gone<Self>) {
+        self.finish_show(handle, gone);
+    }
+
+    fn has_pins(&self) -> bool {
+        self.pins_len.load(Acquire) != 0
+    }
+
+    fn take_end(&self, handle: u64) -> PendingEnd {
+        let moved = locked(&self.shows)
+            .remove(&handle)
+            .map(|show| show.moved)
+            .unwrap_or_default();
+        let pins = self.take_pins(handle);
+        PendingEnd { moved, pins }
+    }
+
+    fn finish_end_drained(
+        &self,
+        handle: u64,
+        mut pending: PendingEnd,
+        keys: &[ImageViewKey],
+        gone: &mut Gone<Self>,
+        state: BatchEndState<'_, Self>,
+    ) {
+        match state {
+            BatchEndState::Current => {}
+            BatchEndState::Superseded { views, texture } => {
+                for (target, key) in pending.moved.iter_mut().zip(keys.iter()) {
+                    target.now = views
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .and_then(|(_, v)| Some((v.words?, v.view, texture?)))
+                        .map(|(words, view, tex)| HandleSlot {
+                            words,
+                            view,
+                            first: tex.first(),
+                        });
+                }
+                for pin in &mut pending.pins {
+                    if let Some(now) = pin.moved.now
+                        && !views.iter().any(|(_, v)| v.view == now.view)
+                    {
+                        pin.moved.now = None;
+                    }
+                }
+            }
+            BatchEndState::Released { .. } => {
+                for target in &mut pending.moved {
+                    target.now = None;
+                }
+                for pin in &mut pending.pins {
+                    pin.moved.now = None;
+                }
+            }
+        }
+        self.finish_targets(handle, pending.moved, pending.pins, gone, true);
     }
 
     fn pinned_handles(&self) -> Vec<u64> {
+        if self.pins_len.load(Acquire) == 0 {
+            return Vec::new();
+        }
         locked(&self.pins).keys().copied().collect()
     }
 
     fn released(&self, handle: u64) {
-        if let Some(pins) = locked(&self.pins).get_mut(&handle) {
+        if self.pins_len.load(Acquire) != 0
+            && let Some(pins) = locked(&self.pins).get_mut(&handle)
+        {
             for pin in pins {
                 pin.moved.now = None;
             }
             return;
         }
-        let id = crate::d3d12x::slot_map::handle_image(handle);
+        let id = slot_map::handle_image(handle);
         crate::d3d12x::release_slots::forget(&[id]);
     }
 
@@ -434,13 +587,26 @@ impl Card for NativeViews {
         let view = prepared.view;
         {
             let mut placeholders = locked(&self.placeholders);
-            if placeholders.shared.contains(&view) {
+            if placeholders.shared.contains(&view) || placeholders.recycle(prepared) {
                 return;
             }
-            placeholders.given_back(view);
         }
         // SAFETY: a view made here, which no slot holds and no list reads any more.
         unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
+    }
+}
+
+impl Drop for NativeViews {
+    fn drop(&mut self) {
+        let reusable = std::mem::take(&mut locked(&self.placeholders).reusable);
+        for views in reusable.into_values() {
+            for prepared in views {
+                // SAFETY: recycled placeholder view no longer held by any slot or list.
+                unsafe {
+                    (self.ctx.dev.destroy_image_view)(self.ctx.device, prepared.view, std::ptr::null())
+                };
+            }
+        }
     }
 }
 
@@ -497,10 +663,35 @@ struct Pool {
     clamps: Clamps,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PlaceholderKey {
+    dxgi_format: u32,
+    view_type: u32,
+    is_stencil: bool,
+    layer_count: u32,
+}
+
+impl PlaceholderKey {
+    fn from_view_key(key: &ImageViewKey) -> Self {
+        let layer_count = match key.view_type {
+            VK_IMAGE_VIEW_TYPE_CUBE | VK_IMAGE_VIEW_TYPE_CUBE_ARRAY => 6,
+            VK_IMAGE_VIEW_TYPE_1D_ARRAY | VK_IMAGE_VIEW_TYPE_2D_ARRAY => key.layer_count.clamp(1, 6),
+            _ => 1,
+        };
+        Self {
+            dxgi_format: key.dxgi_format,
+            view_type: key.view_type,
+            is_stencil: key.is_stencil(),
+            layer_count,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Placeholders {
     pools: HashMap<(u32, u32), Vec<Pool>>,
-    given: HashMap<VkImageView, ((u32, u32), usize, u32)>,
+    given: FastMap<VkImageView, PlaceholderKey>,
+    reusable: FastMap<PlaceholderKey, Vec<PreparedView>>,
     shared: HashSet<VkImageView>,
 }
 
@@ -530,10 +721,17 @@ fn pool_desc(key: &ImageViewKey) -> NativeImageDesc {
 }
 
 impl Placeholders {
+    fn take_reused(&mut self, reuse_key: PlaceholderKey) -> Option<PreparedView> {
+        let prepared = self.reusable.get_mut(&reuse_key)?.pop()?;
+        self.given.insert(prepared.view, reuse_key);
+        Some(prepared)
+    }
+
     fn make(
         &mut self,
         ctx: &'static VkContext,
         key: &ImageViewKey,
+        reuse_key: PlaceholderKey,
         count: &dyn Fn(usize),
     ) -> Option<VkImageView> {
         let pool_key = (key.dxgi_format, key.view_type);
@@ -562,16 +760,16 @@ impl Placeholders {
             pools[i].clamps.give_back(step);
             return None;
         };
-        self.given.insert(view, (pool_key, i, step));
+        self.given.insert(view, reuse_key);
         Some(view)
     }
 
-    fn given_back(&mut self, view: VkImageView) {
-        if let Some((pool_key, i, step)) = self.given.remove(&view)
-            && let Some(pool) = self.pools.get_mut(&pool_key).and_then(|p| p.get_mut(i))
-        {
-            pool.clamps.give_back(step);
-        }
+    fn recycle(&mut self, prepared: PreparedView) -> bool {
+        let Some(reuse_key) = self.given.remove(&prepared.view) else {
+            return false;
+        };
+        self.reusable.entry(reuse_key).or_default().push(prepared);
+        true
     }
 }
 

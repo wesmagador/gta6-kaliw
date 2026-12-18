@@ -61,11 +61,11 @@ const MIB_4: u64 = 4 << 20;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapProperties {
-    kind: u32,
-    cpu_pages: u32,
-    pool: u32,
-    creation_nodes: u32,
-    visible_nodes: u32,
+    pub(crate) kind: u32,
+    pub(crate) cpu_pages: u32,
+    pub(crate) pool: u32,
+    pub(crate) creation_nodes: u32,
+    pub(crate) visible_nodes: u32,
 }
 
 #[repr(C)]
@@ -78,7 +78,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResourceDesc {
     pub(crate) dimension: u32,
     pub(crate) alignment: u64,
@@ -105,7 +105,7 @@ const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
-const TEXTURE_2D: u32 = 3;
+pub(crate) const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 const HOST_UAV_MIN_WIDTH: u64 = 1280;
 const HOST_UAV_MIN_BYTES: u64 = 2 << 20;
@@ -153,15 +153,42 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture
         flags: desc.flags,
     };
     let key = (resource, crate::console::current().pipes());
-    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return known.clone();
+    let local_idx = {
+        let h = u64::from(resource.width)
+            ^ (u64::from(resource.height) << 16)
+            ^ (u64::from(resource.format) << 32)
+            ^ (u64::from(resource.mips) << 44)
+            ^ (u64::from(resource.depth_or_array) << 52)
+            ^ u64::from(resource.flags);
+        ((h.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) as usize) & 63
+    };
+    type LocalLayoutEntry = Option<((Resource, texture::Pipes), Option<Arc<texture::Texture>>)>;
+    thread_local! {
+        static LOCAL_LAYOUTS: std::cell::RefCell<[LocalLayoutEntry; 64]> =
+            const { std::cell::RefCell::new([const { None }; 64]) };
     }
-    let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
-    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
-    if layouts.len() >= LAYOUTS_KEPT {
-        layouts.clear();
+    if let Some(hit) = LOCAL_LAYOUTS.with_borrow(|cache| {
+        cache[local_idx]
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
     }
-    layouts.entry(key).or_insert(made).clone()
+    let result = if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        known.clone()
+    } else {
+        let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
+        let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+        if layouts.len() >= LAYOUTS_KEPT {
+            layouts.clear();
+        }
+        layouts.entry(key).or_insert(made).clone()
+    };
+    LOCAL_LAYOUTS.with_borrow_mut(|cache| {
+        cache[local_idx] = Some((key, result.clone()));
+    });
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +247,17 @@ pub(crate) fn console_linear_layout(desc: &ResourceDesc) -> Option<ConsoleLinear
 }
 
 pub(crate) fn console_linear_row_pitch(desc: &ResourceDesc) -> Option<u64> {
+    // A storage view may be the CPU's linear volume. Its rows must reach the
+    // shader in source order. The 2D readback path does not handle depth slices.
+    if desc.dimension == TEXTURE_3D && desc.flags & 0x7 == 0x4 {
+        let t = texture_layout(desc)?;
+        let [plane] = t.planes.as_slice() else { return None };
+        let l = &plane.layout;
+        if plane.offset != 0 || l.desc.swizzle != texture::Swizzle::LINEAR {
+            return None;
+        }
+        return Some(u64::from(l.mips.first()?.pitch) * u64::from(l.desc.element_bytes));
+    }
     console_linear_layout(desc).map(|l| l.pitch_bytes)
 }
 
@@ -772,6 +810,7 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Made {
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,
@@ -820,7 +859,7 @@ fn hand_out_resource(
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
     resource._hud_usage = info.map(|info| {
-        crate::d3d12x::usage::Charge::resource(&desc, acceleration, info.size)
+        crate::d3d12x::usage::Charge::resource(desc.dimension, desc.flags, acceleration, info.size)
     });
     crate::d3d12x::textures::created_with_size(
         resource.data() as u64,
@@ -1185,7 +1224,7 @@ pub(crate) static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
     f[2] = heap_release as *const ();
-    f[7] = object::parent_device as *const (); // 0x38
+    f[7] = crate::device::parent_device as *const (); // 0x38
     f[8] = heap_desc as *const (); // 0x40
     Table(f)
 };
@@ -1196,7 +1235,7 @@ pub(crate) static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();
-    f[7] = object::parent_device as *const (); // 0x38
+    f[7] = crate::device::parent_device as *const (); // 0x38
     f[8] = map as *const (); // 0x40
     f[9] = unmap as *const (); // 0x48
     f[10] = resource_desc as *const (); // 0x50
@@ -1235,6 +1274,23 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    fn linear_storage_volumes_use_the_source_pitch_without_enabling_2d_readback() {
+        let volume = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: 36,
+            flags: 0x300004,
+            layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0,
+            ..texture(32, 32, 42, 1)
+        };
+        assert_eq!(console_linear_row_pitch(&volume), Some(256));
+        assert!(console_linear_layout(&volume).is_none());
+        let wide = ResourceDesc { width: 65, layout: texture::LAYOUT_ROW_MAJOR, ..volume };
+        assert_eq!(console_linear_row_pitch(&wide), Some(512));
+        let tiled = ResourceDesc { layout: texture::LAYOUT_PICK, ..volume };
+        assert_eq!(console_linear_row_pitch(&tiled), None);
     }
 
     #[test]

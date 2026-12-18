@@ -76,6 +76,14 @@ fn find_ext_inst_word_counts(words: &[u32], ext_name: &str) -> Vec<(u32, usize)>
 }
 
 #[test]
+fn operandless_vop1_translates_whatever_its_unread_src0_holds() {
+    let code = words_to_bytes(&[0x7e00_00ff, 0x7e00_36fa, 0x7e00_82f9, S_ENDPGM]);
+    let opts = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+}
+
+#[test]
 fn translates_all_shader_stages_and_validates() {
     let code = words_to_bytes(&[S_ENDPGM]);
     for stage in [
@@ -299,6 +307,7 @@ fn gfx10_3_native_buffers_keep_console_formats_and_set_resource_level() {
 }
 
 const TYPED_LOAD_TAP: u64 = 0x7DAD_0000;
+const TYPED_STORE_TAP: u64 = 0x7DAE_0000;
 
 #[test]
 fn a_dynamic_vsharp_format_is_lowered_as_the_tables_say_for_all_128_formats() {
@@ -332,6 +341,67 @@ fn a_dynamic_vsharp_format_is_lowered_as_the_tables_say_for_all_128_formats() {
             let selects = (0..4).fold(0, |s, c| s | if c < channels { 4 + c } else { u32::from(c == 3) } << (3 * c));
             assert_eq!(loaded(fmt, bytes), (host, selects, true), "{gfx:?} format {fmt}: an element of {bytes} bytes fits");
             assert_eq!(loaded(fmt, bytes - 1), (host, selects, false), "{gfx:?} format {fmt}: one byte short");
+        }
+    }
+}
+
+/// On GFX12 a typed access by index takes the card's strided `V#` (`idxen`) only where the console's descriptor cannot hang the card:
+/// an element past its stride (`stride > 0 && offset + element > stride`), an address off the format's alignment, a FORMAT the host lacks,
+/// OOB_SELECT 2 or 3, ADD_TID or swizzling all go to the unstrided raw `V#`.
+#[test]
+fn a_gfx12_typed_access_by_index_takes_the_strided_vsharp_only_where_it_cannot_hang() {
+    const SELECTORS: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    const RAW_RECORDS: u32 = 0x7FFF_FFF0;
+    const RECORDS: u32 = 8;
+    const INDEX: u32 = 5;
+    // 10_11_11_UNORM is a console format GFX12 does not have.
+    assert_eq!(super::mem::gfx11_buffer_format(30), 0);
+    let opts = ShaderOptions { stage: ShaderStage::Compute, user_sgpr_count: 16, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
+    // v_mov_b32 v0, 5, then buffer_load_format_x / buffer_store_format_x v4, v0, s[4:7], 0 idxen offset:`offset`.
+    let program = |op: u32, offset: u32| words_to_bytes(&[0x7E00_0285, 0xE000_2000 | op << 18 | offset, 0x8001_0400, S_ENDPGM]);
+    // (case, [w0, extra w1 bits], stride, FORMAT, [OOB_SELECT, extra w3 bits], offset, strided)
+    type Case = (&'static str, [u32; 2], u32, u32, [u32; 2], u32, bool);
+    let cases: [Case; 19] = [
+        ("32_FLOAT in a stride of 4", [0x1000, 0], 4, 22, [0, 0], 0, true),
+        ("32_FLOAT in a stride of 16, OOB_SELECT 1", [0x1000, 0], 16, 22, [1, 0], 0, true),
+        ("CACHE_SWIZZLE is no swizzle", [0x1000, 1 << 30], 4, 22, [0, 0], 0, true),
+        ("16_16_16_16 at offset 8 of a stride of 16", [0x1000, 0], 16, 71, [0, 0], 8, true),
+        ("8_UNORM at any byte", [0x1003, 0], 3, 1, [0, 0], 1, true),
+        ("an element past the stride", [0x1000, 0], 2, 22, [0, 0], 0, false),
+        ("16_UNORM in a stride of 1 (measured hang)", [0x1000, 0], 1, 7, [0, 0], 0, false),
+        ("offset + element past the stride", [0x1000, 0], 8, 22, [0, 0], 8, false),
+        ("stride 0", [0x1000, 0], 0, 22, [1, 0], 0, false),
+        ("base off the format's alignment", [0x1002, 0], 4, 22, [0, 0], 0, false),
+        ("stride off the format's alignment", [0x1000, 0], 6, 22, [0, 0], 0, false),
+        ("offset off the format's alignment", [0x1000, 0], 16, 22, [0, 0], 2, false),
+        ("16_16_16_16 two bytes off", [0x1002, 0], 16, 71, [0, 0], 0, false),
+        ("OOB_SELECT 2", [0x1000, 0], 4, 22, [2, 0], 0, false),
+        ("OOB_SELECT 3", [0x1000, 0], 4, 22, [3, 0], 0, false),
+        ("ADD_TID_ENABLE", [0x1000, 0], 4, 22, [0, 1 << 23], 0, false),
+        ("SWIZZLE_ENABLE", [0x1000, 1 << 31], 4, 22, [0, 0], 0, false),
+        ("FORMAT 0", [0x1000, 0], 4, 0, [0, 0], 0, false),
+        ("10_11_11_UNORM, which GFX12 lacks", [0x1000, 0], 4, 30, [0, 0], 0, false),
+    ];
+    for (access, op, tap) in [("load", 0, TYPED_LOAD_TAP), ("store", 4, TYPED_STORE_TAP)] {
+        for (case, [w0, w1_bits], stride, format, [oob, w3_bits], offset, strided) in cases {
+            let words = translate_gfx10_to_spirv(&program(op, offset), &opts).unwrap().words;
+            let w1 = w1_bits | stride << 16;
+            let w3 = oob << 28 | w3_bits | format << 12 | SELECTORS;
+            let mut sgprs = [0; 16];
+            sgprs[4..8].copy_from_slice(&[w0, w1, RECORDS, w3]);
+            let mut mem = HashMap::new();
+            eval_spirv_lane0_traced_with_push(&words, &sgprs, &mut mem);
+            let [host_w0, host_w1, records, host_w3, voff, soff, index, at]: [u32; 8] = std::array::from_fn(|k| mem[&(tap + 4 * k as u64)]);
+            if strided {
+                assert_eq!([host_w0, host_w1, records], [w0, stride << 16, RECORDS], "{access}, {case}: the console's base, stride and records");
+                assert_eq!(host_w3 >> 28 & 3, 1, "{access}, {case}: OOB_SELECT 1 checks the index alone");
+                assert_eq!(host_w3 >> 12 & 0x3F, super::mem::gfx11_buffer_format(format), "{access}, {case}: the host's FORMAT");
+                assert_eq!(host_w3 & 1 << 23, 0, "{access}, {case}: no ADD_TID_ENABLE");
+                assert_eq!([voff, soff, index, at], [0, 0, INDEX, offset], "{access}, {case}: by index at the instruction's offset");
+            } else {
+                assert_eq!([records, host_w3 >> 28 & 3, index], [RAW_RECORDS, 3, 0], "{access}, {case}: the unstrided raw V#, no index");
+                assert_eq!(host_w1 >> 16 & 0x3FFF, 0, "{access}, {case}: no stride on the raw V#");
+            }
         }
     }
 }
@@ -594,6 +664,37 @@ fn pixel_shader_interp_wqm_demote_and_compr_export_validates() {
     let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
     assert!(compiled.uses_demote);
     assert_spirv_valid(&compiled.as_bytes());
+}
+
+#[test]
+fn a_no_kill_pipeline_still_demotes_if_the_final_export_has_partial_exec() {
+    for (control, restore, demotes) in [
+        (0x10, false, true),
+        (0x1410, false, true),
+        (0x10, true, false),
+        (0x1410, true, false),
+        (0, true, true),
+        (0x70, true, true),
+    ] {
+        let mut words = vec![
+            0xBEFE_0A7E, // s_wqm_b64 exec, exec
+            0xBE86_047E, // s_mov_b64 s[6:7], exec
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            0x7C22_0480, // v_cmpx_lt_f32 0, v2
+        ];
+        if restore {
+            words.push(0xBEFE_0406); // s_mov_b64 exec, s[6:7]
+        }
+        words.extend([0xF800_180F, 0x0202_0202, S_ENDPGM]); // exp mrt0 v2, v2, v2, v2 done vm
+        let opts = ShaderOptions {
+            stage: ShaderStage::Pixel, wave64: true, ps_input_addr: 0x2, db_shader_control: control, ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let emitted = spirv_ops(&compiled.words).any(|(op, _)| op == OP_DEMOTE_TO_HELPER_INVOCATION);
+        assert_eq!((emitted, compiled.uses_demote), (demotes, demotes), "control={control:#x} restore={restore}");
+    }
 }
 
 #[test]
@@ -984,8 +1085,9 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     let is_coherent = |(_, flags): &(u32, u32)| flags & RAW_DESC_FLAG_COHERENT != 0;
 
     // 1. No-LDS multi-wave barrier: buffer raw, formatted, and scalar loads/stores all get COHERENT.
+    //    A formatted access by index is two ops: the card's strided one and the translated one.
     let calls = compile(&[&buf_store(false), &fmt_store(false), &barrier, &buf_load(false), &fmt_load(false), &sbuf_load(false)], 128);
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 7);
     assert!(calls.iter().all(is_coherent), "expected all native buffer ops coherent: {calls:x?}");
 
     // 2. Single-wave or LDS compute without glc: none of the plain buffer ops get COHERENT.
@@ -1011,6 +1113,8 @@ fn native_buffer_scalar_and_image_coherence_flags() {
             (RADV_RAW_DESC_BUFFER_STORE, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_STORE, true),
+            (RADV_RAW_DESC_BUFFER_STORE, true),
+            (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_UAV_STORE, true),
@@ -1020,6 +1124,12 @@ fn native_buffer_scalar_and_image_coherence_flags() {
             (RADV_RAW_DESC_UAV_ATOMIC, false),
         ]
     );
+
+    // DLC without GLC also requires coherent loads, including formatted buffers; stores stay as they were.
+    // On GFX12 each formatted access by index emits both the strided fast-path call and its fallback.
+    let dlc = |[op, args]: [u32; 2]| [op | (1 << 15), args];
+    let calls = compile(&[&dlc(buf_load(false)), &dlc(fmt_load(false)), &dlc(buf_store(false)), &dlc(fmt_store(false))], 32);
+    assert_eq!(calls.iter().map(is_coherent).collect::<Vec<_>>(), [true, true, true, false, false, false]);
 
     // 4. Plain single-wave image_load_mip keeps RADV_RAW_DESC_FETCH without COHERENT.
     let calls = compile(&[&img_load_mip(false)], 32);
@@ -1810,8 +1920,8 @@ fn a_gfx11_host_flushes_mixed_fma_denormals_in_software_unless_told_its_hardware
     for (opsel_hi, f32_operands) in [(0u8, 3), (0b101, 1), (0b111, 0)] {
         let told = selects(HostGfx::Gfx11, true, opsel_hi);
         assert_eq!(selects(HostGfx::Gfx11, false, opsel_hi), told + f32_operands, "GFX11.5 and GFX11.7: opsel_hi={opsel_hi:#b}");
-        // The option is a GFX11 host's alone: the other two never flush in software.
-        for host in [HostGfx::Gfx10_3, HostGfx::Gfx12] {
+        // The option is a GFX11 host's alone: the others never flush in software.
+        for host in [HostGfx::Gfx10_1, HostGfx::Gfx10_3, HostGfx::Gfx12] {
             assert_eq!(selects(host, false, opsel_hi), told, "{host:?}: opsel_hi={opsel_hi:#b}");
             assert_eq!(selects(host, true, opsel_hi), told, "{host:?}: opsel_hi={opsel_hi:#b}");
         }
@@ -1838,6 +1948,57 @@ fn f32_to_integer_is_one_radv_instruction_where_the_host_has_it() {
         let module = words(&other);
         assert!(find_ext_inst_word_counts(&module.words, RADV_ALU_EXT_NAME).is_empty());
         assert_eq!(converts(&module.words), 2);
+    }
+}
+
+#[test]
+fn absolute_values_are_selects_where_the_hosts_compiler_drops_sabs() {
+    // NVIDIA's compiler left an all-zero instruction for one `SAbs`, and the card stopped on it (Xid 13).
+    use Arg::{Lit, S, V};
+    const OUT: u64 = 0x2000_0000;
+    let s_mov = |dst: u8, value: u32| assemble("s_mov_b32", Some(S(dst)), &[Lit(value)], Mods::default()).unwrap();
+    let v_mov = |dst: u8, value: u32| assemble("v_mov_b32", Some(V(dst)), &[Lit(value)], Mods::default()).unwrap();
+    let scalar = |name: &str, srcs: &[u32]| {
+        let args: Vec<Arg> = (0..srcs.len() as u8).map(|k| S(2 + k)).collect();
+        let mut words: Vec<Vec<u32>> = srcs.iter().enumerate().map(|(k, &x)| s_mov(2 + k as u8, x)).collect();
+        words.push(assemble(name, Some(S(8)), &args, Mods::default()).unwrap());
+        words.push(assemble("v_mov_b32", Some(V(4)), &[S(8)], Mods::default()).unwrap());
+        words
+    };
+    let vector = |name: &str, srcs: [u32; 3]| {
+        let mut words: Vec<Vec<u32>> = srcs.iter().enumerate().map(|(k, &x)| v_mov(5 + k as u8, x)).collect();
+        words.push(assemble(name, Some(V(4)), &[V(5), V(6), V(7)], Mods::default()).unwrap());
+        words
+    };
+    let cases = [
+        (scalar("s_abs_i32", &[0xffff_fff9]), 7),
+        (scalar("s_abs_i32", &[0x8000_0000]), 0x8000_0000),
+        (scalar("s_abs_i32", &[5]), 5),
+        (scalar("s_absdiff_i32", &[3, 10]), 7),
+        (scalar("s_absdiff_i32", &[0xffff_fffb, 4]), 9),
+        (vector("v_sad_u16", [0x0003_0010, 0x0007_0001, 100]), 119),
+        (vector("v_sad_u8", [0x0102_0304, 0x0403_0201, 1]), 9),
+        (vector("v_msad_u8", [0x0002_0304, 0x0403_0201, 0]), 5),
+    ];
+    let sabs = |words: &[u32]| glsl_ops(words).iter().filter(|&&op| op == GLSL_S_ABS).count();
+    for (body, want) in cases {
+        let mut words = body.clone();
+        words.push(v_mov(0, OUT as u32));
+        words.push(v_mov(1, 0));
+        words.push(vec![0xDC70_8000, 0x007D_0400]); // global_store_dword v[0:1], v4, off
+        for (abs_as_select, sabs_left) in [(true, false), (false, true)] {
+            let target = Target { abs_as_select, ..Target::default() };
+            let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target, ..ShaderOptions::default() };
+            let compiled = translate_gfx10_to_spirv(&program(&words), &options).unwrap();
+            assert_spirv_valid(&compiled.as_bytes());
+            assert_eq!(sabs(&compiled.words) > 0, sabs_left, "{body:x?} abs_as_select={abs_as_select}");
+            // The test evaluator has no `SAbs`: the values are checked where the selects stand in for it.
+            if abs_as_select {
+                let mut mem = HashMap::from([(OUT, 0xdead_beef)]);
+                eval_spirv_lane0(&compiled.words, &mut mem);
+                assert_eq!(mem[&OUT], want, "{body:x?}");
+            }
+        }
     }
 }
 
@@ -2712,15 +2873,22 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
             }
-            // A vector load's V# and offset go to `TYPED_LOAD_TAP`; it reads zeros.
+            // A vector load's V#, vector offset, scalar offset, index and constant offset go to `TYPED_LOAD_TAP`; it reads zeros.
             OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD && s(&a[4]).bits as u32 & RAW_DESC_FLAG_SCALAR == 0 => {
-                for (k, c) in v(&a[5]).iter().chain(v(&a[6])).enumerate() {
+                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
                     assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc load");
                     mem.insert(TYPED_LOAD_TAP + 4 * k as u64, c.bits as u32);
                 }
                 let r = vec![def(0); count(&types, a[0])];
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
+            }
+            // A store's operands go to `TYPED_STORE_TAP` as a load's do; it writes nothing.
+            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_STORE => {
+                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
+                    assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc store");
+                    mem.insert(TYPED_STORE_TAP + 4 * k as u64, c.bits as u32);
+                }
             }
             OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD => {
                 assert!(!s(&a[4]).undefined(), "undefined RADV.raw_desc flags");
@@ -2933,6 +3101,12 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 vals.insert(a[1], vec![Lane0::new(u64::from(old), false)]);
                 ty_of.insert(a[1], a[0]);
             }
+            // Every lane agrees with lane 0: its predicate.
+            OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_ALL => {
+                let r = v(&a[3]).to_vec();
+                vals.insert(a[1], r);
+                ty_of.insert(a[1], a[0]);
+            }
             OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => {
                 let r = v(&a[3]).to_vec();
                 vals.insert(a[1], r);
@@ -2960,6 +3134,16 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 let target = a[2..].as_chunks::<2>().0.iter().find(|pair| u64::from(pair[0]) == sel.bits).map_or(a[1], |pair| pair[1]);
                 prev_label = cur_label;
                 pc = labels[&target];
+            }
+            OP_IMAGE_READ => {
+                let read = (0..4).map(|i| def(u64::from(mem[&i]))).collect();
+                result(&mut vals, &mut ty_of, read);
+            }
+            OP_IMAGE_WRITE => {
+                for (i, c) in v(&a[2]).iter().enumerate() {
+                    assert!(!c.undefined());
+                    mem.insert(i as u64 + 4, c.bits as u32);
+                }
             }
             OP_RETURN => break,
             OP_FUNCTION_CALL => {
@@ -3835,6 +4019,7 @@ mod denormals;
 mod memory_forms;
 mod merged_flow;
 mod merged_seeded;
+mod mesh_stream;
 mod nan_conversions;
 #[cfg(feature = "op-tally")]
 mod op_tally;
@@ -3845,6 +4030,7 @@ pub(super) mod simt;
 mod typed_norm_loads;
 mod w64_reduce;
 mod wave64;
+mod wave_plan;
 
 #[test]
 fn native_s_buffer_load_folds_a_known_soffset_and_passes_a_dynamic_one() {
@@ -4311,7 +4497,8 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
     use super::HashedTableCbvs;
 
     // Arrange
-    const ARENA_SIZE: u64 = 0x4200_1000;
+    const ARENA_SIZE: u64 = 1 << 37;
+    const HIGH: u64 = 0xa_13ff_fcb0;
     const TABLE: u64 = 0x4200_0000;
     const OUT: u64 = 0x4200_0400;
     const TABLE_OFF: u32 = 0x40;
@@ -4362,25 +4549,36 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
     struct Case {
         label: &'static str,
         base: u64,
+        stride: u32,
         records: u32,
         want: [u32; 4],
     }
     let cases = [
         Case {
+            label: "three 16-byte records above 4 GiB in a 128 GiB arena",
+            base: HIGH,
+            stride: 16,
+            records: 3,
+            want: [0x400, 7, 23, 45],
+        },
+        Case {
             label: "straddles arena end (2 in-bounds words, 2 past arena)",
             base: ARENA_SIZE - 8,
+            stride: 0,
             records: 16,
             want: [0x1122_3344, 0x5566_7788, 0, 0],
         },
         Case {
             label: "starts exactly at arena end",
             base: ARENA_SIZE,
+            stride: 0,
             records: 16,
             want: [0, 0, 0, 0],
         },
         Case {
             label: "high address near 48-bit limit does not wrap",
             base: 0x0000_FFFF_FFFF_FFF0,
+            stride: 0,
             records: 16,
             want: [0, 0, 0, 0],
         },
@@ -4390,12 +4588,31 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
     // Only the 4 trailing `global_store_dword` arena guards emit selection merges.
     assert_eq!(count_op(&compiled.words, OP_SELECTION_MERGE), 4);
     assert_eq!(count_op(&compiled.words, OP_PHI), 0);
+    // NVIDIA 620.85.02 can fold select(base < size, size - base, 0)
+    // to zero for the high, in-range descriptor. The interpreter alone
+    // cannot reproduce that driver optimization.
+    let mut differences = HashMap::new();
+    let mut comparisons = HashMap::new();
+    for (op, args) in spirv_ops(&compiled.words) {
+        match (op, args) {
+            (OP_I_SUB, [_, id, size, base]) => { differences.insert(*id, (*base, *size)); }
+            (OP_U_LESS_THAN, [_, id, base, size]) => { comparisons.insert(*id, (*base, *size)); }
+            (OP_SELECT, [_, _, cond, yes, _]) if differences.contains_key(yes) => {
+                assert_ne!(comparisons.get(cond), differences.get(yes), "mask the narrowed length instead of the arena remainder");
+            }
+            _ => {}
+        }
+    }
     for case in cases {
         let mut mem: HashMap<u64, u32> = HashMap::new();
         mem.insert(0, 0xDEAD_BEEF);
+        mem.insert(HIGH, 0x400);
+        mem.insert(HIGH + 4, 7);
+        mem.insert(HIGH + 8, 23);
+        mem.insert(HIGH + 12, 45);
         mem.insert(ARENA_SIZE - 8, 0x1122_3344);
         mem.insert(ARENA_SIZE - 4, 0x5566_7788);
-        let vsharp = [case.base as u32, ((case.base >> 32) as u32) & 0xFFFF, case.records, 0];
+        let vsharp = [case.base as u32, ((case.base >> 32) as u32 & 0xFFFF) | (case.stride << 16), case.records, 0];
         for (k, &w) in vsharp.iter().enumerate() {
             mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
         }
@@ -4441,11 +4658,11 @@ fn title_and_host_tsharp_round_trip() {
 #[test]
 fn native_vertex_loads_stop_at_the_staged_view_extent() {
     let table_bytes = 16 * u64::from(crate::native::VERTEX_TABLE_ENTRIES);
-    for (name, load) in [
-        // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen
-        ("buffer_load_format_xyzw", [0xE00C_2000, 0x8001_0400]),
+    for (name, load, card_loads) in [
+        // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen: the strided load, and the translated one for a V# it cannot take
+        ("buffer_load_format_xyzw", [0xE00C_2000, 0x8001_0400], &[RADV_RAW_DESC_BUFFER_LOAD; 2][..]),
         // buffer_load_dwordx2 v[4:5], v0, s[4:7], 0 idxen
-        ("buffer_load_dwordx2", [0xE034_2000, 0x8001_0400]),
+        ("buffer_load_dwordx2", [0xE034_2000, 0x8001_0400], &[RADV_RAW_DESC_BUFFER_LOAD][..]),
     ] {
         let code = words_to_bytes(&[load[0], load[1], S_ENDPGM]);
         for extents in [false, true] {
@@ -4457,7 +4674,7 @@ fn native_vertex_loads_stop_at_the_staged_view_extent() {
             };
             let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
             let calls: Vec<u32> = find_ext_inst_word_counts(&shader.words, RADV_RAW_DESC_EXT_NAME).iter().map(|&(op, _)| op).collect();
-            assert_eq!(calls, [RADV_RAW_DESC_BUFFER_LOAD], "{name}: the card's own load");
+            assert_eq!(calls, card_loads, "{name}: the card's own load");
             assert_eq!(has_u64_constant(&shader.words, table_bytes), extents, "{name}, extents {extents}: the view's bytes are read");
         }
     }
@@ -4495,19 +4712,29 @@ fn native_typed_unaligned_offset_lowering() {
             .collect();
         let mut constants = HashMap::new();
         let mut tables: Vec<Vec<Option<u32>>> = Vec::new();
+        let mut formats = Vec::new();
+        let mut shifted = BTreeSet::new();
         for (op, args) in &insts {
-            if *op == OP_CONSTANT && args.len() == 3 {
-                constants.insert(args[1], args[2]);
-            } else if *op == OP_CONSTANT_COMPOSITE {
-                tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect());
+            match *op {
+                OP_CONSTANT if args.len() == 3 => {
+                    constants.insert(args[1], args[2]);
+                }
+                OP_CONSTANT_COMPOSITE => tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect()),
+                // FORMAT starts at bit 12. GFX10.3/GFX12 compute shifts the selector table's
+                // field from bit 7 and masks it before merging the descriptor.
+                OP_BITFIELD_INSERT if constants.get(&args[4]) == Some(&12) => formats.push(constants[&args[5]]),
+                OP_SHIFT_LEFT_LOGICAL if constants.get(&args[3]) == Some(&5) => {
+                    shifted.insert(args[1]);
+                }
+                OP_BITWISE_AND if shifted.contains(&args[2]) => {
+                    if let Some(&mask) = constants.get(&args[3]) && mask.trailing_zeros() == 12 {
+                        assert_eq!(mask >> 12, (1 << mask.count_ones()) - 1);
+                        formats.push(mask.count_ones());
+                    }
+                }
+                _ => {}
             }
         }
-        // Every V# FORMAT written at bit 12, by its width.
-        let formats: Vec<u32> = insts
-            .iter()
-            .filter(|(op, args)| *op == OP_BITFIELD_INSERT && constants.get(&args[4]) == Some(&12))
-            .map(|(_, args)| constants[&args[5]])
-            .collect();
         (calls, votes, atomics, tables, formats)
     };
 
@@ -4516,31 +4743,33 @@ fn native_typed_unaligned_offset_lowering() {
         ("gfx12", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() }),
         ("gfx11", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx11, gfx11_native_buffers: true, ..Target::default() }, ..ShaderOptions::default() }),
     ] {
-        for (case, prog) in [
-            ("mubuf_idxen_aligned", mubuf(3, true, false, 0, 128)),
-            ("mubuf_store_idxen_aligned", mubuf(7, true, false, 0, 128)),
-            ("mtbuf_8_unorm_offen", mtbuf(3, 1, false, true, 0, 128)),
-            ("mtbuf_16x4_aligned_off4", mtbuf(3, 71, true, false, 4, 128)),
+        // GFX12 gives an access by index with no vector or scalar offset the card's strided op first.
+        let strided = |by_index: bool| usize::from(by_index && label == "gfx12");
+        for (case, prog, by_index) in [
+            ("mubuf_idxen_aligned", mubuf(3, true, false, 0, 128), true),
+            ("mubuf_store_idxen_aligned", mubuf(7, true, false, 0, 128), true),
+            ("mtbuf_8_unorm_offen", mtbuf(3, 1, false, true, 0, 128), false),
+            ("mtbuf_16x4_aligned_off4", mtbuf(3, 71, true, false, 4, 128), true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
             let (calls, votes, _, _, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
-            assert_eq!(calls.len(), 1, "{label}/{case}: single native op");
+            assert_eq!(calls.len(), 1 + strided(by_index), "{label}/{case}: single translated native op");
             assert_eq!(votes, 0, "{label}/{case}: no unaligned fallback emitted");
         }
 
-        for (case, prog, op_id) in [
-            ("mubuf_load_offen", mubuf(3, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_store_offen", mubuf(7, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE),
-            ("mubuf_d16_load_offen", mubuf(0x83, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_d16_store_x_offen", mubuf(0x84, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE),
-            ("mubuf_load_soff", mubuf(3, true, false, 0, 8), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_load_inst_off2", mubuf(3, true, false, 2, 128), RADV_RAW_DESC_BUFFER_LOAD),
+        for (case, prog, op_id, by_index) in [
+            ("mubuf_load_offen", mubuf(3, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_store_offen", mubuf(7, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE, false),
+            ("mubuf_d16_load_offen", mubuf(0x83, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_d16_store_x_offen", mubuf(0x84, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE, false),
+            ("mubuf_load_soff", mubuf(3, true, false, 0, 8), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_load_inst_off2", mubuf(3, true, false, 2, 128), RADV_RAW_DESC_BUFFER_LOAD, true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
             let (calls, votes, _, tables, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
-            assert_eq!(calls, vec![op_id, op_id, op_id], "{label}/{case}: fast + raw32 + split-channel ops");
+            assert_eq!(calls, vec![op_id; 3 + strided(by_index)], "{label}/{case}: fast + raw32 + split-channel ops");
             assert!(votes >= 2, "{label}/{case}: wave-uniform unaligned + handled guards");
             assert!(
                 !tables.iter().any(|t| t.len() == 79),
@@ -4571,6 +4800,54 @@ fn native_typed_unaligned_offset_lowering() {
             assert_eq!(atomics, 1, "{label}: card_check keeps 1 atomic site per access");
         }
     }
+}
+
+#[test]
+fn block_index_window_shares_bounds_across_four_typed_loads() {
+    let load_xyz = |vdata: u32, vidx: u32| -> [u32; 2] {
+        let w0 = 0xE000_0000 | (2 << 18) | (1 << 13); // buffer_load_format_xyz idxen, offset 0
+        let w1 = (128u32 << 24) | (1 << 16) | ((vdata & 0xff) << 8) | (vidx & 0xff); // srsrc=s[4:7], soff=0
+        [w0, w1]
+    };
+    let mut one = Vec::new();
+    one.extend(load_xyz(4, 0));
+    one.push(S_ENDPGM);
+    let mut four = Vec::new();
+    for k in 0..4u32 {
+        four.extend(load_xyz(4 + k * 4, k));
+    }
+    four.push(S_ENDPGM);
+
+    let count_u64_muls_and_find_umsb = |words: &[u32]| {
+        let mut u64_ty = None;
+        let mut u64_muls = 0usize;
+        let mut find_umsb = 0usize;
+        for (op, a) in spirv_insts(words) {
+            if op == OP_TYPE_INT && a.get(1) == Some(&64) && a.get(2) == Some(&0) {
+                u64_ty = Some(a[0]);
+            } else if op == OP_I_MUL && u64_ty.is_some_and(|t| a.first() == Some(&t)) {
+                u64_muls += 1;
+            } else if op == OP_EXT_INST && a.get(3) == Some(&GLSL_FIND_U_MSB) {
+                find_umsb += 1;
+            }
+        }
+        (u64_muls, find_umsb)
+    };
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        vgprs: 20,
+        target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    let s1 = translate_gfx10_to_spirv(&words_to_bytes(&one), &opts).unwrap();
+    let s4 = translate_gfx10_to_spirv(&words_to_bytes(&four), &opts).unwrap();
+    let (muls1, umsb1) = count_u64_muls_and_find_umsb(&s1.words);
+    let (muls4, umsb4) = count_u64_muls_and_find_umsb(&s4.words);
+    assert_eq!((muls1, umsb1), (1, 0), "single load should keep 64-bit mul without window setup");
+    assert_eq!((muls4, umsb4), (0, 1), "four loads on one V# must share one 32-bit index window");
 }
 
 /// A structured `V#` turned into a raw view (`s_and_b32 w1, 0xc000ffff`,
@@ -4776,6 +5053,50 @@ fn buffer_modes_indirect_jump_stays_sound() {
 }
 
 #[test]
+fn dead_loop_vgpr_uses_zero_for_inactive_lanes_on_nvidia() {
+    use Arg::{Code, S, V};
+    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
+    let code = program(&[
+        op("s_mov_b32", Some(S(126)), &[S(4)]),
+        op("v_mov_b32", Some(V(1)), &[Code(128 + 42)]),
+        op("s_and_saveexec_b32", Some(S(8)), &[S(6)]),
+        op("s_mov_b32", Some(S(126)), &[S(8)]),
+        op("ds_write_b32", None, &[V(0), V(1)]),
+        op("s_add_u32", Some(S(5)), &[S(5), Code(129)]),
+        op("s_cmp_lt_u32", None, &[S(5), Code(132)]),
+        vec![0xBF85_FFF8], // s_cbranch_scc1 back to v_mov_b32
+    ]);
+    for nvidia_shapes in [false, true] {
+        let opts = ShaderOptions {
+            wave64: false,
+            workgroup_size: [32, 1, 1],
+            lds_bytes: 128,
+            target: Target { nvidia_shapes, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+
+        let ops = || spirv_ops(&compiled.words);
+        let constant = |id| {
+            ops().find(|(op, a)| *op == OP_CONSTANT && a[1] == id).map(|(_, a)| a[2])
+        };
+        if nvidia_shapes {
+            let (_, select) = ops()
+                .find(|(op, a)| *op == OP_SELECT && constant(a[3]) == Some(42))
+                .unwrap();
+            assert_eq!(constant(select[4]), Some(0), "inactive v1 must be zero");
+        } else {
+            let (_, store) = ops()
+                .find(|(op, a)| *op == OP_STORE && constant(a[1]) == Some(42))
+                .unwrap();
+            let (_, undef) = ops().find(|(op, _)| *op == OP_UNDEF).unwrap();
+            assert!(ops().any(|(op, a)| op == OP_STORE && a == [store[0], undef[1]]));
+        }
+    }
+}
+
+#[test]
 fn vgpr_liveness_tracks_saved_exec_and_preserves_conditional_carry() {
     use Arg::{Code, S, V};
     let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
@@ -4834,14 +5155,14 @@ fn indexed_abi_layout_and_handle_encoding() {
     assert_eq!(total_sampled_image_descriptors(), 786_432);
     assert_eq!(sampled_binding_capacity(NUM_F32, SDIM_2D), MAX_SAMPLED_IMAGES);
 
-    let h = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, true, true, 11, 22, 33);
+    let h = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, true, true, 22, 33);
     assert_eq!(h[0] >> 16, IMG_MAGIC_HI);
     assert_eq!(h[0] & 0xF, SDIM_CUBE_ARRAY);
     assert_eq!((h[0] >> 4) & 3, NUM_U32);
     assert_ne!(h[0] & IMG_FLAG_IS_UAV, 0);
     assert_ne!(h[0] & IMG_FLAG_IS_CUBE_ARRAY, 0);
     assert_ne!(h[0] & IMG_FLAG_IS_R32_ATOMIC, 0);
-    assert_eq!([h[1], h[2], h[3]], [11, 22, 33]);
+    assert_eq!(h[1], 22 | (33 << 16));
 
     let s = encode_sampler_handle(7);
     assert_eq!(s, [SAMP_MAGIC, 7, 0, 0]);
@@ -4887,6 +5208,98 @@ fn indexed_literal_image(ssharp: [u32; 4], mimg: u32) -> super::CompiledShader {
     let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &options).unwrap();
     assert_spirv_valid(&compiled.as_bytes());
     compiled
+}
+
+#[test]
+fn indexed_samples_remove_width_bits_before_clamping_the_slot() {
+    use super::indexed_abi::{NUM_F32, SDIM_1D, SDIM_2D, sampled_binding};
+
+    for (dim, mimg) in [(SDIM_1D, 0xF080_0100), (SDIM_2D, 0xF080_0108)] {
+        let compiled = indexed_literal_image([0; 4], mimg);
+        let binding = sampled_binding(NUM_F32, dim);
+        let ops = || spirv_ops(&compiled.words);
+        let (_, array) = ops()
+            .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
+            .expect("sampled binding");
+        let (_, access) = ops()
+            .find(|(op, a)| *op == OP_ACCESS_CHAIN && a[2] == array[0])
+            .expect("sampled access");
+        let definition = |opcode, id| {
+            ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
+        };
+        let clamp = definition(OP_EXT_INST, access[3]).expect("clamped slot");
+        assert_eq!(clamp[3], GLSL_U_MIN);
+        let masked = definition(OP_BITWISE_AND, clamp[4]).expect("width removed before the clamp");
+        assert_eq!(definition(OP_CONSTANT, masked[3]).unwrap()[2], 0x3FFF_FFFF);
+        let slot = definition(OP_SELECT, masked[2]).unwrap();
+        let valid = definition(OP_I_EQUAL, slot[2]).unwrap();
+        let tag = definition(OP_BITWISE_AND, valid[2]).unwrap();
+        assert_eq!(definition(OP_CONSTANT, tag[3]).unwrap()[2], 0xFFFF_0040);
+    }
+}
+
+#[test]
+fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
+    use super::indexed_abi::{IMG_FLAG_IS_UAV, NUM_U32, SDIM_2D, encode_image_handle};
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    for (name, inst) in [
+        ("image_store", [0xF020_0F08u32, 0x0002_0004]),
+        ("image_atomic_add", [0xF048_2108u32, 0x0002_0004]),
+    ] {
+        let mut handle = encode_image_handle(SDIM_2D, NUM_U32, true, false, 7, 11);
+        handle[1] |= 3 << 30;
+        handle[2] = 0x007F_C0FF;
+        handle[3] = 0x1000;
+        let mut words = Vec::new();
+        for (i, &val) in handle[..4].iter().enumerate() {
+            words.extend([0xBE88_03FF + ((i as u32) << 16), val]);
+        }
+        words.extend([inst[0], inst[1], S_ENDPGM]);
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let ops = || spirv_ops(&compiled.words);
+        let definition = |opcode, id| {
+            ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
+        };
+        let (_, select) = ops()
+            .find(|(op, a)| {
+                *op == OP_SELECT
+                    && definition(OP_BITWISE_AND, a[3])
+                        .and_then(|c| definition(OP_CONSTANT, c[3]))
+                        .is_some_and(|k| k[2] == 0x3FFF)
+            })
+            .unwrap_or_else(|| panic!("{name}: storage/atomic slot select"));
+        let slot = definition(OP_BITWISE_AND, select[3]).unwrap();
+        let packed = if name == "image_atomic_add" {
+            let shift = definition(OP_SHIFT_RIGHT_LOGICAL, slot[2]).unwrap();
+            assert_eq!(definition(OP_CONSTANT, shift[3]).unwrap()[2], 16);
+            shift[2]
+        } else {
+            let (_, call) = ops().find(|(op, _)| *op == OP_FUNCTION_CALL).unwrap();
+            let param = ops()
+                .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+                .position(|(_, p)| p[1] == slot[2])
+                .unwrap();
+            call[3 + param]
+        };
+        assert_eq!(definition(OP_CONSTANT, packed).unwrap()[2], handle[1], "{name}");
+        let is_uav = definition(OP_LOGICAL_AND, select[2])
+            .unwrap_or_else(|| panic!("{name}: slot select must be gated on IMG_FLAG_IS_UAV"));
+        let uav_nz = definition(OP_I_NOT_EQUAL, is_uav[3])
+            .unwrap_or_else(|| panic!("{name}: IMG_FLAG_IS_UAV non-zero test"));
+        let uav_and = definition(OP_BITWISE_AND, uav_nz[2])
+            .unwrap_or_else(|| panic!("{name}: IMG_FLAG_IS_UAV mask"));
+        assert_eq!(
+            definition(OP_CONSTANT, uav_and[3]).unwrap()[2],
+            IMG_FLAG_IS_UAV,
+            "{name}: expected IMG_FLAG_IS_UAV constant"
+        );
+    }
 }
 
 #[test]
@@ -5035,8 +5448,7 @@ fn indexed_normalized_literal_keeps_implicit_sampling() {
 #[test]
 fn indexed_descriptors_sample_uav_atomic_resinfo_cube_and_literal_sampler_validates() {
     let words = [
-        0xBE90_0380, // s_mov_b32 s16, 0
-        0xBE91_03FF, 0x0000_0F00, // s_mov_b32 s17, 0x0000_0F00
+        0x9290_A884, // s_bfm_b64 s[16:17], 4, 40
         0xBE92_03FF, 0x0050_0000, // s_mov_b32 s18, 0x0050_0000
         0xBE93_0380, // s_mov_b32 s19, 0
         // Removing the overwritten add also removes its decoration before the sampler constant.
@@ -5276,6 +5688,30 @@ fn spirv_has_exec_mode(words: &[u32], mode: u32) -> bool {
 }
 
 #[test]
+fn global_and_flat_loads_honor_dlc_independently_of_glc() {
+    let opts = ShaderOptions { stage: ShaderStage::Compute, workgroup_size: [32, 1, 1], ..ShaderOptions::default() };
+    for op in [0xDC30_8000, 0xDC30_0000] { // global_load_dword, flat_load_dword
+        for flags in [0, 1 << 12, 1 << 16, (1 << 12) | (1 << 16)] {
+            let code = words_to_bytes(&[
+                op | flags, 0x037D_0001, // v3, v[1:2]
+                0xDC70_9000, 0x007D_0301, // global_store_dword v[1:2], v3, off, dlc
+                S_ENDPGM,
+            ]);
+            let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
+            let insts = spirv_insts(&shader.words);
+            let volatile = |wanted: u32, mask_at: usize| {
+                insts.iter().any(|(op, args)| {
+                    *op == wanted && args.get(mask_at).is_some_and(|mask| mask & MEM_ACCESS_VOLATILE != 0)
+                })
+            };
+            assert_eq!(volatile(OP_LOAD, 3), flags != 0, "op={op:x} flags={flags:x}");
+            assert!(!volatile(OP_STORE, 2), "a store with DLC alone stays as it was: op={op:x} flags={flags:x}");
+            assert_spirv_valid(&shader.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn coherent_global_mem_and_lds_validate_across_targets() {
     let words = [
         0xF404_0100, 0xFA00_0000, // s_load_dwordx2 s[4:5], s[0:1], 0
@@ -5349,6 +5785,26 @@ fn multi_mode_barycentrics_deduplicates_builtin_and_validates() {
         assert_eq!(builtins(BUILTIN_BARY_COORD_NO_PERSP_KHR), 0, "{target:?}");
         assert_eq!(builtins(BUILTIN_SAMPLE_ID), 1, "{target:?}");
         assert_spirv_valid(&compiled.as_bytes());
+    }
+}
+
+#[test]
+fn conservative_depth_requires_a_pixel_depth_export() {
+    for (export, has_depth) in [(0xF800_0881, true), (0xF800_080f, false)] {
+        let code = words_to_bytes(&[export, 0x0302_0100, S_ENDPGM]);
+        for mode in 0..4 {
+            let opts = ShaderOptions {
+                stage: ShaderStage::Pixel,
+                db_shader_control: mode << 13,
+                ..ShaderOptions::default()
+            };
+            let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
+            let has = |flag| spirv_has_exec_mode(&shader.words, flag);
+            assert_eq!(has(EXEC_MODE_DEPTH_REPLACING), has_depth);
+            assert_eq!(has(EXEC_MODE_DEPTH_LESS), has_depth && mode == 1);
+            assert_eq!(has(EXEC_MODE_DEPTH_GREATER), has_depth && mode == 2);
+            assert_spirv_valid(&shader.as_bytes());
+        }
     }
 }
 
@@ -5765,7 +6221,8 @@ fn nvidia_shapes_reload_after_a_relative_vgpr_write_and_hoist_the_position_expor
         op("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3F80_0000)]),
         op("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(0x3F80_0000)]),
         op("v_add_f32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(1)]),
-        vec![(0x3Eu32 << 26) | (1u32 << 11) | (12u32 << 4) | 0xF, (3 << 24) | (2 << 16) | (1 << 8)], // exp pos0 v0..v3 done
+        vec![(0x3Eu32 << 26) | (12u32 << 4) | 0xF, (3 << 24) | (2 << 16) | (1 << 8)], // exp pos0 v0..v3
+        vec![(0x3Eu32 << 26) | (1u32 << 11) | (32u32 << 4) | 0xF, (4 << 24) | (4 << 16) | (4 << 8) | 4], // exp param0 v4 done
     ]);
     let pos_store_before_fadd = |spv: &[u32]| -> bool {
         let pos_var = spirv_ops(spv)
@@ -6391,4 +6848,421 @@ fn empty_then_non_empty_else_if_elides_empty_arm_and_validates() {
         eval_spirv_lane0(&compiled.words, &mut mem);
         assert_eq!(mem[&OUT], want, "s0={s0_val}");
     }
+}
+
+#[test]
+fn pixel_early_return_keeps_state_machine_for_unmatched_programs_while_plan_with_returns_structures() {
+    // Chain of diamonds whose arms can early-exit to a shared trailing `s_endpgm`:
+    // without direct_returns the trailing `s_endpgm` suppresses the inner merge post-dominator
+    // and blows the structurizer budget (StateMachine), while plan_with_returns structures in
+    // linear time. Unmatched pixel programs must still take the stock state-machine path.
+    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let mut words = Vec::new();
+    let mut end_jumps = Vec::new();
+    for _ in 0..8 {
+        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
+        let br_else = words.len();
+        words.push(0);
+        // then: early return if s1 == 0, else s2 += 1 and jump to merge
+        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(128)]));
+        end_jumps.push(words.len());
+        words.push(0);
+        words.extend(a("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(129)]));
+        let jmp_merge = words.len();
+        words.push(0);
+        // else: early return if s1 == 1, else s2 += 2
+        let else_pos = words.len();
+        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(129)]));
+        end_jumps.push(words.len());
+        words.push(0);
+        words.extend(a("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(130)]));
+        let merge_pos = words.len();
+        let rel = |from: usize, to: usize| ((to as isize - (from as isize + 1)) as i16 as u16) as u32;
+        words[br_else] = 0xBF85_0000 | rel(br_else, else_pos); // s_cbranch_scc1
+        words[jmp_merge] = 0xBF82_0000 | rel(jmp_merge, merge_pos); // s_branch
+    }
+    let end_pos = words.len();
+    words.push(S_ENDPGM);
+    for from in end_jumps {
+        let rel = ((end_pos as isize - (from as isize + 1)) as i16 as u16) as u32;
+        words[from] = 0xBF85_0000 | rel; // s_cbranch_scc1 -> shared s_endpgm
+    }
+    let code = words_to_bytes(&words);
+
+    let cfg = super::cfg::Cfg::build(&code, false, 8).unwrap();
+    assert!(matches!(cfg.plan(), super::cfg::CfgPlan::StateMachine));
+    assert!(matches!(cfg.plan_with_returns(), super::cfg::CfgPlan::Structured(_)));
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Pixel,
+        wave64: true,
+        vgprs: 8,
+        strip_custom_ext_for_validation: true,
+        ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let insts = spirv_insts(&compiled.words);
+    assert!(
+        insts.iter().any(|(op, _)| *op == OP_SWITCH),
+        "unmatched pixel shaders must keep the stock state-machine CFG path"
+    );
+}
+
+#[test]
+fn indexed_packed_b5g5r5a1_uav_load_and_store_are_exact() {
+    use super::indexed_abi::*;
+    let compile = |from: u32, to: u32, d16: bool| {
+        let mut words = Vec::new();
+        for (reg, class) in [(8, from), (16, to)] {
+            let handle = encode_image_handle(SDIM_2D, class, true, false, 7, 0);
+            for (i, &val) in handle[..2].iter().enumerate() {
+                words.extend([0xBE80_03FF + ((reg + i as u32) << 16), val]);
+            }
+        }
+        let bit = u32::from(d16) << 31;
+        words.extend([0xF000_0F08, bit | 0x0002_0804, 0xF020_0F08, bit | 0x0004_0804, S_ENDPGM]);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        compiled.words
+    };
+    let run = |words: &[u32], input: [u32; 4]| {
+        let mut mem = HashMap::from([(0, input[0]), (1, input[1]), (2, input[2]), (3, input[3])]);
+        eval_spirv_lane0(words, &mut mem);
+        [mem[&4], mem[&5], mem[&6], mem[&7]]
+    };
+
+    let unpack_f32 = compile(UAV_B5G5R5A1, NUM_F32, false);
+    for c in 0u32..32 {
+        let packed = (c << 10) | ((31 - c) << 5) | c | ((c & 1) << 15);
+        let exact = |v: u32| ((f64::from(v) / 31.0) as f32).to_bits();
+        let want = [exact(c), exact(31 - c), exact(c), ((c & 1) as f32).to_bits()];
+        assert_eq!(run(&unpack_f32, [packed, 0, 0, 0]), want, "code {c}");
+    }
+
+    let unpack_d16 = compile(UAV_B5G5R5A1, NUM_F32, true);
+    assert_eq!(
+        run(&unpack_d16, [0x83ff, 0, 0, 0]),
+        [0.0f32, 1.0, 1.0, 1.0].map(f32::to_bits)
+    );
+
+    let pack_f32 = compile(NUM_F32, UAV_B5G5R5A1, false);
+    assert_eq!(
+        run(&pack_f32, [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5].map(f32::to_bits)),
+        [0x03e0, 0, 0, 0]
+    );
+    assert_eq!(
+        run(&pack_f32, [0.0f32, -1.0, 1.5, 1.0].map(f32::to_bits)),
+        [0x801f, 0, 0, 0]
+    );
+
+    let pack_d16 = compile(NUM_F32, UAV_B5G5R5A1, true);
+    assert_eq!(
+        run(&pack_d16, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits)),
+        [0xfe00, 0, 0, 0]
+    );
+}
+
+const SLOT_BASE: u64 = 0x4200_0000;
+const SLOT_OFF: u32 = 0x40;
+
+/// Runs `s_load_dwordx8` or `x16` (`dwords`) into s[16:], an optional `between` code, then an image
+/// sample on the T# at s[16 + 8 * half:]. Returns what the sample received and the stored copy of s19.
+fn computed_slot_run(gfx: HostGfx, dwords: u32, sgpr_soffset: bool, half: u32, r128: bool, between: &[u32], loaded: &[u32]) -> ([u32; 8], u32) {
+    const OUT: u64 = 0x4300_0000;
+    let (op, sdata) = if dwords == 8 { (3u32, 16u32) } else { (4, 16) };
+    let soffset = if sgpr_soffset { 2u32 } else { 125 };
+    let imm = if sgpr_soffset { 0 } else { SLOT_OFF };
+    let rsrc = (16 + 8 * half) / 4;
+    let mut words = vec![
+        0xF400_0000 | (op << 18) | (sdata << 6), (soffset << 25) | imm, // s_load_dwordx8/x16 s[16:], s[0:1], s2 / imm
+        0xBF8C_0000, // s_waitcnt 0
+    ];
+    words.extend_from_slice(between);
+    words.extend([
+        0xF080_0F08 | if r128 { 1 << 15 } else { 0 }, (rsrc << 16) | (2 << 21) | 4, // image_sample v[0:3], v[4:5], rsrc, s[8:11]
+        0x7E08_0213, // v_mov_b32 v4, s19
+    ]);
+    words.extend([
+        0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
+        S_ENDPGM,
+    ]);
+    let mut sgprs = [0u32; 16];
+    sgprs[2] = if sgpr_soffset { SLOT_OFF } else { 0 };
+    let mut mem = HashMap::new();
+    for (k, &w) in loaded.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
+    }
+    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
+    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
+}
+
+/// Translates `words` (a compute shader with 16 user SGPRs) and runs it on lane 0; returns what the sample received.
+fn computed_slot_eval(gfx: HostGfx, words: &[u32], user_sgprs: &[u32; 16], mem: &mut HashMap<u64, u32>) -> [u32; 8] {
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        user_sgpr_count: 16,
+        target: Target { gfx, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    let shader = translate_gfx10_to_spirv(&words_to_bytes(words), &opts).unwrap();
+    let mut sgprs = *user_sgprs;
+    sgprs[0] = SLOT_BASE as u32;
+    sgprs[1] = (SLOT_BASE >> 32) as u32;
+    eval_spirv_lane0_traced_with_push(&shader.words, &sgprs, mem);
+    std::array::from_fn(|k| mem[&(SAMPLE_TAP + 4 * k as u64)])
+}
+
+/// Eight words whose word3 has the given type in its top nibble.
+fn computed_slot_words(seed: u32, ty: u32) -> [u32; 8] {
+    let mut w: [u32; 8] = std::array::from_fn(|k| seed.wrapping_mul(0x9E37_79B1).wrapping_add(0x1234_5 * (k as u32 + 1)) | 1);
+    w[3] = (ty << 28) | (w[3] & 0x0FFF_FFFF);
+    w
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_x8_give_a_null_t_sharp() {
+    for (seed, ty) in [(1, 0), (2, 3), (3, 7), (4, 0), (5, 7)] {
+        let w = computed_slot_words(seed, ty);
+        let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w);
+        assert_eq!(got, [0; 8], "type {ty} seed {seed}: words {w:#x?}");
+        assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
+    }
+    let buffer = [0x9a3c_5000, 0x0000_0009, 0x0001_2c40, 0x3101_4fac, 0, 0, 0, 0];
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &buffer).0, [0; 8]);
+    let free = [0x0001_18b9, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &free).0, [0; 8]);
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_in_either_half_of_x16_give_a_null_t_sharp() {
+    for half in [0, 1] {
+        for (seed, ty) in [(11, 0), (12, 5), (13, 7)] {
+            let t = computed_slot_words(seed, ty);
+            let other = computed_slot_words(seed + 50, 12);
+            let mut w = [0; 16];
+            w[8 * half as usize..8 * half as usize + 8].copy_from_slice(&t);
+            w[8 * (1 - half) as usize..8 * (1 - half) as usize + 8].copy_from_slice(&other);
+            let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 16, true, half, false, &[], &w);
+            assert_eq!(got, [0; 8], "half {half} type {ty}");
+            assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_image_words_arrive_unchanged() {
+    for (seed, ty) in [(21, 8), (22, 9), (23, 15), (24, 12)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).0, w, "x8 type {ty}");
+        let other = computed_slot_words(seed + 50, 2);
+        for half in [0usize, 1] {
+            let mut all = [0; 16];
+            all[8 * half..8 * half + 8].copy_from_slice(&w);
+            all[8 * (1 - half)..8 * (1 - half) + 8].copy_from_slice(&other);
+            assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 16, true, half as u32, false, &[], &all).0, w, "x16 half {half} type {ty}");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_other_generations_keep_non_image_words() {
+    let w = computed_slot_words(31, 3);
+    for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11] {
+        assert_eq!(computed_slot_run(gfx, 8, true, 0, false, &[], &w).0, w, "{gfx:?}");
+    }
+    // GFX12 lays words 1 and 3 out differently; the others are the same in both layouts.
+    let got = computed_slot_run(HostGfx::Gfx12, 8, true, 0, false, &[], &w).0;
+    for k in [0, 2, 4, 5, 6, 7] {
+        assert_eq!(got[k], w[k], "word {k} on GFX12");
+    }
+}
+
+#[test]
+fn guard_computed_slot_constant_offset_keeps_non_image_words() {
+    for (seed, ty) in [(41, 0), (42, 5), (43, 7)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, false, 0, false, &[], &w).0, w);
+    }
+}
+
+#[test]
+fn guard_computed_slot_rewritten_word_arrives_as_it_is_in_the_sgprs() {
+    let w = computed_slot_words(51, 2);
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).1, w[3], "s19 reaches the store");
+    let mut expected = w;
+    expected[0] = 0x0BAD_F00D;
+    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &mov, &w).0, expected);
+}
+
+#[test]
+fn guard_computed_slot_r128_image_keeps_non_image_words() {
+    let w = computed_slot_words(61, 1);
+    let got = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, true, &[], &w).0;
+    assert_eq!(got[..4], w[..4]);
+}
+
+const SLOT_OFF_B: u32 = 0x200;
+const SLOT_WAIT: u32 = 0xBF8C_0000; // s_waitcnt 0
+const SLOT_CMP: u32 = 0xBF06_8004; // s_cmp_eq_u32 s4, 0 (scc set when the condition word is 0)
+
+/// `s_load_dwordx8/x16 s[16:], s[0:1], soffset` with an immediate offset.
+fn slot_load(dwords: u32, soffset: u32, imm: u32) -> Vec<u32> {
+    vec![0xF400_0000 | ((if dwords == 8 { 3 } else { 4 }) << 18) | (16 << 6), (soffset << 25) | imm]
+}
+
+/// `image_sample v[0:3], v[4:5], s[rsrc:rsrc+7], s[8:11]`.
+fn slot_image(rsrc: u32) -> Vec<u32> {
+    vec![0xF080_0F08, ((rsrc / 4) << 16) | (2 << 21) | 4]
+}
+
+/// `s_mov_b32 s5, k`: marks which arm ran.
+fn slot_mark(k: u32) -> u32 {
+    0xBE85_0380 + k
+}
+
+/// `s_mov_b32 s[16..24], words` (an image T# put there by plain moves).
+fn slot_preset(w: &[u32; 8]) -> Vec<u32> {
+    (0..8).flat_map(|k| [0xBE80_03FF | ((16 + k as u32) << 16), w[k]]).collect()
+}
+
+/// Runs `code` then stores s5 (the marker, or the loop count). Slot A (16 words) is loaded by s2, slot B by s3,
+/// s4 is the branch condition. Returns what the sample received and the marker.
+fn computed_slot_flow(gfx: HostGfx, code: &[u32], cond: u32, a: &[u32], b: &[u32]) -> ([u32; 8], u32) {
+    const OUT: u64 = 0x4300_0000;
+    let mut words = code.to_vec();
+    words.extend([
+        0x7E08_0205, // v_mov_b32 v4, s5
+        0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
+        S_ENDPGM,
+    ]);
+    let mut sgprs = [0u32; 16];
+    (sgprs[2], sgprs[3], sgprs[4]) = (SLOT_OFF, SLOT_OFF_B, cond);
+    let mut mem = HashMap::new();
+    for (k, &w) in a.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
+    }
+    for (k, &w) in b.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF_B) + 4 * k as u64, w);
+    }
+    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
+    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
+}
+
+/// Control-flow shapes: (name, code, condition, marker the evaluator must end with, run-time slot (0 = A, 1 = B)
+/// and word offset in it that the image at the end reads). In the loop the tap is the second iteration's sample.
+fn computed_slot_shapes() -> Vec<(&'static str, Vec<u32>, u32, u32, usize, usize)> {
+    let cat = |parts: &[&[u32]]| parts.concat();
+    let (a, b) = (slot_load(8, 2, 0), slot_load(8, 3, 0));
+    let img = slot_image(16);
+    let wait = [SLOT_WAIT];
+    let image_arms = |taken: u32| {
+        // load; cmp; branch; F: mark 1, image, jump over T; T: mark 2, image
+        let code = cat(&[&a, &wait, &[SLOT_CMP, 0xBF85_0004, slot_mark(1)], &img, &[0xBF82_0003, slot_mark(2)], &img]);
+        ("image in the arm that runs", code, taken, 2 - taken, 0, 0)
+    };
+    let after_if = |cond: u32| {
+        // load; cmp; branch over an arm that only marks; image after the merge
+        let code = cat(&[&a, &wait, &[SLOT_CMP, 0xBF85_0001, slot_mark(1)], &img]);
+        ("after an if whose arm leaves the T# alone", code, cond, cond, 0, 0)
+    };
+    let per_arm = |cond: u32| {
+        // cmp; branch; F: load A, mark 1, jump; T: load B, mark 2; merge: image
+        let code = cat(&[&[SLOT_CMP, 0xBF85_0005], &a, &wait, &[slot_mark(1), 0xBF82_0004], &b, &wait, &[slot_mark(2)], &img]);
+        ("a different load in each arm", code, cond, 2 - cond, (1 - cond) as usize, 0)
+    };
+    let preset = slot_preset(&computed_slot_words(77, 9));
+    let one_arm = {
+        // image words moved in; cmp; the fall-through arm loads; image after the merge
+        let code = cat(&[&preset, &[SLOT_CMP, 0xBF85_0004], &a, &wait, &[slot_mark(1)], &img]);
+        ("load in one arm, other words left by the other", code, 1, 1, 0, 0)
+    };
+    let looped = {
+        // preset words; L: image, load, wait, s_add_u32 s5, s5, 1; s_cmp_lg_u32 s5, s4; s_cbranch_scc1 L
+        let code = cat(&[&preset, &img, &a, &wait, &[0x8005_8105, 0xBF07_0405, 0xBF85_FFF8]]);
+        ("load after the image inside a loop", code, 2, 2, 0, 0)
+    };
+    let x16 = |half: u32| {
+        let code = cat(&[&slot_load(16, 2, 0), &wait, &[0xBF82_0000], &slot_image(16 + 8 * half)]);
+        ("x16 upper or lower half in a later block", code, 0, 0, 0, 8 * half as usize)
+    };
+    vec![image_arms(0), image_arms(1), after_if(0), after_if(1), per_arm(0), per_arm(1), one_arm, looped, x16(0), x16(1)]
+}
+
+/// The slot contents for a run: A holds two T#s of type `ty` (x16), B one more.
+fn computed_slot_slots(ty: u32) -> (Vec<u32>, Vec<u32>) {
+    ([computed_slot_words(91, ty), computed_slot_words(92, ty)].concat(), computed_slot_words(93, ty).to_vec())
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_loaded_in_an_earlier_block_give_a_null_t_sharp() {
+    let mut not_null = vec![];
+    for ty in [0, 3, 7] {
+        let (a, b) = computed_slot_slots(ty);
+        for (name, code, cond, marker, _, off) in computed_slot_shapes() {
+            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
+            assert_eq!(ran, marker, "{name} cond {cond}: the evaluator took another path");
+            if got != [0; 8] {
+                not_null.push(format!("{name} cond {cond} offset {off} type {ty}: {got:#x?}"));
+            }
+        }
+    }
+    assert!(not_null.is_empty(), "{} rows kept the loaded words: {not_null:#?}", not_null.len());
+}
+
+#[test]
+fn guard_computed_slot_image_words_loaded_in_an_earlier_block_arrive_unchanged() {
+    for ty in [8, 9, 12, 15] {
+        let (a, b) = computed_slot_slots(ty);
+        for (name, code, cond, marker, slot, off) in computed_slot_shapes() {
+            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
+            let supplied = if slot == 0 { &a } else { &b };
+            assert_eq!((got, ran), (supplied[off..off + 8].try_into().unwrap(), marker), "{name} cond {cond} type {ty}");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_first_loop_iteration_samples_the_words_already_in_the_sgprs() {
+    let (a, b) = computed_slot_slots(3);
+    let (_, code, _, _, _, _) = computed_slot_shapes().remove(7);
+    // One pass: the sample runs before the load and sees the moved-in image words.
+    let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, 1, &a, &b);
+    assert_eq!((got, ran), (computed_slot_words(77, 9), 1));
+}
+
+#[test]
+fn guard_computed_slot_word_rewritten_in_an_intermediate_block_arrives_as_it_is() {
+    let w = computed_slot_words(51, 2);
+    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
+    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], mov.to_vec(), vec![0xBF82_0000], slot_image(16)].concat();
+    let mut expected = w;
+    expected[0] = 0x0BAD_F00D;
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, expected);
+}
+
+#[test]
+fn guard_computed_slot_constant_offset_load_keeps_non_image_words_across_a_block() {
+    let w = computed_slot_words(52, 4);
+    let code = [slot_load(8, 125, SLOT_OFF), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, w);
+}
+
+#[test]
+fn guard_computed_slot_other_generations_keep_non_image_words_across_a_block() {
+    let w = computed_slot_words(53, 4);
+    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_3, &code, 0, &w, &[]).0, w);
 }

@@ -34,7 +34,6 @@ pub enum TypeKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StructKind {
-    Plain,
     PushConstants,
     IndexedGlobals,
     PhysBufBlock(u32),
@@ -46,13 +45,10 @@ pub enum StructKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ConstKey {
     Bool(bool),
-    U8(u8),
     U16(u16),
-    I16(i16),
     U32(u32),
     I32(i32),
     U64(u64),
-    I64(i64),
     F16(u16),
     F32(u32),
     F64(u64),
@@ -144,11 +140,11 @@ pub struct SpirvBuilder {
     push_constants_var: Option<u32>,
     indexed_globals_var: Option<u32>,
     indexed_sampler_array: Option<u32>,
-    indexed_top_level_keys: Option<u32>,
-    indexed_top_levels: Option<u32>,
     indexed_sampled_arrays: HashMap<(u32, u32), (u32, u32)>,
     indexed_storage_arrays: HashMap<(u32, u32), (u32, u32)>,
+    pub(super) preserve_loop_vars: bool,
     cur_label: u32,
+    dominator_cse: bool,
 }
 
 impl SpirvBuilder {
@@ -183,6 +179,7 @@ impl SpirvBuilder {
             in_block: HashMap::new(),
             body: Body::default(),
             helper_funcs: Body::default(),
+            preserve_loop_vars: false,
             cur_label: 0,
             glsl_std450: 0,
             radv_raw_desc: None,
@@ -191,10 +188,9 @@ impl SpirvBuilder {
             push_constants_var: None,
             indexed_globals_var: None,
             indexed_sampler_array: None,
-            indexed_top_level_keys: None,
-            indexed_top_levels: None,
             indexed_sampled_arrays: HashMap::new(),
             indexed_storage_arrays: HashMap::new(),
+            dominator_cse: false,
         };
         b.add_capability(CAP_SHADER);
         b.add_capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
@@ -228,8 +224,8 @@ impl SpirvBuilder {
         self.add_capability(CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE);
     }
 
-    pub fn is_vulkan_memory_model(&self) -> bool {
-        self.vulkan_memory_model
+    pub fn enable_dominator_cse(&mut self) {
+        self.dominator_cse = true;
     }
 
     pub fn import_ext(&mut self, name: &str) -> u32 {
@@ -280,6 +276,15 @@ impl SpirvBuilder {
         ops.push(dec);
         ops.extend_from_slice(operands);
         emit_to(&mut self.annotations, OP_DECORATE, &ops);
+    }
+
+    pub fn workgroup_uniform_u32(&mut self, value: u32) -> u32 {
+        let ty = self.ty_u32();
+        let scope = self.const_u32(SCOPE_WORKGROUP);
+        let id = self.alloc_id();
+        self.emit(OP_COPY_OBJECT, &[ty, id, value]);
+        emit_to(&mut self.annotations, OP_DECORATE_ID, &[id, DEC_UNIFORM_ID, scope]);
+        id
     }
 
     pub fn member_decorate(&mut self, struct_ty: u32, member: u32, dec: u32, operands: &[u32]) {
@@ -370,15 +375,6 @@ impl SpirvBuilder {
         id
     }
 
-    pub fn acceleration_structure_at(&mut self, address_u64: u32) -> u32 {
-        let ty = self.ty_acceleration_structure();
-        self.emit_res(
-            OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
-            ty,
-            &[address_u64],
-        )
-    }
-
     pub fn ty_int(&mut self, width: u32, signed: bool) -> u32 {
         match width {
             8 => self.add_capability(CAP_INT8),
@@ -403,14 +399,8 @@ impl SpirvBuilder {
     pub fn ty_u8(&mut self) -> u32 {
         self.ty_int(8, false)
     }
-    pub fn ty_i8(&mut self) -> u32 {
-        self.ty_int(8, true)
-    }
     pub fn ty_u16(&mut self) -> u32 {
         self.ty_int(16, false)
-    }
-    pub fn ty_i16(&mut self) -> u32 {
-        self.ty_int(16, true)
     }
     pub fn ty_u32(&mut self) -> u32 {
         self.ty_int(32, false)
@@ -420,9 +410,6 @@ impl SpirvBuilder {
     }
     pub fn ty_u64(&mut self) -> u32 {
         self.ty_int(64, false)
-    }
-    pub fn ty_i64(&mut self) -> u32 {
-        self.ty_int(64, true)
     }
 
     pub fn ty_float(&mut self, width: u32) -> u32 {
@@ -498,10 +485,6 @@ impl SpirvBuilder {
         let i = self.ty_i32();
         self.ty_vec(i, 4)
     }
-    pub fn ty_f16vec2(&mut self) -> u32 {
-        let h = self.ty_f16();
-        self.ty_vec(h, 2)
-    }
 
     pub fn ty_array(&mut self, elem_ty: u32, len: u32) -> u32 {
         let len_c = self.const_u32(len);
@@ -515,23 +498,6 @@ impl SpirvBuilder {
             OP_TYPE_ARRAY,
             &[id, elem_ty, len_c],
         );
-        self.types.insert(key, id);
-        id
-    }
-
-    pub fn ty_array_strided(&mut self, elem_ty: u32, len: u32, stride: u32) -> u32 {
-        let len_c = self.const_u32(len);
-        let key = TypeKey::Array(elem_ty, len_c);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
-            &[id, elem_ty, len_c],
-        );
-        self.decorate(id, DEC_ARRAY_STRIDE, &[stride]);
         self.types.insert(key, id);
         id
     }
@@ -613,13 +579,19 @@ impl SpirvBuilder {
         if let Some(id) = self.push_constants_var {
             return id;
         }
+        let var_id = self.push_constants_var_len(64);
+        self.push_constants_var = Some(var_id);
+        var_id
+    }
+
+    pub fn push_constants_var_len(&mut self, words: u32) -> u32 {
         let u32_ty = self.ty_u32();
-        let len_64 = self.const_u32(64);
+        let len = self.const_u32(words);
         let arr_ty = self.alloc_id();
         emit_to(
             &mut self.types_consts_globals,
             OP_TYPE_ARRAY,
-            &[arr_ty, u32_ty, len_64],
+            &[arr_ty, u32_ty, len],
         );
         self.decorate(arr_ty, DEC_ARRAY_STRIDE, &[4]);
 
@@ -630,7 +602,6 @@ impl SpirvBuilder {
         let ptr_ty = self.ty_ptr(SC_PUSH_CONSTANT, struct_ty);
         let var_id = self.global_var(ptr_ty, SC_PUSH_CONSTANT);
         self.name(var_id, "pc");
-        self.push_constants_var = Some(var_id);
         var_id
     }
 
@@ -756,47 +727,6 @@ impl SpirvBuilder {
         var_id
     }
 
-    pub fn indexed_top_level_keys_var(&mut self) -> u32 {
-        if let Some(id) = self.indexed_top_level_keys {
-            return id;
-        }
-        let u64_ty = self.ty_u64();
-        let arr_ty = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_RUNTIME_ARRAY,
-            &[arr_ty, u64_ty],
-        );
-        self.decorate(arr_ty, DEC_ARRAY_STRIDE, &[8]);
-        let st = self.ty_struct(vec![arr_ty], StructKind::Plain);
-        self.decorate(st, DEC_BLOCK, &[]);
-        self.member_decorate(st, 0, DEC_OFFSET, &[0]);
-        self.member_decorate(st, 0, DEC_NON_WRITABLE, &[]);
-        let ptr_ty = self.ty_ptr(SC_STORAGE_BUFFER, st);
-        let var_id = self.global_var(ptr_ty, SC_STORAGE_BUFFER);
-        self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
-        self.decorate(var_id, DEC_BINDING, &[BINDING_TOP_LEVEL_KEYS]);
-        self.name(var_id, "indexed_top_level_keys");
-        self.add_interface_var(var_id);
-        self.indexed_top_level_keys = Some(var_id);
-        var_id
-    }
-
-    pub fn indexed_top_levels_var(&mut self) -> u32 {
-        if let Some(id) = self.indexed_top_levels {
-            return id;
-        }
-        let accel_ty = self.ty_acceleration_structure();
-        let arr_ty = self.ty_runtime_array(accel_ty);
-        let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, arr_ty);
-        let var_id = self.global_var(ptr_ty, SC_UNIFORM_CONSTANT);
-        self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
-        self.decorate(var_id, DEC_BINDING, &[BINDING_TOP_LEVELS]);
-        self.name(var_id, "indexed_top_levels");
-        self.add_interface_var(var_id);
-        self.indexed_top_levels = Some(var_id);
-        var_id
-    }
 
     pub fn indexed_sampler_array_var(&mut self) -> u32 {
         if let Some(id) = self.indexed_sampler_array {
@@ -907,23 +837,6 @@ impl SpirvBuilder {
         id
     }
 
-    pub fn const_u8(&mut self, v: u8) -> u32 {
-        let key = ConstKey::U8(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_u8();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, u32::from(v)],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
     pub fn const_u16(&mut self, v: u16) -> u32 {
         let key = ConstKey::U16(v);
         if let Some(&id) = self.consts.get(&key) {
@@ -935,23 +848,6 @@ impl SpirvBuilder {
             &mut self.types_consts_globals,
             OP_CONSTANT,
             &[ty, id, u32::from(v)],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_i16(&mut self, v: i16) -> u32 {
-        let key = ConstKey::I16(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_i16();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, (v as i32) as u32],
         );
         self.consts.insert(key, id);
         self.invariant.insert(id);
@@ -1031,24 +927,6 @@ impl SpirvBuilder {
             &mut self.types_consts_globals,
             OP_CONSTANT,
             &[ty, id, v as u32, (v >> 32) as u32],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_i64(&mut self, v: i64) -> u32 {
-        let key = ConstKey::I64(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_i64();
-        let id = self.alloc_id();
-        let bits = v as u64;
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, bits as u32, (bits >> 32) as u32],
         );
         self.consts.insert(key, id);
         self.invariant.insert(id);
@@ -1610,15 +1488,24 @@ impl SpirvBuilder {
         state.fn_id
     }
 
+    pub(super) fn boundary(&mut self) -> usize {
+        self.in_block.clear();
+        self.body.words.len()
+    }
+
+    pub(super) fn unoptimized(self, entry_label: u32) -> Vec<u32> {
+        self.finish_with(entry_label, None, false)
+    }
+
     pub fn finish(self, entry_label: u32) -> Vec<u32> {
-        self.finish_with(entry_label, None)
+        self.finish_with(entry_label, None, true)
     }
 
     pub fn finish_called(self, entry_label: u32, before: Body, after: Body) -> Vec<u32> {
-        self.finish_with(entry_label, Some((before, after)))
+        self.finish_with(entry_label, Some((before, after)), true)
     }
 
-    fn finish_with(mut self, entry_label: u32, wrapper: Option<(Body, Body)>) -> Vec<u32> {
+    fn finish_with(mut self, entry_label: u32, wrapper: Option<(Body, Body)>, optimize: bool) -> Vec<u32> {
         let void_ty = self.ty_void();
         let fn_ty = self.ty_func(void_ty, vec![]);
 
@@ -1705,11 +1592,24 @@ impl SpirvBuilder {
         emit_to(&mut out, OP_FUNCTION_END, &[]);
 
         out.words[3] = self.value_types.len() as u32;
+        if !optimize {
+            return out.words;
+        }
         #[cfg(feature = "op-tally")]
         let mut owners = (!out.owners.is_empty()).then_some(&mut out.owners);
         #[cfg(not(feature = "op-tally"))]
         let mut owners: Option<&mut Vec<super::op_tally::Key>> = None;
         super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
+        super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
+        if self.dominator_cse {
+            super::mem2reg::promote_function_vars(
+                &mut out.words,
+                owners.as_deref_mut(),
+                self.preserve_loop_vars,
+            );
+            super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
+            super::gvn::eliminate_redundant_pure(&mut out.words, owners.as_deref_mut());
+        }
         super::dead_code::drop_dead_code(&mut out.words, owners);
         #[cfg(feature = "op-tally")]
         if !out.owners.is_empty() {

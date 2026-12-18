@@ -3,11 +3,9 @@ use super::super::cfg::{CfgPlan, Region, Terminator};
 use super::super::lower::LoweringCtx;
 use super::super::ops::*;
 use super::super::SpirvError;
-use crate::spirv::indexed_abi::{
-    TOP_LEVEL_HASH_MUL, TOP_LEVEL_HASH_SHIFT_IN, TOP_LEVEL_HASH_SHIFT_OUT, TOP_LEVEL_KEY_ELEMENT_BITS, TOP_LEVEL_PROBE, TOP_LEVEL_ROWS,
-};
-use crate::spirv::TopLevel;
 use super::*;
+
+const SEQUENTIAL_WALK: &str = "pengvin.sequential_walk";
 
 impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
@@ -21,17 +19,19 @@ impl<'a> LoweringCtx<'a> {
         self.b.add_extension("SPV_KHR_ray_tracing_position_fetch");
     }
 
-    fn rq_var(&mut self, qidx: usize) -> u32 {
-        if self.rq_vars.len() <= qidx {
-            self.rq_vars.resize(qidx + 1, None);
+    fn rq_var(&mut self, query: usize) -> u32 {
+        let stack = self.rq.query_slot(query);
+        if self.rq_vars.len() <= stack {
+            self.rq_vars.resize(stack + 1, None);
         }
-        if let Some(id) = self.rq_vars[qidx] {
+        if let Some(id) = self.rq_vars[stack] {
             return id;
         }
         self.rq_enable_ray_query();
         let rq_ty = self.b.ty_ray_query();
         let var = self.b.local_var(rq_ty);
-        self.rq_vars[qidx] = Some(var);
+        self.b.name(var, SEQUENTIAL_WALK);
+        self.rq_vars[stack] = Some(var);
         var
     }
 
@@ -61,6 +61,41 @@ impl<'a> LoweringCtx<'a> {
         let var = self.b.local_var_init(u32_ty, zero);
         self.rq_merge_sel_vars[midx] = Some(var);
         var
+    }
+
+    /// Where walk `qidx` leaves the committed `kind` for the merged loads that may pick it.
+    fn rq_merged_attr_vars(&mut self, qidx: usize, kind: AttrKind) -> [u32; 4] {
+        if let Some(&vars) = self.rq_merged_attr_vars.get(&(qidx, kind)) {
+            return vars;
+        }
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        let vars = [(); 4].map(|()| self.b.local_var_init(u32_ty, c0));
+        self.rq_merged_attr_vars.insert((qidx, kind), vars);
+        vars
+    }
+
+    /// Copies what the merged loads over this walk read, so that they never read the
+    /// query itself and the walk's RayQuery variable is free for later walks.
+    fn rq_copy_merged_attrs(&mut self, qidx: usize) {
+        let mut kinds: Vec<AttrKind> = Vec::new();
+        for al in self.rq.attr_loads.values() {
+            if let AttrSource::Merged(m) = al.source
+                && !matches!(al.kind, AttrKind::ConstU32(_))
+                && self.rq.merged_queries[m].queries.contains(&qidx)
+                && !kinds.contains(&al.kind)
+            {
+                kinds.push(al.kind);
+            }
+        }
+        let c0 = self.b.const_u32(0);
+        for kind in kinds {
+            let vars = self.rq_merged_attr_vars(qidx, kind);
+            for &v in &vars {
+                self.b.store(v, c0);
+            }
+            self.emit_rq_attr_from_handle(qidx, false, kind, &vars);
+        }
     }
 
     fn rq_read_reg(&mut self, reg: Reg) -> u32 {
@@ -118,97 +153,9 @@ impl<'a> LoweringCtx<'a> {
         Ok((lo, hi))
     }
 
-    fn rq_top_level_row(&mut self, console_va: u32) -> (u32, u32) {
-        let u32_ty = self.b.ty_u32();
-        let u64_ty = self.b.ty_u64();
-        let bool_ty = self.b.ty_bool();
-        let c0 = self.b.const_u32(0);
-        let c1 = self.b.const_u32(1);
-        let c_false = self.b.const_bool(false);
-        let probe = self.b.const_u32(TOP_LEVEL_PROBE);
-        let mask = self.b.const_u32(TOP_LEVEL_ROWS - 1);
-        let zero64 = self.b.const_u64(0);
-        let keys = self.b.indexed_top_level_keys_var();
-        let key_ptr_ty = self.b.ty_ptr(SC_STORAGE_BUFFER, u64_ty);
-
-        let shift_in = self.b.const_u32(TOP_LEVEL_HASH_SHIFT_IN);
-        let shift_out = self.b.const_u32(TOP_LEVEL_HASH_SHIFT_OUT);
-        let mul = self.b.const_u64(TOP_LEVEL_HASH_MUL);
-        let high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[console_va, shift_in]);
-        let mixed = self.b.emit_res(OP_I_MUL, u64_ty, &[high, mul]);
-        let home64 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[mixed, shift_out]);
-        let home = self.b.emit_res(OP_U_CONVERT, u32_ty, &[home64]);
-
-        let row_var = self.b.temp_var(u32_ty, c0);
-        let found_var = self.b.temp_var(bool_ty, c_false);
-        let k_var = self.b.temp_var(u32_ty, c0);
-        let present = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[high, zero64]);
-        let element_bits = self.b.const_u32(TOP_LEVEL_KEY_ELEMENT_BITS);
-        let element_mask = self.b.const_u64((1u64 << TOP_LEVEL_KEY_ELEMENT_BITS) - 1);
-
-        let hdr = self.b.alloc_id();
-        let check = self.b.alloc_id();
-        let body = self.b.alloc_id();
-        let cont = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.branch(hdr);
-        self.b.label(hdr);
-        self.b.loop_merge(merge, cont);
-        self.b.branch(check);
-        self.b.label(check);
-        let k = self.b.load(u32_ty, k_var);
-        let in_range = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[k, probe]);
-        let found = self.b.load(bool_ty, found_var);
-        let not_found = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[found]);
-        let go = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[in_range, not_found]);
-        let go = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[go, present]);
-        self.b.branch_cond(go, body, merge);
-        self.b.label(body);
-        let at = self.b.emit_res(OP_I_ADD, u32_ty, &[home, k]);
-        let at = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[at, mask]);
-        let key_ptr = self.b.access_chain(key_ptr_ty, keys, &[c0, at]);
-        let key = self.b.load(u64_ty, key_ptr);
-        let key_high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[key, element_bits]);
-        let hit = self.b.emit_res(OP_I_EQUAL, bool_ty, &[key_high, high]);
-        let element64 = self.b.emit_res(OP_BITWISE_AND, u64_ty, &[key, element_mask]);
-        let element = self.b.emit_res(OP_U_CONVERT, u32_ty, &[element64]);
-        let row_now = self.b.load(u32_ty, row_var);
-        let row_next = self.b.select(u32_ty, hit, element, row_now);
-        self.b.store(row_var, row_next);
-        self.b.store(found_var, hit);
-        self.b.branch(cont);
-        self.b.label(cont);
-        let k = self.b.load(u32_ty, k_var);
-        let next = self.b.emit_res(OP_I_ADD, u32_ty, &[k, c1]);
-        self.b.store(k_var, next);
-        self.b.branch(hdr);
-        self.b.label(merge);
-        self.invalidate_cache();
-        let row = self.b.load(u32_ty, row_var);
-        let found = self.b.load(bool_ty, found_var);
-        (row, found)
-    }
-
-    fn rq_top_level_structure(&mut self, host_tlas_bda: u32, row: Option<u32>) -> u32 {
+    fn rq_top_level_structure(&mut self, host_tlas_bda: u32) -> u32 {
         let accel_ty = self.b.ty_accel_struct();
-        let Some(row) = row else {
-            return self.b.emit_res(
-                OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
-                accel_ty,
-                &[host_tlas_bda],
-            );
-        };
-        let u32_ty = self.b.ty_u32();
-        self.b.add_capability(CAP_SHADER_NON_UNIFORM);
-        let array = self.b.indexed_top_levels_var();
-        let idx = self.b.emit_res(OP_COPY_OBJECT, u32_ty, &[row]);
-        self.b.decorate(idx, DEC_NON_UNIFORM, &[]);
-        let ptr_ty = self.b.ty_ptr(SC_UNIFORM_CONSTANT, accel_ty);
-        let ptr = self.b.access_chain(ptr_ty, array, &[idx]);
-        self.b.decorate(ptr, DEC_NON_UNIFORM, &[]);
-        let accel = self.b.load(accel_ty, ptr);
-        self.b.decorate(accel, DEC_NON_UNIFORM, &[]);
-        accel
+        self.b.emit_res(OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, accel_ty, &[host_tlas_bda])
     }
 
     pub(crate) fn emit_ray_query(&mut self, qidx: usize) -> Result<(), SpirvError> {
@@ -324,14 +271,7 @@ impl<'a> LoweringCtx<'a> {
                 .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, m_bit]);
         }
 
-        let (host_tlas_bda, has_valid_tlas, slot_row) = if self.opts.target.top_level == TopLevel::Slot
-        {
-            let (row, found) = self.rq_top_level_row(console_tlas_va);
-            (console_tlas_va, found, Some(row))
-        } else {
-            let (bda, valid) = self.title_va_checked(console_tlas_va, 256);
-            (bda, valid, None)
-        };
+        let (host_tlas_bda, has_valid_tlas) = self.title_va_checked(console_tlas_va, 256);
         if let Some(counter_va) = self.opts.rq_null_tlas_counter {
             let not_valid = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[has_valid_tlas]);
             let null_active = self
@@ -351,6 +291,19 @@ impl<'a> LoweringCtx<'a> {
             self.b.label(after_cnt);
             self.invalidate_cache();
         }
+        // After the null count: a part switched off is not a title fault.
+        let has_valid_tlas = match self.opts.rq_part_off {
+            Some((word_va, bit)) => {
+                let at = self.b.const_u64(word_va);
+                let word = self.title_word(at);
+                let off = self.b.load_aligned(u32_ty, word, 4);
+                let mask = self.b.const_u32(bit);
+                let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[off, mask]);
+                let on = self.b.emit_res(OP_I_EQUAL, bool_ty, &[masked, c0]);
+                self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[has_valid_tlas, on])
+            }
+            None => has_valid_tlas,
+        };
         let can_trace = self
             .b
             .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, has_valid_tlas]);
@@ -409,7 +362,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.selection_merge(after_init);
             self.b.branch_cond(can_trace, init_lbl, after_init);
             self.b.label(init_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda, slot_row);
+            let accel = self.rq_top_level_structure(host_tlas_bda);
             self.b.emit(
                 OP_RAY_QUERY_INITIALIZE_KHR,
                 &[
@@ -804,7 +757,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.branch_cond(can_trace, trace_lbl, after_trace);
 
             self.b.label(trace_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda, slot_row);
+            let accel = self.rq_top_level_structure(host_tlas_bda);
             self.b.emit(
                 OP_RAY_QUERY_INITIALIZE_KHR,
                 &[
@@ -980,6 +933,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.branch(after_lo);
         self.b.label(after_lo);
         self.invalidate_cache();
+        self.rq_copy_merged_attrs(qidx);
         let _ = c1;
         Ok(())
     }
@@ -1406,7 +1360,11 @@ impl<'a> LoweringCtx<'a> {
                 for (i, &qidx) in queries.iter().enumerate() {
                     self.b.label(case_lbls[i]);
                     self.invalidate_cache();
-                    self.emit_rq_attr_from_handle(qidx, al.candidate, al.kind, &out_vars);
+                    let copies = self.rq_merged_attr_vars(qidx, al.kind);
+                    for (&dst, &src) in out_vars.iter().zip(&copies) {
+                        let v = self.b.load(u32_ty, src);
+                        self.b.store(dst, v);
+                    }
                     self.b.branch(sw_merge);
                 }
                 self.b.label(def_lbl);

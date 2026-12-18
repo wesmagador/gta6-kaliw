@@ -4,6 +4,7 @@ mod backing;
 mod external;
 pub(crate) mod ledger;
 mod held;
+mod lifetimes;
 pub(crate) mod startup;
 mod title_writes;
 pub(crate) mod vram;
@@ -69,7 +70,7 @@ struct Handout {
     size: u64,
     gpu: bool,
     /// The kind its blocks were taken as, which its return gives back as: a virtual chunk's CPU;
-    /// a physical chunk's GPU (in card memory with `dev.pager_vram`), range, or CPU for an
+    /// a physical chunk's GPU (in card memory), range, or CPU for an
     /// external allocation's or a texture dictionary's ([`StreamPagerOwner::allocate`]).
     kind: pager::Kind,
     direct_tiny: bool,
@@ -183,7 +184,7 @@ struct Return {
     budgeted: bool,
     /// The kind it was handed out as.
     kind: pager::Kind,
-    /// A placed physical chunk's (`dev.pager_vram`): true once the card's work that may read
+    /// A placed physical chunk's (card memory): true once the card's work that may read
     /// its card copy has finished, so the extent may be handed out and copied over again.
     fence: Option<Passed>,
     /// Whether it ever waited for its fence.
@@ -224,11 +225,22 @@ pub(crate) struct Census {
     pub regions: [u64; 3],
 }
 
+#[derive(Default)]
+struct LiveCounts {
+    bytes: u64,
+    gpu: u64,
+    tiny: u64,
+    ranges: u64,
+    partial: u64,
+    part_bytes: u64,
+}
+
 pub(crate) struct StreamPagerOwner<H: Host> {
     pager: Pager<H>,
     arena: Range<usize>,
     allocations: Arc<PagerAllocations>,
     live: BTreeMap<usize, Handout>,
+    counts: LiveCounts,
     pending: Vec<Return>,
     stopping: bool,
     /// Live bytes of the ranges handed to the title's GPU sub-allocator: they come out of the
@@ -237,7 +249,7 @@ pub(crate) struct StreamPagerOwner<H: Host> {
     /// The stock block allocator's totals (`+0x71bfaf8`, `+0x71bfb00`): the bytes of every block
     /// and range handed out, and what their power-of-two blocks left over.
     stock_totals: [u64; 2],
-    /// With kinds kept apart (`dev.pager_vram`): a placed chunk given back is not handed out
+    /// With kinds kept apart (card memory): a placed chunk given back is not handed out
     /// again before this fence, made at its release, passes.
     fence: Option<Fence>,
     reuse_waits: u64,
@@ -263,6 +275,7 @@ impl<H: Host> StreamPagerOwner<H> {
             allocations: Arc::new(PagerAllocations::new(arena.clone())?),
             arena,
             live: BTreeMap::new(),
+            counts: LiveCounts::default(),
             pending: Vec::new(),
             stopping: false,
             range_bytes: 0,
@@ -273,7 +286,7 @@ impl<H: Host> StreamPagerOwner<H> {
     }
 
     /// Keeps virtual chunks, placed chunks and ranges in 2 MiB blocks of their own
-    /// (`dev.pager_vram`), and holds each placed chunk given back from reuse until `fence`'s
+    /// (card memory), and holds each placed chunk given back from reuse until `fence`'s
     /// fence passes. Only before the first hand-out: false after it.
     pub(crate) fn keep_kinds_apart(&mut self, fence: Fence) -> bool {
         if !self.pager.segregate() {
@@ -298,7 +311,7 @@ impl<H: Host> StreamPagerOwner<H> {
         self.range_bytes
     }
 
-    fn count_out(&mut self, len: usize, size: u64, budgeted: bool, sign: i8) {
+    fn count_out(&mut self, handout: &Handout, sign: i8) {
         let apply = |v: &mut u64, d: u64| {
             *v = if sign > 0 {
                 v.saturating_add(d)
@@ -306,7 +319,17 @@ impl<H: Host> StreamPagerOwner<H> {
                 v.saturating_sub(d)
             };
         };
+        let Handout {
+            len,
+            size,
+            budgeted,
+            gpu,
+            ..
+        } = *handout;
+        apply(&mut self.counts.bytes, len as u64);
+        apply(&mut self.counts.gpu, u64::from(gpu));
         if !budgeted {
+            apply(&mut self.counts.ranges, 1);
             apply(&mut self.range_bytes, len as u64);
         }
         if !budgeted || size >= pager::BIG {
@@ -318,7 +341,7 @@ impl<H: Host> StreamPagerOwner<H> {
 
     /// What the owner holds now and what its allocator did so far, for the `stats: pager` line.
     pub(crate) fn census(&self) -> Census {
-        let mut census = Census {
+        Census {
             tally: self.pager.tally(),
             counted: self.pager.counted(),
             free: self.pager.free_bytes(),
@@ -328,24 +351,14 @@ impl<H: Host> StreamPagerOwner<H> {
             reuse_waits: self.reuse_waits,
             fenced: self.pending.iter().filter(|r| r.fence.as_ref().is_some_and(|f| !f())).count() as u64,
             regions: self.pager.partial_regions(),
-            ..Census::default()
-        };
-        for handout in self.live.values() {
-            census.handouts += 1;
-            census.handout_bytes += handout.len as u64;
-            census.gpu += u64::from(handout.gpu);
-            census.tiny += u64::from(handout.direct_tiny);
-            census.ranges += u64::from(!handout.budgeted);
-            if !handout.released.is_empty() {
-                census.partial += 1;
-                census.part_bytes += handout
-                    .released
-                    .iter()
-                    .map(|&(s, e)| (e - s) as u64)
-                    .sum::<u64>();
-            }
+            handouts: self.live.len() as u64,
+            handout_bytes: self.counts.bytes,
+            gpu: self.counts.gpu,
+            tiny: self.counts.tiny,
+            ranges: self.counts.ranges,
+            partial: self.counts.partial,
+            part_bytes: self.counts.part_bytes,
         }
-        census
     }
 
     /// Register once, before the first map address is exposed to the title.
@@ -471,31 +484,25 @@ impl<H: Host> StreamPagerOwner<H> {
         let kind = if in_ram { pager::Kind::Cpu } else { self.physical_kind(budgeted) };
         let addresses = self.pager.alloc_map_as(counters, shape, kind)?;
         for (&at, (len, size, gpu)) in addresses.iter().zip(extents) {
-            self.count_out(len, size, budgeted, 1);
             // The allocator owns the extent already. A disagreement means
             // two owners claim the same bytes and cannot be safely continued.
             let id = self
                 .allocations
                 .publish(at..at + len)
                 .expect("pager hand-out must own an unused range");
-            assert!(
-                self.live
-                    .insert(
-                        at,
-                        Handout {
-                            id,
-                            len,
-                            size,
-                            gpu,
-                            kind: if gpu { kind } else { pager::Kind::Cpu },
-                            direct_tiny: false,
-                            budgeted,
-                            released: Vec::new(),
-                            asked_len: len,
-                        }
-                    )
-                    .is_none()
-            );
+            let handout = Handout {
+                id,
+                len,
+                size,
+                gpu,
+                kind: if gpu { kind } else { pager::Kind::Cpu },
+                direct_tiny: false,
+                budgeted,
+                released: Vec::new(),
+                asked_len: len,
+            };
+            self.count_out(&handout, 1);
+            assert!(self.live.insert(at, handout).is_none());
         }
         Some(addresses)
     }
@@ -526,6 +533,7 @@ impl<H: Host> StreamPagerOwner<H> {
             self.alloc_map(counters, &shape)?[0]
         };
         self.live.get_mut(&at).unwrap().direct_tiny = true;
+        self.counts.tiny += 1;
         Some(at)
     }
 
@@ -690,10 +698,16 @@ impl<H: Host> StreamPagerOwner<H> {
             assert!(self.allocations.close_tail(item.id, item.keep));
             if item.keep == 0 {
                 if let Some(handout) = self.live.remove(&item.at) {
-                    self.count_out(handout.len, handout.size, handout.budgeted, -1);
+                    self.count_out(&handout, -1);
+                    self.counts.tiny -= u64::from(handout.direct_tiny);
+                    self.counts.partial -= u64::from(!handout.released.is_empty());
+                    for (start, end) in handout.released {
+                        self.counts.part_bytes -= (end - start) as u64;
+                    }
                 }
             } else {
                 let prefix = self.live.get_mut(&item.at).unwrap();
+                self.counts.bytes -= (prefix.len - item.keep) as u64;
                 prefix.len = item.keep;
                 prefix.size = item.keep as u64;
                 prefix.asked_len = item.keep;
@@ -724,9 +738,12 @@ impl<H: Host> StreamPagerOwner<H> {
             // The whole hand-out named with another size: not a part.
             return Err(Refused::OtherSizeClass);
         }
+        let first = handout.released.is_empty();
         if !add_part(&mut handout.released, at, end) {
             return Err(Refused::Twice);
         }
+        self.counts.partial += u64::from(first);
+        self.counts.part_bytes += (end - at) as u64;
         Ok(
             (handout.released == [(holder.start, holder.start + holder.len)])
                 .then_some(holder.start),

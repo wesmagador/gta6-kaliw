@@ -66,7 +66,12 @@ fn names(ops: &[Op<Tex, u64>]) -> Vec<String> {
     ops.iter()
         .map(|op| match op {
             Op::Upload { into, upload } => format!("U{}:{upload}", into.0),
-            Op::Copy { from, into, pieces } => format!("C{}>{}{pieces:?}", from.0, into.0),
+            Op::Copy { from, into, range } => {
+                let pieces: Vec<_> = range.levels.clone()
+                    .flat_map(|level| (0..range.slices).map(move |slice| (level, slice)))
+                    .collect();
+                format!("C{}>{}{pieces:?}", from.0, into.0)
+            }
             Op::Shows { first, texture, .. } => format!("S{}@{first}", texture.0),
         })
         .collect()
@@ -1097,8 +1102,8 @@ fn eight_threads_register_land_and_complete_their_own_reads() {
 
 const CONTENT: kept::Content = kept::Content { name_hash: 0x94 };
 
-fn tex_bytes(t: &Tex) -> Option<u64> {
-    Some(t.0 << 20)
+fn tex_bytes(t: &Tex) -> Option<kept::Keep> {
+    Some(kept::Keep::Card(t.0 << 20))
 }
 
 fn kept_model(cap_mb: u64) -> Model {
@@ -1498,4 +1503,25 @@ fn title_destination_inside_global_span_skips_buffer_shards_whose_span_excludes_
     m.release(h1);
     assert!(m.shelf.is_empty());
     assert_eq!(m.handles.record_count(), 0);
+}
+
+#[test]
+fn a_restage_shows_a_new_texture_only_on_a_quiet_handle_that_shows_its_levels() {
+    let m = Model::default();
+    let h = m.hand_out(&range(Kind::InPlace, 0, 1 << 12, 9), tex(1));
+    assert!(!m.restage(h, 0, Arc::new(Tex(2)), 2), "nothing shown yet, a change open");
+    let at = m.read_into(h, 0, 1 << 12) as usize;
+    m.issued(h);
+    land(&m, m.destination(at, 1 << 12), true);
+    assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
+
+    assert!(!m.restage(h, 1, Arc::new(Tex(2)), 2), "shown from another level");
+    assert!(m.restage(h, 0, Arc::new(Tex(2)), 2));
+    assert_eq!(names(&m.take()), ["U2:2", "S2@0"], "the upload into the new texture, then its show");
+    assert_eq!(m.shown(h), Some((0, Arc::new(Tex(2)))));
+
+    m.set_levels(h, 0, tex(3));
+    assert!(!m.restage(h, 0, Arc::new(Tex(4)), 4), "a change open: left for later");
+    assert!(m.take().is_empty());
+    m.release(h);
 }

@@ -17,6 +17,20 @@ struct Stored {
     theme: String,
     #[serde(default)]
     profile: Option<String>,
+    /// The card Play last ran on, as `vendor:device` in hex.
+    #[serde(default)]
+    gpu: Option<String>,
+    #[serde(default)]
+    experiments_seen: bool,
+    #[serde(default)]
+    fluxer_dismissed: bool,
+    /// Off until it has been tried: updates remove cargo's earlier builds of PengVIn's crates
+    /// before building (`install.sh --clean-builds`). Set only by editing gui.json for now.
+    #[serde(default)]
+    clean_builds: bool,
+    /// The graphics card warning last dismissed: a different one shows again.
+    #[serde(default)]
+    card_dismissed: Option<String>,
 }
 
 impl Default for Stored {
@@ -26,6 +40,11 @@ impl Default for Stored {
             update_channel: Channel::Stable,
             theme: String::new(),
             profile: None,
+            gpu: None,
+            experiments_seen: false,
+            fluxer_dismissed: false,
+            clean_builds: false,
+            card_dismissed: None,
         }
     }
 }
@@ -68,6 +87,42 @@ impl Preferences {
 
     pub fn set_profile(&mut self, profile: Option<String>) -> Result<(), Failure> {
         self.update(|stored| stored.profile = profile)
+    }
+
+    pub fn gpu(&self) -> Option<String> {
+        self.stored.gpu.clone()
+    }
+
+    pub fn set_gpu(&mut self, gpu: String) -> Result<(), Failure> {
+        self.update(|stored| stored.gpu = Some(gpu))
+    }
+
+    pub fn experiments_seen(&self) -> bool {
+        self.stored.experiments_seen
+    }
+
+    pub fn mark_experiments_seen(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.experiments_seen = true)
+    }
+
+    pub fn fluxer_dismissed(&self) -> bool {
+        self.stored.fluxer_dismissed
+    }
+
+    pub fn dismiss_fluxer(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.fluxer_dismissed = true)
+    }
+
+    pub fn clean_builds(&self) -> bool {
+        self.stored.clean_builds
+    }
+
+    pub fn card_dismissed(&self) -> Option<&str> {
+        self.stored.card_dismissed.as_deref()
+    }
+
+    pub fn dismiss_card(&mut self, warning: &str) -> Result<(), Failure> {
+        self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
     pub fn notify_updates(&self) -> bool {
@@ -200,5 +255,40 @@ mod tests {
         assert!(!reloaded.notify_updates(), "the second window kept the first one's change");
         assert_eq!(reloaded.theme(), Theme::Dark);
         assert!(!second.notify_updates(), "the second window took what the file held");
+    }
+
+    #[test]
+    fn fluxer_dismissal_defaults_false_for_legacy_file_and_persists() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("gui.json");
+        std::fs::write(&file, r#"{"notify_updates": false, "theme": "dark"}"#).unwrap();
+
+        let mut preferences = Preferences::load_from(file.clone()).unwrap();
+        assert!(!preferences.fluxer_dismissed(), "absent field defaults to false");
+
+        preferences.dismiss_fluxer().unwrap();
+        assert!(preferences.fluxer_dismissed());
+
+        let reloaded = Preferences::load_from(file).unwrap();
+        assert!(reloaded.fluxer_dismissed());
+        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing Fluxer keeps other preferences");
+        assert!(!reloaded.notify_updates());
+    }
+
+    #[test]
+    fn card_dismissal_keeps_the_warning_dismissed_and_persists() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("gui.json");
+        std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+
+        let mut preferences = Preferences::load_from(file.clone()).unwrap();
+        assert_eq!(preferences.card_dismissed(), None, "absent field: nothing dismissed");
+
+        preferences.dismiss_card("Resizable BAR is off").unwrap();
+        preferences.dismiss_card("The card runs on PCIe x8 of x16").unwrap();
+
+        let reloaded = Preferences::load_from(file).unwrap();
+        assert_eq!(reloaded.card_dismissed(), Some("The card runs on PCIe x8 of x16"), "the last one dismissed replaces the first");
+        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing the card warning keeps other preferences");
     }
 }

@@ -1,6 +1,9 @@
 //! An update writes a complete new `v<N>.new/` (unchanged blobs hard-linked), flushed, and one directory rename commits it to `v<N>`; the newest complete version is the container.
 //! A container's folder is its name made safe plus a hash of the exact name, and its manifest holds the exact names, so no name reaches a file name.
 
+pub(super) mod benchmark;
+pub(super) mod import;
+
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
@@ -143,6 +146,11 @@ fn container_dir(root: &Path, name: &str) -> PathBuf {
     let mut readable = file_name(name);
     readable.truncate(READABLE);
     root.join(format!("{readable}~{hash:016x}"))
+}
+
+fn story_save(name: &str) -> bool {
+    name.strip_prefix("SARC")
+        .is_some_and(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn valid_container(name: &str) -> bool {
@@ -557,7 +565,9 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
-        pengvin_core::menu::story_save_committed(&self.name);
+        if story_save(&self.name) {
+            pengvin_loader::mods::emit_host_event("pengvin:story_save_committed", b"");
+        }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -592,6 +602,10 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))
         .and_then(|v| v.ok_or(BLOB_NOT_FOUND))?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
+    if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
+        tracing::info!(slot = %c.name, "game save: reading story data");
+        pengvin_loader::script_hook::story_save_loaded();
+    }
     names
         .into_iter()
         .map(|name| {
@@ -983,6 +997,13 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
+    if story_save(&update.name) && pengvin_loader::script_hook::story_saves_held() {
+        tracing::info!(
+            container = %update.name,
+            "game save: a story save made before the benchmark put the player back is not written"
+        );
+        return xasync::finished(block, identity, S_OK);
+    }
     let Some(deferral) = pengvin_win32::psm::defer_exit() else {
         return xasync::E_ABORT;
     };

@@ -6,6 +6,8 @@
 # Build output
 /target*/
 /tests/fixtures/*/target/
+/mods/*/target/
+/mods/example-mod/Cargo.lock
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -38,7 +40,9 @@
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 !/crates/pengvin-formats/src/bcpack-tables.bin
-!/crates/pengvin-gpu/src/hud/font.bin
+!/crates/pengvin-vk/src/hud/font.bin
+!/mods/cheat-menu/src/font.bin
+!/mods/villain-wear/cac-menu/ui/tests/fixtures/thumbs/thumbs-atlas.bin
 !/first-uses/*.bin
 *.dat
 *.pak

@@ -14,31 +14,22 @@ const S_IN_OWNER: usize = 0x1250;
 const AGG_IN_S: usize = 0xa70;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static COMPONENT_SLOT: AtomicUsize = AtomicUsize::new(0);
-
+static PLAYER_OWNER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_AGG: AtomicUsize = AtomicUsize::new(0);
 
 static LAST_OTHER: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
 
 pub(crate) fn watch_targets() -> Option<(&'static str, [usize; 2])> {
-    let recent = |at: std::time::Instant, ms| at.elapsed() < std::time::Duration::from_millis(ms);
-    let this = LOOK_AT_THIS.load(Ordering::Relaxed);
-    let look_at = LOOK_AT_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|at| recent(at, 200));
-    if look_at && this != 0 {
-        // SAFETY: the look-at's object, alive while it runs every frame (it ran just now).
-        let object = unsafe { std::ptr::read_volatile((this + 0x28) as *const usize) };
-        if object != 0 {
-            return Some((
-                "the Alt view's camera forward",
-                [object + 0x20, object + 0x24],
-            ));
-        }
+    if let Some(view) = recent_view()
+        && view.camera != 0
+    {
+        return Some((
+            "the Alt view's camera forward",
+            [view.camera + 0x20, view.camera + 0x24],
+        ));
     }
     if let Some((agg, at)) = *LAST_OTHER.lock().unwrap_or_else(|e| e.into_inner())
-        && recent(at, 100)
+        && at.elapsed() < std::time::Duration::from_millis(100)
     {
         let s = agg - AGG_IN_S;
         return Some(("another look state's yaw / pitch", [s + 0x10, s + 0x14]));
@@ -51,6 +42,7 @@ pub(crate) fn player_look_state() -> Option<usize> {
     (agg != 0).then(|| agg - AGG_IN_S)
 }
 
+// Camera counts after applying the run's mouse sensitivity and, while aiming, aim sensitivity.
 static PENDING: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
 struct Last {
@@ -70,9 +62,14 @@ pub fn active() -> bool {
 
 pub fn owns_mouse() -> bool {
     active() && BASE.load(Ordering::Relaxed) != 0
+        && !crate::keyboard_events::LURING.load(Ordering::Relaxed)
 }
 
-pub fn feed(dx: f32, dy: f32) {
+/// `sens` is the run's mouse sensitivity (`input.mouse_sensitivity`): it scales the counts the camera turns by,
+/// while the Alt view's stick and the lock-on flick keep the raw counts their tuning is measured in.
+/// `aim_sens` (`input.mouse_aim_sensitivity`) further scales camera counts while aiming;
+/// the tuning file's `turn_aim_mult` still applies when the camera consumes them.
+pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
     if !owns_mouse() {
         return;
     }
@@ -88,9 +85,16 @@ pub fn feed(dx: f32, dy: f32) {
             return;
         }
     }
+    let sens = if sens.is_finite() && sens > 0.0 { f64::from(sens) } else { 1.0 };
+    let aim_sens = if aiming_now() && aim_sens.is_finite() && aim_sens > 0.0 {
+        f64::from(aim_sens)
+    } else {
+        1.0
+    };
+    let sens = sens * aim_sens;
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.0 += f64::from(dx);
-    p.1 += f64::from(dy);
+    p.0 += f64::from(dx) * sens;
+    p.1 += f64::from(dy) * sens;
 }
 
 pub fn tap_tune() -> (f32, f32) {
@@ -131,26 +135,8 @@ fn aiming(base: usize) -> bool {
 /// `agg` = S + 0xa70 (the delta: yaw at +0, pitch at +4).
 extern "win64" fn after_aggregate(agg: usize) {
     let base = BASE.load(Ordering::Relaxed);
-    let comp = COMPONENT_SLOT.load(Ordering::Relaxed);
-    // SAFETY: our own slot, written by the capture stub; then the component's owner pointer
-    // (the component is alive while its update runs, which is what filled the slot).
-    let player_agg = unsafe {
-        let obj = if comp != 0 {
-            std::ptr::read_volatile(comp as *const usize)
-        } else {
-            0
-        };
-        let owner = if obj != 0 {
-            std::ptr::read_volatile((obj + 0x58) as *const usize)
-        } else {
-            0
-        };
-        if owner != 0 {
-            owner + S_IN_OWNER + AGG_IN_S
-        } else {
-            0
-        }
-    };
+    let owner = PLAYER_OWNER.load(Ordering::Relaxed);
+    let player_agg = if owner != 0 { owner + S_IN_OWNER + AGG_IN_S } else { 0 };
     if agg == player_agg {
         PLAYER_AGG.store(agg, Ordering::Relaxed);
     }
@@ -281,7 +267,7 @@ fn log_second(aim: bool, dx: f64, dy: f64, yaw: f32, pitch: f32) {
                 target: "turn",
                 frames = a.frames,
                 aim_frames = a.aim_frames,
-                counts = format_args!("{:.0},{:.0}", a.counts.0, a.counts.1),
+                scaled_counts = format_args!("{:.0},{:.0}", a.counts.0, a.counts.1),
                 turned_deg = format_args!("{:.2},{:.2}", a.turned.0.to_degrees(), a.turned.1.to_degrees()),
                 "mouse turn"
             );
@@ -303,7 +289,6 @@ const BASE_EVAL_CALL: usize = 0x420_a191;
 const BASE_EVAL: usize = 0x20b_7a00;
 type BaseEval = unsafe extern "win64" fn(usize, u8);
 static VEHICLE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCHMARK_CAMERA_ASKED: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA_BOUND: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA_PENDING: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA: Mutex<CameraExchange> = Mutex::new(CameraExchange::Idle);
@@ -320,10 +305,6 @@ enum CameraExchange {
     Captured(SavedPlayerLook),
     Restore(SavedPlayerLook),
     Restored(bool),
-}
-
-pub fn enable_benchmark_camera() {
-    BENCHMARK_CAMERA_ASKED.store(true, Ordering::Relaxed);
 }
 
 pub fn request_player_look_snapshot() -> bool {
@@ -412,22 +393,11 @@ fn exchange_player_look(s: usize) {
     BENCHMARK_CAMERA_PENDING.store(false, Ordering::Release);
 }
 
-fn vehicle_hold_on() -> bool {
-    crate::settings::settings().rico.vehicle_hold
-}
-
-/// The hook is also installed for the benchmark camera, so the setting is checked here as well.
-fn holds_vehicle_look(setting: bool, mouse_moved: bool, in_vehicle: bool) -> bool {
-    setting && mouse_moved && in_vehicle
-}
-
 unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     let s = block.wrapping_sub(0x40);
-    if holds_vehicle_look(
-        vehicle_hold_on(),
-        VEHICLE_HOLDING.load(Ordering::Relaxed),
-        crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
-    ) && !reveal_key_held()
+    if VEHICLE_HOLDING.load(Ordering::Relaxed)
+        && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+        && !reveal_key_held()
         && player_look_state() == Some(s)
         && !title_steers()
     {
@@ -449,7 +419,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
 /// # Safety
 /// `base` is the title's image; nothing of the title runs yet.
 pub unsafe fn install(base: usize) {
-    use crate::hooks::{STUB_DATA, patch, rel32, seal_stubs, stub_pages};
+    use crate::hooks::{patch, rel32, seal_stubs, stub_pages};
     if !active() {
         return;
     }
@@ -458,12 +428,14 @@ pub unsafe fn install(base: usize) {
         tracing::warn!(target: "turn", "mouse turn: no page near the image; not installed");
         return;
     }
-    let slot = page + STUB_DATA;
     let cap = page;
-    let mut code = vec![0x48, 0x89, 0x0d];
-    code.extend_from_slice(&rel32(cap + 7, slot).unwrap_or([0; 4]));
-    code.push(0xe9);
-    code.extend_from_slice(&rel32(cap + 12, base + LOOK_UPDATE).unwrap_or([0; 4]));
+    let mut capture_owner = vec![0x48, 0x8b, 0x41, 0x58, 0x48, 0xa3];
+    capture_owner.extend_from_slice(&(PLAYER_OWNER.as_ptr() as usize).to_le_bytes());
+    capture_owner.push(0xe9);
+    let Some(jump) = rel32(cap + capture_owner.len() + 4, base + LOOK_UPDATE) else {
+        return;
+    };
+    capture_owner.extend_from_slice(&jump);
     // 2. Aggregator call stub:
     //   push rbx; mov rbx, rcx; sub rsp, 0x20; mov rax, AGG; call rax;
     //   mov rcx, rbx; mov rax, after_aggregate; call rax; add rsp, 0x20; pop rbx; ret
@@ -492,7 +464,7 @@ pub unsafe fn install(base: usize) {
     // SAFETY: our own page, still writable: the stubs go in before it is sealed.
     unsafe {
         std::ptr::copy_nonoverlapping(e.as_ptr(), eval as *mut u8, e.len());
-        std::ptr::copy_nonoverlapping(code.as_ptr(), cap as *mut u8, code.len());
+        std::ptr::copy_nonoverlapping(capture_owner.as_ptr(), cap as *mut u8, capture_owner.len());
         std::ptr::copy_nonoverlapping(s.as_ptr(), agg as *mut u8, s.len());
         for (i, j) in thunks.iter().enumerate() {
             std::ptr::copy_nonoverlapping(j.as_ptr(), thunk(i) as *mut u8, j.len());
@@ -528,7 +500,6 @@ pub unsafe fn install(base: usize) {
             }
         }
     }
-    COMPONENT_SLOT.store(slot, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
     let sets: Vec<String> = SET_CALLS
         .iter()
@@ -552,17 +523,16 @@ pub unsafe fn install(base: usize) {
     let look_at = sets.join(" ");
     let at = base + BASE_EVAL_CALL;
     // SAFETY: the title's 5-byte call, checked before it changes.
-    let base_eval_installed = (vehicle_hold_on() || BENCHMARK_CAMERA_ASKED.load(Ordering::Relaxed))
-        && unsafe {
-            match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
-                (Some(old), Some(new)) => patch(
-                    at,
-                    &[&[0xe8][..], &old[..]].concat(),
-                    &[&[0xe8][..], &new[..]].concat(),
-                ),
-                _ => false,
-            }
-        };
+    let base_eval_installed = unsafe {
+        match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
+            (Some(old), Some(new)) => patch(
+                at,
+                &[&[0xe8][..], &old[..]].concat(),
+                &[&[0xe8][..], &new[..]].concat(),
+            ),
+            _ => false,
+        }
+    };
     BENCHMARK_CAMERA_BOUND.store(base_eval_installed, Ordering::Release);
     {
         // SAFETY: before the title runs.
@@ -576,22 +546,12 @@ pub unsafe fn install(base: usize) {
             LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
         }
     }
-    tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, vehicle_hold = base_eval_installed && vehicle_hold_on(), base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
+    tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
 }
 
 /// The binoculars' look state is [look-at + 0x20]; `0x140ed5040` builds the camera's matrix from it ([camera + 0x58]).
 fn view_look_state() -> Option<usize> {
-    let this = LOOK_AT_THIS.load(Ordering::Relaxed);
-    let recent = LOOK_AT_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200));
-    if !recent || this == 0 {
-        return None;
-    }
-    // SAFETY: the look-at's object, alive while it runs every frame (it ran just now).
-    let s = unsafe { std::ptr::read_volatile((this + 0x20) as *const usize) };
-    (s != 0).then_some(s)
+    recent_view().map(|view| view.state).filter(|&state| state != 0)
 }
 
 pub(crate) fn in_alt_view() -> bool {
@@ -720,13 +680,24 @@ static ALT_FEED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 static ALT_FED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const ALT_FEED_COUNTS: f64 = 40.0;
 
-pub fn alt_view_stick() -> Option<(f32, f32)> {
+pub fn alt_view_stick(flick: &mut Flick, enabled: bool) -> Option<(f32, f32)> {
     let (dx, dy) = std::mem::take(&mut *ALT_FEED.lock().unwrap_or_else(|e| e.into_inner()));
-    let alt = in_alt_view();
-    if !alt && title_steers() {
-        // At rest the stick is left to the else branch (the arrows' d-pad, the device given back).
-        return lock_on_flick(dx, dy).filter(|&(x, y)| x != 0.0 || y != 0.0);
+    view_stick(flick, enabled, dx, dy)
+}
+
+fn view_stick(flick: &mut Flick, enabled: bool, dx: f64, dy: f64) -> Option<(f32, f32)> {
+    let alt = enabled && in_alt_view();
+    if enabled && !alt {
+        // Weapon aim can briefly take the camera during the same held lock-on.
+        if !title_steers() {
+            return None;
+        }
+        let t = crate::mouse_tune::current();
+        let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
+        return lock_on_flick(flick, dx, dy, std::time::Instant::now(), hold, f64::from(t.lockon_flick_counts));
     }
+    // Another view owns the stick. Neither a partial motion nor a held push belongs to the next target.
+    *flick = Flick::default();
     if !alt || (dx == 0.0 && dy == 0.0) {
         return None;
     }
@@ -736,43 +707,52 @@ pub fn alt_view_stick() -> Option<(f32, f32)> {
     Some(((x / r) as f32, (y / r) as f32))
 }
 
-struct Flick {
+#[derive(Default)]
+pub struct Flick {
     sum: (f64, f64),
     last_motion: Option<std::time::Instant>,
     push: Option<((f32, f32), std::time::Instant)>,
 }
-static FLICK: Mutex<Flick> = Mutex::new(Flick {
-    sum: (0.0, 0.0),
-    last_motion: None,
-    push: None,
-});
 
-fn lock_on_flick(dx: f64, dy: f64) -> Option<(f32, f32)> {
-    let t = crate::mouse_tune::current();
-    let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
-    let now = std::time::Instant::now();
-    let mut f = FLICK.lock().unwrap_or_else(|e| e.into_inner());
+fn lock_on_flick(
+    f: &mut Flick,
+    dx: f64,
+    dy: f64,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+    threshold: f64,
+) -> Option<(f32, f32)> {
     if let Some((dir, at)) = f.push {
         let since = now.duration_since(at);
         if since < hold {
+            // Extend the push in proportion to travel along its direction. Even a fast
+            // sweep must release within one hold interval of the last movement.
+            let along = dx * f64::from(dir.0) - dy * f64::from(dir.1);
+            if along > 0.0 {
+                let extra = hold.mul_f64((along / threshold).min(1.0));
+                f.push = Some((dir, at + extra.min(since)));
+            }
             return Some(dir);
         }
         if since < 2 * hold {
-            return Some((0.0, 0.0));
+            return None;
         }
         f.push = None;
+    }
+    // The first poll after a gap can already carry motion.
+    if f.last_motion.is_some_and(|at| now.duration_since(at) >= hold) {
+        f.sum = (0.0, 0.0);
+        f.last_motion = None;
     }
     if dx != 0.0 || dy != 0.0 {
         f.sum.0 += dx;
         f.sum.1 += dy;
         f.last_motion = Some(now);
-    } else if f.last_motion.is_some_and(|at| now.duration_since(at) >= hold) {
-        f.sum = (0.0, 0.0);
     }
     let (sx, sy) = f.sum;
     let dist = sx.hypot(sy);
-    if dist < f64::from(t.lockon_flick_counts) {
-        return Some((0.0, 0.0));
+    if dist < threshold {
+        return None;
     }
     let dir = ((sx / dist) as f32, (-sy / dist) as f32);
     f.push = Some((dir, now));
@@ -796,8 +776,21 @@ fn alt_feeding() -> bool {
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150))
 }
 
-static LOOK_AT_THIS: AtomicUsize = AtomicUsize::new(0);
-static LOOK_AT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct LookAt {
+    state: usize,
+    camera: usize,
+    at: std::time::Instant,
+}
+
+static LOOK_AT: Mutex<Option<LookAt>> = Mutex::new(None);
+
+fn recent_view() -> Option<LookAt> {
+    LOOK_AT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|view| view.at.elapsed() < std::time::Duration::from_millis(200))
+}
+
 static LOOK_AT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// The look-at's update and its first 19 bytes (three pushes, `sub rsp, 0x50`, two `vmovaps` to
 /// the stack: position independent).
@@ -809,10 +802,14 @@ const LOOK_AT_UPDATE_HEAD: [u8; 19] = [
 type LookAtUpdate = unsafe extern "win64" fn(usize);
 
 unsafe extern "win64" fn look_at_update(this: usize) {
-    LOOK_AT_THIS.store(this, Ordering::Relaxed);
-    *LOOK_AT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // SAFETY: the trampoline runs the displaced head and goes on in the title's update.
     unsafe {
+        let view = LookAt {
+            state: std::ptr::read_volatile((this + 0x20) as *const usize),
+            camera: std::ptr::read_volatile((this + 0x28) as *const usize),
+            at: std::time::Instant::now(),
+        };
+        *LOOK_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
     };
 }
@@ -911,6 +908,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_continuous_sweep_keeps_pushing_until_the_mouse_stops() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for (dx, dy, dir) in [(20.0, 0.0, (1.0, 0.0)), (0.0, 20.0, (0.0, -1.0)), (-20.0, 0.0, (-1.0, 0.0))] {
+            let mut f = Flick::default();
+            for ms in (0..=1200).step_by(10) {
+                let moving = ms < 1000 && ms % 50 == 0;
+                let (x, y) = if moving { (dx, dy) } else { (0.0, 0.0) };
+                let now = start + Duration::from_millis(ms);
+                let stick = lock_on_flick(&mut f, x, y, now, Duration::from_millis(120), 50.0);
+                if !(100..1070).contains(&ms) {
+                    assert_eq!(stick, None, "at {ms} ms");
+                } else if ms < 1000 {
+                    assert_eq!(stick, Some(dir), "at {ms} ms");
+                }
+            }
+        }
+
+        // A fast sweep cannot hold past one interval after the last movement along it.
+        for (dx, dy, extended) in [(1.0, 0.0, false), (0.0, 50.0, false), (-60.0, 0.0, false), (200.0, 0.0, true)] {
+            let mut f = Flick::default();
+            let mut step = |ms, x, y| {
+                lock_on_flick(&mut f, x, y, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
+            };
+            let right = Some((1.0, 0.0));
+            assert_eq!(step(0, 50.0, 0.0), right);
+            assert_eq!(step(110, dx, dy), right);
+            assert_eq!(step(130, 0.0, 0.0), if extended { right } else { None });
+            assert_eq!(step(230, 0.0, 0.0), None);
+        }
+    }
+
+    #[test]
+    fn a_flick_needs_fresh_motion_and_leaves_the_stick_free_during_rest() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut flick = Flick::default();
+        let step = |f: &mut Flick, ms, dx| {
+            lock_on_flick(f, dx, 0.0, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
+        };
+        let right = Some((1.0, 0.0));
+        for (ms, dx, want) in [
+            (0, 40.0, None),
+            (120, 10.0, None), // No idle poll between motions.
+            (121, 40.0, right),
+            (240, -50.0, right),
+            (241, -50.0, None),
+            (361, -50.0, Some((-1.0, 0.0))),
+        ] {
+            assert_eq!(step(&mut flick, ms, dx), want, "at {ms} ms");
+        }
+        assert_eq!(view_stick(&mut flick, false, 50.0, 0.0), None);
+        assert_eq!(step(&mut flick, 362, 0.0), None, "no push on re-entry");
+        assert_eq!(step(&mut flick, 363, 50.0), right, "no old rest period either");
+    }
+
+    #[test]
     fn look_snapshot_replays_the_same_bits_to_the_same_player_only() {
         let component = 0x1000;
         let bits = [0x8000_0000_3fc0_0000, 0x3f80_0000_bfc0_0000];
@@ -950,11 +1004,5 @@ mod tests {
         assert!(!aim.steers(at(250), false), "sets that began in a weapon's aim stay the mouse's");
         aim.set(at(200) + STEER_GAP, false, false);
         assert!(aim.steers(at(200) + STEER_GAP, false), "after a gap, a new run is the title's");
-    }
-
-    #[test]
-    fn vehicle_hold_off_never_holds_the_look_even_when_the_mouse_moved_in_a_vehicle() {
-        assert!(!holds_vehicle_look(false, true, true));
-        assert!(holds_vehicle_look(true, true, true));
     }
 }

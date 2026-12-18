@@ -31,8 +31,7 @@ struct Runtime {
     base: usize,
     pager: &'static StreamPager,
     streamed: &'static StreamedChunks,
-    switches: Switches,
-    auto_pager: bool,
+    drift: crate::settings::PagerDrift,
     owner: Mutex<Option<StreamPagerOwner<ProviderBacking>>>,
 }
 
@@ -73,6 +72,7 @@ fn refuse(refusal: Refusal, a: usize, b: usize, size: usize) -> ! {
         code = REFUSED_EXIT,
         "NV05 refused the pager boot windows: {refusal}; the process ends"
     );
+    pengvin_core::logging::flush();
     std::process::exit(REFUSED_EXIT)
 }
 
@@ -137,16 +137,16 @@ impl Runtime {
         };
 
         let mut owner = owner;
-        if self.switches.vram && self.auto_pager && a == b {
+        if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
-        } else if self.switches.vram {
+        } else {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
-                "dev.pager_vram: NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
+                "NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
-            super::ledger::set_switches(self.switches);
-            println!("pager vram     placed chunks in card memory, the title's writes into them told (dev.pager_vram)");
-            tracing::info!("NV05 pager: placed chunks in card memory at window B (dev.pager_vram)");
+            super::ledger::set_switches(Switches { vram: true, drift: self.drift });
+            println!("pager vram     placed chunks in card memory, the title's writes into them told");
+            tracing::info!("NV05 pager: placed chunks in card memory at window B");
         }
         let _ = ARENA.set(a..a + size);
         let _ = ALLOCATIONS.set(owner.allocations.clone());
@@ -165,10 +165,9 @@ impl Runtime {
             // it is shown A too: the title asked for A without GPU access, and a CPU-only range
             // stays out of the card's page table. Before the first block, so each is shown there
             // as it is made.
-            let why = "dev.pager_vram: the card copies placed chunks from window A";
+            let why = "pager vram: the card copies placed chunks from window A";
             pengvin_gpu::um::cpu_only_gone(a, size, why);
             super::ledger::set_context(self.streamed, a..a + size, b);
-            super::vram::start(vram_blocks);
         }
         super::stats::start(stats_sample);
         start_trimmer();
@@ -231,15 +230,21 @@ fn load_stock(runtime: &Runtime) -> usize {
         };
         owner.pager.host().backed()
     };
-    let [pages, blocks] = super::backing::STOCK_TARGET;
-    let base = pages * super::PAGE + blocks * super::backing::GRAIN;
     let available = crate::run::plan::available_ram_mib()
         .saturating_sub(crate::settings::get().run.keep_free.mib());
-    let spare = ((available as usize) << 20).saturating_sub(base);
-    let (footprint, room) = if super::ledger::on() {
+    extra_stock_blocks(backed, cap, (available as usize) << 20, super::ledger::on())
+}
+
+/// Blocks to make past [`super::backing::STOCK_TARGET`] at load; `available` excludes `keep_free`.
+fn extra_stock_blocks(backed: usize, cap: usize, available: usize, ledger: bool) -> usize {
+    let [pages, blocks] = super::backing::STOCK_TARGET;
+    let base = pages * super::PAGE + blocks * super::backing::GRAIN;
+    let spare = available.saturating_sub(base);
+    // 4.25 GiB: a 5 GiB ceiling left over 650 ready blocks unused at the end of the benchmark.
+    let (footprint, room) = if ledger {
         ((cap / 2).min(4 << 30), spare / 4)
     } else {
-        ((cap / 3 * 2).min(5 << 30), spare - spare / 4)
+        ((cap / 3 * 2).min(17 << 28), spare - spare / 4)
     };
     let held = backed + blocks * super::backing::GRAIN;
     footprint.saturating_sub(held).min(room) / super::backing::GRAIN
@@ -262,8 +267,9 @@ fn start_pool_maker() {
             let started = std::time::Instant::now();
             let vram = super::ledger::on();
             if vram {
-                pager_vram::refresh_budget();
-                start_vram_reclaimer(runtime);
+                let pager_card = crate::settings::decided().pager_card.is_on();
+                pager_vram::refresh_budget(pager_card);
+                start_vram_reclaimer(runtime, pager_card);
             }
             let mut grown = [0usize; 2];
             let mut stopped = [false; 2];
@@ -294,7 +300,11 @@ fn start_pool_maker() {
                 }
             }
             let extra = load_stock(runtime);
-            super::backing::refill_stock(extra);
+            let mut stock = super::backing::StockPlan::new(
+                pengvin_gpu::device_generation(),
+                crate::settings::get().run.rdna1_adaptive_stock,
+            );
+            stock.refill(extra);
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(
                 cpu_mib = grown[0] >> 20,
@@ -304,7 +314,7 @@ fn start_pool_maker() {
                 "NV05: the backing is grown ahead of the hand-outs"
             );
             loop {
-                if super::backing::refill_stock(0) == 0 {
+                if stock.refill(0) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }
@@ -319,14 +329,21 @@ const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 
-fn start_vram_reclaimer(runtime: &'static Runtime) {
+fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-reclaim".into())
         .spawn(move || {
             let mut tick = 0u32;
+            let mut prev_pressure = Pressure::Tight;
             loop {
                 std::thread::sleep(RESERVE_EVERY);
-                let pressure = pager_vram::refresh_budget();
+                // Return slabs whose blocks finished retiring since the last tick before sampling
+                // VRAM, so `refresh_budget` sees the freed memory right away.
+                if prev_pressure != Pressure::Open {
+                    pager_vram::release_free_slabs(0, usize::MAX);
+                }
+                let pressure = pager_vram::refresh_budget(pager_card);
+                prev_pressure = pressure;
                 let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;
                 if pressure != Pressure::Open || tick == 0 {
@@ -410,7 +427,7 @@ fn start_trimmer() {
                         if let Err(detached) = retired {
                             let mut owner = super::held::hold(Holder::Trim, &runtime.owner);
                             if let Some(owner) = owner.as_mut() {
-                                owner.pager.host_mut().reattach(detached);
+                                owner.pager.host_mut().reattach(*detached);
                             }
                         }
                     }
@@ -422,24 +439,7 @@ fn start_trimmer() {
     }
 }
 
-/// What the `stats: pager_vram` line reads of the owner, under its own lock only.
-fn vram_blocks() -> super::vram::Blocks {
-    let Some(runtime) = RUNTIME.get() else {
-        return Default::default();
-    };
-    let owner = super::held::hold(Holder::Stats, &runtime.owner);
-    owner.as_ref().map_or_else(Default::default, |o| {
-        let census = o.census();
-        super::vram::Blocks {
-            backing: o.pager.host().counts(),
-            reuse_waits: census.reuse_waits,
-            fenced: census.fenced,
-            regions: census.regions,
-        }
-    })
-}
-
-/// The reuse fence of a placed chunk given back now (`dev.pager_vram`): passed once the
+/// The reuse fence of a placed chunk given back now (card memory): passed once the
 /// queue submissions active now have finished (the card may still read the chunk's card memory
 /// in them) and the uploads of title writes taken by now are done (one may still write there).
 fn reuse_fence() -> super::Passed {
@@ -576,6 +576,11 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
         let size = super::ledger::map_chunks(bytes).iter().map(|&(_, size)| size as u64).sum();
         super::external::handed_out_in_ram(store, false, size);
     }
+    if given != 0 {
+        // SAFETY: the map the title passed, live for this call, its destinations just written.
+        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
+        super::lifetimes::handed(bytes, in_ram);
+    }
     if given != 0 && super::ledger::on() {
         // SAFETY: the map the title passed, live for this call, its destinations just written.
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
@@ -590,6 +595,8 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
 }
 
 extern "win64" fn free_map(_commands: usize, map: *const u8) {
+    // SAFETY: as in `alloc_map`.
+    super::lifetimes::freed(unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) });
     if super::ledger::on() {
         // SAFETY: as in `alloc_map`; the chunks stay the title's until the owner takes them.
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
@@ -681,7 +688,7 @@ fn tell_refused_release(
         returned = report.map_or(0, |r| r.returned),
         chunks = %chunks.join(" "),
         left = %if report.is_some() { left.join("; ") } else { "the map could not be read".to_owned() },
-        handouts = owner.census().handouts,
+        handouts = owner.live.len(),
         "NV05: a resource release named chunks the owner does not hold as given; those are left with the owner"
     );
 }
@@ -975,8 +982,7 @@ fn placed_by(map: *const u8, caller: usize) {
     unsafe { super::ledger::placed(map, caller) };
 }
 
-/// In place of the place function's call by caller `I` of the place-count table
-/// (`dev.pager_vram` only).
+/// In place of the place function's call by caller `I` of the place-count table.
 extern "win64" fn place_at<const I: usize>(map: *const u8) {
     placed_by(map, I);
 }
@@ -1128,13 +1134,13 @@ struct Plan {
     streamed: &'static StreamedChunks,
     entries: [Entry<'static>; 8],
     calls: Vec<Call<'static>>,
-    vram: Option<VramPlan>,
+    vram: VramPlan,
 }
 
-/// Checks the image and names what [`install`] places (with `vram`, the place-count calls and the
-/// title-writes group too). Nothing is written: the table is checked here, before `replace_all`
-/// rewrites any call, as a check after it would find the rewritten calls.
-fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize, vram: bool) -> anyhow::Result<Plan> {
+/// Checks the image and names what [`install`] places, the place-count calls and the title-writes
+/// group among them. Nothing is written: the table is checked here, before `replace_all` rewrites
+/// any call, as a check after it would find the rewritten calls.
+fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyhow::Result<Plan> {
     let (pager, streamed) = prepare(hash, image, base)?;
     let entries = pager_entries(base, pager);
     let mut calls = [
@@ -1166,38 +1172,34 @@ fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize, vram: b
         with: with as usize,
     })
     .to_vec();
-    let vram = if vram {
-        let hooks = pengvin_game::hooks::for_build(hash, image)?;
-        let p = hooks
-            .place_count
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no place-count group"))?;
-        let writes = hooks
-            .title_writes
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no title-writes group"))?;
-        calls.extend(place_calls(base, p));
-        let entry = p.external_maps.allocating_call();
-        calls.push(Call {
-            name: "pager external allocator entry",
-            at: base + entry.rva,
-            expected: *entry.bytes,
-            with: super::external::entry(),
-        });
-        let external = ExternalPlan {
-            call: base + entry.rva,
-            stock: base + entry.target(),
-            store: base + p.external_maps.store(),
-            txd: base + p.txd_store.store(),
-        };
-        Some(VramPlan {
-            make_handle_index: base + p.post_fixup_calls[0].target(),
-            families: caller_table(p),
-            writes,
-            external,
-        })
-    } else {
-        None
+    let hooks = pengvin_game::hooks::for_build(hash, image)?;
+    let p = hooks
+        .place_count
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no place-count group"))?;
+    let writes = hooks
+        .title_writes
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no title-writes group"))?;
+    calls.extend(place_calls(base, p));
+    let entry = p.external_maps.allocating_call();
+    calls.push(Call {
+        name: "pager external allocator entry",
+        at: base + entry.rva,
+        expected: *entry.bytes,
+        with: super::external::entry(),
+    });
+    let external = ExternalPlan {
+        call: base + entry.rva,
+        stock: base + entry.target(),
+        store: base + p.external_maps.store(),
+        txd: base + p.txd_store.store(),
+    };
+    let vram = VramPlan {
+        make_handle_index: base + p.post_fixup_calls[0].target(),
+        families: caller_table(p),
+        writes,
+        external,
     };
     Ok(Plan { pager, streamed, entries, calls, vram })
 }
@@ -1209,45 +1211,38 @@ pub(crate) unsafe fn install(
     hash: &str,
     image: &dyn pengvin_game::hooks::Image,
     base: usize,
-    switches: Switches,
-    auto_pager: bool,
+    drift: crate::settings::PagerDrift,
 ) -> anyhow::Result<()> {
-    let plan = plan(hash, image, base, switches.vram)?;
+    let plan = plan(hash, image, base)?;
     anyhow::ensure!(
         RUNTIME.get().is_none(),
         "NV05 startup was already installed"
     );
-    if let Some(v) = &plan.vram {
-        MAKE_HANDLE_INDEX.store(v.make_handle_index, std::sync::atomic::Ordering::Release);
-        super::ledger::set_callers(v.families);
-        super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
-    }
+    let v = &plan.vram;
+    MAKE_HANDLE_INDEX.store(v.make_handle_index, std::sync::atomic::Ordering::Release);
+    super::ledger::set_callers(v.families);
+    super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
-    if let Some(v) = &plan.vram {
-        tracing::info!(
-            "pager vram: external allocations: the streaming allocator's first call at {:#x} \
-             ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
-             {:#x}) and the texture dictionary store's (at {:#x}) go to RAM blocks",
-            v.external.call,
-            v.external.stock,
-            super::external::entry(),
-            v.external.store,
-            v.external.txd
-        );
-    }
+    tracing::info!(
+        "pager vram: external allocations: the streaming allocator's first call at {:#x} \
+         ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
+         {:#x}) and the texture dictionary store's (at {:#x}) go to RAM blocks",
+        v.external.call,
+        v.external.stock,
+        super::external::entry(),
+        v.external.store,
+        v.external.txd
+    );
     unsafe { place_slab_tripwire(base, plan.streamed) }?;
-    if let Some(v) = &plan.vram {
-        // SAFETY: the verified retail image at base, before any title thread (this function's
-        // contract).
-        unsafe { super::title_writes::install(base, v.writes) }?;
-    }
+    // SAFETY: the verified retail image at base, before any title thread (this function's
+    // contract).
+    unsafe { super::title_writes::install(base, v.writes) }?;
     if RUNTIME
         .set(Runtime {
             base,
             pager: plan.pager,
             streamed: plan.streamed,
-            switches,
-            auto_pager,
+            drift,
             owner: Mutex::new(None),
         })
         .is_err()
@@ -1261,11 +1256,11 @@ pub(crate) unsafe fn install(
 // A normal return ends the process. Keep its mappings until process teardown
 // so pending storage and GPU work can finish without losing backing.
 pub(crate) fn seal_for_exit() {
-    if let Some(runtime) = RUNTIME.get() {
-        if let Some(owner) = runtime.owner.lock().unwrap().as_mut() {
-            owner.seal();
-            tracing::info!("NV05 pager closed writer admission for process exit");
-        }
+    if let Some(runtime) = RUNTIME.get()
+        && let Some(owner) = runtime.owner.lock().unwrap().as_mut()
+    {
+        owner.seal();
+        tracing::info!("NV05 pager closed writer admission for process exit");
     }
 }
 
@@ -1388,8 +1383,8 @@ mod tests {
         let base = 0x1_4000_0000;
         let mut image = Retail::at(base);
         let hash = pengvin_game::RETAIL_BLAKE3;
-        let planned = plan(hash, &image, base, true).unwrap();
-        let vram = planned.vram.as_ref().expect("card memory's sites planned on the untouched image");
+        let planned = plan(hash, &image, base).unwrap();
+        let vram = &planned.vram;
         assert_eq!(vram.writes.sites().len(), 10);
         assert_eq!(
             planned.calls.len(),
@@ -1405,15 +1400,35 @@ mod tests {
             (0x501_420B, super::super::external::entry(), 0xF_7BD0, 0x764_A920)
         );
         assert_eq!(e.txd - base, 0xAB4_2E88, "the texture dictionary store");
-        let without = plan(hash, &image, base, false).unwrap();
-        assert!(without.vram.is_none());
-        assert_eq!(without.calls.len(), 4, "no card memory: NV05's calls alone");
         // The image as `replace_all` leaves it, each call pointing elsewhere: checked only now, the
         // table refuses it (the launch stopped so before the check moved ahead of the writes).
         for c in &planned.calls {
             let at = c.at - base;
             image.0[at + 1..at + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         }
-        assert!(plan(hash, &image, base, true).is_err());
+        assert!(plan(hash, &image, base).is_err());
+    }
+
+    #[test]
+    fn load_stock_respects_ram_and_counts_ready_blocks_once() {
+        const MIB: usize = 1 << 20;
+        const PLENTY: usize = 20_000 * MIB;
+        const CAP: usize = 7795 * MIB;
+        let cases = [
+            ("observed pregrowth", 2560 * MIB, CAP, PLENTY, 768),
+            ("grain + 1", 2560 * MIB + 1, CAP, PLENTY, 767),
+            ("grain - 1", 2560 * MIB - 1, CAP, PLENTY, 768),
+            ("low RAM", 2560 * MIB, CAP, 784 * MIB, 150),
+            ("low RAM rounds down", 2560 * MIB, CAP, 785 * MIB, 150),
+            ("RAM below the steady stock", 2560 * MIB, CAP, 383 * MIB, 0),
+            ("cap limit", 2560 * MIB, 6000 * MIB, PLENTY, 592),
+            ("one block under the ceiling", 4094 * MIB, CAP, PLENTY, 1),
+            ("at ceiling", 4096 * MIB, CAP, PLENTY, 0),
+            ("backing past the ceiling", 5000 * MIB, CAP, PLENTY, 0),
+        ];
+        for (name, backed, cap, available, want) in cases {
+            let got = extra_stock_blocks(backed, cap, available, false);
+            assert_eq!(got, want, "case {name}");
+        }
     }
 }

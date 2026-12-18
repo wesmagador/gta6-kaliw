@@ -93,7 +93,7 @@ pub(super) fn drop_dead_code(
     let mut out_owners = owners.as_ref().map(|o| Vec::with_capacity(o.len()));
     out.extend_from_slice(&words[..5]);
     for (k, &(at, op, len)) in insts.iter().enumerate() {
-        let names_removed = matches!(op, OP_NAME | OP_DECORATE) && removed.contains(&words[at + 1]);
+        let names_removed = matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID) && removed.contains(&words[at + 1]);
         if !dead[k] && !names_removed {
             out.extend_from_slice(&words[at..at + len]);
             if let (Some(dst), Some(src)) = (out_owners.as_mut(), owners.as_ref()) {
@@ -108,7 +108,7 @@ pub(super) fn drop_dead_code(
 }
 
 /// Instructions with a result type and id and no side effect.
-const PURE: &[u32] = &[
+pub(super) const PURE: &[u32] = &[
     OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_VECTOR_EXTRACT_DYNAMIC, OP_SELECT, OP_BITCAST,
     OP_COPY_OBJECT, OP_PHI, OP_U_CONVERT, OP_S_CONVERT, OP_F_CONVERT, OP_CONVERT_F_TO_U, OP_CONVERT_F_TO_S,
     OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_CONVERT_U_TO_PTR, OP_I_ADD, OP_I_SUB, OP_I_MUL, OP_S_NEGATE, OP_NOT,
@@ -123,7 +123,7 @@ const PURE: &[u32] = &[
     OP_F_UNORD_GREATER_THAN_EQUAL,
 ];
 
-fn instructions(words: &[u32]) -> Vec<(usize, u32, usize)> {
+pub(super) fn instructions(words: &[u32]) -> Vec<(usize, u32, usize)> {
     let mut out = Vec::new();
     let mut at = 5;
     while at < words.len() {

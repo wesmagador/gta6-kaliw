@@ -103,6 +103,7 @@ pub fn frame_intervals<T>(
 pub struct FrameSample {
     pub at_ns: u64,
     pub frame_ns: u64,
+    pub sim_to_present_ns: Option<u64>,
     pub cpu_busy_ns: Option<u64>,
     pub gpu_busy_ns: Option<u64>,
     pub segment: Segment,
@@ -111,7 +112,7 @@ pub struct FrameSample {
     pub hold_ns: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub interval_count: u64,
     pub mean_fps: f64,
@@ -302,7 +303,10 @@ mod tests {
             let mut frames = vec![20_000_000; count];
             frames[0] = 16_000_000;
             let fastest = summarize_intervals(frames).unwrap().fastest_1_percent_fps;
-            assert!((fastest - expected_fps).abs() < 1e-6, "{count} intervals: {fastest}");
+            assert!(
+                (fastest - expected_fps).abs() < 1e-6,
+                "{count} intervals: {fastest}"
+            );
         }
     }
 
@@ -355,6 +359,7 @@ mod tests {
         let frames = samples.map(|(ms, segment)| FrameSample {
             at_ns: ms * 1_000_000,
             frame_ns: ms * 1_000_000,
+            sim_to_present_ns: None,
             cpu_busy_ns: None,
             gpu_busy_ns: None,
             segment,

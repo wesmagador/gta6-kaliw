@@ -17,6 +17,7 @@ const VT_FWUI_LIST_ITEM_RVA: usize = 0x6310470;
 const FN_GET_LAYOUT_POS_RVA: usize = 0x0593e40;
 const VT_FWUI_TEXT_RVA: usize = 0x61a2c90;
 const VT_COMP_BEHAVIOR_RVA: usize = 0x61bed90;
+const VT_HOTKEY_COMP_RVA: usize = 0x61bea00;
 
 const FN_DEEP_CLONE_RVA: usize = 0x19d49e0;
 const GLOBAL_UI_ALLOC_RVA: usize = 0x69735f0;
@@ -24,6 +25,7 @@ const FN_POST_CLONE_INIT_RVA: usize = 0x195c2c0;
 const FN_SET_VISIBLE_RVA: usize = 0x0b844a0;
 const FN_INSERT_CHILD_RVA: usize = 0x1998580;
 const FN_TRIGGER_FLOW_ACTION_RVA: usize = 0x230bb90;
+const FN_UI_PROMPT_SUBMIT_RVA: usize = 0x0b1e6d0;
 // RAGE TLS allocator scope guard + allocator-0 alloc (matching 0x14066b6e0):
 const FN_PUSH_TLS_ALLOC_RVA: usize = 0x4fc9930;
 const FN_POP_TLS_ALLOC_RVA: usize = 0x4fd9d80;
@@ -31,9 +33,13 @@ const FN_MEM_ALLOC_RVA: usize = 0x4d9c140;
 
 const PAUSE_APP_HASH: u32 = 0x770f1a11;
 const PAUSE_PAGE_ID: u64 = 0xf513ba6d_770f1a11;
+/// The settings page, opened on its CONTROL SCHEME tab (the controller diagram).
+const SETTINGS_PAGE_ID: u64 = 0xea876174_2e95ba1e;
 const LANDING_PAGE_ID: u64 = 0x44b19b07_9837fb2e;
 const PAUSE_GRID_ID: u64 = 0x10e9604e_770f1a11;
 const SETTINGS_ITEM_ID: u64 = 0xb662fc4e_770f1a11;
+/// The title's Store row, hidden: PengVIn runs the title offline.
+const STORE_ITEM_ID: u64 = 0x557529ee_770f1a11;
 
 const ACCEPT_COMP_HASH: u32 = 0xc427433c;
 const SETTINGS_EVENT_HASH: u32 = 0x0fd0408d;
@@ -41,6 +47,10 @@ const PENGVIN_EVENT_HASH: u32 = 0x50454e47;
 const PENGVIN_ID_XOR: u32 = 0x50454e47;
 const EXIT_EVENT_HASH: u32 = 0x45584954;
 const EXIT_ID_XOR: u32 = 0x45584954;
+const ACCOUNT_PICKER_COMP_HASH: u32 = 0x250caea6;
+const LANDING_EXIT_COMP_HASH: u32 = 0x5056_4558;
+/// The title's native `IB_EXIT` hold-B / hold-Circle / hold-Cancel UI action hash (`.data` +0x6969b10).
+const LANDING_EXIT_INPUT_HASH: u32 = 0x9304_938d;
 
 const GLOBAL_ALERT_MGR_RVA: usize = 0x9e24df8;
 const FN_ALERT_PUSH_AUTO_RVA: usize = 0x2359940;
@@ -52,6 +62,11 @@ const H_EXIT_TITLE: u32 = 0x5056_0801;
 const H_EXIT_BODY: u32 = 0x5056_0802;
 const H_EXIT_CONFIRM: u32 = 0x5056_0803;
 const H_EXIT_CANCEL: u32 = 0x5056_0804;
+const H_RES_TITLE: u32 = 0x5056_0805;
+const H_RES_BODY: u32 = 0x5056_0806;
+const H_RES_BODY_NEXT_LAUNCH: u32 = 0x5056_0807;
+const H_PRESET_TITLE: u32 = 0x5056_0808;
+const H_PRESET_BODY: u32 = 0x5056_0809;
 
 #[repr(C)]
 struct AlertButtons {
@@ -75,13 +90,30 @@ static ORIG_GRID_DTOR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRIGGER_FLOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ALERT_ON_ACTION: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_LAYOUT_POS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_UI_PROMPT_SUBMIT: AtomicUsize = AtomicUsize::new(0);
 
 static PAUSE_PAGE_NODE: AtomicUsize = AtomicUsize::new(0);
+static LANDING_EXIT_BAG: AtomicUsize = AtomicUsize::new(0);
+static LANDING_EXIT_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
+static LANDING_EXIT_OLD_CNT_CAP: AtomicU32 = AtomicU32::new(0);
 static PENGVIN_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static PENGVIN_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Forgets the Store row of a Pause page that went away, or before a new one is searched.
+fn forget_store_row() {
+    STORE_ITEM_NODE.store(0, Ordering::Release);
+    STORE_TEXT_NODE.store(0, Ordering::Release);
+    STORE_HIDDEN.store(false, Ordering::Relaxed);
+}
+
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
+static RES_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
+static PRESET_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SAVED_GRID_NODE: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CAP: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +150,22 @@ pub fn sidebar_label_override(node: usize) -> Option<(&'static [u8], bool)> {
         ));
     }
     None
+}
+
+/// Hides the Store row when the title draws its label. The title shows its rows again after the page attaches,
+/// so hiding it there does not last. The grid lays out and moves focus over visible rows only.
+pub fn note_store_text(node: usize) {
+    if node == 0 || node != STORE_TEXT_NODE.load(Ordering::Acquire) {
+        return;
+    }
+    let row = STORE_ITEM_NODE.load(Ordering::Acquire);
+    if read64(row + 0x80) != Some(STORE_ITEM_ID as usize) {
+        return;
+    }
+    set_node_visible(row, false);
+    if !STORE_HIDDEN.swap(true, Ordering::Relaxed) {
+        super::log(&format!("menu: open #{} hid the Store row {row:#x}", pause_opens()));
+    }
 }
 
 static SETTINGS_TEXT_NODES_SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -280,6 +328,17 @@ pub(super) fn trace_row_accept_behavior(row: usize) {
     );
 }
 
+/// The title's own setter, which returns at once when the node already is as asked.
+pub(super) fn set_node_visible(node: usize, visible: bool) {
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    if base == 0 || node < 0x10000 {
+        return;
+    }
+    let set_visible: extern "win64" fn(usize, u8) =
+        unsafe { std::mem::transmute(base + FN_SET_VISIBLE_RVA) };
+    set_visible(node, u8::from(visible));
+}
+
 fn clone_sidebar_item(
     base: usize,
     ui_alloc: usize,
@@ -323,9 +382,7 @@ fn clone_sidebar_item(
         [(a, _)] => (*a, 0),
         _ => (0, 0),
     };
-    let set_visible: extern "win64" fn(usize, u8) =
-        unsafe { std::mem::transmute(base + FN_SET_VISIBLE_RVA) };
-    set_visible(clone, 1);
+    set_node_visible(clone, true);
 
     super::log(&format!(
         "menu: cloned '{label}' node={clone:#x} text={text_node:#x} (of {} fwuiText) icons=({icon_unfoc:#x},{icon_foc:#x}) accept={patched_accept} text gate: {}",
@@ -360,9 +417,17 @@ fn inject_pengvin_entry(page: usize) {
         let Some(item) = read64(ch_arr + i * 8) else { continue };
         let vt = read64(item).and_then(rva_if_image).unwrap_or(0);
         let id = read64(item + 0x80).unwrap_or(0) as u64;
-        if vt == VT_FWUI_LIST_ITEM_RVA && id == SETTINGS_ITEM_ID {
+        if vt != VT_FWUI_LIST_ITEM_RVA {
+            continue;
+        }
+        if id == STORE_ITEM_ID {
+            let mut visited = 0usize;
+            let text = find_node_dfs(item, VT_FWUI_TEXT_RVA, 0, 8, &mut visited).unwrap_or(0);
+            STORE_ITEM_NODE.store(item, Ordering::Release);
+            STORE_TEXT_NODE.store(text, Ordering::Release);
+        }
+        if id == SETTINGS_ITEM_ID {
             settings_found = Some((i, item));
-            break;
         }
     }
     let Some((settings_idx, settings_item)) = settings_found else {
@@ -486,6 +551,149 @@ fn report_page_attach(page: usize, id: u64) {
     );
 }
 
+/// Clones the landing page's native hotkey behavior and appends a hold-B `Exit Game` entry at the end of
+/// the page's component bag, so it registers last in the prompt bar (always furthest right).
+fn inject_landing_exit_prompt(page: usize) {
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    if base == 0 || page < 0x10000 {
+        return;
+    }
+    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else {
+        super::log(&format!("menu: landing page {page:#x} has no component bag"));
+        return;
+    };
+    if LANDING_EXIT_BAG.load(Ordering::Acquire) == bag {
+        return;
+    }
+    let old_ptr = read64(bag).unwrap_or(0);
+    let old_cnt_cap = read32(bag + 8).unwrap_or(0);
+    let old_cnt = (old_cnt_cap & 0xffff) as usize;
+    if old_ptr < 0x10000 || old_cnt == 0 || old_cnt > 32 {
+        super::log(&format!("menu: landing component bag {bag:#x} unexpected cnt={old_cnt}"));
+        return;
+    }
+
+    let mut template: Option<usize> = None;
+    for i in 0..old_cnt {
+        let Some(comp) = read64(old_ptr + i * 8).filter(|&c| c >= 0x10000) else { continue };
+        let vt = read64(comp).and_then(rva_if_image).unwrap_or(0);
+        if vt != VT_HOTKEY_COMP_RVA {
+            continue;
+        }
+        let hash = read32(comp + 0x38).unwrap_or(0);
+        if hash == LANDING_EXIT_COMP_HASH {
+            return;
+        }
+        if hash == ACCOUNT_PICKER_COMP_HASH {
+            template = Some(comp);
+            break;
+        }
+        if template.is_none() && read32(comp + 0x88).unwrap_or(0) != 0 {
+            template = Some(comp);
+        }
+    }
+    let Some(template) = template else {
+        super::log(&format!("menu: landing page {page:#x} has no hotkey template in bag {bag:#x}"));
+        return;
+    };
+
+    let ui_alloc = read64(base + GLOBAL_UI_ALLOC_RVA).unwrap_or(0);
+    let Some(get_ps_addr) = read64(base + VT_HOTKEY_COMP_RVA + 0x10) else { return };
+    if ui_alloc == 0 || get_ps_addr < 0x10000 {
+        return;
+    }
+    let get_ps: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(get_ps_addr) };
+    let ps = get_ps(template);
+    if ps == 0 {
+        super::log("menu: landing hotkey GetParStructure returned null");
+        return;
+    }
+
+    let deep_clone: extern "win64" fn(usize, usize, *mut usize, usize) -> u8 =
+        unsafe { std::mem::transmute(base + FN_DEEP_CLONE_RVA) };
+    let mut clone: usize = 0;
+    let ok = deep_clone(template, ps, &mut clone as *mut usize, ui_alloc);
+    if clone == 0 || clone == template {
+        super::log(&format!("menu: DeepClone(landing Exit Game) failed (ok={ok}, clone={clone:#x})"));
+        return;
+    }
+
+    // Configure the cloned hotkey for `IB_EXIT` (hold B / Circle / Cancel), label `H_EXIT_TITLE` ("EXIT GAME"),
+    // and flow event `EXIT_EVENT_HASH` (opens the Pause menu's Exit Game confirmation modal).
+    unsafe {
+        std::ptr::write_volatile((clone + 0x30) as *mut usize, bag);
+        std::ptr::write_volatile((clone + 0x38) as *mut u32, LANDING_EXIT_COMP_HASH);
+        std::ptr::write_volatile((clone + 0x3c) as *mut u8, 1);
+        std::ptr::write_volatile((clone + 0x40) as *mut usize, 0);
+        std::ptr::write_volatile((clone + 0x48) as *mut usize, 0);
+        std::ptr::write_volatile((clone + 0x68) as *mut usize, 0);
+        std::ptr::write_volatile((clone + 0x70) as *mut usize, 0);
+        std::ptr::write_volatile((clone + 0x78) as *mut u32, EXIT_EVENT_HASH);
+        std::ptr::write_volatile((clone + 0x80) as *mut usize, 0);
+        std::ptr::write_volatile((clone + 0x88) as *mut u32, H_EXIT_TITLE);
+        std::ptr::write_volatile((clone + 0x8c) as *mut u8, 1);
+        std::ptr::write_volatile((clone + 0x8d) as *mut u8, 0);
+        std::ptr::write_volatile((clone + 0x90) as *mut u32, u32::MAX);
+        std::ptr::write_volatile((clone + 0x94) as *mut u8, 0);
+        std::ptr::write_volatile((clone + 0x98) as *mut u32, LANDING_EXIT_INPUT_HASH);
+        std::ptr::write_volatile((clone + 0xa0) as *mut u32, 0);
+    }
+
+    let new_cnt = old_cnt + 1;
+    let new_cap = (new_cnt + 2).max(8);
+    let new_buf = unsafe {
+        let push_alloc: extern "win64" fn(*mut usize, u32) =
+            std::mem::transmute(base + FN_PUSH_TLS_ALLOC_RVA);
+        let mem_alloc: extern "win64" fn(usize, usize) -> usize =
+            std::mem::transmute(base + FN_MEM_ALLOC_RVA);
+        let pop_alloc: extern "win64" fn(usize) =
+            std::mem::transmute(base + FN_POP_TLS_ALLOC_RVA);
+        let mut guard: [usize; 4] = [0; 4];
+        push_alloc(guard.as_mut_ptr(), 0);
+        let buf = mem_alloc(8, new_cap * 8);
+        pop_alloc(guard[0]);
+        buf
+    };
+    if new_buf < 0x10000 {
+        super::log("menu: landing component bag alloc failed");
+        return;
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(old_ptr as *const usize, new_buf as *mut usize, old_cnt);
+        std::ptr::write_volatile((new_buf + old_cnt * 8) as *mut usize, clone);
+        std::ptr::write_volatile(bag as *mut usize, new_buf);
+        let packed = ((new_cap as u32) << 16) | (new_cnt as u32);
+        std::ptr::write_volatile((bag + 8) as *mut u32, packed);
+    }
+    LANDING_EXIT_BAG.store(bag, Ordering::Release);
+    LANDING_EXIT_OLD_PTR.store(old_ptr, Ordering::Release);
+    LANDING_EXIT_OLD_CNT_CAP.store(old_cnt_cap, Ordering::Release);
+    super::log(&format!(
+        "menu: injected landing Exit Game hold-B hotkey clone={clone:#x} at bag[{old_cnt}] (bag={bag:#x}, cnt {old_cnt}->{new_cnt})"
+    ));
+}
+
+fn restore_landing_component_bag(page: usize) {
+    let bag = LANDING_EXIT_BAG.load(Ordering::Acquire);
+    if bag == 0 || read64(page + 0x78) != Some(bag) {
+        return;
+    }
+    let old_ptr = LANDING_EXIT_OLD_PTR.swap(0, Ordering::AcqRel);
+    let old_cnt_cap = LANDING_EXIT_OLD_CNT_CAP.swap(0, Ordering::AcqRel);
+    LANDING_EXIT_BAG.store(0, Ordering::Release);
+    if old_ptr >= 0x10000 && (old_cnt_cap & 0xffff) > 0 {
+        unsafe {
+            std::ptr::write_volatile(bag as *mut usize, old_ptr);
+            std::ptr::write_volatile((bag + 8) as *mut u32, old_cnt_cap);
+        }
+        super::log(&format!(
+            "menu: restored stock landing component bag={bag:#x} (ptr={old_ptr:#x} cnt={})",
+            old_cnt_cap & 0xffff
+        ));
+    }
+}
+
 unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     let orig_addr = ORIG_PAGE_ON_ATTACH.load(Ordering::Acquire);
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
@@ -493,8 +701,14 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     report_page_attach(page, id);
-    if id == LANDING_PAGE_ID && LANDING_HOOKED.load(Ordering::Acquire) {
-        pengvin_hle::benchmark_landing_attached(page);
+    if id == SETTINGS_PAGE_ID {
+        rico::prompts::set_control_scheme_page(true);
+    }
+    if id == LANDING_PAGE_ID {
+        inject_landing_exit_prompt(page);
+        if LANDING_HOOKED.load(Ordering::Acquire) {
+            pengvin_hle::benchmark_landing_attached(page);
+        }
     }
     if id == PAUSE_PAGE_ID {
         PAUSE_OPENS.fetch_add(1, Ordering::Relaxed);
@@ -504,6 +718,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
             seen.clear();
         }
         PAUSE_PAGE_NODE.store(page, Ordering::Release);
+        forget_store_row();
         let _ = super::gpu_caps::get();
         super::config::reconcile_with_gpu_caps();
         super::theme::on_pause_attached();
@@ -513,13 +728,24 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_page_on_detach(page: usize) {
-    if read64(page + 0x80) == Some(LANDING_PAGE_ID as usize) {
+    if read64(page + 0x80) == Some(SETTINGS_PAGE_ID as usize) {
+        rico::prompts::set_control_scheme_page(false);
+    }
+    if read64(page + 0x80) == Some(PAUSE_PAGE_ID as usize) {
+        forget_store_row();
+    }
+    let is_landing = read64(page + 0x80) == Some(LANDING_PAGE_ID as usize);
+    if is_landing {
+        pengvin_gpu::splash::set_modal_open(false);
         pengvin_hle::benchmark_landing_detached(page);
         tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
     }
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
     orig(page);
+    if is_landing {
+        restore_landing_component_bag(page);
+    }
 }
 
 unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
@@ -550,6 +776,7 @@ unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
         PENGVIN_TEXT_NODE.store(0, Ordering::Release);
         EXIT_ITEM_NODE.store(0, Ordering::Release);
         EXIT_TEXT_NODE.store(0, Ordering::Release);
+        forget_store_row();
         super::icon::set_icon_nodes(0, 0);
         super::icon::set_exit_icon_nodes(0, 0);
     }
@@ -559,6 +786,47 @@ unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
 }
 
 static LOGGED_EXIT_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the label from a UI prompt descriptor's SSO string slot (`desc + 0x38`, flag byte at `+0x47`).
+fn prompt_desc_label_matches(slot: &[u8; 16], expected: &[u8]) -> bool {
+    let bytes = if (slot[15] as i8) < 0 {
+        let end = slot.iter().position(|&b| b == 0).unwrap_or(15);
+        &slot[..end]
+    } else {
+        let ptr = usize::from_le_bytes(slot[0..8].try_into().unwrap_or([0; 8]));
+        if ptr < 0x10000 {
+            return false;
+        }
+        // SAFETY: non-SSO `atString` heap pointer validated against null/low page; read up to expected.len() + 1 bytes.
+        let mut buf = [0u8; 32];
+        let want = (expected.len() + 1).min(buf.len());
+        for (i, dst) in buf[..want].iter_mut().enumerate() {
+            let b = unsafe { std::ptr::read_volatile((ptr + i) as *const u8) };
+            *dst = b;
+            if b == 0 {
+                return &buf[..i] == expected;
+            }
+        }
+        return false;
+    };
+    bytes == expected
+}
+
+/// UI prompt bar sorts slots ascending by signed `i32` priority (`slot + 0x2e8`, copied from `desc + 0x88`),
+/// with slot 0 rendered furthest right. Pinning the landing screen's `EXIT GAME` prompt to `i32::MIN` keeps it
+/// furthest right regardless of what other prompts appear.
+unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize, arg4: u8) {
+    if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 && desc >= 0x10000 {
+        // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
+        let slot = unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) };
+        if prompt_desc_label_matches(&slot, b"EXIT GAME") {
+            unsafe { std::ptr::write_volatile((desc + 0x88) as *mut i32, i32::MIN) };
+        }
+    }
+    let orig: extern "win64" fn(usize, u8, usize, u8) =
+        unsafe { std::mem::transmute(ORIG_UI_PROMPT_SUBMIT.load(Ordering::Acquire)) };
+    orig(mgr, is_new, desc, arg4);
+}
 
 unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) {
     let orig: extern "win64" fn(usize, *mut [f32; 2]) =
@@ -594,17 +862,12 @@ unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) 
     }
 }
 
-fn push_exit_confirm_modal() {
+/// The title's own alert with `title` and `body` over CONFIRM / CANCEL; 0 when its alert manager is not up yet.
+fn push_confirm_alert(title: u32, body: u32) -> u64 {
     let base = GAME_BASE.load(Ordering::Relaxed);
-    if base == 0 || EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    let mgr = read64(base + GLOBAL_ALERT_MGR_RVA).unwrap_or(0);
+    let mgr = if base == 0 { 0 } else { read64(base + GLOBAL_ALERT_MGR_RVA).unwrap_or(0) };
     if mgr < 0x10000 {
-        super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
-        let _ = super::config::save_if_dirty();
-        pengvin_win32::psm::end_title("Exit Game from Pause menu");
-        return;
+        return 0;
     }
     let buttons = AlertButtons {
         btn0_hash: H_EXIT_CONFIRM,
@@ -617,18 +880,99 @@ fn push_exit_confirm_modal() {
     };
     let push_auto: extern "win64" fn(usize, u32, u32, *const AlertButtons, u32) -> u64 =
         unsafe { std::mem::transmute(base + FN_ALERT_PUSH_AUTO_RVA) };
-    // Verified stock Pause/Settings dark alert backdrop style_hash (`0x9e2894f1` at +0x44cef5c)
+    // Verified stock Pause/Settings dark alert backdrop (`0x9e2894f1` at +0x44cef5c) and boot/landing-safe
+    // alert backdrop (`0x87e45fb3` at +0x85e992 / +0x2358ff0), which uses a boot-resident asset before world
+    // streaming is up so the modal renders immediately on the landing screen.
     const ALERT_STYLE_DARK: u32 = 0x9e28_94f1;
-    let handle = push_auto(mgr, H_EXIT_TITLE, H_EXIT_BODY, &buttons, ALERT_STYLE_DARK);
+    const ALERT_STYLE_BOOT: u32 = 0x87e4_5fb3;
+    let style = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
+        ALERT_STYLE_BOOT
+    } else {
+        ALERT_STYLE_DARK
+    };
+    push_auto(mgr, title, body, &buttons, style)
+}
+
+pub fn resolution_confirm_open() -> bool {
+    RES_ALERT_HANDLE.load(Ordering::Acquire) != 0
+}
+
+/// Back on the PengVIn page with a changed resolution: CONFIRM applies it and leaves, CANCEL stays on the page.
+pub fn push_resolution_confirm_modal() {
+    if resolution_confirm_open() {
+        return;
+    }
+    let body = if super::config::picked_output_changes_live() { H_RES_BODY } else { H_RES_BODY_NEXT_LAUNCH };
+    let handle = push_confirm_alert(H_RES_TITLE, body);
+    if handle == 0 {
+        super::log("menu: resolution confirmation unavailable, keeping the current size");
+        super::config::finish_output(false);
+        pengvin_hle::release_settings_back();
+        return;
+    }
+    RES_ALERT_HANDLE.store(handle, Ordering::Release);
+    super::log(&format!("[PengVIn] Resolution confirmation modal pushed (handle={handle:#x})"));
+}
+
+/// A preset picked on the Graphics tab: CONFIRM sets every graphics setting to its values, CANCEL keeps them.
+pub fn push_preset_confirm_modal() {
+    if PRESET_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let handle = push_confirm_alert(H_PRESET_TITLE, H_PRESET_BODY);
+    if handle == 0 {
+        super::log("menu: preset confirmation unavailable, keeping the settings");
+        super::graphics::answer_preset(false);
+        return;
+    }
+    PRESET_ALERT_HANDLE.store(handle, Ordering::Release);
+    super::log(&format!("[PengVIn] Preset confirmation modal pushed (handle={handle:#x})"));
+}
+
+fn push_exit_confirm_modal() {
+    if EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let handle = push_confirm_alert(H_EXIT_TITLE, H_EXIT_BODY);
+    if handle == 0 {
+        super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
+        let _ = super::config::save_if_dirty();
+        pengvin_win32::psm::end_title("Exit Game from Pause menu");
+        return;
+    }
     EXIT_ALERT_HANDLE.store(handle, Ordering::Release);
-    super::log(&format!(
-        "[PengVIn] Exit Game confirmation modal pushed (mgr={mgr:#x}, handle={handle:#x})"
-    ));
+    pengvin_gpu::splash::set_modal_open(true);
+    super::log(&format!("[PengVIn] Exit Game confirmation modal pushed (handle={handle:#x})"));
 }
 
 unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
     let orig: extern "win64" fn(usize, usize) =
         unsafe { std::mem::transmute(ORIG_ALERT_ON_ACTION.load(Ordering::Acquire)) };
+    let res_expected = RES_ALERT_HANDLE.load(Ordering::Acquire);
+    let mut res_confirmed = false;
+    if res_expected != 0 && event_obj > 0x10000 {
+        let handle = read64(event_obj + 0x08).unwrap_or(0) as u64;
+        let action = read32(event_obj + 0x10).unwrap_or(0);
+        if handle == res_expected {
+            RES_ALERT_HANDLE.store(0, Ordering::Release);
+            res_confirmed = action == ALERT_ACT_PRIMARY;
+            super::log(&format!(
+                "[PengVIn] Resolution modal {}",
+                if res_confirmed { "CONFIRMED -> applying and leaving the page" } else { "CANCELLED -> staying on the page" }
+            ));
+        }
+    }
+    let preset_expected = PRESET_ALERT_HANDLE.load(Ordering::Acquire);
+    let mut preset_answer = None;
+    if preset_expected != 0 && event_obj > 0x10000 {
+        let handle = read64(event_obj + 0x08).unwrap_or(0) as u64;
+        let action = read32(event_obj + 0x10).unwrap_or(0);
+        if handle == preset_expected {
+            PRESET_ALERT_HANDLE.store(0, Ordering::Release);
+            preset_answer = Some(action == ALERT_ACT_PRIMARY);
+            super::log(&format!("[PengVIn] Preset modal {}", if action == ALERT_ACT_PRIMARY { "CONFIRMED" } else { "CANCELLED" }));
+        }
+    }
     let expected = EXIT_ALERT_HANDLE.load(Ordering::Acquire);
     let mut confirmed = false;
     if expected != 0 && event_obj > 0x10000 {
@@ -636,20 +980,33 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         let action = read32(event_obj + 0x10).unwrap_or(0);
         if handle == expected {
             EXIT_ALERT_HANDLE.store(0, Ordering::Release);
+            pengvin_gpu::splash::set_modal_open(false);
             if action == ALERT_ACT_PRIMARY {
                 super::log("[PengVIn] Exit Game modal CONFIRMED -> saving config and suspending title");
                 confirmed = true;
             } else if action == ALERT_ACT_SECONDARY {
-                super::log("[PengVIn] Exit Game modal CANCELLED -> returning to Pause menu");
+                super::log("[PengVIn] Exit Game modal CANCELLED -> dismissing confirmation modal");
             } else {
                 super::log(&format!("[PengVIn] Exit Game modal action={action:#x} -> dismissed"));
             }
         }
     }
     orig(mgr, event_obj);
+    if let Some(confirmed) = preset_answer {
+        super::graphics::answer_preset(confirmed);
+    }
+    if res_confirmed {
+        super::config::finish_output(true);
+        pengvin_hle::release_settings_back();
+    }
     if confirmed {
         let _ = super::config::save_if_dirty();
-        pengvin_win32::psm::end_title("Exit Game confirmed from Pause menu");
+        let reason = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
+            "Exit Game confirmed from splash screen"
+        } else {
+            "Exit Game confirmed from Pause menu"
+        };
+        pengvin_win32::psm::end_title(reason);
     }
 }
 
@@ -668,8 +1025,13 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
             (orig(&settings_hash, flow_ctx, flags), true)
         }
         (Some(h), true) if h == EXIT_EVENT_HASH => {
+            let src = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
+                "Splash screen"
+            } else {
+                "Pause sidebar"
+            };
             super::log(&format!(
-                "[PengVIn] Pause sidebar entry 'Exit Game' SELECTED! (flags={flags:#x}) -> opening confirmation modal"
+                "[PengVIn] {src} entry 'Exit Game' SELECTED! (flags={flags:#x}) -> opening confirmation modal"
             ));
             push_exit_confirm_modal();
             (1, true)
@@ -727,6 +1089,15 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     );
 
     hook_inline_n(
+        "UiPromptBar::SubmitPrompt",
+        base + FN_UI_PROMPT_SUBMIT_RVA,
+        &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20],
+        hk_ui_prompt_submit as *const () as usize,
+        &ORIG_UI_PROMPT_SUBMIT,
+        cave_cursor,
+    );
+
+    hook_inline_n(
         "TriggerFlowAction",
         base + FN_TRIGGER_FLOW_ACTION_RVA,
         &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
@@ -754,7 +1125,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::PageAttaches;
+    use super::{PageAttaches, prompt_desc_label_matches};
 
     #[test]
     fn page_attach_counts_stay_per_page_id() {
@@ -765,5 +1136,24 @@ mod tests {
         assert_eq!(attaches.count(0x22), 2);
         assert_eq!(attaches.count(0x11), 3);
         assert_eq!(attaches.count(0x33), 1);
+    }
+
+    #[test]
+    fn prompt_desc_label_matches_inline_and_heap_strings() {
+        let mut sso = [0u8; 16];
+        sso[..9].copy_from_slice(b"EXIT GAME");
+        sso[15] = 0x80; // negative i8 => SSO inline
+        assert!(prompt_desc_label_matches(&sso, b"EXIT GAME"));
+        assert!(!prompt_desc_label_matches(&sso, b"ACCOUNT PICKER"));
+
+        let heap_str = b"EXIT GAME\0";
+        let mut heap_slot = [0u8; 16];
+        heap_slot[..8].copy_from_slice(&(heap_str.as_ptr() as usize).to_le_bytes());
+        heap_slot[15] = 0x00; // non-negative i8 => heap pointer
+        assert!(prompt_desc_label_matches(&heap_slot, b"EXIT GAME"));
+        assert!(!prompt_desc_label_matches(&heap_slot, b"PENGVIN"));
+
+        let null_slot = [0u8; 16];
+        assert!(!prompt_desc_label_matches(&null_slot, b"EXIT GAME"));
     }
 }

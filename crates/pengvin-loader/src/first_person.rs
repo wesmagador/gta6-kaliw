@@ -83,6 +83,14 @@
 //! step again, unless the title leaves it itself. larp-villain has since let View ask for the
 //! toggle with a view forced (1f2b6f5).
 //!
+//! First person has no fade where a camera comes up while the view is in it: the phone taken out,
+//! for one ([`camera_fade`], which the toggle's query tells where first person begins). The
+//! phone put away eases the view back as it eased in ([`phone_blend`]). The
+//! switches into and out of it fade as the title has them. At pool, an automatic
+//! switch lets the title line up a shot along the cue ([`pool`]). Where a context of the title's
+//! gives the eye no offset (dancing at a radio), it keeps the one it has on foot ([`eye`]),
+//! and the body dances as in third person, not the title's first-person variant ([`body`]).
+//!
 //! The log says what the hook saw: each step it asks, with the View action pressed; a View press
 //! that asks nothing, once per View and context seen, the first few, with the context's flags;
 //! and the first few changes of the view state the toggle's query sees.
@@ -102,6 +110,13 @@ use pengvin_probe::Mutex;
 
 use crate::detour::DetourError;
 use crate::frame_rate::Patched;
+
+mod body;
+mod camera_fade;
+mod eye;
+mod look_lift;
+mod phone_blend;
+mod pool;
 
 /// The view context's update (image offset), and its bytes from there to the end of the hooked
 /// call: their length and FNV-1a 64 hash.
@@ -230,7 +245,7 @@ const FIRST_PERSON: i32 = 2;
 const PAST_THREE: i32 = 3;
 
 /// FNV-1a, 64 bits.
-fn fnv(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -494,7 +509,7 @@ unsafe fn flag_at(context: usize) -> bool {
 /// arguments are the title's (`r9` the stub's).
 unsafe extern "win64" fn toggle_pressed(count: u32, events: *const usize, action: u32, context: usize) -> u8 {
     // SAFETY: the title's call, its functions set before it was patched.
-    unsafe { toggle_pressed_with(Calls::title(), count, events, action, context) }
+    unsafe { toggle_pressed_with(Calls::title(), pool::TABLE.get(), count, events, action, context) }
 }
 
 /// [`toggle_pressed`] with the functions it calls.
@@ -503,11 +518,20 @@ unsafe extern "win64" fn toggle_pressed(count: u32, events: *const usize, action
 /// As the title's call: `context` is the view context being updated on this thread, `events` its
 /// `count` actions pressed; `calls.pressed`, `calls.next` and `calls.held` are the title's
 /// functions, or functions of their signatures.
-unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, action: u32, context: usize) -> u8 {
+unsafe fn toggle_pressed_with(
+    calls: Calls,
+    table: Option<&pool::Table>,
+    count: u32,
+    events: *const usize,
+    action: u32,
+    context: usize,
+) -> u8 {
     // SAFETY: the caller's promise.
     let title = unsafe { std::mem::transmute::<usize, Pressed>(calls.pressed) };
     // SAFETY: the title's own call, with its own arguments.
-    let pressed = |a: u32| unsafe { title(count, events, a) } != 0;
+    // A camera change RICO asked of View's query ([`view_pressed`], later in this update) is a View
+    // press here too, so it goes into first person at the end of the distances as View does.
+    let pressed = |a: u32| unsafe { title(count, events, a) } != 0 || (a == VIEW[0] && rico::keyboard_events::view_step_asked());
     // SAFETY: the caller's promise.
     let seen = || unsafe { seen_at(calls, context) };
     // SAFETY: the context being updated; asked only for a View press past the latch and the
@@ -519,6 +543,11 @@ unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, ac
     };
     // SAFETY: the context the title is updating on this thread.
     let state = i64::from(unsafe { std::ptr::read_unaligned((context + STATE) as *const i32) });
+    // SAFETY: as above; the phone's flags are the context's own fields.
+    let phone = [REQUEST, PHONE[0], PHONE[1]]
+        .iter()
+        .any(|&at| unsafe { std::ptr::read((context + at) as *const u8) } != 0);
+    camera_fade::note(state == i64::from(FIRST_PERSON) && !phone);
     let was = LAST_STATE.swap(state, Relaxed);
     if was != state && STATE_CHANGES.fetch_add(1, Relaxed) < PROBED_STATES {
         let from = (was != i64::MIN).then_some(was);
@@ -556,7 +585,8 @@ unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, ac
         }
         Some(_) | None => {}
     }
-    u8::from(yes)
+    let pool = table.is_some_and(|t| t.toggle(context, action != TOGGLE || yes || asked.is_some(), seen));
+    u8::from(yes || pool)
 }
 
 /// What the log said of the list so far: first person's entry put in, in the normal state (1)
@@ -615,6 +645,93 @@ unsafe fn fill_list_with(calls: Calls, context: usize) {
     }
 }
 
+/// The update's query of View's first action, after the toggle's (image offset, bytes): `mov ecx,
+/// edi`, `mov rdx, rbx`, `mov r8d, 0xbd4a4d8d`, `mov ebp, eax` (the toggle's answer), the call to
+/// the title's "pressed this update"; and the call's offset in them. `rsi` is still the context.
+const VIEW_QUERY: usize = 0x422_42e3;
+const VIEW_QUERY_CALL: usize = 0xd;
+const VIEW_QUERY_BYTES: [u8; 0x12] = [
+    0x89, 0xf9, // mov ecx, edi
+    0x48, 0x89, 0xda, // mov rdx, rbx
+    0x41, 0xb8, 0x8d, 0x4d, 0x4a, 0xbd, // mov r8d, 0xbd4a4d8d: View
+    0x89, 0xc5, // mov ebp, eax
+    0xe8, 0xab, 0x86, 0xf2, 0xfb, // call +0x14c9a0
+];
+
+/// Where the update's View query goes ([`apply_view_key`]): the title's answer, or a camera change
+/// RICO asked (V tapped in a vehicle), taken once. A yes there is the title's own View press: its
+/// latch, its step's conditions and its next distance are all its own, so the camera changes as
+/// the camera menu's CAMERA changes it, without the menu.
+unsafe extern "win64" fn view_pressed(count: u32, events: *const usize, action: u32, _context: usize) -> u8 {
+    // SAFETY: set before the call was patched to come here.
+    let title = unsafe { std::mem::transmute::<usize, Pressed>(TITLE_PRESSED.load(Relaxed)) };
+    // Taken in any case: with the title's own View pressed too it is one press, not a second
+    // step on the next update.
+    let asked = rico::keyboard_events::take_view_step();
+    // SAFETY: the title's own call, with its own arguments.
+    if unsafe { title(count, events, action) } != 0 {
+        return 1;
+    }
+    if asked {
+        static SAID: AtomicUsize = AtomicUsize::new(0);
+        if SAID.fetch_add(1, Relaxed) < 50 {
+            tracing::info!("camera key: the view update takes RICO's camera change as View pressed");
+        }
+    }
+    u8::from(asked)
+}
+
+/// Has the view update's View query call [`view_pressed`], so RICO's camera key changes a
+/// vehicle's camera at once (out of a vehicle View's own key does it); tells RICO it is in. A line
+/// in the log and on standard output either way.
+///
+/// # Safety
+/// As [`apply_asked`].
+pub unsafe fn apply_view_key(base: usize, size: usize) -> Result<(), DetourError> {
+    let site = format_args!("title+{:#x}", VIEW_QUERY + VIEW_QUERY_CALL);
+    let done = if VIEW_QUERY + VIEW_QUERY_BYTES.len() > size || PRESSED + PRESSED_HEAD.len() > size {
+        Ok(Patched::Failed("outside the image"))
+    } else {
+        // SAFETY: inside the mapped image (checked above).
+        let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
+        if bytes(VIEW_QUERY, VIEW_QUERY_BYTES.len()) != VIEW_QUERY_BYTES || bytes(PRESSED, PRESSED_HEAD.len()) != PRESSED_HEAD {
+            Ok(Patched::Differs)
+        } else {
+            TITLE_PRESSED.store(base + PRESSED, Relaxed);
+            // SAFETY: the title's call, whose bytes were just checked (a whole instruction no
+            // branch enters); the stub keeps what the title's function would and goes on to a
+            // hook of its signature; nothing runs yet.
+            match unsafe {
+                crate::detour::call_stub(
+                    base + VIEW_QUERY + VIEW_QUERY_CALL,
+                    &VIEW_QUERY_BYTES[VIEW_QUERY_CALL..],
+                    &stub(view_pressed as *const () as usize),
+                )
+            } {
+                Ok(()) => Ok(Patched::Done),
+                Err(error) => failed(error),
+            }
+        }
+    };
+    let why = match done {
+        Ok(Patched::Done) => {
+            rico::keyboard_events::VIEW_STEP_HOOKED.store(true, Relaxed);
+            tracing::info!(%site, "camera key: a vehicle's camera changes by the view update's View query");
+            println!("camera key     a vehicle's camera changes at once, by the title's View step ({site})");
+            return Ok(());
+        }
+        Ok(Patched::Differs) => "the title's bytes differ",
+        Ok(Patched::Failed(why)) => why,
+        Err(error) => {
+            tracing::error!(%site, %error, "camera key: the write failed, the title's code left patched or writable");
+            return Err(error);
+        }
+    };
+    tracing::warn!(%site, why, "camera key: not patched; in a vehicle it opens the HUD view to change the camera");
+    println!("camera key     not patched, the HUD view changes a vehicle's camera ({site}: {why})");
+    Ok(())
+}
+
 /// What a refused patch of ours is, in a word; an error where its write failed after the bytes
 /// went in or left the title's pages writable, which is no refusal: the title is not as it was.
 fn failed(error: DetourError) -> Result<Patched, DetourError> {
@@ -629,7 +746,7 @@ fn failed(error: DetourError) -> Result<Patched, DetourError> {
     })
 }
 
-/// Logs and prints what came of one of the three patches; whether it went in, or the error of a
+/// Logs and prints what came of a patch; whether it went in, or the error of a
 /// write that left the title's code patched or writable.
 fn report(what: &str, at: usize, done: Result<Patched, DetourError>, without: &str) -> Result<bool, DetourError> {
     let site = format_args!("title+{at:#x}");
@@ -667,6 +784,56 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
     if !report("View's fourth step, by the title's own toggle", WINDOW + CALL, view, "not patched")? {
         return Ok(());
     }
+    // SAFETY: the caller's promise.
+    let quiet = unsafe { camera_fade::apply(base, size) };
+    if report(
+        "no fade where a camera comes up in first person (the phone taken out)",
+        camera_fade::SITE,
+        quiet,
+        "a camera that comes up in first person fades the screen to black and back",
+    )? {
+        // SAFETY: the caller's promise. The camera fade hook checked the manager getter.
+        let aim = unsafe { pool::apply(base, size) };
+        report(
+            "the view along the cue while aiming at pool",
+            pool::SITE,
+            aim,
+            "aiming at pool keeps the first-person camera",
+        )?;
+    }
+    // SAFETY: the caller's promise.
+    let eye = unsafe { eye::apply(base, size) };
+    if report(
+        "the eye in front of the head where a context gives it no offset (dancing at a radio)",
+        eye::SITE,
+        eye,
+        "dancing at a radio puts the eye inside the neck",
+    )? {
+        // SAFETY: the caller's promise; the eye's push is patched.
+        let lift = unsafe { look_lift::apply(base, size) };
+        report(
+            "on a two-wheeler the eye rises only for a look far to the side, by what clears the shoulder",
+            look_lift::SITE,
+            lift,
+            "on a two-wheeler the eye rises and falls by half a metre as the look turns",
+        )?;
+    }
+    // SAFETY: the caller's promise.
+    let body = unsafe { body::apply(base, size) };
+    report(
+        "the body dances at a radio as in third person, not a first-person variant",
+        body::SITE,
+        body,
+        "dancing at a radio leaves the body standing still in first person",
+    )?;
+    // SAFETY: the caller's promise.
+    let eased = unsafe { phone_blend::apply(base, size) };
+    report(
+        "the phone put away eases the view back as it eased in",
+        phone_blend::SITE,
+        eased,
+        "the phone put away widens the view in one frame",
+    )?;
     // SAFETY: the caller's promise.
     let kept = unsafe { keep_camera(base, size) };
     if !report(

@@ -66,6 +66,43 @@ pub unsafe fn resolve_imports(
     Ok(report)
 }
 
+/// Dry-run import coverage across a transitive batch of parsed images before
+/// any image is mapped, sharing a single win32 slice lookup cache. Returns
+/// `(module_name, missing_imports)` for every module that has unresolved symbols.
+pub(crate) fn missing_imports_batch<'a>(
+    first: &dyn ImportResolver,
+    images: impl IntoIterator<Item = (&'a str, &'a ImageInfo)>,
+) -> Vec<(String, Vec<String>)> {
+    let mut resolver = NativeImportResolver::new();
+    let mut failures = Vec::new();
+    for (name, info) in images {
+        let missing = missing_imports_with(first, &mut resolver, info);
+        if !missing.is_empty() {
+            failures.push((name.to_owned(), missing));
+        }
+    }
+    failures
+}
+
+fn missing_imports_with(
+    first: &dyn ImportResolver,
+    resolver: &mut NativeImportResolver,
+    info: &ImageInfo,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for import_module in info.imports.iter().chain(&info.delay_imports) {
+        let dll = import_module.dll.as_str();
+        for entry in &import_module.entries {
+            let symbol = entry.symbol.to_string();
+            let by_first = !matches!(first.resolve(dll, &entry.symbol), Resolution::Missing);
+            if !by_first && resolver.resolve(dll, &symbol).is_none() {
+                missing.push(format!("{dll}!{symbol}"));
+            }
+        }
+    }
+    missing
+}
+
 struct NativeImportResolver {
     cache: HashMap<(String, String), (*const c_void, String)>,
 }
@@ -88,7 +125,7 @@ impl NativeImportResolver {
     }
 }
 
-pub(crate) fn slice_export(dll: &str, function: &str) -> Option<*const c_void> {
+pub fn slice_export(dll: &str, function: &str) -> Option<*const c_void> {
     resolve_via_slice(pengvin_win32::owner(dll, function), dll, function).map(|(_, address)| address)
 }
 
@@ -115,6 +152,10 @@ fn resolve_via_slice(slice: pengvin_win32::Slice, dll: &str, function: &str) -> 
         Slice::N08 => &[
             ("vk_thunk", pengvin_win32::vk_thunk::resolve_dll),
             ("crt", pengvin_win32::crt::resolve),
+            ("d2d1", pengvin_win32::d2d1::resolve),
+            ("dwrite", pengvin_win32::dwrite::resolve),
+            ("wic", pengvin_win32::wic::resolve),
+            ("xinput", pengvin_win32::xinput::resolve),
             ("stubs", pengvin_win32::stubs::resolve),
             ("version", pengvin_win32::version::resolve),
             ("com", pengvin_win32::com::resolve),
@@ -193,8 +234,7 @@ extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
         crate::native_loader::place(site)
     );
     crate::seh::fault::signal_write(line.as_bytes());
-    // SAFETY: ends the process, as an unimplemented import must.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 #[cfg(test)]
@@ -232,10 +272,42 @@ mod tests {
             ("api-ms-win-core-heap-l2-1-0.dll", "LocalFree"),
             ("api-ms-win-core-localization-l1-2-0.dll", "GetLocaleInfoEx"),
             ("WINHTTP.dll", "WinHttpCrackUrl"),
+            ("KERNEL32.dll", "GetPrivateProfileStringA"),
+            ("KERNEL32.dll", "WritePrivateProfileStringA"),
+            ("KERNEL32.dll", "GetModuleHandleExA"),
+            ("KERNEL32.dll", "SetThreadStackGuarantee"),
+            ("KERNEL32.dll", "CreateWaitableTimerExW"),
+            ("KERNEL32.dll", "SetWaitableTimer"),
+            ("ntdll.dll", "NtReadFile"),
+            ("ntdll.dll", "NtWriteFile"),
+            ("ntdll.dll", "RtlNtStatusToDosError"),
+            ("bcryptprimitives.dll", "ProcessPrng"),
+            ("USER32.dll", "MessageBeep"),
+            ("GDI32.dll", "ExtTextOutW"),
+            ("OLEAUT32.dll", "SysFreeString"),
+            ("OLEAUT32.dll", "#6"),
+            ("api-ms-win-crt-math-l1-1-0.dll", "_hypotf"),
+            ("d3d12.dll", "D3D12CreateDevice"),
         ] {
             assert!(r.resolve(dll, name).is_some(), "{dll}!{name}");
         }
         assert!(r.resolve("kernel32.dll", "NoSuchFunctionAnywhere").is_none());
+    }
+
+    #[test]
+    fn sysinfo_global_memory_status_ex_resolves_through_the_slice() {
+        // The title imports it via the api-ms name (N04 -> thread slice),
+        // while kernel32 routes by name prefix to winmem (N03). Both must
+        // resolve; losing the thread arm regresses to an abort stub.
+        assert!(
+            slice_export("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx")
+                .is_some()
+        );
+        assert!(slice_export("kernel32.dll", "GlobalMemoryStatusEx").is_some());
+        assert!(slice_export("windowscodecs.dll", "WICCreateImagingFactory_Proxy").is_some());
+        assert!(slice_export("xinput1_4.dll", "XInputGetState").is_some());
+        assert!(slice_export("xinput9_1_0.dll", "XInputGetState").is_some());
+        assert!(slice_export("xinput1_4.dll", "#100").is_some());
     }
 
     #[test]

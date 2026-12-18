@@ -72,6 +72,107 @@ fn bytes_the_image_does_not_have_are_a_mismatch() {
 }
 
 #[test]
+#[ignore = "reads the configured retail executable"]
+fn shadows_match_the_configured_retail_image() {
+    let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+    let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
+    let image = FileImage::parse(&data).expect("a PE32+ image");
+    let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
+    let shadows = hooks.shadows.unwrap();
+    assert!(shadows.sizing.iter().all(|site| site.target() == 0x1CE_8BB0));
+    assert_eq!(shadows.levels.target(), 0x328_F680);
+    assert_eq!(shadows.depth.target(), 0x98_0150);
+    assert_eq!(shadows.restriction.target(), 0x4E6_BF20);
+    assert_eq!(shadows.fit.target(), 0x98_05C0);
+    assert_eq!(shadows.publish.target(), 0x53D_0280);
+
+}
+
+#[test]
+fn shadows_verify_calls_before_installation() {
+    let hooks = retail();
+    let sites = hooks.shadows.unwrap();
+    for (name, site) in [
+        ("fit", sites.fit), ("publish", sites.publish), ("depth", sites.depth),
+        ("restriction", sites.restriction), ("levels", sites.levels),
+        ("sizing_0", sites.sizing[0]), ("sizing_1", sites.sizing[1]),
+        ("sizing_2", sites.sizing[2]), ("sizing_3", sites.sizing[3]),
+    ] {
+        let mut image = Synthetic::of(hooks);
+        image.0[site.rva + 2] ^= 1;
+        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
+            panic!("a mismatch")
+        };
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].group, "shadows");
+        assert_eq!(all[0].entry, name);
+    }
+}
+
+#[test]
+#[ignore = "reads the configured retail executable"]
+fn tree_lod_matches_the_configured_retail_image() {
+    let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+    let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
+    let image = FileImage::parse(&data).expect("a PE32+ image");
+    let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
+    let sites = hooks.tree_lod.unwrap();
+    assert_eq!(sites.classify.target(), 0x23D_8990);
+    assert_eq!(sites.approach.target(), 0x109_9DD0);
+    assert_eq!(sites.activation.target(), 0x4F2_EA90);
+    assert_eq!(sites.model.rva, 0x68_DA29);
+    assert_eq!(sites.batches.rva, 0x556_436D);
+    assert_eq!(sites.model.target(), 0x4E6_7170);
+    assert_eq!(sites.refresh.target(), sites.model.target());
+    assert_eq!(sites.instance.target(), 0x507_0530);
+    assert_eq!(sites.batches.target(), 0x4E6_7250);
+    assert_eq!(sites.mesh.target(), 0x4E6_56E0);
+    assert_eq!(sites.fade.target(), sites.mesh.target());
+    assert_eq!(sites.coverage.target(), 0x517_3F60);
+    assert_eq!(sites.selection.target(), 0x6_DFE0);
+    // The drawable guard in tree_lod.rs must identify the class whose
+    // mesh and fade methods call the two verified scale sites.
+    for (slot, method) in [
+        (0x60, 0x4EC_70C0),
+        (0x178, 0x4E6_5350),
+        (0x180, sites.mesh.target()),
+        (0x188, 0x557_9CE0),
+    ] {
+        let bytes = image.bytes_at(0x646_D6D0 + slot, 8).unwrap();
+        assert_eq!(bytes, (0x140000000_u64 + method as u64).to_le_bytes());
+    }
+}
+
+#[test]
+fn tree_lod_checks_each_transition_call() {
+    let hooks = retail();
+    let sites = hooks.tree_lod.unwrap();
+    for (name, site, target) in [
+        ("classify", sites.classify, 0x23D_8990),
+        ("approach", sites.approach, 0x109_9DD0),
+        ("activation", sites.activation, 0x4F2_EA90),
+        ("model", sites.model, 0x4E6_7170),
+        ("refresh", sites.refresh, 0x4E6_7170),
+        ("instance", sites.instance, 0x507_0530),
+        ("batches", sites.batches, 0x4E6_7250),
+        ("mesh", sites.mesh, 0x4E6_56E0),
+        ("fade", sites.fade, 0x4E6_56E0),
+        ("coverage", sites.coverage, 0x517_3F60),
+        ("selection", sites.selection, 0x6_DFE0),
+    ] {
+        assert_eq!(site.target(), target);
+        let mut image = Synthetic::of(hooks);
+        image.0[site.rva + 1] ^= 1;
+        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
+            panic!("a mismatch")
+        };
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].group, "tree_lod");
+        assert_eq!(all[0].entry, name);
+    }
+}
+
+#[test]
 fn a_call_site_that_differs_is_named() {
     let hooks = retail();
     let mut image = Synthetic::of(hooks);

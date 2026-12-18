@@ -26,8 +26,6 @@ const RING_TRIM_EVERY: Duration = Duration::from_millis(250);
 pub const QUERY_SLAB_CAP: u32 = 256;
 const QUERY_RING_MAX_IDLE: usize = 2;
 
-pub const TLAS_TABLE_MAX: usize = 32;
-pub const TLAS_TABLE_BYTES: u64 = (TLAS_TABLE_MAX as u64) * 16;
 
 fn create_device_or_sysmem_buffer(
     ctx: &'static VkContext,
@@ -89,6 +87,8 @@ struct AsSlab {
 
 struct AsSlabPoolInner {
     ctx: &'static VkContext,
+    /// Slabs in system memory instead of the card's: where pooled structures wait while ray tracing is off.
+    ram: bool,
     next_id: u64,
     slabs: Vec<AsSlab>,
     large: VecDeque<(Instant, OwnedBuf)>,
@@ -100,6 +100,7 @@ enum AsBacking {
     InPlace,
     Block { _held: Arc<crate::host_rt::blocks::BlockBuf> },
     Slab {
+        ram: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         slab_id: u64,
         buffer: VkBuffer,
@@ -107,12 +108,20 @@ enum AsBacking {
         size: u64,
     },
     Dedicated {
+        ram: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         buf: Option<OwnedBuf>,
     },
 }
 
 impl AsBacking {
+    fn in_ram(&self) -> Option<bool> {
+        match self {
+            Self::InPlace | Self::Block { .. } => None,
+            Self::Slab { ram, .. } | Self::Dedicated { ram, .. } => Some(*ram),
+        }
+    }
+
     fn buffer_and_offset(&self) -> (VkBuffer, u64) {
         match self {
             Self::InPlace | Self::Block { .. } => (VK_NULL_HANDLE, 0),
@@ -138,7 +147,7 @@ impl Drop for AsBacking {
                 drop(inner);
                 drop(gone);
             }
-            Self::Dedicated { pool, buf } => {
+            Self::Dedicated { pool, buf, .. } => {
                 let Some(buf) = buf.take() else {
                     return;
                 };
@@ -162,10 +171,19 @@ impl Drop for AsBacking {
 }
 
 impl AsSlabPoolInner {
+    fn create(ctx: &'static VkContext, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
+        let usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+        if !ram {
+            return create_device_or_sysmem_buffer(ctx, size, usage, label);
+        }
+        ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+            .map_err(|e| format!("{label} in RAM ({size}B): {e}"))
+    }
+
     fn alloc_slice(pool_arc: &Arc<Mutex<Self>>, alloc_size: u64) -> Result<AsBacking, String> {
         let alloc_size = alloc_size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = inner.ctx;
+        let (ctx, ram) = (inner.ctx, inner.ram);
         if alloc_size > AS_SLAB_BYTES {
             let best = inner
                 .large
@@ -182,12 +200,7 @@ impl AsSlabPoolInner {
                     buf
                 }
                 None => {
-                    let made = create_device_or_sysmem_buffer(
-                        ctx,
-                        alloc_size,
-                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                        "host_rt dedicated AS",
-                    )?;
+                    let made = Self::create(ctx, ram, alloc_size, "host_rt dedicated AS")?;
                     pengvin_probe::tally!(
                         "ray tracing: large structure bytes allocated",
                         alloc_size
@@ -196,6 +209,7 @@ impl AsSlabPoolInner {
                 }
             };
             return Ok(AsBacking::Dedicated {
+                ram,
                 pool: Arc::clone(pool_arc),
                 buf: Some(buf),
             });
@@ -227,6 +241,7 @@ impl AsSlabPoolInner {
             }
             slab.used_bytes += alloc_size;
             return Ok(AsBacking::Slab {
+                ram,
                 pool: Arc::clone(pool_arc),
                 slab_id: slab.id,
                 buffer: slab.buf.buffer,
@@ -236,12 +251,7 @@ impl AsSlabPoolInner {
         }
 
         drop(inner);
-        let buf = create_device_or_sysmem_buffer(
-            ctx,
-            AS_SLAB_BYTES,
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-            "host_rt AS slab",
-        )?;
+        let buf = Self::create(ctx, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
@@ -260,6 +270,7 @@ impl AsSlabPoolInner {
             used_bytes: alloc_size,
         });
         Ok(AsBacking::Slab {
+            ram,
             pool: Arc::clone(pool_arc),
             slab_id: id,
             buffer,
@@ -323,8 +334,18 @@ pub struct AsSlabPool(Arc<Mutex<AsSlabPoolInner>>);
 
 impl AsSlabPool {
     pub fn new(ctx: &'static VkContext) -> Self {
+        Self::on(ctx, false)
+    }
+
+    /// A pool whose slabs are in system memory.
+    pub fn in_ram(ctx: &'static VkContext) -> Self {
+        Self::on(ctx, true)
+    }
+
+    fn on(ctx: &'static VkContext, ram: bool) -> Self {
         Self(Arc::new(Mutex::new(AsSlabPoolInner {
             ctx,
+            ram,
             next_id: 1,
             slabs: Vec::new(),
             large: VecDeque::new(),
@@ -369,11 +390,17 @@ pub struct OwnedAs {
     pub size: u64,
     _backing: AsBacking,
     _hud_usage: Option<crate::d3d12x::usage::Charge>,
+    pub(crate) reach: std::sync::atomic::AtomicU8,
 }
 
 impl OwnedAs {
     pub fn is_in_place(&self) -> bool {
         matches!(self._backing, AsBacking::InPlace | AsBacking::Block { .. })
+    }
+
+    /// For a pooled structure, whether it sits in system memory; `None` for one in the title's memory.
+    pub fn in_ram(&self) -> Option<bool> {
+        self._backing.in_ram()
     }
 }
 
@@ -459,6 +486,7 @@ fn create_as_on(
         bda,
         size: alloc_size,
         _backing: backing,
+        reach: std::sync::atomic::AtomicU8::new(0),
         _hud_usage: None,
     })
 }
@@ -480,6 +508,7 @@ pub fn create_as_in_pool(
 
     let alloc_size = size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
     let backing = AsSlabPoolInner::alloc_slice(&pool.0, alloc_size)?;
+    let on_card = backing.in_ram() != Some(true);
     let (buffer, offset) = backing.buffer_and_offset();
     let info = VkAccelerationStructureCreateInfoKHR {
         sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
@@ -509,7 +538,8 @@ pub fn create_as_in_pool(
         bda,
         size: alloc_size,
         _backing: backing,
-        _hud_usage: Some(crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
+        reach: std::sync::atomic::AtomicU8::new(0),
+        _hud_usage: on_card.then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
 
@@ -776,6 +806,16 @@ impl CompactedSizeSlot {
             )
         }
     }
+
+    pub fn read_bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+        let start = self.offset + at;
+        if self.buf.alloc.mapped.is_null() || start + N as u64 > self.buf.alloc.size {
+            return None;
+        }
+        let mut out = [0u8; N];
+        unsafe { std::ptr::copy_nonoverlapping(self.buf.alloc.mapped.add(start as usize), out.as_mut_ptr(), N) };
+        Some(out)
+    }
 }
 
 pub struct CompactedSizeRing {
@@ -840,8 +880,75 @@ impl CompactedSizeRing {
 const REMAP_TAIL_BYTES: u64 = (REMAP_STATS_WORDS * 4) as u64;
 const REMAP_TAILS: u64 = 8;
 
+#[derive(Default)]
+struct UploadedRows {
+    source: Option<Arc<()>>,
+    version: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RowUpdates {
+    source: Arc<()>,
+    version: u64,
+    full: u64,
+    groups: Vec<u64>,
+}
+
+impl RowUpdates {
+    const ROWS: usize = 16;
+
+    pub(super) fn reset(&mut self, rows: usize) {
+        self.version += 1;
+        self.full = self.version;
+        self.groups.resize(rows.div_ceil(Self::ROWS), 0);
+    }
+
+    pub(super) fn touch(&mut self, at: usize) {
+        self.version += 1;
+        self.groups[at / Self::ROWS] = self.version;
+    }
+
+    fn upload(
+        &self,
+        last: &mut UploadedRows,
+        slots: &[[u64; 2]],
+        mut copy: impl FnMut(usize, &[[u64; 2]]),
+    ) {
+        if last
+            .source
+            .as_ref()
+            .is_none_or(|src| !Arc::ptr_eq(src, &self.source))
+        {
+            copy(0, slots);
+            last.source = Some(Arc::clone(&self.source));
+        } else if last.version == self.version {
+            return;
+        } else if last.version < self.full
+            || self.version - last.version >= self.groups.len() as u64 / 8
+        {
+            copy(0, slots);
+        } else {
+            let mut i = 0;
+            while i < self.groups.len() {
+                if self.groups[i] <= last.version {
+                    i += 1;
+                    continue;
+                }
+                let begin = i * Self::ROWS;
+                i += 1;
+                while i < self.groups.len() && self.groups[i] > last.version {
+                    i += 1;
+                }
+                copy(begin, &slots[begin..slots.len().min(i * Self::ROWS)]);
+            }
+        }
+        last.version = self.version;
+    }
+}
+
 #[derive(Clone)]
 pub struct RemapTableBuf {
+    uploaded: Arc<Mutex<UploadedRows>>,
     pub buf: Arc<OwnedBuf>,
     pub cap: u32,
     pub stats_offset: u64,
@@ -865,6 +972,7 @@ impl RemapTableBuf {
             buf: Arc::new(OwnedBuf::new(ctx, alloc)),
             cap,
             stats_offset: table_bytes,
+            uploaded: Default::default(),
         })
     }
 
@@ -872,7 +980,10 @@ impl RemapTableBuf {
         let stats_offset = self.stats_offset + REMAP_TAIL_BYTES;
         (self.cap == remap_table_cap_for(blas_count)
             && stats_offset < u64::from(self.cap) * 16 + REMAP_TAILS * REMAP_TAIL_BYTES)
-            .then(|| Self { buf: Arc::clone(&self.buf), cap: self.cap, stats_offset })
+            .then(|| Self {
+                stats_offset,
+                ..self.clone()
+            })
     }
 
     fn owns_rows(&self) -> bool {
@@ -880,16 +991,23 @@ impl RemapTableBuf {
     }
 
     /// Streams a pre-hashed table into the mapped buffer and zeroes the stats tail; never reads the mapped (WC) memory.
-    pub fn write_hashed(&self, slots: &[[u64; 2]]) {
+    pub(super) fn write_hashed(&self, slots: &[[u64; 2]], updates: &RowUpdates) {
         let mapped = self.buf.alloc.mapped;
         if mapped.is_null() {
             return;
         }
         assert_eq!(slots.len(), self.cap as usize);
+        if self.owns_rows() {
+            let mut last = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+            updates.upload(&mut last, slots, |at, rows| unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rows.as_ptr().cast::<u8>(),
+                    mapped.add(at * 16),
+                    std::mem::size_of_val(rows),
+                );
+            });
+        }
         unsafe {
-            if self.owns_rows() {
-                std::ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), mapped, std::mem::size_of_val(slots));
-            }
             std::ptr::write_bytes(mapped.add(self.stats_offset as usize), 0, REMAP_STATS_WORDS * 4);
         }
     }
@@ -1122,360 +1240,17 @@ pub struct BlasEntry {
     pub history: BlasHistory,
     /// The title destroyed a buffer resource over the structure's address that did not own the memory; the structure stands on and follows it.
     pub left: bool,
+    pub ram_copy: Option<Arc<OwnedAs>>,
+    pub(crate) bounds: super::near::Bounds,
 }
 
-pub struct TlasSlot<T = Arc<OwnedAs>> {
-    pub console_va: u64,
-    pub as_obj: Option<T>,
+/// The top-level structure at a title address: its host structure is the same address's, so a program names it with
+/// no table.
+pub struct Tlas {
+    pub rays: bool,
+    pub as_obj: Arc<OwnedAs>,
     pub vk_flags: VkFlags,
     pub compacted_slot: Option<CompactedSizeSlot>,
-    pub last_sub: u64,
-}
-
-/// Never evicts a live slot: overwrites a matching `console_va`, reuses a freed slot, or grows.
-pub struct TlasSlotBook<T = Arc<OwnedAs>> {
-    slots: Vec<TlasSlot<T>>,
-    live: usize,
-    peak: usize,
-}
-
-impl<T> TlasSlotBook<T> {
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            slots: Vec::with_capacity(cap),
-            live: 0,
-            peak: 0,
-        }
-    }
-
-    pub fn live_slots(&self) -> usize {
-        self.live
-    }
-
-    pub fn peak_slots(&self) -> usize {
-        self.peak
-    }
-
-    pub fn slots(&self) -> &[TlasSlot<T>] {
-        &self.slots
-    }
-
-    pub fn find(&self, console_va: u64) -> Option<(usize, &TlasSlot<T>)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.as_obj.is_some() && s.console_va == console_va)
-    }
-
-    pub fn remove_in_range(&mut self, start: u64, len: u64) -> usize {
-        let end = start.saturating_add(len);
-        let mut removed = 0usize;
-        for slot in &mut self.slots {
-            if slot.as_obj.is_some() && slot.console_va >= start && slot.console_va < end {
-                slot.as_obj = None;
-                slot.compacted_slot = None;
-                slot.console_va = 0;
-                self.live = self.live.saturating_sub(1);
-                removed += 1;
-            }
-        }
-        removed
-    }
-
-    pub fn slot_for(&self, console_va: u64) -> usize {
-        self.slots
-            .iter()
-            .position(|s| s.as_obj.is_some() && s.console_va == console_va)
-            .or_else(|| self.slots.iter().position(|s| s.as_obj.is_none()))
-            .unwrap_or(self.slots.len())
-    }
-
-    pub fn upsert(
-        &mut self,
-        console_va: u64,
-        as_obj: T,
-        vk_flags: VkFlags,
-        compacted_slot: Option<CompactedSizeSlot>,
-        sub: u64,
-    ) -> (usize, Option<T>) {
-        if let Some(idx) = self
-            .slots
-            .iter()
-            .position(|s| s.as_obj.is_some() && s.console_va == console_va)
-        {
-            let slot = &mut self.slots[idx];
-            let old = slot.as_obj.replace(as_obj);
-            slot.vk_flags = vk_flags;
-            slot.compacted_slot = compacted_slot;
-            slot.last_sub = sub;
-            return (idx, old);
-        }
-        if let Some(idx) = self.slots.iter().position(|s| s.as_obj.is_none()) {
-            let slot = &mut self.slots[idx];
-            slot.console_va = console_va;
-            slot.as_obj = Some(as_obj);
-            slot.vk_flags = vk_flags;
-            slot.compacted_slot = compacted_slot;
-            slot.last_sub = sub;
-            self.live += 1;
-            self.peak = self.peak.max(self.live);
-            return (idx, None);
-        }
-        let idx = self.slots.len();
-        self.slots.push(TlasSlot {
-            console_va,
-            as_obj: Some(as_obj),
-            vk_flags,
-            compacted_slot,
-            last_sub: sub,
-        });
-        self.live += 1;
-        self.peak = self.peak.max(self.live);
-        (idx, None)
-    }
-}
-
-/// Carries no AS stage or access bits: ordering for the TLAS itself is left to the title's own barriers.
-pub(crate) fn tlas_table_publish_barrier_scope() -> (VkFlags64, VkFlags64, VkFlags64, VkFlags64) {
-    (
-        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-        VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-    )
-}
-
-fn record_tlas_table_publish(
-    mut offset: u64,
-    data: &[u8],
-    mut write_chunk: impl FnMut(u64, &[u8]),
-    mut emit_barrier: impl FnMut(VkFlags64, VkFlags64, VkFlags64, VkFlags64),
-) {
-    // `vkCmdUpdateBuffer` caps each call at 65536 bytes.
-    for chunk in data.chunks(65536) {
-        write_chunk(offset, chunk);
-        offset += chunk.len() as u64;
-    }
-    let (src_stage, src_access, dst_stage, dst_access) = tlas_table_publish_barrier_scope();
-    emit_barrier(src_stage, src_access, dst_stage, dst_access);
-}
-
-pub struct TlasTable {
-    pub buf: Arc<OwnedBuf>,
-    cap: usize,
-    book: TlasSlotBook<Arc<OwnedAs>>,
-    grown: Option<(usize, Arc<OwnedBuf>)>,
-}
-
-impl TlasTable {
-    fn alloc_table_buf(ctx: &'static VkContext, cap: usize) -> Result<Arc<OwnedBuf>, String> {
-        let bytes = (cap as u64) * 16;
-        let alloc = ctx
-            .create_buffer(
-                bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                true,
-            )
-            .or_else(|_| {
-                ctx.create_buffer(
-                    bytes,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                        | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                        | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                    0,
-                    true,
-                )
-            })
-            .map_err(|e| format!("host_rt TLAS table buffer ({cap} slots): {e}"))?;
-        Ok(Arc::new(OwnedBuf::new(ctx, alloc)))
-    }
-
-    pub fn new(ctx: &'static VkContext) -> Result<Self, String> {
-        let buf = Self::alloc_table_buf(ctx, TLAS_TABLE_MAX)?;
-        let table = Self {
-            buf,
-            cap: TLAS_TABLE_MAX,
-            book: TlasSlotBook::with_capacity(TLAS_TABLE_MAX),
-            grown: None,
-        };
-        table.clear(ctx)?;
-        Ok(table)
-    }
-
-    /// Zeroes every row: shaders scan all rows, so one no build has written must match no console address (device memory is not zeroed).
-    pub fn clear(&self, ctx: &'static VkContext) -> Result<(), String> {
-        let zeros = vec![0u8; self.cap * 16];
-        ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-            Self::upload_bytes(ctx, cmd, self.buf.alloc.buffer, 0, &zeros);
-            Ok(())
-        })
-        .map_err(|e| format!("host_rt TLAS table clear: {e}"))
-    }
-
-    fn upload_bytes(
-        ctx: &VkContext,
-        cmd: VkCommandBuffer,
-        buffer: VkBuffer,
-        mut offset: u64,
-        data: &[u8],
-    ) {
-        // `vkCmdUpdateBuffer` caps each call at 65536 bytes.
-        for chunk in data.chunks(65536) {
-            unsafe {
-                (ctx.dev.cmd_update_buffer)(
-                    cmd,
-                    buffer,
-                    offset,
-                    chunk.len() as u64,
-                    chunk.as_ptr().cast(),
-                );
-            }
-            offset += chunk.len() as u64;
-        }
-    }
-
-    pub fn live_bytes(&self) -> u64 {
-        self.book
-            .slots()
-            .iter()
-            .filter_map(|s| s.as_obj.as_ref())
-            .map(|a| a.size)
-            .sum()
-    }
-
-    pub fn live_slots(&self) -> usize {
-        self.book.live_slots()
-    }
-
-    pub fn peak_slots(&self) -> usize {
-        self.book.peak_slots()
-    }
-
-    pub fn find(&self, console_va: u64) -> Option<(usize, &TlasSlot)> {
-        self.book.find(console_va)
-    }
-
-    pub fn slots(&self) -> &[TlasSlot] {
-        self.book.slots()
-    }
-
-    pub fn remove_in_range(&mut self, start: u64, len: u64) -> usize {
-        self.book.remove_in_range(start, len)
-    }
-
-    /// What can fail in [`Self::publish`], for a build to do before it records anything.
-    pub fn reserve(&mut self, ctx: &'static VkContext, console_va: u64) -> Result<(), String> {
-        let slot_idx = self.book.slot_for(console_va);
-        if slot_idx < self.cap || self.grown.as_ref().is_some_and(|(cap, _)| slot_idx < *cap) {
-            return Ok(());
-        }
-        let new_cap = (slot_idx + 1).next_power_of_two().max(self.cap * 2);
-        self.grown = Some((new_cap, Self::alloc_table_buf(ctx, new_cap)?));
-        Ok(())
-    }
-
-    /// Cannot fail after [`Self::reserve`] for the same address.
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish(
-        &mut self,
-        ctx: &'static VkContext,
-        cmd: VkCommandBuffer,
-        console_va: u64,
-        as_obj: Arc<OwnedAs>,
-        vk_flags: VkFlags,
-        compacted_slot: Option<CompactedSizeSlot>,
-        sub: u64,
-        pinned: &mut PinnedResources,
-        retirement: &mut Retirement,
-    ) -> Result<usize, String> {
-        let bda = as_obj.bda;
-        let (slot_idx, _replaced_same_va) =
-            self.book
-                .upsert(console_va, as_obj, vk_flags, compacted_slot, sub);
-        let emit_barrier = |src_stage, src_access, dst_stage, dst_access| {
-            let b = VkMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: src_stage,
-                srcAccessMask: src_access,
-                dstStageMask: dst_stage,
-                dstAccessMask: dst_access,
-            };
-            let dep = VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: 1,
-                pMemoryBarriers: &b,
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: 0,
-                pImageMemoryBarriers: std::ptr::null(),
-            };
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
-        };
-        if slot_idx >= self.cap {
-            let (new_cap, new_buf) = match self.grown.take() {
-                Some((cap, buf)) if slot_idx < cap => (cap, buf),
-                _ => {
-                    let new_cap = (slot_idx + 1).next_power_of_two().max(self.cap * 2);
-                    (new_cap, Self::alloc_table_buf(ctx, new_cap)?)
-                }
-            };
-            let old_buf = std::mem::replace(&mut self.buf, new_buf);
-            self.cap = new_cap;
-            pinned.push_buf(Arc::clone(&old_buf));
-            retirement.retire_buf(sub, old_buf);
-
-            let mut rows = vec![[0u64; 2]; self.cap];
-            for (i, slot) in self.book.slots().iter().enumerate() {
-                if let Some(obj) = &slot.as_obj {
-                    rows[i] = [slot.console_va, obj.bda];
-                }
-            }
-            let bytes = unsafe {
-                std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), self.cap * 16)
-            };
-            let buffer = self.buf.alloc.buffer;
-            record_tlas_table_publish(
-                0,
-                bytes,
-                |off, chunk| unsafe {
-                    (ctx.dev.cmd_update_buffer)(
-                        cmd,
-                        buffer,
-                        off,
-                        chunk.len() as u64,
-                        chunk.as_ptr().cast(),
-                    );
-                },
-                emit_barrier,
-            );
-        } else {
-            let entry: [u64; 2] = [console_va, bda];
-            let bytes = unsafe { std::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), 16) };
-            let buffer = self.buf.alloc.buffer;
-            record_tlas_table_publish(
-                (slot_idx as u64) * 16,
-                bytes,
-                |off, chunk| unsafe {
-                    (ctx.dev.cmd_update_buffer)(
-                        cmd,
-                        buffer,
-                        off,
-                        chunk.len() as u64,
-                        chunk.as_ptr().cast(),
-                    );
-                },
-                emit_barrier,
-            );
-        }
-        pinned.push_buf(Arc::clone(&self.buf));
-        Ok(slot_idx)
-    }
 }
 
 #[derive(Default)]
@@ -1513,7 +1288,6 @@ impl PinnedResources {
 
 #[derive(Default)]
 pub struct Retirement {
-    retired_as: VecDeque<(u64, Arc<OwnedAs>)>,
     retired_bufs: VecDeque<(u64, Arc<OwnedBuf>)>,
     retired_blocks: VecDeque<(u64, Arc<crate::host_rt::blocks::BlockBuf>)>,
 }
@@ -1521,10 +1295,6 @@ pub struct Retirement {
 impl Retirement {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn retire_as(&mut self, sub: u64, obj: Arc<OwnedAs>) {
-        self.retired_as.push_back((sub, obj));
     }
 
     pub fn retire_buf(&mut self, sub: u64, buf: Arc<OwnedBuf>) {
@@ -1537,27 +1307,13 @@ impl Retirement {
     }
 
     pub fn gc(&mut self, sub: u64) {
-        while let Some((s, _)) = self.retired_blocks.front() {
-            if sub.saturating_sub(*s) >= RETIRE_LAG_SUBS {
-                self.retired_blocks.pop_front();
-            } else {
-                break;
+        fn done<T>(queue: &mut VecDeque<(u64, T)>, sub: u64) {
+            while queue.front().is_some_and(|(s, _)| sub.saturating_sub(*s) >= RETIRE_LAG_SUBS) {
+                queue.pop_front();
             }
         }
-        while let Some((s, _)) = self.retired_as.front() {
-            if sub.saturating_sub(*s) >= RETIRE_LAG_SUBS {
-                self.retired_as.pop_front();
-            } else {
-                break;
-            }
-        }
-        while let Some((s, _)) = self.retired_bufs.front() {
-            if sub.saturating_sub(*s) >= RETIRE_LAG_SUBS {
-                self.retired_bufs.pop_front();
-            } else {
-                break;
-            }
-        }
+        done(&mut self.retired_blocks, sub);
+        done(&mut self.retired_bufs, sub);
     }
 }
 
@@ -1578,127 +1334,4 @@ pub fn make_staging_ring(ctx: &'static VkContext) -> DeviceRing {
         STAGING_CHUNK_BYTES,
         "host_rt staging ring",
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tlas_slot_book_names_the_slot_an_upsert_takes_before_it_does() {
-        let mut book = TlasSlotBook::<u64>::with_capacity(4);
-        for i in 0..4u64 {
-            let va = 0x1000 * (i + 1);
-            let at = book.slot_for(va);
-            assert_eq!(book.upsert(va, i, 0, None, 0).0, at);
-        }
-        assert_eq!(book.slot_for(0x2000), 1);
-        book.remove_in_range(0x3000, 1);
-        assert_eq!(book.slot_for(0x9000), 2);
-        assert_eq!(book.upsert(0x9000, 9, 0, None, 0).0, 2);
-        assert_eq!(book.slot_for(0xa000), 4);
-    }
-
-    #[test]
-    fn tlas_slot_book_grows_without_evicting_live_slots_and_tracks_peak() {
-        let mut book = TlasSlotBook::<u64>::with_capacity(TLAS_TABLE_MAX);
-        assert_eq!((book.live_slots(), book.peak_slots()), (0, 0));
-
-        for i in 0..64u64 {
-            let va = 0x1000_0000 + i * 0x1000;
-            let (idx, displaced) = book.upsert(va, i + 1, 0, None, i);
-            assert_eq!(idx, i as usize);
-            assert!(displaced.is_none());
-        }
-        assert_eq!(book.live_slots(), 64);
-        assert_eq!(book.peak_slots(), 64);
-        for i in 0..64u64 {
-            let va = 0x1000_0000 + i * 0x1000;
-            let (idx, slot) = book.find(va).expect("live TLAS must not be evicted");
-            assert_eq!(idx, i as usize);
-            assert_eq!(slot.as_obj, Some(i + 1));
-        }
-
-        let (idx, replaced) = book.upsert(0x1000_0000 + 5 * 0x1000, 999, 1, None, 100);
-        assert_eq!(idx, 5);
-        assert_eq!(replaced, Some(6));
-        assert_eq!((book.live_slots(), book.peak_slots()), (64, 64));
-
-        let removed = book.remove_in_range(0x1000_0000 + 10 * 0x1000, 0x2000);
-        assert_eq!(removed, 2);
-        assert_eq!((book.live_slots(), book.peak_slots()), (62, 64));
-        assert!(book.find(0x1000_0000 + 10 * 0x1000).is_none());
-        assert!(book.find(0x1000_0000 + 11 * 0x1000).is_none());
-
-        let (idx_a, displaced_a) = book.upsert(0x2000_0000, 700, 0, None, 101);
-        let (idx_b, displaced_b) = book.upsert(0x2000_1000, 701, 0, None, 102);
-        assert_eq!((idx_a, idx_b), (10, 11));
-        assert!(displaced_a.is_none() && displaced_b.is_none());
-        assert_eq!((book.live_slots(), book.peak_slots()), (64, 64));
-
-        let (idx_c, displaced_c) = book.upsert(0x2000_2000, 702, 0, None, 103);
-        assert_eq!(idx_c, 64);
-        assert!(displaced_c.is_none());
-        assert_eq!((book.live_slots(), book.peak_slots()), (65, 65));
-    }
-
-    #[test]
-    fn tlas_table_publish_barrier_orders_transfer_to_shader_read_without_as_access() {
-        let (ss, sa, ds, da) = tlas_table_publish_barrier_scope();
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
-        assert_eq!(sa, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        assert_eq!(
-            ds,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
-        );
-        assert_eq!(da, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-
-        let as_stages =
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        let as_access = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-            | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        assert_eq!(ss & as_stages, 0);
-        assert_eq!(ds & as_stages, 0);
-        assert_eq!(sa & as_access, 0);
-        assert_eq!(da & as_access, 0);
-    }
-
-    #[test]
-    fn tlas_table_publish_records_write_then_transfer_to_shader_read_barrier() {
-        #[derive(Debug, PartialEq, Eq)]
-        enum Op {
-            Write(u64, usize),
-            Barrier(VkFlags64, VkFlags64, VkFlags64, VkFlags64),
-        }
-
-        let ops = std::cell::RefCell::new(Vec::new());
-        record_tlas_table_publish(
-            3 * 16,
-            &[0u8; 16],
-            |off, chunk| ops.borrow_mut().push(Op::Write(off, chunk.len())),
-            |ss, sa, ds, da| ops.borrow_mut().push(Op::Barrier(ss, sa, ds, da)),
-        );
-        let (ss, sa, ds, da) = tlas_table_publish_barrier_scope();
-        assert_eq!(
-            ops.into_inner(),
-            vec![Op::Write(48, 16), Op::Barrier(ss, sa, ds, da)]
-        );
-
-        let grow_ops = std::cell::RefCell::new(Vec::new());
-        let big = vec![0u8; 65536 + 32];
-        record_tlas_table_publish(
-            0,
-            &big,
-            |off, chunk| grow_ops.borrow_mut().push(Op::Write(off, chunk.len())),
-            |ss, sa, ds, da| grow_ops.borrow_mut().push(Op::Barrier(ss, sa, ds, da)),
-        );
-        assert_eq!(
-            grow_ops.into_inner(),
-            vec![
-                Op::Write(0, 65536),
-                Op::Write(65536, 32),
-                Op::Barrier(ss, sa, ds, da),
-            ]
-        );
-    }
 }

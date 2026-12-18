@@ -12,8 +12,48 @@ struct Queues {
     urgent: VecDeque<Job>,
     first: VecDeque<Job>,
     later: VecDeque<Job>,
+    scans: VecDeque<Job>,
+    scanning: usize,
+    specializations: VecDeque<Job>,
+    specializing: usize,
+    specialization_limit: usize,
     running: usize,
 }
+
+impl Queues {
+    fn idle(&self) -> bool {
+        self.running == 0
+            && self.urgent.is_empty()
+            && self.first.is_empty()
+            && self.later.is_empty()
+            && self.scans.is_empty()
+            && self.specializations.is_empty()
+    }
+
+    fn take(&mut self) -> Option<(Job, Lane)> {
+        if let Some(job) = self.urgent.pop_front() {
+            return Some((job, Lane::Urgent));
+        }
+        if let Some(job) = self.first.pop_front() {
+            return Some((job, Lane::First));
+        }
+        if let Some(job) = self.later.pop_front() {
+            return Some((job, Lane::Later));
+        }
+        if self.scanning < SCAN_WORKERS && let Some(job) = self.scans.pop_front() {
+            self.scanning += 1;
+            return Some((job, Lane::Scan));
+        }
+        if self.specializing >= self.specialization_limit {
+            return None;
+        }
+        let job = self.specializations.pop_front()?;
+        self.specializing += 1;
+        Some((job, Lane::Specialize))
+    }
+}
+
+const SCAN_WORKERS: usize = 2;
 
 struct Pool {
     queue: Mutex<Queues>,
@@ -147,7 +187,7 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.later.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.later.len() + q.scans.len() + q.specializations.len()];
     }
     w
 }
@@ -736,6 +776,7 @@ impl HeavySemaphore {
                 #[cfg(test)]
                 self.changed();
             }
+            let _wait = pengvin_core::measurement::instruments::sum_ns("shader.permit_wait_ns");
             held = if by_rss {
                 let waited = self.released.wait_timeout(held, HEAVY_RSS_RECHECK);
                 waited.unwrap_or_else(|e| e.into_inner()).0
@@ -933,7 +974,7 @@ pub fn set_pool_workers(n: usize) {
 pub fn drain_pool() {
     let p = pool();
     let mut q = lock(p);
-    while !q.urgent.is_empty() || !q.first.is_empty() || !q.later.is_empty() || q.running > 0 {
+    while !q.idle() {
         q = p.idle.wait(q).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -966,25 +1007,22 @@ fn work(pool: &'static Pool) {
     WORKER.with(|w| w.set(true));
     beside_the_title();
     loop {
-        let (job, first) = {
+        let (job, lane) = {
             let mut q = lock(pool);
             loop {
-                let taken = q.urgent.pop_front().map(|job| (job, false))
-                    .or_else(|| q.first.pop_front().map(|job| (job, true)))
-                    .or_else(|| q.later.pop_front().map(|job| (job, false)));
-                if let Some(taken) = taken {
+                if let Some(taken) = q.take() {
                     q.running += 1;
                     break taken;
                 }
                 q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        run(pool, job, first);
+        run(pool, job, lane);
     }
 }
 
-fn run(pool: &Pool, job: Job, first: bool) {
-    FIRST_LANE.with(|f| f.set(first));
+fn run(pool: &Pool, job: Job, lane: Lane) {
+    FIRST_LANE.with(|f| f.set(matches!(lane, Lane::First)));
     let started = std::time::Instant::now();
     let compiling = pengvin_probe::span!("pipeline: a compile job");
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -994,7 +1032,12 @@ fn run(pool: &Pool, job: Job, first: bool) {
     log_window();
     let mut q = lock(pool);
     q.running -= 1;
-    if q.running == 0 && q.urgent.is_empty() && q.first.is_empty() && q.later.is_empty() {
+    match lane {
+        Lane::Scan => q.scanning -= 1,
+        Lane::Specialize => q.specializing -= 1,
+        _ => {}
+    }
+    if q.idle() {
         pool.idle.notify_all();
     }
 }
@@ -1015,7 +1058,20 @@ pub(crate) fn submit_later(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Later);
 }
 
+pub(super) fn specialize(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Specialize);
+}
+
+pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
+    if super::bound::can_spread() {
+        push(Box::new(job), Lane::Scan);
+    } else {
+        submit_later(job);
+    }
+}
+
 pub(crate) fn submit_urgent(job: impl FnOnce() + Send + 'static) {
+    super::objects::warm::back_off();
     push(Box::new(job), Lane::Urgent);
 }
 
@@ -1023,6 +1079,8 @@ enum Lane {
     Urgent,
     First,
     Later,
+    Scan,
+    Specialize,
 }
 
 fn push(job: Job, lane: Lane) {
@@ -1047,6 +1105,21 @@ fn push(job: Job, lane: Lane) {
             Lane::Urgent => q.urgent.push_back(job),
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
+            Lane::Specialize => {
+                if q.specialization_limit == 0 {
+                    q.specialization_limit = workers().saturating_sub(1).clamp(1, 2);
+                }
+                q.specializations.push_back(job);
+                if q.specializing + q.specializations.len() > q.specialization_limit {
+                    return;
+                }
+            }
+            Lane::Scan => {
+                q.scans.push_back(job);
+                if q.scanning + q.scans.len() > SCAN_WORKERS {
+                    return;
+                }
+            }
         }
     }
     p.ready.notify_one();
@@ -1151,5 +1224,54 @@ mod trim_tests {
         let calls_after = STEP.load(Ordering::SeqCst);
         assert_eq!(calls_after - calls_before, 2, "expected pre-trim and post-trim base refresh");
         assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(200));
+    }
+
+    #[test]
+    fn nvidia_calibrated_charge_admits_within_16gib_and_32gib_checkpoints() {
+        // Arrange: NVIDIA bounded policy on 16 GiB (10,240 MiB budget) and 32 GiB (21,019 MiB
+        // budget) hosts with a 700 MiB process baseline and representative heavy tail builds.
+        let policy = crate::vk::host::CompilePolicy::for_driver(
+            crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+        );
+        let charge_of = HeavyCharge::of_policy(policy);
+        let base = 700u64 << 20;
+        let cases = [
+            // Rising-RSS cases exercise the live-RSS + held-charge budget guard.
+            ("16gib_1m_words", 10_240u64 << 20, 993_295usize, 1_129u64 << 20, 3usize),
+            ("16gib_1.56m_words", 10_240u64 << 20, 1_561_232usize, 2_189u64 << 20, 2usize),
+            ("32gib_1m_words", 21_019u64 << 20, 993_295usize, 1_129u64 << 20, 7usize),
+            ("32gib_1.56m_words", 21_019u64 << 20, 1_561_232usize, 2_189u64 << 20, 4usize),
+            // Flat-RSS burst cases (before driver allocations materialize) exercise the
+            // `base + held_bytes <= limit` checkpoint guard; without it, 16 GiB admits 6 / 3.
+            ("16gib_1m_words_flat_rss", 10_240u64 << 20, 993_295usize, 0u64, 3usize),
+            ("16gib_1.56m_words_flat_rss", 10_240u64 << 20, 1_561_232usize, 0u64, 2usize),
+        ];
+
+        for (label, budget, words, measured_delta, want_admitted) in cases {
+            // Act: admit builds one by one under `heavy_room` with realistic live RSS growth.
+            let limit = policy.precompile_rss_checkpoint(budget).unwrap();
+            let lines = HeavyLines { limit, budget };
+            let charge = charge_of.of(words);
+            let mut admitted = 0usize;
+            while heavy_room(
+                base + admitted as u64 * measured_delta,
+                Some(base),
+                admitted,
+                admitted as u64 * charge,
+                lines,
+                32,
+            )
+            .fits(charge)
+            {
+                admitted += 1;
+            }
+
+            // Assert: calibrated charge admits the expected concurrency while staying below limit.
+            assert_eq!(admitted, want_admitted, "{label}");
+            assert!(
+                base + admitted as u64 * measured_delta <= limit,
+                "{label}: live RSS exceeded checkpoint"
+            );
+        }
     }
 }

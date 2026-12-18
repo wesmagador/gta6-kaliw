@@ -52,10 +52,6 @@ extern "win64" fn release(lock: usize) {
     unlock(lock);
 }
 
-/// # Safety
-///
-/// `base` and `size` must describe the loaded title image identified by `hash`. Install before
-/// its recording threads start and keep the image mapped until those threads have stopped.
 pub unsafe fn install(base: usize, size: usize, hash: &str) -> std::io::Result<()> {
     if super::for_build(hash).is_none() || size < SPARE + 4 {
         return Err(std::io::Error::other(

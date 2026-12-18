@@ -1,8 +1,6 @@
 //! The benchmark tab: the exports the checkout wrote, the export the details page reads, and the one a
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -81,58 +79,12 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
         .and_then(|stem| stem.to_str())
         .filter(|stem| run_id_shaped(stem))
         .ok_or_else(|| "not a benchmark run export".to_owned())?;
-    let bytes = std::fs::read(source).map_err(|error| format!("{}: {error}", source.display()))?;
-    crate::benchmark::export::validated_export(&bytes, run_id)?;
-    if same_file(source, destination) {
-        return Err("that is the run's own export file; choose another name".into());
-    }
-    let directory = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    temporary
-        .write_all(&bytes)
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    // A shared export is readable like the one the checkout wrote, not owner-only like a temp file.
-    temporary
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o644))
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    temporary
-        .persist(destination)
-        .map(|_| ())
-        .map_err(|error| format!("{}: {}", destination.display(), error.error))
-}
-
-/// Whether `source` and `destination` are the same file, including the inode a hard link shares.
-fn same_file(source: &Path, destination: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    if let (Ok(source), Ok(destination)) = (
-        std::fs::canonicalize(source),
-        std::fs::canonicalize(destination),
-    ) && source == destination
-    {
-        return true;
-    }
-    let (Ok(source), Ok(destination)) = (std::fs::metadata(source), std::fs::metadata(destination))
-    else {
-        return false;
-    };
-    source.dev() == destination.dev() && source.ino() == destination.ino()
+    crate::benchmark::export::copy_saved(source, run_id, destination)
 }
 
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
-pub(super) fn run(profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
-    let cli = crate::benchmark::cli::from_gui(profile)?;
-    let resolved = crate::settings::resolve(None, profile, &[]).map_err(|e| e.to_string())?;
-    if let Some(why) = crate::benchmark::cli::blocker(&resolved.settings) { return Err(why.into()); }
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+    let cli = crate::benchmark::cli::from_gui(config, profile)?;
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -157,7 +109,6 @@ pub(super) struct Row {
 #[derive(Deserialize)]
 struct Header {
     evidence: Evidence,
-    verdict: serde_json::Value,
     statistics: Option<serde_json::Value>,
 }
 
@@ -187,20 +138,42 @@ impl Snapshot {
         if ["dev.title_set", "dev.audio_capture"].iter().any(|key| self.settings.get(*key).is_some_and(|s| s.value == "set")) {
             return None;
         }
-        let mut graphics: std::collections::BTreeMap<_, _> = self.settings.into_iter()
-            .filter(|(key, setting)| {
-                key.starts_with("display.") || key == "title.console" || key == "title.menu"
-                    || (key == "dev.mip_bias" && setting.value.as_f64().is_some_and(|v| v != 0.0))
-                    || (matches!(key.as_str(), "dev.lod_scale" | "dev.fsr_sharpness") && !setting.value.is_null())
-                    || (matches!(key.as_str(), "dev.lighting_first" | "dev.shadow_batch" | "dev.pager_vram") && setting.value == true)
-                    || (key == "dev.recording_threads" && setting.value.as_u64().is_some_and(|n| n > 5))
-                    || (key == "dev.recording_async_compute" && setting.value == false)
+        let recorded = self.settings.into_iter().filter_map(|(key, setting)| Some((key, toml::Value::try_from(setting.value).ok()?)));
+        let (now, differs) = crate::settings::retired::current(recorded);
+        let mut settings = std::collections::BTreeMap::new();
+        dotted("", now, &mut settings);
+        if !settings.contains_key("display.frame_interval") || !settings.contains_key("title.console") { return None; }
+        let plain = crate::settings::experiments::plain();
+        let mut defaults = Vec::new();
+        pengvin_core::config::Section::entries(&crate::settings::Settings::default(), "", &Default::default(), &mut defaults);
+        let ran = |key: &str, value: &toml::Value| {
+            value.as_str() != Some("auto") && !plain.iter().any(|(plain, was)| plain == key && was == value)
+        };
+        let default = |key: &str, value: &toml::Value| defaults.iter().any(|entry| entry.key == key && entry.value.as_ref() == Some(value));
+        let mut graphics: std::collections::BTreeMap<_, _> = settings.into_iter()
+            .filter(|(key, value)| {
+                (key.starts_with("display.") || key.starts_with("graphics.")
+                    || matches!(key.as_str(), "title.console" | "title.menu" | "run.warm_objects"))
+                    && !default(key, value)
+                    || (key.starts_with("experiments.") && ran(key, value))
             })
-            .map(|(key, setting)| (key, setting.value))
+            .chain(differs.into_iter().map(|(key, value)| (key.to_owned(), value)))
+            .filter_map(|(key, value)| Some((key, serde_json::to_value(value).ok()?)))
             .collect();
-        if !graphics.contains_key("display.frame_interval") || !graphics.contains_key("title.console") { return None; }
         graphics.insert("menu".into(), serde_json::to_value(menu).ok()?);
         Some(graphics)
+    }
+}
+
+fn dotted(at: &str, table: toml::Table, out: &mut std::collections::BTreeMap<String, toml::Value>) {
+    for (name, value) in table {
+        let key = if at.is_empty() { name } else { format!("{at}.{name}") };
+        match value {
+            toml::Value::Table(inner) => dotted(&key, inner, out),
+            value => {
+                out.insert(key, value);
+            }
+        }
     }
 }
 
@@ -224,12 +197,6 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
             let p = header.evidence.provenance;
-            let valid = header.verdict["status"] == "yes";
-            if !valid {
-                row.problem = if header.verdict["reasons"].as_array().is_some_and(|reasons| reasons.len() == 1 && reasons[0] == "uncertified") {
-                    "Route check"
-                } else { "Invalid run" }.into();
-            }
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
             if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
@@ -238,7 +205,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if valid && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)
@@ -270,9 +237,8 @@ mod tests {
     fn export_body(run_id: &str) -> Vec<u8> {
         format!(
             concat!(
-                r#"{{"schema_version":4,"verdict":{{"status":"no"}},"#,
-                r#""evidence":{{"run_id":"{run_id}","provenance":{{}},"checks":{{}},"#,
-                r#""requirements":{{"qualification":{{"status":"unknown"}}}},"events":[]}},"#,
+                r#"{{"schema_version":5,"#,
+                r#""evidence":{{"run_id":"{run_id}","provenance":{{}},"events":[]}},"#,
                 r#""diagnosis":{{"segments":[]}},"#,
                 r#""hud":{{"levels":[],"overhead_included":true}},"#,
                 r#""timing":{{"hud":{{}}}},"#,
@@ -356,7 +322,7 @@ mod tests {
         for snapshot in [
             r#"{"dev.script.benchmark_session":"/home/someone/run.json"}"#,
             r#"{"schema_version":4,"dev.script.benchmark_settings":{"game":"/home/someone"}}"#,
-            r#"{"schema_version":4,"verdict":{"status":"yes"},"evidence":{"run_id":"other"}}"#,
+            r#"{"schema_version":5,"evidence":{"run_id":"other"}}"#,
         ] {
             let source = export_path(dir.path(), CLI_RUN);
             std::fs::write(&source, snapshot).unwrap();

@@ -40,6 +40,32 @@ pub struct Function {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct Shadows {
+    pub sizing: [CallSite; 4],
+    pub levels: CallSite,
+    pub depth: CallSite,
+    pub restriction: CallSite,
+    pub fit: CallSite,
+    pub publish: CallSite,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TreeLod {
+    pub bounds: Function,
+    pub classify: CallSite,
+    pub approach: CallSite,
+    pub model: CallSite,
+    pub refresh: CallSite,
+    pub instance: CallSite,
+    pub batches: CallSite,
+    pub mesh: CallSite,
+    pub fade: CallSite,
+    pub coverage: CallSite,
+    pub selection: CallSite,
+    pub activation: CallSite,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     pub blake3: &'static str,
     pub pieces: Option<Pieces>,
@@ -50,7 +76,14 @@ pub struct Hooks {
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
     pub heat_haze: Option<Function>,
+    pub tree_lod: Option<TreeLod>,
+    pub index_lookup: Option<Function>,
+    pub sphere_select: Option<Function>,
+    pub recycle_buckets: Option<Function>,
+    pub release_dependencies: Option<Function>,
+    pub shadows: Option<Shadows>,
     pub depth_of_field: Option<DepthOfField>,
+    pub glass_scene: Option<GlassScene>,
     pub slot2: Option<Slot2>,
     pub place_count: Option<PlaceCount>,
     pub title_writes: Option<TitleWrites>,
@@ -207,11 +240,56 @@ impl Hooks {
         if let Some(g) = &self.vignette {
             g.checks("vignette", &mut out);
         }
+        if let Some(g) = &self.index_lookup {
+            g.push("index_lookup", "find", &mut out);
+        }
+        if let Some(g) = &self.sphere_select {
+            g.push("sphere_select", "select", &mut out);
+        }
+        if let Some(g) = &self.recycle_buckets {
+            g.push("recycle_buckets", "clear", &mut out);
+        }
+        if let Some(g) = &self.release_dependencies {
+            g.push("release_dependencies", "release", &mut out);
+        }
         if let Some(g) = &self.heat_haze {
             g.push("heat_haze", "active", &mut out);
         }
+        if let Some(g) = &self.shadows {
+            for (i, site) in g.sizing.iter().enumerate() {
+                site.push("shadows", &format!("sizing_{i}"), &mut out);
+            }
+            g.levels.push("shadows", "levels", &mut out);
+            g.depth.push("shadows", "depth", &mut out);
+            g.restriction.push("shadows", "restriction", &mut out);
+            out.push(Check {
+                group: "shadows",
+                entry: "restriction_writer".to_owned(),
+                rva: 0x98_06FD,
+                expect: &[0x0F, 0x9C, 0x05, 0x20, 0xD8, 0xB5, 0x07],
+            });
+            g.fit.push("shadows", "fit", &mut out);
+            g.publish.push("shadows", "publish", &mut out);
+        }
+        if let Some(g) = &self.tree_lod {
+            g.refresh.push("tree_lod", "refresh", &mut out);
+            g.instance.push("tree_lod", "instance", &mut out);
+            g.model.push("tree_lod", "model", &mut out);
+            g.batches.push("tree_lod", "batches", &mut out);
+            g.mesh.push("tree_lod", "mesh", &mut out);
+            g.fade.push("tree_lod", "fade", &mut out);
+            g.coverage.push("tree_lod", "coverage", &mut out);
+            g.bounds.push("tree_lod", "bounds", &mut out);
+            g.classify.push("tree_lod", "classify", &mut out);
+            g.approach.push("tree_lod", "approach", &mut out);
+            g.activation.push("tree_lod", "activation", &mut out);
+            g.selection.push("tree_lod", "selection", &mut out);
+        }
         if let Some(g) = &self.depth_of_field {
             g.checks("depth_of_field", &mut out);
+        }
+        if let Some(g) = &self.glass_scene {
+            g.checks("glass_scene", &mut out);
         }
         if let Some(g) = &self.slot2 {
             g.checks("slot2", &mut out);

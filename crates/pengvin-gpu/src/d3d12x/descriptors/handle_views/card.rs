@@ -26,6 +26,11 @@ impl CardViews {
 impl Card for CardViews {
     type Texture = HostTexture;
     type View = VkImageView;
+    type PendingEnd = ();
+
+    fn has_pins(&self) -> bool {
+        false
+    }
 
     fn levels(&self, texture: &HostTexture) -> u32 {
         texture.desc().mip_levels.max(1)
@@ -61,14 +66,20 @@ impl Card for CardViews {
         _: u64,
     ) -> Option<ImageSlotWords> {
         let format = dxgi_format_info(view.key.dxgi_format).map_or(0, |f| f.vk_format as u32);
-        self.set_0
-            .sampled_image_slot(host, view.key, format, view.desc.sample_count.max(1))
+        self.set_0.sampled_image_slot(
+            host,
+            view.key,
+            format,
+            view.desc.sample_count.max(1),
+            [view.desc.width.min(u64::from(u32::MAX)) as u32, view.desc.height],
+        )
     }
 
     fn store(
         &self,
         at: u64,
         _: &HandleView,
+        _: Self::View,
         _: Option<&Arc<HostTexture>>,
         words: &[u32; 8],
         mut store: &mut dyn FnMut(),
@@ -122,6 +133,19 @@ impl<C: Card<Texture = HostTexture>> ShowSeam for &HandleViews<C> {
         pending: bool,
     ) {
         self.show(handle, first, texture, order, pending);
+    }
+
+    fn shows_batch(&mut self, shows: &[crate::d3d12x::host_textures::send::Show], pending: bool) {
+        if shows.len() <= 1 {
+            for s in shows {
+                self.show(s.handle, s.first, &s.texture, s.order, pending);
+            }
+            return;
+        }
+        self.show_batch(
+            shows.iter().map(|s| (s.handle, s.first, &s.texture, s.order)),
+            pending,
+        );
     }
 }
 
@@ -214,6 +238,7 @@ mod tests {
     impl<const S: u8> Card for Numbered<S> {
         type Texture = u32;
         type View = u64;
+        type PendingEnd = ();
 
         fn levels(&self, _: &u32) -> u32 {
             1
@@ -241,6 +266,7 @@ mod tests {
             &self,
             _: u64,
             _: &HandleView,
+            _: Self::View,
             _: Option<&Arc<u32>>,
             _: &[u32; 8],
             store: &mut dyn FnMut(),

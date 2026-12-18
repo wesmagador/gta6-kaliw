@@ -14,17 +14,32 @@ pub(crate) const TRANSIENT: Site = Site {
     bytes: &[0xb8, 0x90, 0x12, 0x00, 0x00, 0xbe, 0x60, 0x2c, 0x00, 0x00],
 };
 
-/// Pool 2's allocator hands out 32-bit offsets (0xffffffff for none): it takes less than 4 GiB.
-const POOL_2_LARGEST_MB: u64 = 4095;
+/// Pool 2's built-in allocator hands out 32-bit offsets (0xffffffff for none): without `slot2_demand`,
+/// it takes less than 4 GiB.
+pub const POOL_2_LARGEST_MB: u64 = 4095;
 
-const ARRAY_PAGES: u64 = 16384;
+/// With `slot2_demand` replacing Pool 2's vtable with PengVIn's 64-bit demand-committed chunk
+/// allocator, the heap can reserve more than 4 GiB (only committing 64 MiB chunks as used).
+const POOL_2_DEMAND_LARGEST_MB: u64 = 8192;
 
-pub(crate) const ARRAY_USES: [Site; 4] = [
-    Site { at: 0x2473fa1, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x38, 0x6f, 0x17, 0x05] },
-    Site { at: 0x2474079, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x60, 0x6e, 0x17, 0x05] },
-    Site { at: 0x24740ec, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0xed, 0x6d, 0x17, 0x05] },
-    Site { at: 0x5eb278d, what: "the transient page array (lea r8)", bytes: &[0x4c, 0x8d, 0x05, 0x4c, 0x87, 0x73, 0x01] },
-];
+/// Extra Pool 2 headroom when high graphics settings combine with renders above 1440p: the
+/// `slot2_demand` allocator uses 64 MiB chunks, and 4K Native + full Ultra overrides exceeds
+/// 4,095 MiB. Rounding up to 64 MiB multiples keeps the whole reservation chunk-aligned.
+const POOL_2_CHUNK_MB: u64 = 64;
+
+/// `graphics.preset = "ps5_pro"`: the PS5 Pro preset (Ultra BVH, RT sun and local shadows) needs pool 2 above the
+/// Series X 2,199 MiB (its allocator asserts at +0x2219650) and about 835 MiB of transient (RT pool) pages at
+/// 1440p, above Series X's 710; Hufflez's Linux build gives it 896 MiB of those (rt_pool_frames 0x3800). Its
+/// graphics.gpu_heap writes 2,816 MiB for pool 2 by default, but its demand_slot2 mode (on by default) reserves
+/// 3,840: with the Ultra overlay at a 2560x1440 render 2,816 was full 13 s into the boot (crash context "Game
+/// Physical: 2841000192/2952790016", the assert above on a 2.6 MiB request).
+const PS5_PRO_POOL_2_MB: u64 = 3840;
+const PS5_PRO_TRANSIENT_MB: u64 = 896;
+
+/// Minimum `(pool_2_mb, transient_mb)` needed when high graphics settings exceed Series X defaults.
+pub fn high_graphics_minimum() -> (u64, u64) {
+    (PS5_PRO_POOL_2_MB, PS5_PRO_TRANSIENT_MB)
+}
 
 const TRANSIENT_LARGEST_MB: u64 = 4095;
 
@@ -33,6 +48,43 @@ const MEASURED_PIXELS: u64 = 3840 * 2160;
 const SERIES_X_POOL_2_MB: u64 = 2199;
 const POOL_2_HELD_MB: u64 = 3223;
 const SERIES_X_TRANSIENT_MB: u64 = 710;
+
+/// A Series S pool 2 (1,277 MiB) holds the console's stock 1920x1080 output rendered at 2/3 scale
+/// (1280x720) with the Series S graphics preset. Above 1920x1080 output (with the 3840x2160 UI
+/// overlay), above 1280x720 internal render (e.g. Ultra Quality ~1476x830 or Native 1920x1080),
+/// or with graphics settings above Series S, it refuses allocations during Game Init (int3 at
+/// +0x2219650).
+const SERIES_S_OUTPUT_PIXELS: u64 = 1920 * 1080;
+const SERIES_S_RENDER_PIXELS: u64 = 1280 * 720;
+
+/// Why a boot's Series S pool 2 (1,277 MiB) needs to grow to the Series X stock (2,199 MiB), or
+/// `None` when the Series S stock size already holds it.
+pub fn series_s_growth_reason(
+    output: (u32, u32),
+    render: Option<(u32, u32)>,
+    series_s_heavy_graphics: bool,
+) -> Option<String> {
+    if u64::from(output.0) * u64::from(output.1) > SERIES_S_OUTPUT_PIXELS {
+        return Some(format!("for a {}x{} output", output.0, output.1));
+    }
+    if let Some((w, h)) = render
+        && u64::from(w) * u64::from(h) > SERIES_S_RENDER_PIXELS
+    {
+        return Some(format!("for a {w}x{h} render"));
+    }
+    if series_s_heavy_graphics {
+        return Some("for graphics settings above Series S".to_string());
+    }
+    None
+}
+
+pub fn outgrows_series_s(
+    output: (u32, u32),
+    render: Option<(u32, u32)>,
+    series_s_heavy_graphics: bool,
+) -> bool {
+    series_s_growth_reason(output, render, series_s_heavy_graphics).is_some()
+}
 
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     let side = |n: u32| ((n as f32 * scale) as u32) & !1;
@@ -68,14 +120,6 @@ pub(crate) fn transient_code(mb: u64) -> Vec<u8> {
     code
 }
 
-pub(crate) fn lea_code(site: &Site, base: usize, to: usize) -> Option<Vec<u8>> {
-    let end = (base + site.at + site.bytes.len()) as i128;
-    let disp = i32::try_from(to as i128 - end).ok()?;
-    let mut code = site.bytes[..3].to_vec();
-    code.extend(disp.to_le_bytes());
-    Some(code)
-}
-
 /// # Safety
 /// As [`apply`]'s.
 unsafe fn write_all(base: usize, size: usize, name: &str, asked: &[(&Site, Vec<u8>)]) -> bool {
@@ -99,49 +143,95 @@ unsafe fn write_all(base: usize, size: usize, name: &str, asked: &[(&Site, Vec<u
     true
 }
 
+/// Computes the uncapped Pool 2 size (MiB) and transient page size (MiB) needed for `render` and
+/// `heavy_graphics`, before clamping to the allocator's limit (`POOL_2_LARGEST_MB` for the title's
+/// 32-bit allocator, or `POOL_2_DEMAND_LARGEST_MB` when `slot2_demand` replaces it).
+pub fn desired_pool_2_mb(render: Option<(u32, u32)>, heavy_graphics: bool) -> Option<u64> {
+    let by_render = render.and_then(|(w, h)| sized(u64::from(w) * u64::from(h)));
+    let graphics_extra = PS5_PRO_POOL_2_MB - SERIES_X_POOL_2_MB;
+    match (by_render, heavy_graphics) {
+        (Some((p, _)), false) => Some(p),
+        (Some((p, _)), true) => {
+            // 4K Native + Ultra overrides needs >4 GiB; add extra chunk-aligned headroom for the
+            // 64-bit demand heap (only reserved, committed in 64 MiB chunks as used).
+            let raw = p + graphics_extra + 1024;
+            let aligned = raw.div_ceil(POOL_2_CHUNK_MB) * POOL_2_CHUNK_MB;
+            Some(aligned.min(POOL_2_DEMAND_LARGEST_MB))
+        }
+        (None, true) => Some(PS5_PRO_POOL_2_MB),
+        (None, false) => None,
+    }
+}
+
+pub(crate) fn target_sizes(
+    render: Option<(u32, u32)>,
+    heavy_graphics: bool,
+    slot2_demand: bool,
+) -> Option<(u64, u64, String)> {
+    let by_render = render.and_then(|(w, h)| sized(u64::from(w) * u64::from(h)).map(|s| (s, (w, h))));
+    let max_pool_2 = if slot2_demand { POOL_2_DEMAND_LARGEST_MB } else { POOL_2_LARGEST_MB };
+    let pool_2 = desired_pool_2_mb(render, heavy_graphics)?.min(max_pool_2);
+    match (by_render, heavy_graphics) {
+        (Some(((_, t), (w, h))), false) => Some((pool_2, t, format!("for a {w}x{h} render"))),
+        (Some(((_, t), (w, h))), true) => Some((
+            pool_2,
+            t.max(PS5_PRO_TRANSIENT_MB),
+            format!("for a {w}x{h} render and high graphics settings"),
+        )),
+        (None, true) => Some((
+            pool_2,
+            PS5_PRO_TRANSIENT_MB,
+            "for high graphics settings".to_string(),
+        )),
+        (None, false) => None,
+    }
+}
+
+/// Boot display and graphics sizing inputs for [`apply`].
+#[derive(Debug, Clone, Copy)]
+pub struct BootSizing {
+    pub output: (u32, u32),
+    /// Render size used for >1440p / Series X pool growth (may be `Some(output)` when live
+    /// FidelityFX quality switching is active).
+    pub render: Option<(u32, u32)>,
+    /// Actual internal render size at boot, used so Series S keeps its stock 1,277 MiB pool 2 at
+    /// 1080p Quality (1280x720) and below.
+    pub boot_render: Option<(u32, u32)>,
+    pub heavy_graphics: bool,
+    pub series_s_heavy_graphics: bool,
+    pub slot2_demand: bool,
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>) {
-    let Some((w, h)) = render else {
+pub unsafe fn apply(base: usize, size: usize, sizing: BootSizing) {
+    let Some((pool_2_mb, transient_mb, why)) =
+        target_sizes(sizing.render, sizing.heavy_graphics, sizing.slot2_demand)
+    else {
+        let code = pool_2_code(SERIES_X_POOL_2_MB);
+        // SAFETY: the caller's promise.
+        if let Some(why) =
+            series_s_growth_reason(sizing.output, sizing.boot_render, sizing.series_s_heavy_graphics)
+            && unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code)]) }
+        {
+            println!("pool 2: {SERIES_X_POOL_2_MB} MiB as a Series S too {why}, in place of 1277");
+        }
         return;
     };
-    let Some((pool_2_mb, transient_mb)) = sized(u64::from(w) * u64::from(h)) else {
-        return;
-    };
-    let why = format!("for a {w}x{h} render");
     let code = pool_2_code(pool_2_mb);
     // SAFETY: the caller's promise.
     if unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code.clone()), (&POOL_2[1], code)]) } {
         println!("pool 2: {pool_2_mb} MiB on either console {why}, in place of 2199 (Series X) and 1277 (Series S)");
     }
     let pages = transient_mb * 16;
-    let mut asked = vec![(&TRANSIENT, transient_code(transient_mb))];
-    let mut moved = None;
-    if pages > ARRAY_PAGES {
-        let first = base + ARRAY_USES[0].at;
-        let last = base + ARRAY_USES[3].at + ARRAY_USES[3].bytes.len();
-        let Ok(array) = pengvin_linux::mem::near(first..last, (pages * 8) as usize) else {
-            println!("transient pages: not applied: no memory in reach of the array's users for {pages} pages");
-            return;
-        };
-        let to = array.as_ptr() as usize;
-        let codes: Option<Vec<_>> = ARRAY_USES.iter().map(|site| lea_code(site, base, to)).collect();
-        let Some(codes) = codes else {
-            println!("transient pages: not applied: the array at {to:#x} is out of reach");
-            pengvin_linux::mem::unmap_near(array);
-            return;
-        };
-        asked.extend(ARRAY_USES.iter().zip(codes));
-        moved = Some(array);
+    let room = crate::transient_pages::room();
+    if pages > room {
+        println!("transient pages: not applied: the title's page array holds {room} pages, not {pages}");
+        return;
     }
     // SAFETY: the caller's promise.
-    if unsafe { write_all(base, size, "transient pages", &asked) } {
-        let array = moved.map_or("the title's array".to_string(), |array| format!("{pages} pages' array at {:#x}", array.as_ptr() as usize));
-        println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S); {array}");
-    } else if let Some(array) = moved {
-        // Another boot patch already sized these pages: leave the title's code alone and the
-        // mapping we never wired up goes back.
-        pengvin_linux::mem::unmap_near(array);
+    if unsafe { write_all(base, size, "transient pages", &[(&TRANSIENT, transient_code(transient_mb))]) } {
+        println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S)");
     }
 }
 
@@ -150,16 +240,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_array_uses_aim_at_the_array_and_can_be_aimed_elsewhere() {
-        const IMAGE: usize = 0x1_4000_0000;
-        for site in &ARRAY_USES {
-            assert_eq!(lea_code(site, IMAGE, IMAGE + 0x75eaee0).as_deref(), Some(site.bytes), "{:#x}", site.at);
-            let moved = lea_code(site, IMAGE, IMAGE + 0x7000_0000).unwrap();
-            assert_eq!(moved[..3], site.bytes[..3]);
-            let disp = i32::from_le_bytes(moved[3..].try_into().unwrap()) as i64;
-            assert_eq!((IMAGE + site.at + 7) as i64 + disp, (IMAGE + 0x7000_0000) as i64);
+    fn a_series_s_takes_the_series_x_pool_2_when_output_render_or_settings_outgrow_stock() {
+        use crate::resolution::Fsr4Preset;
+
+        assert_eq!(pool_2_code(SERIES_X_POOL_2_MB), POOL_2[1].bytes, "the size a Series X holds");
+        let cases = [
+            ("720p_stock", (1280, 720), None, false, false),
+            ("720p_native", (1280, 720), Some((1280, 720)), false, false),
+            ("936p_ultra_quality_fits_720p", (1664, 936), Some(render_size((1664, 936), Fsr4Preset::UltraQuality.scale())), false, false),
+            ("936p_native_outgrows", (1664, 936), Some((1664, 936)), false, true),
+            ("1080p_stock_no_render_override", (1920, 1080), None, false, false),
+            ("1080p_ultra_performance", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::UltraPerformance.scale())), false, false),
+            ("1080p_performance", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Performance.scale())), false, false),
+            ("1080p_balanced", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Balanced.scale())), false, false),
+            ("1080p_quality_1280x720", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Quality.scale())), false, false),
+            ("1080p_ultra_quality_1476x830", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::UltraQuality.scale())), false, true),
+            ("1080p_native_1920x1080", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::NativeAA.scale())), false, true),
+            ("1080p_render_scale_0_75", (1920, 1080), Some(render_size((1920, 1080), 0.75)), false, true),
+            ("1080p_quality_with_series_s_heavy_graphics", (1920, 1080), Some((1280, 720)), true, true),
+            ("1200p_performance_output_outgrows", (1920, 1200), Some((960, 600)), false, true),
+            ("1440p_performance_output_outgrows", (2560, 1440), Some((1280, 720)), false, true),
+            ("4k_stock_output_outgrows", (3840, 2160), None, false, true),
+        ];
+        for (name, output, render, series_s_heavy, want) in cases {
+            assert_eq!(outgrows_series_s(output, render, series_s_heavy), want, "case {name}");
         }
-        assert_eq!(lea_code(&ARRAY_USES[0], IMAGE, IMAGE + 0x2473fa8 + (1 << 31)), None);
     }
 
+    #[test]
+    fn target_sizes_grow_above_4_gib_only_with_slot2_demand() {
+        assert_eq!(target_sizes(Some((2560, 1440)), false, false), None);
+        assert_eq!(target_sizes(Some((2560, 1440)), false, true), None);
+
+        let (p_1440_heavy, t_1440_heavy, _) = target_sizes(Some((2560, 1440)), true, false).unwrap();
+        assert_eq!((p_1440_heavy, t_1440_heavy), (PS5_PRO_POOL_2_MB, PS5_PRO_TRANSIENT_MB));
+
+        let (p_4k_stock, t_4k_stock, _) = target_sizes(Some((3840, 2160)), false, false).unwrap();
+        assert_eq!(p_4k_stock, POOL_2_HELD_MB);
+        assert!(t_4k_stock > PS5_PRO_TRANSIENT_MB);
+
+        // Without slot2_demand, Pool 2 must stay under 4 GiB for the title's 32-bit allocator.
+        let (p_4k_heavy_32, t_4k_heavy_32, _) = target_sizes(Some((3840, 2160)), true, false).unwrap();
+        assert_eq!(p_4k_heavy_32, POOL_2_LARGEST_MB);
+        assert_eq!(t_4k_heavy_32, t_4k_stock);
+
+        // With slot2_demand, 4K + high graphics gets a 64 MiB-aligned reservation above 4 GiB.
+        let (p_4k_heavy_64, t_4k_heavy_64, _) = target_sizes(Some((3840, 2160)), true, true).unwrap();
+        assert!(p_4k_heavy_64 > POOL_2_LARGEST_MB);
+        assert_eq!(p_4k_heavy_64 % POOL_2_CHUNK_MB, 0);
+        assert!(p_4k_heavy_64 <= POOL_2_DEMAND_LARGEST_MB);
+        assert_eq!(t_4k_heavy_64, t_4k_stock);
+    }
+
+    #[test]
+    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
+    fn every_site_checks_out_on_the_title() {
+        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
+        for site in POOL_2.iter().chain([&TRANSIENT]) {
+            // SAFETY: a buffer holding the image.
+            assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
+        }
+    }
 }

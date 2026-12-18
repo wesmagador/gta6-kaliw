@@ -5,14 +5,13 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::pieces::iter_runs;
 use super::staged::Staged;
 use super::{
     COPIES, HostOp, HostTexture, HostTextures, Model, NOT_RECORDED, REGIONS, RETILES, SHOWS, Shown,
     UNSHOWN, UPLOADS,
 };
 use crate::d3d12x::slot_map::FastHasher;
-use crate::d3d12x::streamed_textures::Op;
+use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
 use crate::vk::image::NativeImage;
 use crate::vk::retile::{
@@ -29,6 +28,12 @@ pub trait ShowSeam {
         order: u64,
         pending: bool,
     );
+
+    fn shows_batch(&mut self, shows: &[Show], pending: bool) {
+        for show in shows {
+            self.shows(show.handle, show.first, &show.texture, show.order, pending);
+        }
+    }
 }
 
 pub struct Show {
@@ -63,8 +68,12 @@ impl Shows {
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
         owner.count(SHOWS, self.shows.len() as u64);
-        for show in &self.shows {
-            seam.shows(show.handle, show.first, &show.texture, show.order, pending);
+        if !self.shows.is_empty() {
+            let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
+            if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
+                m.record(self.shows.len() as f64);
+            }
+            seam.shows_batch(&self.shows, pending);
         }
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
@@ -135,6 +144,15 @@ impl Recorded<'_> {
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
             if n != 0 {
                 owner.count(what, n);
+                let name = match what {
+                    UPLOADS => "stream.uploads",
+                    RETILES => "stream.retiles",
+                    COPIES => "stream.copies",
+                    _ => continue,
+                };
+                if let Some(m) = pengvin_core::measurement::metric(name) {
+                    m.record(n as f64);
+                }
             }
         }
         if !shows.is_empty() {
@@ -210,24 +228,28 @@ pub(super) fn plan<T, U>(
         Default::default(),
     );
     let mut init = Vec::new();
-    let mut name = |t: &Arc<T>| {
-        access.entry(Arc::as_ptr(t)).or_insert_with(|| {
+    let mut batch = 1;
+    let mut name = |t: &Arc<T>, uploaded: bool| {
+        let entry = access.entry(Arc::as_ptr(t)).or_insert_with(|| {
             if fresh(t) {
                 init.push(textures.len());
             }
             textures.push(t.clone());
             Access::default()
         });
+        if uploaded {
+            entry.written.set(batch);
+        }
     };
     for op in ops {
         match op {
-            Op::Upload { into, .. } => name(into),
+            Op::Upload { into, .. } => name(into, true),
             Op::Copy { from, into, .. } => {
                 copies += 1;
-                name(from);
-                name(into);
+                name(from, false);
+                name(into, false);
             }
-            Op::Shows { texture, .. } => name(texture),
+            Op::Shows { texture, .. } => name(texture, false),
         }
     }
     let mut steps = Vec::with_capacity(ops.len() + copies + 2);
@@ -239,7 +261,6 @@ pub(super) fn plan<T, U>(
             steps.push(Step::Upload(i));
         }
     }
-    let mut batch = 1;
     let copy_ops = ops.iter().enumerate().filter_map(|(i, op)| match op {
         Op::Copy { from, into, .. } => Some((i, from, into)),
         _ => None,
@@ -247,11 +268,7 @@ pub(super) fn plan<T, U>(
     for (i, from, into) in copy_ops.take(copies) {
         let from = &access[&Arc::as_ptr(from)];
         let into = &access[&Arc::as_ptr(into)];
-        if matches!(steps.last(), Some(Step::Upload(_)))
-            || from.written.get() == batch
-            || into.written.get() == batch
-            || into.read.get() == batch
-        {
+        if from.written.get() == batch || into.written.get() == batch || into.read.get() == batch {
             steps.push(Step::Barrier);
             batch += 1;
         }
@@ -279,6 +296,11 @@ impl HostTextures {
         ops: Vec<HostOp>,
     ) -> Recorded<'m> {
         let ctx = self.ctx;
+        let _record = if ops.is_empty() {
+            None
+        } else {
+            pengvin_core::measurement::instruments::span_us("stream.record_us")
+        };
         let (steps, textures) = plan(&ops, |t| t.take_init());
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
@@ -319,6 +341,8 @@ impl HostTextures {
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
                         let pipeline = &mut last_pipeline;
+                        let _timer =
+                            pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
                         let whole = self.record_upload(
                             retiler,
                             cmd,
@@ -335,9 +359,9 @@ impl HostTextures {
                 }
                 Step::Barrier => memory_barrier(self, cmd),
                 Step::Copy(i) => {
-                    if let Op::Copy { from, into, pieces } = &ops[i] {
+                    if let Op::Copy { from, into, range } = &ops[i] {
                         let whole =
-                            self.record_copy(cmd, from, into, pieces, &mut regions, &mut tally);
+                            self.record_copy(cmd, from, into, range, &mut regions, &mut tally);
                         if !whole || from.left_out() {
                             leave_out(into);
                         }
@@ -526,7 +550,7 @@ impl HostTextures {
         cmd: VkCommandBuffer,
         from: &HostTexture,
         into: &HostTexture,
-        pieces: &[(u32, u32)],
+        range: &CopyRange,
         regions: &mut Vec<VkImageCopy2>,
         tally: &mut Tally,
     ) -> bool {
@@ -538,10 +562,10 @@ impl HostTextures {
         let aspect = dst.format_info.aspect_mask();
         regions.clear();
         let mut whole = true;
-        for run in iter_runs(pieces) {
+        for level in range.levels.clone() {
             let (Some(src_level), Some(dst_level)) = (
-                run.level.checked_sub(from.first()),
-                run.level.checked_sub(into.first()),
+                level.checked_sub(from.first()),
+                level.checked_sub(into.first()),
             ) else {
                 tally.add(NOT_RECORDED, 1);
                 whole = false;
@@ -556,8 +580,8 @@ impl HostTextures {
             let layers = |mip_level| VkImageSubresourceLayers {
                 aspectMask: aspect,
                 mipLevel: mip_level,
-                baseArrayLayer: if three_d { 0 } else { run.slice },
-                layerCount: if three_d { 1 } else { run.count },
+                baseArrayLayer: 0,
+                layerCount: if three_d { 1 } else { range.slices },
             };
             regions.push(VkImageCopy2 {
                 sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,
@@ -639,7 +663,7 @@ mod tests {
         Op::Copy {
             from: from.clone(),
             into: into.clone(),
-            pieces: vec![(4, 0)],
+            range: CopyRange { levels: 4..5, slices: 1 },
         }
     }
 

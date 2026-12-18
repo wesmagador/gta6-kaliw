@@ -1,5 +1,5 @@
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::audio::{Backend, Player, usb_card};
@@ -27,6 +27,16 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 const BACKLOG: usize = 2048;
 const GAIN_DB: f32 = 8.0;
+
+pengvin_core::bounded!(
+    /// Wired DualSense USB audio haptics strength: 0.0 mutes haptics, 1.0 is the default (+8 dB), up to 1.5.
+    pub struct HapticsStrength(f32) = 1.0,
+    level if (0.0..=1.5).contains(&level),
+    "a strength from 0.0 to 1.5",
+    slider 0.0 ..= 1.5 by 0.05
+);
+
+static HAPTICS_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -85,8 +95,49 @@ impl Ring {
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
 static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
-static SPEAKER: AtomicBool = AtomicBool::new(false);
+static SPEAKER_ENABLED: AtomicBool = AtomicBool::new(true);
+static SPEAKER_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+
+fn speaker_active() -> bool {
+    SPEAKER_INSTALLED.load(Ordering::Acquire) && SPEAKER_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether the DualSense speaker is enabled for controller audio output.
+pub fn controller_speaker() -> bool {
+    SPEAKER_ENABLED.load(Ordering::Acquire)
+}
+
+/// Routes DualSense speaker voices to the controller (`on = true`) or back to the main mix (`on = false`).
+pub fn set_controller_speaker(on: bool) {
+    if SPEAKER_ENABLED.swap(on, Ordering::AcqRel) == on {
+        return;
+    }
+    let active = on && SPEAKER_INSTALLED.load(Ordering::Acquire) && PLAYING.load(Ordering::Acquire);
+    crate::pad_speaker::set_output_active(active);
+    if !on && let Some(ring) = lock_speaker().as_mut() {
+        ring.clear();
+    }
+    tracing::info!(on, active, "haptics: controller speaker switched");
+}
+
+/// Wired DualSense USB audio haptics strength in `0.0..=1.5` (default `1.0`).
+pub fn haptics_strength() -> HapticsStrength {
+    let raw = f32::from_bits(HAPTICS_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+    HapticsStrength::new(raw).unwrap_or_default()
+}
+
+/// Sets wired DualSense USB audio haptics strength live.
+pub fn set_haptics_strength(strength: HapticsStrength) {
+    HAPTICS_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
+}
+
+fn haptics_gain(benchmark: bool) -> f32 {
+    if benchmark {
+        return 0.0;
+    }
+    10f32.powf(GAIN_DB / 20.0) * haptics_strength().get()
+}
 
 fn lock() -> pengvin_probe::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -133,8 +184,7 @@ unsafe extern "win64" fn output_step(group: usize) {
         if PLAYING.load(Ordering::Acquire) {
             if pad_haptics_group(base) == Some(group) {
                 take(group, &RING_STATE);
-            } else if SPEAKER.load(Ordering::Relaxed) && crate::pad_speaker::group() == Some(group)
-            {
+            } else if speaker_active() && crate::pad_speaker::group() == Some(group) {
                 take(group, &SPEAKER_RING);
             }
         }
@@ -206,10 +256,9 @@ pub unsafe fn install_asked(base: usize, size: usize) {
     }
     // SAFETY: this is the same mapped and idle image.
     let speaker = unsafe { crate::pad_speaker::install(base, size) };
-    // With the Pad output never active, the title's speaker voices take the main mix, as they
-    // do with no DualSense plugged in.
-    let speaker = speaker && !crate::settings::settings().pad_speaker_off;
-    SPEAKER.store(speaker, Ordering::Relaxed);
+    // Always keep the speaker ring ready when hooks installed so `audio.controller_speaker`
+    // can be toggled live in-game without relaunching.
+    SPEAKER_INSTALLED.store(speaker, Ordering::Release);
     *lock() = Some(Ring::new(RING));
     *lock_speaker() = speaker.then(|| Ring::new(RING));
     if let Err(error) = pengvin_linux::thread::spawn(
@@ -235,13 +284,12 @@ fn play() {
             return;
         }
     };
-    let gain = 10f32.powf(GAIN_DB / 20.0);
     let mut previous = String::new();
     loop {
         match connect(&backend) {
             Ok((card, mut player)) => {
                 previous.clear();
-                let result = play_on(card, &mut player, gain);
+                let result = play_on(card, &mut player);
                 crate::pad_speaker::set_output_active(false);
                 PLAYING.store(false, Ordering::Release);
                 for ring in [lock(), lock_speaker()]
@@ -273,11 +321,13 @@ fn connect(backend: &Backend) -> std::io::Result<(u32, Player<'_>)> {
     Ok((card, player))
 }
 
-fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()> {
+fn play_on(card: u32, player: &mut Player<'_>) -> std::io::Result<()> {
     let (mut haptic, mut speaker) = ([[0.0; 2]; FRAME], [[0.0; 2]; FRAME]);
     let mut buffer = [[0.0; 4]; FRAME];
     let mut next_scan = Instant::now() + Duration::from_secs(1);
     loop {
+        // Drain both streams as usual so the pad never plays buffered benchmark effects later.
+        let gain = haptics_gain(crate::route::flight::benchmark_controls_player());
         let written = player.play(&mut buffer, |out| {
             let want = out.len();
             let h = drain(lock().as_mut(), &mut haptic[..want]);
@@ -285,7 +335,7 @@ fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()>
             interleave(&haptic[..h], &speaker[..s], gain, out);
         })?;
         if !PLAYING.swap(true, Ordering::AcqRel) {
-            let speaker = SPEAKER.load(Ordering::Relaxed);
+            let speaker = speaker_active();
             crate::pad_speaker::set_output_active(speaker);
             tracing::info!(
                 card,
@@ -293,6 +343,11 @@ fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()>
                 gain,
                 "haptics: playing on the four-channel USB sink"
             );
+        } else {
+            let want = speaker_active();
+            if crate::pad_speaker::output_active() != want {
+                crate::pad_speaker::set_output_active(want);
+            }
         }
         if Instant::now() >= next_scan {
             if primary_card() != Some(card) {
@@ -311,4 +366,66 @@ fn drain(ring: Option<&mut Ring>, out: &mut [[f32; 2]]) -> usize {
         ring.trim(BACKLOG);
         ring.pop_into(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_speaker_toggles_output_active_and_clears_ring() {
+        let prev_enabled = SPEAKER_ENABLED.load(Ordering::Acquire);
+        let prev_installed = SPEAKER_INSTALLED.load(Ordering::Acquire);
+        let prev_playing = PLAYING.load(Ordering::Acquire);
+        let prev_output = crate::pad_speaker::output_active();
+
+        SPEAKER_INSTALLED.store(true, Ordering::Release);
+        PLAYING.store(true, Ordering::Release);
+        SPEAKER_ENABLED.store(false, Ordering::Release);
+        crate::pad_speaker::set_output_active(false);
+        *lock_speaker() = Some(Ring::new(RING));
+
+        assert!(!controller_speaker());
+        assert!(!crate::pad_speaker::output_active());
+
+        set_controller_speaker(true);
+        assert!(controller_speaker());
+        assert!(crate::pad_speaker::output_active());
+
+        if let Some(ring) = lock_speaker().as_mut() {
+            ring.push(&[0.5, 0.25], &[0.5, 0.25]);
+            assert_eq!(ring.len, 2);
+        }
+
+        set_controller_speaker(false);
+        assert!(!controller_speaker());
+        assert!(!crate::pad_speaker::output_active());
+        assert_eq!(lock_speaker().as_ref().map(|r| r.len), Some(0));
+
+        *lock_speaker() = None;
+        SPEAKER_ENABLED.store(prev_enabled, Ordering::Release);
+        SPEAKER_INSTALLED.store(prev_installed, Ordering::Release);
+        PLAYING.store(prev_playing, Ordering::Release);
+        crate::pad_speaker::set_output_active(prev_output);
+    }
+
+    #[test]
+    fn haptics_strength_scales_linear_gain_and_clamps() {
+        let prev = haptics_strength();
+        set_haptics_strength(HapticsStrength::new(0.0).unwrap());
+        assert_eq!(haptics_gain(false), 0.0);
+
+        let mut out = [[0.0f32; 4]; 1];
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(false), &mut out);
+        assert_eq!(out[0], [0.0, 0.0, 0.0, 0.0]);
+
+        set_haptics_strength(HapticsStrength::new(1.5).unwrap());
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(false), &mut out);
+        assert_eq!(out[0], [0.0, 0.0, 1.0, -1.0]);
+
+        interleave(&[[0.5, -0.5]], &[[0.25, -0.25]], haptics_gain(true), &mut out);
+        assert_eq!(out[0], [0.25, -0.25, 0.0, 0.0]);
+
+        set_haptics_strength(prev);
+    }
 }

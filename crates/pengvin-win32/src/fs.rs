@@ -1,7 +1,8 @@
-
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![allow(clippy::too_many_arguments)]
 
+use crate::file_hooks;
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
 use std::fs::{File, Metadata, OpenOptions};
@@ -10,9 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 
@@ -34,6 +34,7 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
+pub const ERROR_READ_FAULT: u32 = 30;
 pub const ERROR_SHARING_VIOLATION: u32 = 32;
 pub const ERROR_HANDLE_EOF: u32 = 38;
 pub const ERROR_FILE_EXISTS: u32 = 80;
@@ -586,7 +587,7 @@ pub fn redirect(from: &Path, to: &Path) -> io::Result<()> {
     if shadow.original == shadow.copy {
         return Err(io::Error::other("the shadow names the original file"));
     }
-    SHADOW.set(shadow).map_err(|_| io::Error::other("a settings shadow is already installed"))
+    SHADOW.set(shadow).map_err(|_shadow| io::Error::other("a settings shadow is already installed"))
 }
 
 pub fn resolve_path(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
@@ -677,10 +678,15 @@ pub unsafe fn narrow_to_string(ptr: *const c_char) -> Option<String> {
     }
     // SAFETY: caller promises NUL-terminated C string.
     let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    Some(match std::str::from_utf8(bytes) {
+    Some(narrow_text(bytes))
+}
+
+/// UTF-8, or else one character for each byte.
+fn narrow_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => bytes.iter().map(|&b| b as char).collect(),
-    })
+    }
 }
 
 pub fn host_to_win_path(path: &Path) -> String {
@@ -814,6 +820,8 @@ struct OpenFile {
     is_dir: bool,
     delete_on_close: AtomicBool,
     iocp: Mutex<Option<(Arc<Iocp>, usize)>>,
+    /// The watchers that claimed this file when the title opened it to read.
+    claims: Option<Arc<file_hooks::Claims>>,
 }
 
 impl Drop for OpenFile {
@@ -880,8 +888,38 @@ fn get_file(handle: HANDLE) -> Option<Arc<OpenFile>> {
     crate::sync::lookup_external_handle::<OpenFile>(handle)
 }
 
+/// Host path behind a file handle, for the winmem file-mapping slice.
+pub(crate) fn handle_path(handle: HANDLE) -> Option<PathBuf> {
+    get_file(handle).map(|file| file.path.clone())
+}
+
 fn get_iocp(handle: HANDLE) -> Option<Arc<Iocp>> {
     crate::sync::lookup_external_handle::<Iocp>(handle)
+}
+
+/// Moves a file's own position to the end of a transfer of `count` bytes at `offset`, or to the
+/// file's end for one that appended (a negative offset).
+pub(crate) fn move_position(file: HANDLE, offset: i64, count: u32) {
+    if let Some(open) = get_file(file) {
+        let to = match u64::try_from(offset) {
+            Ok(offset) => SeekFrom::Start(offset + u64::from(count)),
+            Err(_) => SeekFrom::End(0),
+        };
+        let _ = (&open.file).seek(to);
+    }
+}
+
+/// Posts a finished transfer to the file's completion port, if it has one.
+pub(crate) fn post_completion(file: HANDLE, overlapped: *mut OVERLAPPED, bytes: u32) {
+    let port =
+        get_file(file).and_then(|open| open.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    if let Some((port, key)) = port {
+        port.post(CompletionPacket {
+            key,
+            overlapped,
+            bytes,
+        });
+    }
 }
 
 fn get_find(handle: HANDLE) -> Option<Arc<Mutex<FindHandle>>> {
@@ -892,12 +930,17 @@ fn std_fd(handle: HANDLE) -> Option<RawFd> {
     crate::sync::lookup_external_handle::<StdHandle>(handle).map(|s| s.0)
 }
 
-pub fn take_std_file(handle: HANDLE) -> Option<File> {
+/// Closes a file handle and returns a clone of its file, with the watchers' claims on it: they
+/// outlive the handle, so each claim's `close` comes when the last of the handle and the returned
+/// claims is gone. None, with the handle left open, if it is not an open file or its file cannot
+/// be cloned.
+pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>)> {
     let arc = get_file(handle)?;
     let cloned = arc.file.try_clone().ok()?;
+    let claims = arc.claims.clone();
     drop(arc);
     crate::sync::CloseHandle(handle);
-    Some(cloned)
+    Some((cloned, claims))
 }
 
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
@@ -1106,6 +1149,7 @@ fn create_file_inner(path: &str, access: u32, disposition: u32, flags: u32) -> H
                     is_dir: true,
                     delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
                     iocp: Mutex::new(None),
+                    claims: None,
                 });
             }
             Err(e) => {
@@ -1161,6 +1205,16 @@ fn create_file_inner(path: &str, access: u32, disposition: u32, flags: u32) -> H
 
     match opts.open(&host) {
         Ok(file) => {
+            // Asked before the last error is set: a watcher may call into the host.
+            let read_only = want_read && !want_write && matches!(mode, ResolveMode::Existing);
+            let claims = if read_only && file_hooks::watching() {
+                file.metadata()
+                    .ok()
+                    .filter(Metadata::is_file)
+                    .and_then(|meta| file_hooks::claim(path, meta.len()))
+            } else {
+                None
+            };
             if !existed {
                 invalidate_parent_cache(&host);
             }
@@ -1175,6 +1229,7 @@ fn create_file_inner(path: &str, access: u32, disposition: u32, flags: u32) -> H
                 is_dir: false,
                 delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
                 iocp: Mutex::new(None),
+                claims,
             })
         }
         Err(e) => {
@@ -1338,9 +1393,14 @@ pub unsafe extern "win64" fn ReadFile(
             (u64::from(ov.Anonymous.Anonymous.OffsetHigh) << 32)
                 | u64::from(ov.Anonymous.Anonymous.Offset)
         };
-        let read = {
-            let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-            open.file.read_at(buf, offset)
+        let read = match &open.claims {
+            None => {
+                let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
+                open.file
+                    .read_at(buf, offset)
+                    .map_err(|e| io_error_to_win32(&e))
+            }
+            Some(claims) => read_claimed(claims, &open.file, buf, offset, lpBuffer as u64),
         };
         match read {
             Ok(n) => {
@@ -1371,15 +1431,18 @@ pub unsafe extern "win64" fn ReadFile(
                 set_last_error(ERROR_SUCCESS);
                 1
             }
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
+            Err(code) => {
+                set_last_error(code);
                 0
             }
         }
     } else {
-        let read = {
-            let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-            (&open.file).read(buf)
+        let read = match &open.claims {
+            None => {
+                let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
+                (&open.file).read(buf).map_err(|e| io_error_to_win32(&e))
+            }
+            Some(claims) => read_claimed_at_position(claims, &open.file, buf, lpBuffer as u64),
         };
         match read {
             Ok(n) => {
@@ -1390,12 +1453,73 @@ pub unsafe extern "win64" fn ReadFile(
                 set_last_error(ERROR_SUCCESS);
                 1
             }
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
+            Err(code) => {
+                set_last_error(code);
                 0
             }
         }
     }
+}
+
+/// `ReadFile` of a claimed file at `offset`, into `buf` (the title's buffer at `destination`):
+/// the watchers plan the read, then see and may edit its bytes. Returns the count served, or the
+/// Win32 error: a disk error as for any file, `ERROR_READ_FAULT` when a watcher fails the read.
+/// Reading at or past the end is not an error here; the watchers decide what is served.
+fn read_claimed(
+    claims: &file_hooks::Claims,
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    destination: u64,
+) -> Result<usize, u32> {
+    let asked = buf.len();
+    let read = file_hooks::Read {
+        kind: file_hooks::ReadKind::ReadFile,
+        compression: 0,
+        offset,
+        source_size: asked as u64,
+        destination_size: asked as u64,
+        destination,
+        name: "",
+    };
+    let (plan, cookies) = claims.before(&read);
+    let wanted = match plan {
+        file_hooks::Plan::AsUsual => asked,
+        file_hooks::Plan::Prefix(n) => n.min(asked),
+        file_hooks::Plan::Skip => 0,
+    };
+    let mut filled = 0;
+    {
+        let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
+        while filled < wanted {
+            match file.read_at(&mut buf[filled..wanted], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error_to_win32(&e)),
+            }
+        }
+    }
+    // The title's buffer may hold old bytes: the watchers see zeros past what the file filled.
+    buf[filled..].fill(0);
+    claims
+        .after(&read, buf, filled, &cookies)
+        .ok_or(ERROR_READ_FAULT)
+}
+
+/// [`read_claimed`] at the file position, which then moves past the bytes served.
+fn read_claimed_at_position(
+    claims: &file_hooks::Claims,
+    file: &File,
+    buf: &mut [u8],
+    destination: u64,
+) -> Result<usize, u32> {
+    let mut file = file;
+    let start = file.stream_position().map_err(|e| io_error_to_win32(&e))?;
+    let served = read_claimed(claims, file, buf, start, destination)?;
+    file.seek(SeekFrom::Start(start + served as u64))
+        .map_err(|e| io_error_to_win32(&e))?;
+    Ok(served)
 }
 
 /// # Safety
@@ -2129,7 +2253,8 @@ fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Re
         Err(e) if e.raw_os_error() == Some(libc::EXDEV)
             && shadow.is_some_and(|s| src == s.copy || dst == s.copy)
             && src.is_file() => {
-            let Some(dir) = dst.parent() else { return Err(e) };
+            let Some(dir) = dst.parent() else { return Err(e);
+            };
             let mut staged = tempfile::NamedTempFile::new_in(dir)?;
             io::copy(&mut File::open(src)?, staged.as_file_mut())?;
             staged.persist(dst).map_err(|err| err.error)?;
@@ -3471,16 +3596,163 @@ pub unsafe extern "win64" fn CancelIoEx(hFile: HANDLE, _lpOverlapped: *const OVE
     0
 }
 
+static STD_IN_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static STD_OUT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static STD_ERR_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn GetStdHandle(nStdHandle: u32) -> HANDLE {
     match nStdHandle {
-        STD_INPUT_HANDLE => (*STD_IN_HANDLE) as HANDLE,
-        STD_OUTPUT_HANDLE => (*STD_OUT_HANDLE) as HANDLE,
-        STD_ERROR_HANDLE => (*STD_ERR_HANDLE) as HANDLE,
+        STD_INPUT_HANDLE => {
+            let overridden = STD_IN_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_IN_HANDLE
+            }) as HANDLE
+        }
+        STD_OUTPUT_HANDLE => {
+            let overridden = STD_OUT_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_OUT_HANDLE
+            }) as HANDLE
+        }
+        STD_ERROR_HANDLE => {
+            let overridden = STD_ERR_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_ERR_HANDLE
+            }) as HANDLE
+        }
         _ => {
             set_last_error(ERROR_INVALID_PARAMETER);
             INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SetStdHandle(nStdHandle: u32, handle: HANDLE) -> BOOL {
+    match nStdHandle {
+        STD_INPUT_HANDLE => STD_IN_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        STD_OUTPUT_HANDLE => STD_OUT_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        STD_ERROR_HANDLE => STD_ERR_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn AreFileApisANSI() -> BOOL {
+    0
+}
+
+/// The host's standard streams are pipes/files, never a console: failing
+/// `GetConsoleMode` is what steers CRTs to the file APIs.
+///
+/// # Safety
+/// `mode` is null or writable.
+pub unsafe extern "win64" fn GetConsoleMode(_handle: HANDLE, mode: *mut u32) -> BOOL {
+    if mode.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetConsoleOutputCP() -> u32 {
+    65001
+}
+
+/// # Safety
+/// `buffer` holds `chars_to_write` UTF-16 units when non-null.
+pub unsafe extern "win64" fn WriteConsoleW(
+    handle: HANDLE,
+    buffer: *const u16,
+    chars_to_write: u32,
+    chars_written: *mut u32,
+    reserved: *mut c_void,
+) -> BOOL {
+    if !reserved.is_null() || (buffer.is_null() && chars_to_write > 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    let units = if chars_to_write == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer, chars_to_write as usize) }
+    };
+    let text = String::from_utf16_lossy(units);
+    let to_error = handle == unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let written = if to_error {
+        io::stderr().lock().write_all(text.as_bytes())
+    } else {
+        io::stdout().lock().write_all(text.as_bytes())
+    };
+    match written {
+        Ok(()) => {
+            if !chars_written.is_null() {
+                // SAFETY: the caller's promise.
+                unsafe { *chars_written = chars_to_write };
+            }
+            1
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+/// # Safety
+/// `buffer` holds `number_of_chars_to_read` UTF-16 units when non-null.
+pub unsafe extern "win64" fn ReadConsoleW(
+    _handle: HANDLE,
+    buffer: *mut u16,
+    number_of_chars_to_read: u32,
+    number_of_chars_read: *mut u32,
+    reserved: *mut c_void,
+) -> BOOL {
+    if !reserved.is_null() || buffer.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            if !number_of_chars_read.is_null() {
+                // SAFETY: the caller's promise.
+                unsafe { *number_of_chars_read = 0 };
+            }
+            0
+        }
+        Ok(_) => {
+            if line.ends_with('\n') && !line.ends_with("\r\n") {
+                line.insert(line.len() - 1, '\r');
+            }
+            let wide: Vec<u16> = line.encode_utf16().collect();
+            let count = (number_of_chars_to_read as usize).min(wide.len());
+            // SAFETY: the caller's promise.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, count);
+                if !number_of_chars_read.is_null() {
+                    *number_of_chars_read = count as u32;
+                }
+            }
+            1
         }
     }
 }
@@ -3496,11 +3768,372 @@ pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
         is_dir,
         delete_on_close: AtomicBool::new(false),
         iocp: Mutex::new(None),
+        claims: None,
     })
 }
 
 /// `CloseHandle` lives in [`crate::sync::resolve`] (N04) and closes all handles
 /// registered here through N04's unified handle table.
+/// A stable non-null token; the loader's search path is fixed (title dir,
+/// then the ASI shadow folder), so directory additions change nothing.
+///
+/// # Safety
+/// `dir` is null or a valid wide string; it is never read.
+pub unsafe extern "win64" fn AddDllDirectory(_dir: *const u16) -> *mut c_void {
+    std::ptr::NonNull::dangling().as_ptr()
+}
+
+unsafe fn wide_text(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller passes a NUL-terminated UTF-16 string.
+    let len = unsafe { crate::crt::wcslen(ptr) };
+    // SAFETY: as above.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn ini_section_of(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(|name| name.trim().to_string())
+}
+
+fn ini_key_of(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let sep = trimmed.find(['=', ':'])?;
+    Some((trimmed[..sep].trim(), trimmed[sep + 1..].trim()))
+}
+
+/// What `GetPrivateProfileString` answers, without its last NUL: a value, or the names of a
+/// section's keys or of the file's sections, each with a NUL after it.
+fn profile_string(
+    section: Option<&str>,
+    key: Option<&str>,
+    fallback: String,
+    path: Option<&str>,
+) -> String {
+    let text = path
+        .and_then(|path| resolve_path(path, ResolveMode::Existing).ok())
+        .and_then(|resolved| std::fs::read(resolved).ok())
+        .map(|bytes| narrow_text(&bytes))
+        .unwrap_or_default();
+    let mut names = String::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        if let Some(name) = ini_section_of(line) {
+            match section {
+                None => {
+                    names.push_str(&name);
+                    names.push('\0');
+                }
+                Some(section) => in_section = name.eq_ignore_ascii_case(section),
+            }
+        } else if in_section && let Some((name, found)) = ini_key_of(line) {
+            match key {
+                None => {
+                    names.push_str(name);
+                    names.push('\0');
+                }
+                Some(key) if name.eq_ignore_ascii_case(key) => {
+                    return found.trim_matches('"').to_string();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if section.is_some() && key.is_some() {
+        fallback
+    } else {
+        names
+    }
+}
+
+/// Copies what fits of `units` and a NUL after it; returns how many units came before the NUL.
+/// A list of names that does not fit ends in two NULs, so that a walk over it finds its end.
+///
+/// # Safety
+/// `out` is null or has room for `out_len` units.
+unsafe fn copy_profile_string<T: Copy + Default>(
+    units: &[T],
+    names: bool,
+    out: *mut T,
+    out_len: u32,
+) -> u32 {
+    if out_len == 0 || out.is_null() {
+        return 0;
+    }
+    let room = out_len as usize;
+    let ends = if names && units.len() >= room {
+        2.min(room)
+    } else {
+        1
+    };
+    let count = (room - ends).min(units.len());
+    // SAFETY: `count + ends` is at most `out_len`, the room the caller promises at `out`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), out, count);
+        std::slice::from_raw_parts_mut(out.add(count), ends).fill(T::default());
+    }
+    count as u32
+}
+
+/// # Safety
+/// Wide pointers follow the `GetPrivateProfileStringW` contract.
+pub unsafe extern "win64" fn GetPrivateProfileStringW(
+    section: *const u16,
+    key: *const u16,
+    default: *const u16,
+    out: *mut u16,
+    out_len: u32,
+    file: *const u16,
+) -> u32 {
+    // SAFETY: the caller's contract for every wide pointer.
+    let (section, key, fallback, path) = unsafe {
+        (
+            wide_text(section),
+            wide_text(key),
+            wide_text(default).unwrap_or_default(),
+            wide_text(file),
+        )
+    };
+    let found = profile_string(
+        section.as_deref(),
+        key.as_deref(),
+        fallback,
+        path.as_deref(),
+    );
+    let units: Vec<u16> = found.encode_utf16().collect();
+    // SAFETY: the caller guarantees `out_len` writable units at `out`.
+    unsafe { copy_profile_string(&units, section.is_none() || key.is_none(), out, out_len) }
+}
+
+/// # Safety
+/// Narrow pointers follow the `GetPrivateProfileStringA` contract.
+pub unsafe extern "win64" fn GetPrivateProfileStringA(
+    section: *const c_char,
+    key: *const c_char,
+    default: *const c_char,
+    out: *mut c_char,
+    out_len: u32,
+    file: *const c_char,
+) -> u32 {
+    // SAFETY: the caller's contract for every narrow pointer.
+    let (section, key, fallback, path) = unsafe {
+        (
+            narrow_to_string(section),
+            narrow_to_string(key),
+            narrow_to_string(default).unwrap_or_default(),
+            narrow_to_string(file),
+        )
+    };
+    let found = profile_string(
+        section.as_deref(),
+        key.as_deref(),
+        fallback,
+        path.as_deref(),
+    );
+    // SAFETY: the caller guarantees `out_len` writable bytes at `out`.
+    unsafe {
+        copy_profile_string(
+            found.as_bytes(),
+            section.is_none() || key.is_none(),
+            out.cast(),
+            out_len,
+        )
+    }
+}
+
+fn leading_integer(text: &str) -> u32 {
+    let text = text.trim_start();
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (radix, digits) = match text.as_bytes() {
+        [b'0', b'x', ..] => (16, &text[2..]),
+        [b'0', b'o', ..] => (8, &text[2..]),
+        [b'0', b'b', ..] => (2, &text[2..]),
+        _ => (10, text),
+    };
+    let value = digits
+        .chars()
+        .map_while(|digit| digit.to_digit(radix))
+        .fold(0u32, |sum, digit| sum.wrapping_mul(radix).wrapping_add(digit));
+    if negative { value.wrapping_neg() } else { value }
+}
+
+/// # Safety
+/// Wide pointers follow the `GetPrivateProfileIntW` contract.
+pub unsafe extern "win64" fn GetPrivateProfileIntW(
+    section: *const u16,
+    key: *const u16,
+    default: i32,
+    file: *const u16,
+) -> u32 {
+    if section.is_null() || key.is_null() {
+        return default as u32;
+    }
+    let empty = [0u16];
+    let mut value = [0u16; 30];
+    let count = unsafe {
+        GetPrivateProfileStringW(
+            section,
+            key,
+            empty.as_ptr(),
+            value.as_mut_ptr(),
+            value.len() as u32,
+            file,
+        )
+    };
+    if count == 0 {
+        return default as u32;
+    }
+    leading_integer(&String::from_utf16_lossy(&value[..count as usize]))
+}
+
+/// # Safety
+/// Wide pointers follow the `WritePrivateProfileStringW` contract.
+pub unsafe extern "win64" fn WritePrivateProfileStringW(
+    section: *const u16,
+    key: *const u16,
+    value: *const u16,
+    file: *const u16,
+) -> BOOL {
+    // SAFETY: the caller's contract for every wide pointer.
+    let (section, key, value, path) = unsafe {
+        (
+            wide_text(section),
+            wide_text(key),
+            wide_text(value),
+            wide_text(file),
+        )
+    };
+    write_profile_string(section, key, value, path)
+}
+
+/// # Safety
+/// Narrow pointers follow the `WritePrivateProfileStringA` contract.
+pub unsafe extern "win64" fn WritePrivateProfileStringA(
+    section: *const c_char,
+    key: *const c_char,
+    value: *const c_char,
+    file: *const c_char,
+) -> BOOL {
+    // SAFETY: the caller's contract for every narrow pointer.
+    let (section, key, value, path) = unsafe {
+        (
+            narrow_to_string(section),
+            narrow_to_string(key),
+            narrow_to_string(value),
+            narrow_to_string(file),
+        )
+    };
+    write_profile_string(section, key, value, path)
+}
+
+fn write_profile_string(
+    section: Option<String>,
+    key: Option<String>,
+    value: Option<String>,
+    path: Option<String>,
+) -> BOOL {
+    let (Some(section), Some(path)) = (section, path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(resolved) = resolve_path(&path, ResolveMode::Create) else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    // Only a file that is not there starts empty.
+    let bytes = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => {
+            set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+    };
+    let text = narrow_text(&bytes);
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let start = lines.iter().position(|line| {
+        ini_section_of(line).is_some_and(|name| name.eq_ignore_ascii_case(&section))
+    });
+    let end = start.map(|from| {
+        (from + 1..lines.len())
+            .find(|&index| ini_section_of(&lines[index]).is_some())
+            .unwrap_or(lines.len())
+    });
+    match (&key, &value) {
+        (None, _) => {
+            if let (Some(start), Some(end)) = (start, end) {
+                lines.drain(start..end);
+            }
+        }
+        (Some(key), None) => {
+            if let (Some(start), Some(end)) = (start, end)
+                && let Some(at) = (start + 1..end).find(|&index| {
+                    ini_key_of(&lines[index])
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
+                })
+            {
+                lines.remove(at);
+            }
+        }
+        (Some(key), Some(value)) => {
+            let replacement = format!("{key}={value}");
+            let existing = match (start, end) {
+                (Some(start), Some(end)) => (start + 1..end)
+                    .find(|&index| {
+                        ini_key_of(&lines[index])
+                            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
+                    })
+                    .map(|at| (at, replacement.clone())),
+                _ => None,
+            };
+            match existing {
+                Some((at, replacement)) => lines[at] = replacement,
+                None => match (start, end) {
+                    (Some(_), Some(end)) => lines.insert(end, replacement),
+                    _ => {
+                        lines.push(format!("[{section}]"));
+                        lines.push(replacement);
+                    }
+                },
+            }
+        }
+    }
+    let mut text = lines.join(newline);
+    if !text.is_empty() {
+        text.push_str(newline);
+    }
+    // A file read one character a byte is written the same way, so the rest of it stays as it was.
+    let bytes = if std::str::from_utf8(&bytes).is_ok() {
+        Ok(text.into_bytes())
+    } else {
+        text.chars().map(u8::try_from).collect()
+    };
+    let Ok(bytes) = bytes else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match std::fs::write(&resolved, bytes) {
+        Ok(()) => 1,
+        Err(_) => {
+            set_last_error(ERROR_ACCESS_DENIED);
+            0
+        }
+    }
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "CreateFileW" => CreateFileW as *const () as usize,
@@ -3573,6 +4206,20 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "CancelIo" => CancelIo as *const () as usize,
         "CancelIoEx" => CancelIoEx as *const () as usize,
         "GetStdHandle" => GetStdHandle as *const () as usize,
+        "SetStdHandle" => SetStdHandle as *const () as usize,
+        "AreFileApisANSI" => AreFileApisANSI as *const () as usize,
+        "GetConsoleMode" => GetConsoleMode as *const () as usize,
+        "GetConsoleOutputCP" => GetConsoleOutputCP as *const () as usize,
+        "WriteConsoleW" => WriteConsoleW as *const () as usize,
+        "ReadConsoleW" => ReadConsoleW as *const () as usize,
+        "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
+        "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
+        "AddDllDirectory" => AddDllDirectory as *const () as usize,
+        "GetPrivateProfileStringW" => GetPrivateProfileStringW as *const () as usize,
+        "GetPrivateProfileStringA" => GetPrivateProfileStringA as *const () as usize,
+        "GetPrivateProfileIntW" => GetPrivateProfileIntW as *const () as usize,
+        "WritePrivateProfileStringW" => WritePrivateProfileStringW as *const () as usize,
+        "WritePrivateProfileStringA" => WritePrivateProfileStringA as *const () as usize,
         _ => return None,
     };
     Some(addr)
@@ -3580,14 +4227,14 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -3599,7 +4246,7 @@ mod tests {
             Self(dir)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -4147,6 +4794,143 @@ mod tests {
     }
 
     #[test]
+    fn private_profile_int_reads_values_hex_and_defaults() {
+        let dir = TempDir::new("profileint");
+        let letter = mount(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("mod.ini"),
+            "[s]\ncount = 42\nhex=0x1F\nnegative=-3\nbad=abc\nnoted=1 ; toggle\nempty=\n",
+        )
+        .unwrap();
+        let file = w(&format!(r"{letter}:\mod.ini"));
+        let section = w("s");
+        let read = |key: &str, default: i32| unsafe {
+            let key = w(key);
+            GetPrivateProfileIntW(section.as_ptr(), key.as_ptr(), default, file.as_ptr())
+        };
+        assert_eq!(read("count", 7), 42);
+        assert_eq!(read("hex", 7), 31);
+        assert_eq!(read("negative", 7), -3i32 as u32);
+        assert_eq!(read("bad", 7), 0);
+        assert_eq!(read("noted", 7), 1);
+        assert_eq!(read("empty", 7), 7);
+        assert_eq!(read("missing", 9), 9);
+        unmount(letter);
+    }
+
+    #[test]
+    fn narrow_private_profile_strings_read_and_write_like_the_wide_ones() {
+        let dir = TempDir::new("profilenarrow");
+        let letter = mount(dir.path()).unwrap();
+        let ini = dir.path().join("app.ini");
+        std::fs::write(
+            &ini,
+            "; note\n[App]\nEnabled=true\nShare = 0.50\n[Other]\nx=\"y\"\n",
+        )
+        .unwrap();
+        let c = |s: &str| CString::new(s).unwrap();
+        let file = c(&format!(r"{letter}:\app.ini"));
+        let wide_file = w(&format!(r"{letter}:\app.ini"));
+        let read = |section: Option<&str>, key: Option<&str>, room: usize| {
+            let (narrow_section, narrow_key) = (section.map(c), key.map(c));
+            let (wide_section, wide_key) = (section.map(w), key.map(w));
+            let mut narrow = [0x7Fu8; 64];
+            let mut wide = [0x7Fu16; 64];
+            // SAFETY: every string is NUL-terminated and outlives the calls; `room` is at most 64.
+            let (n, m) = unsafe {
+                (
+                    GetPrivateProfileStringA(
+                        narrow_section
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr()),
+                        narrow_key.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        c"none".as_ptr(),
+                        narrow.as_mut_ptr().cast(),
+                        room as u32,
+                        file.as_ptr(),
+                    ) as usize,
+                    GetPrivateProfileStringW(
+                        wide_section
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr()),
+                        wide_key.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        w("none").as_ptr(),
+                        wide.as_mut_ptr(),
+                        room as u32,
+                        wide_file.as_ptr(),
+                    ) as usize,
+                )
+            };
+            assert_eq!(narrow[n], 0, "a NUL ends it");
+            assert!(
+                narrow[room..].iter().all(|&b| b == 0x7F),
+                "nothing past the room given"
+            );
+            if n + 2 == room {
+                assert_eq!(narrow[n + 1], 0, "a cut list ends in two");
+            }
+            let text = String::from_utf8(narrow[..n].to_vec()).unwrap();
+            assert_eq!(
+                text,
+                String::from_utf16(&wide[..m]).unwrap(),
+                "both forms agree"
+            );
+            text
+        };
+        assert_eq!(read(Some("app"), Some("ENABLED"), 64), "true");
+        assert_eq!(read(Some("App"), Some("Share"), 64), "0.50");
+        assert_eq!(read(Some("Other"), Some("x"), 64), "y");
+        assert_eq!(read(Some("App"), Some("x"), 64), "none");
+        assert_eq!(read(Some("App"), Some("Enabled"), 3), "tr");
+        assert_eq!(read(Some("App"), None, 64), "Enabled\0Share\0");
+        assert_eq!(read(None, None, 64), "App\0Other\0");
+        assert_eq!(read(None, None, 11), "App\0Other\0", "it just fits");
+        assert_eq!(read(None, None, 7), "App\0O");
+        assert_eq!(read(None, None, 1), "");
+
+        let write = |key: &str, value: Option<&str>| {
+            let (key, value) = (c(key), value.map(c));
+            // SAFETY: as above.
+            unsafe {
+                WritePrivateProfileStringA(
+                    c"App".as_ptr(),
+                    key.as_ptr(),
+                    value.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    file.as_ptr(),
+                )
+            }
+        };
+        assert_eq!(write("Enabled", Some("false")), 1);
+        assert_eq!(write("New", Some("1")), 1);
+        assert_eq!(write("Share", None), 1);
+        assert_eq!(
+            std::fs::read_to_string(&ini).unwrap(),
+            "; note\n[App]\nEnabled=false\nNew=1\n[Other]\nx=\"y\"\n"
+        );
+
+        std::fs::write(&ini, b"[App]\r\nName=caf\xE9\r\nShare=2\r\n").unwrap();
+        assert_eq!(read(Some("App"), Some("Share"), 64), "2");
+        assert_eq!(read(Some("App"), Some("Name"), 64), "caf\u{e9}");
+        assert_eq!(write("Share", Some("\u{fc}")), 1);
+        let kept = b"[App]\r\nName=caf\xE9\r\nShare=\xFC\r\n";
+        assert_eq!(
+            std::fs::read(&ini).unwrap(),
+            kept,
+            "its bytes and line ends stay"
+        );
+        assert_eq!(write("Share", Some("\u{4e2d}")), 0, "no single byte for it");
+        assert_eq!(std::fs::read(&ini).unwrap(), kept);
+
+        std::fs::remove_file(&ini).unwrap();
+        assert_eq!(write("Enabled", Some("true")), 1);
+        assert_eq!(
+            std::fs::read_to_string(&ini).unwrap(),
+            "[App]\nEnabled=true\n"
+        );
+        unmount(letter);
+    }
+
+    #[test]
     fn read_file_reads_into_the_card_driver_s_watched_pages() {
         use crate::winmem::tests::{DriverPages, serial};
         const PAGE: usize = pengvin_linux::mem::PAGE;
@@ -4178,5 +4962,438 @@ mod tests {
         assert_eq!(read, 64);
         assert_eq!(pages.listed(), [PAGE, 2 * PAGE, 3 * PAGE]);
         assert_eq!(crate::sync::CloseHandle(h), 1);
+    }
+
+    #[test]
+    fn only_a_read_of_an_existing_file_is_offered_to_the_watchers() {
+        use crate::file_hooks::tests::Logged;
+        let dir = TempDir::new("claims");
+        let dir_path = dir.path().to_str().unwrap();
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, [1u8; 5]).unwrap();
+        let file_path = file.to_str().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taken = || std::mem::take(&mut *log.lock().unwrap());
+        // The registry is shared with tests running at once: claim only this test's folder.
+        let mut watcher = Logged::new("w", &log, 3);
+        watcher.claims.0 = dir_path.into();
+        /// Unwatches on drop, so a failed assertion leaves the shared registry clean.
+        struct Watching(u64);
+        impl Drop for Watching {
+            fn drop(&mut self) {
+                file_hooks::unwatch(self.0);
+            }
+        }
+        let _watching = Watching(file_hooks::watch(Arc::new(watcher)));
+
+        let opened = format!("w open {file_path} 5");
+        let cases: [(&str, u32, u32, u32, &str, &[&str]); 4] = [
+            (
+                "a read",
+                GENERIC_READ,
+                OPEN_EXISTING,
+                0,
+                file_path,
+                &[opened.as_str()],
+            ),
+            (
+                "a write",
+                GENERIC_READ | GENERIC_WRITE,
+                OPEN_EXISTING,
+                0,
+                file_path,
+                &[],
+            ),
+            (
+                "a read that may create",
+                GENERIC_READ,
+                OPEN_ALWAYS,
+                0,
+                file_path,
+                &[],
+            ),
+            (
+                "a directory",
+                GENERIC_READ,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                dir_path,
+                &[],
+            ),
+        ];
+        for (case, access, disposition, flags, path, opens) in cases {
+            let h = create_file_inner(path, access, disposition, flags);
+            assert_ne!(h, INVALID_HANDLE_VALUE, "case {case}");
+            let claimed = get_file(h).unwrap().claims.is_some();
+            assert_eq!(claimed, !opens.is_empty(), "case {case}");
+            assert_eq!(taken(), opens, "case {case}: the watcher is asked");
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+            let closes: &[&str] = if claimed { &["w close 3"] } else { &[] };
+            assert_eq!(taken(), closes, "case {case}: closed with its handle");
+        }
+
+        let h = create_file_inner(file_path, GENERIC_READ, OPEN_EXISTING, 0);
+        taken();
+        let (file, claims) = take_std_file_claimed(h).unwrap();
+        assert!(get_file(h).is_none(), "the handle is closed");
+        assert!(claims.is_some());
+        drop(file);
+        assert!(taken().is_empty(), "the claim outlives the handle");
+        drop(claims);
+        assert_eq!(taken(), ["w close 13"], "the second claim's own token");
+    }
+
+    /// `ReadFile` on a claimed file. The registry is shared with the tests running at once: each
+    /// watcher claims only its own test's file.
+    mod readfile {
+        use super::*;
+        use crate::file_hooks::{FileWatch, Plan, ReadKind};
+
+        type Read<'a> = file_hooks::Read<'a>;
+        type PlanFn = fn(&Read<'_>) -> Plan;
+        type AfterFn = fn(&Read<'_>, &mut [u8], usize) -> Option<usize>;
+
+        /// A read as a watcher's `after` saw it.
+        #[derive(Debug, PartialEq)]
+        struct Seen {
+            kind: ReadKind,
+            compression: u32,
+            offset: u64,
+            source_size: u64,
+            destination_size: u64,
+            destination: u64,
+            name: String,
+            filled: usize,
+        }
+
+        /// Claims one path and edits its reads by the test's rules.
+        struct Edits {
+            path: String,
+            plan: PlanFn,
+            after: AfterFn,
+            seen: std::sync::Mutex<Vec<Seen>>,
+        }
+
+        impl FileWatch for Edits {
+            fn open(&self, path: &str, _len: u64) -> u64 {
+                u64::from(path == self.path)
+            }
+
+            fn close(&self, _token: u64) {}
+
+            fn before(&self, _token: u64, read: &Read<'_>) -> (Plan, u64) {
+                ((self.plan)(read), 0)
+            }
+
+            fn after(
+                &self,
+                _token: u64,
+                read: &Read<'_>,
+                out: &mut [u8],
+                filled: usize,
+                _cookie: u64,
+            ) -> Option<usize> {
+                self.seen.lock().unwrap().push(Seen {
+                    kind: read.kind,
+                    compression: read.compression,
+                    offset: read.offset,
+                    source_size: read.source_size,
+                    destination_size: read.destination_size,
+                    destination: read.destination,
+                    name: read.name.into(),
+                    filled,
+                });
+                (self.after)(read, out, filled)
+            }
+        }
+
+        /// A registered watcher, unwatched on drop so a failed assertion leaves the registry
+        /// clean.
+        struct Watching(Arc<Edits>, u64);
+
+        impl Drop for Watching {
+            fn drop(&mut self) {
+                file_hooks::unwatch(self.1);
+            }
+        }
+
+        fn watch(path: &Path, plan: PlanFn, after: AfterFn) -> Watching {
+            let edits = Arc::new(Edits {
+                path: path.to_str().unwrap().into(),
+                plan,
+                after,
+                seen: Default::default(),
+            });
+            let handle = file_hooks::watch(edits.clone());
+            Watching(edits, handle)
+        }
+
+        fn as_usual(_: &Read<'_>) -> Plan {
+            Plan::AsUsual
+        }
+
+        /// Writes 0xAA over the first byte, if there is one, and serves what was filled.
+        fn mark(_: &Read<'_>, out: &mut [u8], filled: usize) -> Option<usize> {
+            if let Some(first) = out.first_mut() {
+                *first = 0xAA;
+            }
+            Some(filled)
+        }
+
+        /// A 32-byte file holding 0, 1, ..., 31.
+        fn data_file(dir: &TempDir, name: &str) -> PathBuf {
+            let path = dir.path().join(name);
+            std::fs::write(&path, (0..32).collect::<Vec<u8>>()).unwrap();
+            path
+        }
+
+        fn open(path: &Path) -> HANDLE {
+            let h = create_file_inner(path.to_str().unwrap(), GENERIC_READ, OPEN_EXISTING, 0);
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            h
+        }
+
+        /// Reads into `buf`: overlapped at `at`, or else at the file position.
+        fn read(h: HANDLE, buf: &mut [u8], at: Option<u64>) -> (BOOL, u32) {
+            let mut ov = OVERLAPPED::default();
+            let ov_ptr = match at {
+                Some(at) => {
+                    ov.Anonymous.Anonymous.Offset = at as u32;
+                    ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+                    &raw mut ov
+                }
+                None => std::ptr::null_mut(),
+            };
+            let mut n = 0u32;
+            // SAFETY: `buf` is writable for its length; `n` and `ov` are live locals.
+            let ok =
+                unsafe { ReadFile(h, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, ov_ptr) };
+            (ok, n)
+        }
+
+        fn position(h: HANDLE) -> i64 {
+            let mut at = 0i64;
+            // SAFETY: `at` is a live local.
+            assert_eq!(unsafe { SetFilePointerEx(h, 0, &mut at, FILE_CURRENT) }, 1);
+            at
+        }
+
+        #[test]
+        fn a_claimed_readfile_is_edited_in_both_paths() {
+            fn prefix_4(_: &Read<'_>) -> Plan {
+                Plan::Prefix(4)
+            }
+            const AT_8: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+            const MARKED_AT_8: [u8; 8] = [0xAA, 9, 10, 11, 12, 13, 14, 15];
+            /// (case, plan, an 8-byte streaming read first, 8 bytes read overlapped at Some(at)
+            /// or streaming, (count, bytes) of the claimed file, (count, bytes) of its twin)
+            type Case = (
+                &'static str,
+                PlanFn,
+                bool,
+                Option<u64>,
+                (u32, [u8; 8]),
+                (u32, [u8; 8]),
+            );
+            let cases: [Case; 4] = [
+                (
+                    "overlapped at offset 8",
+                    as_usual,
+                    false,
+                    Some(8),
+                    (8, MARKED_AT_8),
+                    (8, AT_8),
+                ),
+                (
+                    "streaming after an 8-byte read",
+                    as_usual,
+                    true,
+                    None,
+                    (8, MARKED_AT_8),
+                    (8, AT_8),
+                ),
+                (
+                    "a prefix of 4 reads 4 and zeroes the rest",
+                    prefix_4,
+                    false,
+                    Some(8),
+                    (4, [0xAA, 9, 10, 11, 0, 0, 0, 0]),
+                    (8, AT_8),
+                ),
+                (
+                    "a read across the end zeroes what the file lacks",
+                    as_usual,
+                    false,
+                    Some(28),
+                    (4, [0xAA, 29, 30, 31, 0, 0, 0, 0]),
+                    (4, [28, 29, 30, 31, 0xFF, 0xFF, 0xFF, 0xFF]),
+                ),
+            ];
+            let dir = TempDir::new("readfile-edit");
+            for (i, (case, plan, first, at, claimed, twin)) in cases.into_iter().enumerate() {
+                let claimed_path = data_file(&dir, &format!("claimed-{i}.bin"));
+                let twin_path = data_file(&dir, &format!("twin-{i}.bin"));
+                let watching = watch(&claimed_path, plan, mark);
+                for (path, (count, bytes)) in [(&claimed_path, claimed), (&twin_path, twin)] {
+                    let h = open(path);
+                    if first {
+                        assert_eq!(read(h, &mut [0; 8], None), (1, 8), "case {case}");
+                    }
+                    let mut buf = [0xFF; 8];
+                    assert_eq!(read(h, &mut buf, at), (1, count), "case {case}: {path:?}");
+                    assert_eq!(buf, bytes, "case {case}: {path:?}");
+                    if path == &claimed_path {
+                        let seen = watching.0.seen.lock().unwrap().pop();
+                        let want = Seen {
+                            kind: ReadKind::ReadFile,
+                            compression: 0,
+                            offset: at.unwrap_or(8),
+                            source_size: 8,
+                            destination_size: 8,
+                            destination: buf.as_ptr() as u64,
+                            name: String::new(),
+                            filled: count as usize,
+                        };
+                        assert_eq!(seen, Some(want), "case {case}");
+                    }
+                    assert_eq!(crate::sync::CloseHandle(h), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn a_skip_plan_reads_nothing_serves_past_the_end_and_moves_the_position() {
+            fn skip_but_at_0(read: &Read<'_>) -> Plan {
+                if read.offset == 0 {
+                    Plan::AsUsual
+                } else {
+                    Plan::Skip
+                }
+            }
+            /// At 8 and 32: serves the whole buffer, the first half of it its own; adds nothing
+            /// elsewhere.
+            fn half_at_8_and_32(read: &Read<'_>, out: &mut [u8], filled: usize) -> Option<usize> {
+                if read.offset != 8 && read.offset != 32 {
+                    return Some(filled);
+                }
+                let half = out.len() / 2;
+                out[..half].fill(0x5A);
+                Some(out.len())
+            }
+            let dir = TempDir::new("readfile-skip");
+            let path = data_file(&dir, "data.bin");
+            let watching = watch(&path, skip_but_at_0, half_at_8_and_32);
+            let h = open(&path);
+
+            let mut whole = [0xFF; 32];
+            assert_eq!(read(h, &mut whole, None), (1, 32));
+            assert_eq!(whole.to_vec(), (0..32).collect::<Vec<u8>>());
+
+            // Inside the file, a skipped read reads nothing: the watcher's own bytes, then zeros.
+            let mut inside = [0xFF; 8];
+            assert_eq!(read(h, &mut inside, Some(8)), (1, 8));
+            assert_eq!(inside, [0x5A, 0x5A, 0x5A, 0x5A, 0, 0, 0, 0]);
+            let seen = watching.0.seen.lock().unwrap().pop();
+            assert_eq!(seen.map(|s| s.filled), Some(0), "the file is not read");
+
+            let mut tail = [0xFF; 16];
+            assert_eq!(read(h, &mut tail, None), (1, 16), "served past the end");
+            assert_eq!(
+                tail,
+                [[0x5A; 8], [0; 8]].concat()[..],
+                "skipped bytes are zeroed"
+            );
+            assert_eq!(position(h), 48);
+
+            // Where the watcher adds nothing, the claimed file ends as any file does.
+            let mut ov = OVERLAPPED::default();
+            ov.Anonymous.Anonymous.Offset = 48;
+            let mut n = 0u32;
+            // SAFETY: `tail`, `n` and `ov` are live locals.
+            unsafe {
+                assert_eq!(
+                    ReadFile(h, tail.as_mut_ptr().cast(), 16, &mut n, &mut ov),
+                    0
+                );
+                assert_eq!((last_error(), n), (ERROR_HANDLE_EOF, 0));
+                assert_eq!(GetOverlappedResult(h, &ov, &mut n, 1), 0);
+                assert_eq!(last_error(), ERROR_HANDLE_EOF);
+            }
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+        }
+
+        #[test]
+        fn an_iocp_completion_carries_the_served_count() {
+            fn serve_4(_: &Read<'_>, _: &mut [u8], _: usize) -> Option<usize> {
+                Some(4)
+            }
+            let dir = TempDir::new("readfile-iocp");
+            let path = data_file(&dir, "data.bin");
+            let _watching = watch(&path, as_usual, serve_4);
+            let h = open(&path);
+            // SAFETY: `h` is an open file; every pointer below is a live local.
+            unsafe {
+                let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0xF11E, 0);
+                assert!(!port.is_null());
+                let mut ov = OVERLAPPED::default();
+                let mut buf = [0u8; 16];
+                let mut n = 0u32;
+                assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 16, &mut n, &mut ov), 1);
+                assert_eq!((n, ov.InternalHigh), (4, 4));
+                let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
+                assert_eq!(
+                    GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 0),
+                    1
+                );
+                assert_eq!((bytes, key, got_ov), (4, 0xF11E, &raw mut ov));
+                assert_eq!(crate::sync::CloseHandle(port), 1);
+            }
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+        }
+
+        #[test]
+        fn a_failed_after_fails_the_read() {
+            fn fail(_: &Read<'_>, _: &mut [u8], _: usize) -> Option<usize> {
+                None
+            }
+            let dir = TempDir::new("readfile-fail");
+            let path = data_file(&dir, "data.bin");
+            let _watching = watch(&path, as_usual, fail);
+            let h = open(&path);
+
+            assert_eq!(read(h, &mut [0; 8], None), (0, 0), "streaming");
+            assert_eq!(last_error(), ERROR_READ_FAULT);
+            assert_eq!(position(h), 0, "a failed read does not move the position");
+
+            // SAFETY: `h` is an open file; every pointer below is a live local.
+            unsafe {
+                let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0xF11E, 0);
+                assert!(!port.is_null());
+                let ev = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+                assert!(!ev.is_null());
+                let mut ov = OVERLAPPED {
+                    hEvent: ev,
+                    ..OVERLAPPED::default()
+                };
+                let mut buf = [0u8; 8];
+                let mut n = 0u32;
+                assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 8, &mut n, &mut ov), 0);
+                assert_eq!((last_error(), n), (ERROR_READ_FAULT, 0), "overlapped");
+                assert_eq!(
+                    crate::sync::WaitForSingleObject(ev, 0),
+                    crate::sync::WAIT_TIMEOUT,
+                    "the event is not signalled"
+                );
+                let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
+                assert_eq!(
+                    GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 0),
+                    0,
+                    "no completion is posted"
+                );
+                assert_eq!(crate::sync::CloseHandle(ev), 1);
+                assert_eq!(crate::sync::CloseHandle(port), 1);
+            }
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+        }
     }
 }

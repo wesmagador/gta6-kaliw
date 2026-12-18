@@ -20,6 +20,21 @@ struct NativeVulkan {
 
 static NATIVE_VK: OnceLock<Option<NativeVulkan>> = OnceLock::new();
 static DEVICE_GDPA: AtomicUsize = AtomicUsize::new(0);
+static DLL_PRESENT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Optional callback invoked on every successful PE DLL `vkQueuePresentKHR` (e.g. AMD FSR FG).
+pub fn set_dll_present_hook(hook: Option<fn()>) {
+    let ptr = hook.map_or(0, |f| f as usize);
+    DLL_PRESENT_HOOK.store(ptr, Ordering::Release);
+}
+
+pub struct SwapchainHooks {
+    pub create: unsafe fn(usize, *const c_void, *mut u64) -> Option<i32>,
+    pub destroy: fn(usize, u64),
+    pub present: unsafe fn(usize, *const c_void) -> Option<i32>,
+}
+
+pub static SWAPCHAIN_HOOKS: OnceLock<SwapchainHooks> = OnceLock::new();
 
 fn native_vk() -> Option<&'static NativeVulkan> {
     NATIVE_VK
@@ -140,6 +155,8 @@ macro_rules! def_vk_thunks {
             let override_fn: Option<*const ()> = match name {
                 // The DLL's presents are counted (`dll_presents`), so frame generation's shown frames can be told
                 // from the title's.
+                "vkCreateSwapchainKHR" => Some(create_swapchain as *const ()),
+                "vkDestroySwapchainKHR" => Some(destroy_swapchain as *const ()),
                 "vkQueuePresentKHR" => Some(counted_present as *const ()),
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
@@ -149,6 +166,8 @@ macro_rules! def_vk_thunks {
                 "vkGetPhysicalDeviceMemoryProperties" => Some(memory_props as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2" => Some(memory_props2 as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
+                // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
+                "vkCreateDescriptorPool" => Some(capped_pool as *const ()),
                 _ => None,
             };
             if let Some(f) = override_fn {
@@ -158,13 +177,52 @@ macro_rules! def_vk_thunks {
             thunk
         }
 
+        unsafe extern "win64" fn create_swapchain(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
+            SWAPCHAIN_HOOKS.get().and_then(|h| unsafe { (h.create)(device, info, out) })
+                .unwrap_or_else(|| unsafe { wrappers::vkCreateSwapchainKHR(device, info, alloc, out) })
+        }
+
+        unsafe extern "win64" fn destroy_swapchain(device: usize, swapchain: u64, alloc: Allocator) {
+            if let Some(h) = SWAPCHAIN_HOOKS.get() {
+                (h.destroy)(device, swapchain);
+            }
+            unsafe { wrappers::vkDestroySwapchainKHR(device, swapchain, alloc) };
+        }
+
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
-            // SAFETY: the DLL's own present, forwarded as the plain thunk would.
-            let result = unsafe { wrappers::vkQueuePresentKHR(queue, info) };
+            let result = SWAPCHAIN_HOOKS.get().and_then(|h| unsafe { (h.present)(queue, info) })
+                .unwrap_or_else(|| unsafe { wrappers::vkQueuePresentKHR(queue, info) });
             if matches!(result, 0 | 1_000_001_003) { // VK_SUCCESS or VK_SUBOPTIMAL_KHR
                 DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                let hook = DLL_PRESENT_HOOK.load(Ordering::Acquire);
+                if hook != 0 {
+                    // SAFETY: stored from a valid `fn()` pointer via `set_dll_present_hook`.
+                    let f: fn() = unsafe { std::mem::transmute(hook) };
+                    f();
+                }
             }
             result
+        }
+
+        /// A host DLL's pool is created with the sizes `capped_pool_sizes` gives.
+        unsafe extern "win64" fn capped_pool(device: usize, pInfo: *const c_void, pAlloc: Allocator, pPool: *mut u64) -> i32 {
+            // SAFETY: `pInfo` is null or the DLL's VkDescriptorPoolCreateInfo, whose `p_pool_sizes`
+            // holds `pool_size_count` sizes; the copy and `sizes` live until the call returns.
+            unsafe {
+                let Some(asked) = pInfo.cast::<VkDescriptorPoolCreateInfo>().as_ref() else {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                };
+                if asked.flags != 1 || !asked.p_next.is_null() || asked.p_pool_sizes.is_null() || asked.pool_size_count as usize != FFX_POOL_KINDS.len() {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                }
+                let list = std::slice::from_raw_parts(asked.p_pool_sizes, asked.pool_size_count as usize);
+                let Some(sizes) = capped_pool_sizes(asked.max_sets, list) else {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                };
+                let info = VkDescriptorPoolCreateInfo { p_pool_sizes: sizes.as_ptr(), ..*asked };
+                tracing::info!(max_sets = asked.max_sets, "FidelityFX descriptor pool: 256,000 descriptors per entry");
+                wrappers::vkCreateDescriptorPool(device, (&raw const info).cast(), pAlloc, pPool)
+            }
         }
 
         unsafe extern "win64" fn memory_props(phys: usize, pProps: *mut c_void) {
@@ -226,6 +284,8 @@ def_vk_thunks! {
     vkGetPhysicalDeviceFormatProperties2(phys: usize, format: u32, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceImageFormatProperties(phys: usize, format: u32, ty: u32, tiling: u32, usage: u32, flags: u32, pProps: *mut c_void) -> i32;
     vkGetPhysicalDeviceImageFormatProperties2(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> i32;
+    vkGetPhysicalDeviceExternalBufferProperties(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> ();
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties2(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties2KHR(phys: usize, pProps: *mut c_void) -> ();
@@ -238,6 +298,8 @@ def_vk_thunks! {
     vkDestroyDevice(device: usize, pAllocator: Allocator) -> ();
 
     vkGetDeviceQueue(device: usize, family: u32, index: u32, pQueue: *mut usize) -> ();
+    vkGetDeviceQueue2(device: usize, pInfo: *const c_void, pQueue: *mut usize) -> ();
+    vkGetDeviceGroupPeerMemoryFeatures(device: usize, heap: u32, local: u32, remote: u32, pFeatures: *mut u32) -> ();
     vkQueueSubmit(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueSubmit2(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueWaitIdle(queue: usize) -> i32;
@@ -330,6 +392,8 @@ def_vk_thunks! {
     vkCmdBindVertexBuffers(cmd: usize, first: u32, count: u32, pBufs: *const u64, pOffsets: *const u64) -> ();
     vkCmdDraw(cmd: usize, vertCount: u32, instCount: u32, firstVert: u32, firstInst: u32) -> ();
     vkCmdDrawIndexed(cmd: usize, idxCount: u32, instCount: u32, firstIdx: u32, vertOff: i32, firstInst: u32) -> ();
+    vkCmdDrawIndirectCount(cmd: usize, buffer: u64, offset: u64, counts: u64, countOffset: u64, max: u32, stride: u32) -> ();
+    vkCmdDrawIndexedIndirectCount(cmd: usize, buffer: u64, offset: u64, counts: u64, countOffset: u64, max: u32, stride: u32) -> ();
     vkCmdDrawIndirect(cmd: usize, buf: u64, offset: u64, drawCount: u32, stride: u32) -> ();
     vkCmdDrawIndexedIndirect(cmd: usize, buf: u64, offset: u64, drawCount: u32, stride: u32) -> ();
     vkCmdDispatch(cmd: usize, x: u32, y: u32, z: u32) -> ();
@@ -350,6 +414,7 @@ def_vk_thunks! {
     vkCmdPipelineBarrier2KHR(cmd: usize, pDepInfo: *const c_void) -> ();
     vkCmdBeginQuery(cmd: usize, pool: u64, query: u32, flags: u32) -> ();
     vkCmdEndQuery(cmd: usize, pool: u64, query: u32) -> ();
+    vkResetQueryPool(device: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdResetQueryPool(cmd: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdWriteTimestamp(cmd: usize, stage: u32, pool: u64, query: u32) -> ();
     vkCmdWriteTimestamp2(cmd: usize, stage: u64, pool: u64, query: u32) -> ();
@@ -445,6 +510,42 @@ unsafe fn fill_missing_luid(p_props: *mut c_void) {
         }
         cur = next;
     }
+}
+
+const FFX_POOL_KINDS: [u32; 6] = [0, 2, 3, 0, 6, 7];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VkDescriptorPoolSize {
+    kind: u32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkDescriptorPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const VkDescriptorPoolSize,
+}
+
+const _: () = assert!(std::mem::size_of::<VkDescriptorPoolSize>() == 8);
+const _: () = assert!(std::mem::size_of::<VkDescriptorPoolCreateInfo>() == 40);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, max_sets) == 20);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, pool_size_count) == 24);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, p_pool_sizes) == 32);
+
+fn capped_pool_sizes(max_sets: u32, sizes: &[VkDescriptorPoolSize]) -> Option<[VkDescriptorPoolSize; FFX_POOL_KINDS.len()]> {
+    if max_sets != 8000 || sizes.len() != FFX_POOL_KINDS.len() {
+        return None;
+    }
+    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == 4_096_000) {
+        return None;
+    }
+    Some(FFX_POOL_KINDS.map(|kind| VkDescriptorPoolSize { kind, descriptor_count: max_sets * 32 }))
 }
 
 const DEVICE_LOCAL: u32 = 0x1;
@@ -678,4 +779,21 @@ mod placement_tests {
             assert!(got[flags.len()..].iter().all(|&f| f == 0xff), "{name}: types past the count are untouched");
         }
     }
+
+    #[test]
+    fn only_the_measured_fidelityfx_pool_is_reduced() {
+        use super::{VkDescriptorPoolSize, capped_pool_sizes};
+        let size = |kind, descriptor_count| VkDescriptorPoolSize { kind, descriptor_count };
+        let amd = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 4_096_000));
+        let capped = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 256_000));
+        assert_eq!(capped_pool_sizes(8000, &amd), Some(capped));
+        let mut inline = amd;
+        inline[2].kind = 1_000_138_000;
+        let mut mixed = amd;
+        mixed[5].descriptor_count = 65_537;
+        for (sets, sizes) in [(8000, &capped[..]), (1, &amd[..1]), (8000, &inline), (8000, &mixed), (u32::MAX, &amd)] {
+            assert_eq!(capped_pool_sizes(sets, sizes), None, "{sets} sets, {sizes:?}");
+        }
+    }
+
 }

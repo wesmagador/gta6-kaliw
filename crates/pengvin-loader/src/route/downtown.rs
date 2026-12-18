@@ -18,8 +18,7 @@ const LOST_FRAMES: i64 = 90;
 // between two ticks of a live script thread (#1861): a lost thread is one that is also quiet this long.
 const LOST_TIME: Duration = Duration::from_secs(2);
 const COLLISION_QUERY_Z: f32 = 100.0;
-const SETTLE: Duration = Duration::from_secs(15);
-const SETTLE_MIN_TICKS: u32 = 300;
+const READY_TICKS: u8 = 3;
 const TELEPORT_WAIT: Duration = Duration::from_secs(60);
 const CORNER_WAIT: Duration = Duration::from_secs(120);
 const TELEPORT_RETRY_DELAY: Duration = Duration::from_secs(3);
@@ -27,10 +26,6 @@ const GROUND_REASSERT: Duration = Duration::from_secs(12);
 /// The engine teleport can finish before collision streaming at the corner
 /// settles. Count wall time here, not presents, so FPS cannot shorten it.
 const POST_TELEPORT_SETTLE: Duration = Duration::from_millis(2500);
-
-fn settle_ready(elapsed: Duration, ticks: u32) -> bool {
-    elapsed >= SETTLE && ticks >= SETTLE_MIN_TICKS
-}
 
 fn corner_reached(valid: bool, pos: (f32, f32, f32), corner: (f32, f32)) -> bool {
     valid
@@ -97,11 +92,19 @@ static START: OnceLock<Instant> = OnceLock::new();
 static TELEPORTING: AtomicBool = AtomicBool::new(false);
 static MOVER: Mutex<Option<Entity>> = Mutex::new(None);
 
+static WAKE_PLAYER: OnceLock<Instant> = OnceLock::new();
+
+pub fn movement_nudge() -> bool {
+    !DONE.load(Ordering::Acquire)
+        && !SETUP_BEGAN.load(Ordering::Acquire)
+        && WAKE_PLAYER.get().is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+}
+
 pub fn camera_nudge() -> bool {
     !DONE.load(Ordering::Acquire)
         && START
             .get()
-            .is_some_and(|t| t.elapsed().as_millis() % 10_000 < 200)
+            .is_some_and(|t| super::camera_nudge_due(t.elapsed().as_millis()))
 }
 
 fn presents() -> u64 {
@@ -126,6 +129,12 @@ fn call(n: &Natives<'_>, native: Native, args: &[u64]) -> Step<[u64; 16]> {
         Native::PlayerPedId | Native::GetEntityCoords | Native::GetVehiclePedIsUsing => 2,
         Native::GetGroundZ
         | Native::GetGameTimer
+        | Native::IsGameplayCamRendering
+        | Native::IsCutscenePlaying
+        | Native::IsPlayerSwitchInProgress
+        | Native::IsScreenFadedIn
+        | Native::GetIsLoadingScreenActive
+        | Native::IsLoadSceneActive
         | Native::CreateVehicle
         | Native::IsPlayerTeleportActive
         | Native::UpdatePlayerTeleport
@@ -142,7 +151,7 @@ fn call(n: &Natives<'_>, native: Native, args: &[u64]) -> Step<[u64; 16]> {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Entity([u64; 2]);
+pub(crate) struct Entity(pub(super) [u64; 2]);
 
 impl Entity {
     fn valid(self) -> bool {
@@ -198,7 +207,7 @@ fn coords(n: &Natives<'_>, e: Entity) -> Step<(f32, f32, f32)> {
     ))
 }
 
-fn ground_z(n: &Natives<'_>, x: f32, y: f32) -> Step<Option<f32>> {
+pub(crate) fn ground_z(n: &Natives<'_>, x: f32, y: f32) -> Step<Option<f32>> {
     let mut z = 0f32;
     #[repr(align(16))]
     struct Normal([f32; 4]);
@@ -233,6 +242,43 @@ fn freeze(n: &Natives<'_>, e: Entity, on: bool) -> Step<()> {
 fn collision_loaded(n: &Natives<'_>, e: Entity) -> Step<bool> {
     let r = call(n, Native::HasCollisionLoadedAroundEntity, &[e.0[0], e.0[1]])?;
     Ok(r[0] & 0xff != 0)
+}
+
+pub(super) fn scene_wait(n: &Natives<'_>) -> Option<&'static str> {
+    player(n).and_then(|p| waiting_for(n, p)).unwrap_or(Some("the gameplay camera"))
+}
+
+pub(super) fn visible(n: &Natives<'_>, gameplay: bool) -> bool {
+    let flag = |native| call(n, native, &[]).ok().map(|r| r[0] & 0xff != 0);
+    flag(Native::GetIsLoadingScreenActive) == Some(false)
+        && flag(Native::IsCutscenePlaying) == Some(false)
+        && flag(Native::IsPlayerSwitchInProgress) == Some(false)
+        && flag(Native::IsScreenFadedIn) == Some(true)
+        && (!gameplay || flag(Native::IsGameplayCamRendering) == Some(true))
+}
+
+fn waiting_for(n: &Natives<'_>, me: Entity) -> Step<Option<&'static str>> {
+    let flag = |native| call(n, native, &[]).map(|r| r[0] & 0xff != 0);
+    if !me.valid() {
+        return Ok(Some("the player"));
+    }
+    if flag(Native::GetIsLoadingScreenActive)? || flag(Native::IsLoadSceneActive)? {
+        return Ok(Some("the world to load"));
+    }
+    if flag(Native::IsPlayerSwitchInProgress)? || flag(Native::IsCutscenePlaying)? {
+        return Ok(Some("the transition to finish"));
+    }
+    if !flag(Native::IsScreenFadedIn)? {
+        return Ok(Some("the screen to fade in"));
+    }
+    if !collision_loaded(n, me)? {
+        return Ok(Some("collision around the player"));
+    }
+    if !flag(Native::IsGameplayCamRendering)? {
+        WAKE_PLAYER.get_or_init(Instant::now);
+        return Ok(Some("the gameplay camera"));
+    }
+    Ok(None)
 }
 
 fn teleport(n: &Natives<'_>, e: Entity, x: f32, y: f32, z: f32) -> Step<()> {
@@ -556,12 +602,12 @@ impl Spawning {
 
 
 enum Phase {
-    WaitPlayer,
-    Settle {
+    WaitPlayer {
         since: Instant,
-        ticks: u32,
+        opening: super::tour::Opening,
+        player: Entity,
+        ticks: u8,
     },
-    Setup,
     FlyTeleport {
         corner_since: Instant,
         teleport_since: Instant,
@@ -588,6 +634,7 @@ struct Flight {
     mover: Entity,
     start: Option<i64>,
     logged: u64,
+    reported: Option<u32>,
 }
 
 struct Driver {
@@ -603,7 +650,12 @@ struct Driver {
 impl Driver {
     fn new() -> Driver {
         Driver {
-            phase: Phase::WaitPlayer,
+            phase: Phase::WaitPlayer {
+                since: Instant::now(),
+                opening: super::tour::Opening::default(),
+                player: Entity::default(),
+                ticks: 0,
+            },
             chosen: None,
             election: None,
             started: false,
@@ -672,38 +724,26 @@ impl Driver {
     fn step(&mut self, n: &Natives<'_>) -> Step<()> {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
-            Phase::WaitPlayer => {
-                if player(n)?.valid() {
-                    tracing::info!(
-                        "bench route: the player is in the world; setup starts in {} s (min {} ticks)",
-                        SETTLE.as_secs(),
-                        SETTLE_MIN_TICKS
-                    );
-                    Phase::Settle {
-                        since: Instant::now(),
-                        ticks: 0,
-                    }
-                } else {
-                    Phase::WaitPlayer
+            Phase::WaitPlayer { since, mut opening, player: previous, ticks } => {
+                let me = player(n)?;
+                if me != previous {
+                    opening.reset();
                 }
-            }
-            Phase::Settle { since, ticks } => {
-                let next_ticks = ticks.saturating_add(1);
-                if settle_ready(since.elapsed(), next_ticks) {
+                let ready = opening
+                    .ready(waiting_for(n, me)?, since.elapsed().as_millis())
+                    .map_err(RouteError)?;
+                let ticks = if ready { ticks + 1 } else { 0 };
+                if ticks >= READY_TICKS {
                     tracing::info!(
                         elapsed_ms = since.elapsed().as_millis() as u64,
-                        ticks = next_ticks,
-                        "bench route: settle gate passed"
+                        mission = ?crate::presence::mission(n.title_base()),
+                        "bench route: gameplay ready"
                     );
-                    Phase::Setup
+                    self.setup(n)?
                 } else {
-                    Phase::Settle {
-                        since,
-                        ticks: next_ticks,
-                    }
+                    Phase::WaitPlayer { since, opening, player: me, ticks }
                 }
             }
-            Phase::Setup => self.setup(n)?,
             Phase::FlyTeleport {
                 corner_since,
                 teleport_since,
@@ -875,6 +915,7 @@ impl Driver {
                     Some(car) => {
                         seat(n, me, car)?;
                         let flight = start_flight(n, car)?;
+                        super::marker();
                         self.started = true;
                         Phase::Fly(flight)
                     }
@@ -982,6 +1023,7 @@ fn start_flight(n: &Natives<'_>, mover: Entity) -> Step<Flight> {
         mover,
         start: None,
         logged: u64::MAX,
+        reported: None,
     })
 }
 
@@ -1007,9 +1049,17 @@ impl Flight {
         // Rate 0 (what 0x19A22EB794602C16 always asks) makes the title take each new heading as a camera cut and tell the
         // upscaler to reset: 75 % of upscalings on this route. Rate 1 turns the camera the same way without a cut (#2122).
         call(n, Native::SetCamRelative, &[f(downtown_sweep(t)), f(-0.15), f(1.0)])?;
+        if let Some(report) = super::PROGRESS.get() {
+            let second = t as u32;
+            if self.reported.is_none_or(|previous| second > previous) {
+                self.reported = Some(second);
+                report(second * 1000 / LAP_SECONDS as u32);
+            }
+        }
         let bin = (t as u64) / 5;
         if t >= 1.0 && (bin != self.logged || laps != 0) {
             self.logged = bin;
+            super::observe(n, super::Scene::Downtown, Some([x, y, z])).map_err(RouteError)?;
             let me = player(n)?;
             if !me.valid() || !vehicle_of(n, me)?.valid() {
                 return Err(RouteError("the player left the flight vehicle".into()));

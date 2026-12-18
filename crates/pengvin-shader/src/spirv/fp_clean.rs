@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand, Valu};
 
@@ -790,7 +791,9 @@ fn step_bwd(
                         } else {
                             false
                         };
-                        (nfm, eff_d_nzs)
+                        let nzs = eff_d_nzs
+                            || (idx < 2 && const_operand_f32_bits(v, 2).is_some_and(is_finite_normal));
+                        (nfm, nzs)
                     }
                     "v_fmac_f32" | "v_mac_f32" | "v_fmac_legacy_f32" | "v_mac_legacy_f32" => {
                         let nfm = if idx < 2 {
@@ -1076,9 +1079,10 @@ pub(crate) fn analyze(
     rq: &super::rayquery::Plan,
     has_centroid_selects: bool,
 ) -> FpClean {
-    if opts.target.declares_f32_flush() || cfg.uses_dynamic_vgprs || cfg.blocks.is_empty() {
+    if cfg.uses_dynamic_vgprs || cfg.blocks.is_empty() {
         return FpClean::default();
     }
+    let need_fwd = !opts.target.declares_f32_flush();
     let wave64 = opts.wave64;
     let pixel = opts.stage == super::ShaderStage::Pixel;
     let n = cfg.blocks.len();
@@ -1155,75 +1159,77 @@ pub(crate) fn analyze(
         block_exec_all.push(flags);
     }
 
+    let mut by_offset: HashMap<usize, InstFpFlags> = HashMap::new();
     // --- Pass 1: Forward FP_NoSubnorm CFG fixed-point ---
-    let mut fwd_in: Vec<Option<FwdState>> = vec![None; n];
-    let mut fwd_out: Vec<Option<FwdState>> = vec![None; n];
-    let mut q: VecDeque<usize> = VecDeque::with_capacity(n);
-    let mut in_q = vec![false; n];
-    for b in 0..n {
-        if force_empty_entry[b] || preds[b].is_empty() {
-            fwd_in[b] = Some(FwdState::default());
-            q.push_back(b);
-            in_q[b] = true;
-        }
-    }
-    while let Some(b) = q.pop_front() {
-        in_q[b] = false;
-        let mut st = fwd_in[b].unwrap_or_default();
-        for (i, inst) in cfg.blocks[b].insts.iter().enumerate() {
-            if let Some(name) = inst.name() {
-                let fields = inst.fields(wave64);
-                let _ = step_fwd(
-                    &mut st,
-                    inst,
-                    &fields,
-                    name,
-                    block_exec_all[b][i],
-                    wave64,
-                    has_centroid_selects,
-                );
+    if need_fwd {
+        let mut fwd_in: Vec<Option<FwdState>> = vec![None; n];
+        let mut fwd_out: Vec<Option<FwdState>> = vec![None; n];
+        let mut q = BinaryHeap::with_capacity(n);
+        let mut in_q = vec![false; n];
+        for b in 0..n {
+            if force_empty_entry[b] || preds[b].is_empty() {
+                fwd_in[b] = Some(FwdState::default());
+                q.push(Reverse(b));
+                in_q[b] = true;
             }
         }
-        clear_rq_writes(b, &mut st);
-        if fwd_out[b] == Some(st) {
-            continue;
-        }
-        fwd_out[b] = Some(st);
-        for &t in &succs[b] {
-            if t >= n || force_empty_entry[t] {
+        while let Some(Reverse(b)) = q.pop() {
+            in_q[b] = false;
+            let mut st = fwd_in[b].unwrap_or_default();
+            for (i, inst) in cfg.blocks[b].insts.iter().enumerate() {
+                if let Some(name) = inst.name() {
+                    let fields = inst.fields(wave64);
+                    let _ = step_fwd(
+                        &mut st,
+                        inst,
+                        &fields,
+                        name,
+                        block_exec_all[b][i],
+                        wave64,
+                        has_centroid_selects,
+                    );
+                }
+            }
+            clear_rq_writes(b, &mut st);
+            if fwd_out[b] == Some(st) {
                 continue;
             }
-            let changed = match &mut fwd_in[t] {
-                None => {
-                    fwd_in[t] = Some(st);
-                    true
+            fwd_out[b] = Some(st);
+            for &t in &succs[b] {
+                if t >= n || force_empty_entry[t] {
+                    continue;
                 }
-                Some(cur) => cur.intersect_with(st),
-            };
-            if changed && !in_q[t] {
-                q.push_back(t);
-                in_q[t] = true;
+                let changed = match &mut fwd_in[t] {
+                    None => {
+                        fwd_in[t] = Some(st);
+                        true
+                    }
+                    Some(cur) => cur.intersect_with(st),
+                };
+                if changed && !in_q[t] {
+                    q.push(Reverse(t));
+                    in_q[t] = true;
+                }
             }
         }
-    }
 
-    let mut by_offset: HashMap<usize, InstFpFlags> = HashMap::new();
-    for b in 0..n {
-        let mut st = fwd_in[b].unwrap_or_default();
-        for (i, inst) in cfg.blocks[b].insts.iter().enumerate() {
-            if let Some(name) = inst.name() {
-                let fields = inst.fields(wave64);
-                let clean_src = step_fwd(
-                    &mut st,
-                    inst,
-                    &fields,
-                    name,
-                    block_exec_all[b][i],
-                    wave64,
-                    has_centroid_selects,
-                );
-                if clean_src != 0 {
-                    by_offset.entry(inst.offset).or_default().clean_src = clean_src;
+        for b in 0..n {
+            let mut st = fwd_in[b].unwrap_or_default();
+            for (i, inst) in cfg.blocks[b].insts.iter().enumerate() {
+                if let Some(name) = inst.name() {
+                    let fields = inst.fields(wave64);
+                    let clean_src = step_fwd(
+                        &mut st,
+                        inst,
+                        &fields,
+                        name,
+                        block_exec_all[b][i],
+                        wave64,
+                        has_centroid_selects,
+                    );
+                    if clean_src != 0 {
+                        by_offset.entry(inst.offset).or_default().clean_src = clean_src;
+                    }
                 }
             }
         }
@@ -1249,7 +1255,7 @@ pub(crate) fn analyze(
                 }
             }
         }
-        let mut bq: VecDeque<usize> = VecDeque::with_capacity(n);
+        let mut bq = BinaryHeap::with_capacity(n);
         let mut in_bq = vec![false; n];
         for b in (0..n).rev() {
             if succs[b].is_empty() {
@@ -1258,13 +1264,13 @@ pub(crate) fn analyze(
                     _ => BwdState::NONE,
                 };
                 bwd_out[b] = Some(init);
-                bq.push_back(b);
+                bq.push(b);
                 in_bq[b] = true;
             } else if !can_reach_end[b] {
                 // Exitless loop / closed component: seed conservative NONE so any store or
                 // observation inside the loop propagates back to predecessors.
                 bwd_out[b] = Some(BwdState::NONE);
-                bq.push_back(b);
+                bq.push(b);
                 in_bq[b] = true;
             }
         }
@@ -1278,7 +1284,7 @@ pub(crate) fn analyze(
                 }
             }
         };
-        while let Some(b) = bq.pop_front() {
+        while let Some(b) = bq.pop() {
             in_bq[b] = false;
             let mut st = bwd_out[b].unwrap_or(BwdState::NONE);
             clear_rq(b, &mut st);
@@ -1302,7 +1308,7 @@ pub(crate) fn analyze(
                     Some(cur) => cur.intersect_with(st),
                 };
                 if changed && !in_bq[p] {
-                    bq.push_back(p);
+                    bq.push(p);
                     in_bq[p] = true;
                 }
             }

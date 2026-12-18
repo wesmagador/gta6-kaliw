@@ -4,7 +4,10 @@
 
 Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's
 script-thread election and vehicle spawn implementation
-(<https://github.com/0x000NULL/vicehook>, MIT).
+(<https://github.com/0x000NULL/vicehook>, MIT). ViceHook's core is not
+shipped or redistributed by PengVIn: users supply their own core and
+plugins. The entry below covers the downtown route code adapted here and
+ViceHook's SDK headers that Kerosene carries (see *Kerosene*).
 
 MIT License
 
@@ -28,6 +31,55 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Kerosene
+
+`mods/kerosene/upstream/` is Kerosene 0.12.0-alpha
+(<https://github.com/ACDevkit/Kerosene>, tag `v0.12.0-alpha`, commit
+`b7ab6d319d63040d505060cc14e0655363188218`), MIT, copyright (c) 2026 ACDevkit
+and the Kerosene contributors; its licence is
+`mods/kerosene/upstream/LICENSE`. Its `include/` and `sdk/` are the tag's,
+and so is `data/` but for the line of each locale that names the menu's pad
+buttons; 28 files of its `src/` carry the Linux changes listed in
+`mods/kerosene/README.md` (*Linux changes to Kerosene's sources*).
+`mods/kerosene/compat/include/windows.h` follows the declarations of
+Kerosene's `tests/sim/shim/windows.h` (MIT).
+
+Kerosene's own third-party notes are kept unchanged in
+`mods/kerosene/upstream/release/THIRD-PARTY.txt`, as its README asks of
+rebuilds. They carry their own terms, among them:
+
+- CC BY 4.0 attribution for ScriptHook VI's GTA VI NativeDB (native names) and
+  for the GTA VI Landmarks Data by GTADB.ORG and contributors
+  (<https://map.gtadb.org>), the positions in `data/locations.txt`.
+- The attribution notice of Z-ROX (GPL-3.0-or-later), which Body Shape
+  (`src/bodyshape.cpp`) builds on through the Modmee Character Editor. Its
+  additional term under GPL-3.0 section 7(b) asks every work that takes its
+  code, tables, addresses or texts to keep the notice and to credit "KLVS and
+  Z-ROX" in its documentation and credits. PengVIn credits KLVS and Z-ROX here;
+  the notice, as Kerosene keeps it:
+
+  > Z-ROX (this menu, its features, its loader and settings window, and the
+  > tables and addresses worked out for it) is by KLVS and the Z-ROX
+  > contributors. It is built on an upstream open framework, whose own
+  > copyright and licence notices stay in place. Licence: GPL-3.0-or-later.
+  > Additional term (GPL-3.0 section 7(b): preservation of author
+  > attributions): every copy, port, translation, adaptation or other work that
+  > takes code, tables, addresses or texts from this source must keep this
+  > notice and must visibly credit "KLVS and Z-ROX" in its documentation and in
+  > its about/credits text. No exceptions.
+
+`mods/kerosene/upstream/sdk/vicehook/` is ViceHook's plug-in SDK (`inc/main.h`,
+`nativecaller.h`, `natives.h`, `types.h`, `ViceHook.def`) as Kerosene carries
+it. ViceHook's code is MIT, copyright (c) 2026 Ethan Aldrich (the text above,
+and `LICENSE` beside it); `inc/natives.h` is generated from ScriptHook VI's
+NativeDB and is CC BY 4.0 (its `NOTICE.md`; see *Native database* below).
+
+`mods/kerosene/upstream/data/pricedown/` holds PNG images of letters and their
+`metrics.txt`. Kerosene's repository says its `tools/make_pricedown_glyphs.py`
+rendered them from an installed copy of the Pricedown font (`Pricedown
+Bl.otf`). It gives no licence for the font or for the images other than the
+repository's MIT licence, so their licence status is unclear.
+
 ## Native database
 
 The native ids, names and argument layouts in `route/downtown.rs` follow the
@@ -43,9 +95,47 @@ The menu uses vehicle keys and native signatures documented by ScriptHook VI's N
 the categorized 1.0.2.1 vehicle catalog compiled by `ragetools/vi-data` and
 [VISE](https://github.com/letilav0/VISE),
 the autosave native identified by VISE,
-weather IDs and an airport waypoint documented by [Kerosene](https://github.com/ACDevkit/Kerosene),
-and the story wallet inventory layout documented by
+weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene](https://github.com/ACDevkit/Kerosene)
+(MIT, Copyright (c) 2026 ACDevkit and the Kerosene contributors). Hail follows
+[`src/weather.cpp` at `ba9169ab`](https://github.com/ACDevkit/Kerosene/blob/ba9169ab45012678344d6495597385c6962bf197/src/weather.cpp):
+`w_mod_misc_hail` over rainy weather, releasing only the modifier we own; no source code copied.
+The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
+
+## VISE native catalog
+
+`crates/pengvin-loader/src/native_catalog.rs` is generated from VISE's
+`profiles/natives.1.0.2.1.json` at commit
+`f0e28445c64387e5fc266a31fc62cb4092ddb3ea`
+(<https://github.com/letilav0/VISE>, MIT), pinned by SHA-256
+`3b6db1b775748ce3fd73008fefb1fd9264aeb4512bc00c2547292ecc4c1f18df`
+(verified by `scripts/gen-asi-natives.py`). Copyright (c) 2026 letilav0.
+The MIT permission notice reproduced above applies to this work with
+letilav0 as the copyright holder in place of the holder named there.
+Regenerate and check with:
+
+```sh
+curl -fsSL -o /tmp/natives.1.0.2.1.json \
+  https://raw.githubusercontent.com/letilav0/VISE/f0e28445c64387e5fc266a31fc62cb4092ddb3ea/profiles/natives.1.0.2.1.json
+python3 scripts/gen-asi-natives.py /tmp/natives.1.0.2.1.json
+git diff --exit-code crates/pengvin-loader/src/native_catalog.rs
+```
+
+## Discord status
+
+`crates/pengvin-loader/src/presence/missions.tsv` lists story mission scripts and their names from
+[VISE](https://github.com/letilav0/VISE)'s `plugins/vise-menu/src/mission_replay.hpp`
+(MIT License, Copyright (c) 2026 letilav0), and the script thread table layout follows VISE's
+`docs/re-deep/zones-pathfind-scripts-1.0.2.1.md`.
+
+`crates/pengvin-loader/src/presence/places.tsv` holds landmark positions and their districts from
+[Kerosene](https://github.com/ACDevkit/Kerosene)'s `data/locations.txt`
+(MIT License, Copyright (c) 2026 ACDevkit and the Kerosene contributors), reduced to position and district.
+Kerosene took the positions from the landmarks data by gtadb.org and contributors,
+https://map.gtadb.org, licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+
+The status names the title through Discord's own entry for it (application 1445160676522856458).
+
 
 ## Vignette and depth of field
 
@@ -64,7 +154,7 @@ so every reader of the mode treats depth of field as absent.
 
 ## Vesuvite and larp
 
-Parts of `crates/pengvin-gpu/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
+Parts of `crates/pengvin-vk/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
 resource layouts, and the Itanium C++ ABI `NVSDK_NGX_Parameter` vtable layout
 and call wrappers) are adapted from `UMCEKO/vesuvite`
 (<https://github.com/UMCEKO/vesuvite>, author `umceko`, `crates/larp-gpu-vk/src/upscale.rs`,
@@ -159,7 +249,7 @@ groups by `Hooks::verify` before any hook is placed, where Vesuvite keeps a tabl
 of its own; the colour ramp's two call sites are byte strings of the group; the
 five fills that open with a RIP-relative test of their view list its displacement.
 
-The texture heap in `crates/pengvin-gpu/src/vk/texture_heap.rs` and `texture_heap/`
+The texture heap in `crates/pengvin-vk/src/vk/texture_heap.rs` and `texture_heap/`
 (blocks of 64 MiB that stay, the small textures of up to 128 KiB in blocks of
 their own, and a texture larger than a block given memory of its own) follows
 the design of the same repository at revision `21bddfb`
@@ -431,9 +521,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 The performance HUD comes from the native Linux build of the title by Hufflez:
 
-- `crates/pengvin-gpu/src/hud/font.bin` is that build's
-  `native/host/gfx/perf_hud_font.bin`, unchanged;
-- the layout, palette and statistics in `crates/pengvin-gpu/src/hud/` are a
+- `crates/pengvin-vk/src/hud/font.bin` is that build's
+  `native/host/gfx/perf_hud_font.bin`, unchanged, and so is the Cheat Menu's
+  copy, `mods/cheat-menu/src/font.bin`;
+- the layout, palette and statistics in `crates/pengvin-vk/src/hud/` are a
   Rust port of its `native/host/gfx/perf_hud*` sources.
 
 Hufflez shared the source on 2026-12-09 on the project's Discord server, as the
@@ -452,9 +543,32 @@ translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
 `spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
 is copied. Used with Hufflez's permission.
 
+## PS5 Pro graphics preset (Hufflez's Linux build)
+
+From the same archives, with the title's bytes, globals and parser tables found there (no code copied):
+
+- `crates/pengvin-loader/src/console_preset.rs` takes the preset key and its site from
+  `patches/graphics.preset-select.toml`;
+- the PS5 Pro pool 2 (3,840 MiB) and transient (896 MiB) sizes in `crates/pengvin-loader/src/pool_sizes.rs`
+  follow its `graphics.gpu_heap` (demand_slot2) and RT pool sizes, and the transient page array's length its
+  `graphics.dlss-rt-pool-readers`;
+- the member names and setting titles in `crates/pengvin-loader/src/graphics_settings.rs` come from its
+  `hashes/pkg-harvested.txt` and `host/app/src/graphics_menu_text.inc`, and the way of writing them over the
+  deserialized preset from its `host/app/src/preset_overrides.{h,cpp}`; the member slots were read from the
+  title's own parser tables.
+
+## RT local light shadows (Hufflez's Linux build)
+
+From the same archives: the hook sites and globals in `crates/pengvin-loader/src/rt_local_shadows.rs`
+(graphics.rt-local-shadows-unpack / -bind / -resolve), the unpack and composite in
+`crates/pengvin-gpu/src/rt_shadow_unpack.rs` and `crates/pengvin-gpu/src/rt_shadow_composite/` (ports of its
+`rt_local_shadow_unpack.comp`, `rt_local_shadow_tile_scan.comp` and `rt_local_shadow_resolve.comp`), and the
+denoisers' missing 1/9 in `crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` (its
+`patch_rt_local_shadow_denoise_div9_spirv`, applied here to the console code instead).
+
 ## Inter
 
-`crates/pengvin-gpu/src/hud/font.bin` holds glyphs of Inter rasterised as 8-bit
+`crates/pengvin-vk/src/hud/font.bin` and its copy `mods/cheat-menu/src/font.bin` hold glyphs of Inter rasterised as 8-bit
 coverage atlases (source: <https://github.com/rsms/inter>, SIL OFL 1.1).
 The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:
@@ -467,6 +581,9 @@ Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 (<https://github.com/JetBrains/JetBrainsMono>, release 2.304), both under the SIL Open Font License 1.1. Their
 licence texts are next to the fonts, in `crates/pengvin-gui/assets/fonts/inter/OFL.txt` and
 `crates/pengvin-gui/assets/fonts/jetbrains-mono/OFL.txt`.
+`pengvin-win32` reuses `crates/pengvin-gui/assets/fonts/inter/Inter-SemiBold.ttf` and
+`crates/pengvin-gui/assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf` for its
+DirectWrite slice.
 
 ## SDL game controller mappings
 
@@ -482,3 +599,37 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 `src/joystick/linux/SDL_sysjoystick.c`.
 
 Copyright (C) Valve Corporation
+
+## Spotify Radio
+
+`mods/spotify-radio/` contains the native Linux Spotify Radio adapter and backend
+from LARP-SpotifyRadio source commit `21629736fa5b02dc9c4e001efc9fedbe14d8e981`
+(GPL-3.0-or-later; its license is
+`mods/spotify-radio/LICENSE`). Alex Guale Muñoz created the original Spotify Radio
+project: <https://github.com/alexguale0508/LARP-SpotifyRadio>. Its Spotify artwork
+is retained from that project. The mod is not affiliated with Spotify.
+
+The shared spatial processing and personal-radio headers are used by the original
+project as well. Personal-radio selection, portable power and volume are adapted
+from SardineCat's LARP-SpotifyRadio v1.2.0-alpha.18, commit
+`c94d4b6fcbe603bfa12edc2f04ced49cbbb7c095`; the attribution remains in `shared/PersonalRadio.h`.
+
+`vendor/pengvin-mod/src/` preserves the four legacy SDK files from PengVIn commit
+`4ed43c452ed2ca686fdfc320ee54261291de18fc` (branch `feat/mod-hle-gpu-wiring`),
+GPL-3.0-or-later. Verify them with `sha256sum -c SHA256SUMS` in that directory's
+parent. Only its Cargo package name was changed to `spotify-radio-legacy-sdk`
+to distinguish it from the current workspace SDK; source checksums and license
+are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility layer.
+
+## VISE Bridge SDK
+
+`mods/vise-bridge/sdk/` vendors the public VISE ABI 1.7 C/C++ headers (`include/vise.h`,
+`include/vise.hpp`, `include/vise_game.hpp`, `include/vise_natives.hpp`, `include/vise_story.hpp`)
+and clean-room compatibility headers (`compat/shvi/*`, `compat/vicehook/*`, `compat/vise_compat.hpp`)
+from VISE (<https://github.com/letilav0/VISE>, MIT license).
+
+## Fluxer
+
+`crates/pengvin-gui/assets/fluxer-logo.svg` is the Fluxer color logo from Fluxer
+(<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
+CC-BY-SA-4.0, copyright Fluxer Platform AB).

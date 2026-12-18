@@ -1,15 +1,16 @@
-pub(crate) mod apu;
+pub mod apu;
 pub mod audio;
 pub mod bink;
 pub mod bvh_builder;
 pub mod d3d12x;
 pub(crate) mod display;
 pub(crate) mod dsp;
-pub(crate) mod dstorage;
+pub mod dstorage;
 pub mod fidelityfx;
 #[path = "files_linux.rs"]
 pub mod files;
 pub(crate) mod gameinput;
+pub use gameinput::{rumble_strength, set_rumble_strength};
 pub(crate) mod gdi32;
 pub(crate) mod kernel;
 pub(crate) mod rpcrt4;
@@ -21,6 +22,8 @@ pub(crate) mod xg;
 pub(crate) mod xgame;
 pub(crate) mod xgameruntime;
 pub(crate) mod xgamesave;
+pub use xgamesave::benchmark::{benchmark_autosave, install_experiment_profile};
+pub use xgamesave::import::{ImportedSaves, import_saves};
 pub(crate) mod xgameui;
 pub(crate) mod xmem;
 pub(crate) mod xnetworking;

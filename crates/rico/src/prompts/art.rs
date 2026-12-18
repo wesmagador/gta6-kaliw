@@ -44,9 +44,36 @@ pub(crate) fn find(name: &str) -> Option<&'static Art> {
     super::art_data::ARTS.iter().find(|art| art.name == name)
 }
 
+// Two rows in the original icon cell. Draw the arrows as shapes so
+// they do not depend on the title font containing arrow glyphs.
+static LIFT: Art = Art {
+    name: "Lift",
+    layers: &[
+        Layer::Fill(BLACK, &[(0, 100), (100, 0), (1180, 0), (1280, 100),
+            (1280, 1180), (1180, 1280), (100, 1280), (0, 1180)]),
+        Layer::Fill(WHITE, &[(48, 120), (120, 48), (1160, 48), (1232, 120),
+            (1232, 612), (48, 612)]),
+        Layer::Fill(WHITE, &[(48, 668), (1232, 668), (1232, 1160), (1160, 1232),
+            (120, 1232), (48, 1160)]),
+        Layer::Fill(BLACK, &[(90, 342), (242, 142), (394, 342), (300, 342),
+            (300, 510), (184, 510), (184, 342)]),
+        Layer::Fill(BLACK, &[(90, 938), (242, 1138), (394, 938), (300, 938),
+            (300, 770), (184, 770), (184, 938)]),
+        Layer::Text {
+            colour: BLACK, text: "Ctrl", face: Face::Condensed,
+            cap: 340, centre: (803, 330), width_permille: 850,
+        },
+        Layer::Text {
+            colour: BLACK, text: "Shift", face: Face::Condensed,
+            cap: 340, centre: (803, 950), width_permille: 850,
+        },
+    ],
+};
+
 pub(crate) fn for_token(token: &str) -> Option<(&'static Art, Option<&str>)> {
     let named = |name: &str| find(name).map(|art| (art, None));
     match token {
+        "<LIFT>" => Some((&LIFT, None)),
         "<SPACE>" => named("Space"),
         "<ENTER>" => named("Enter"),
         "<BKSP>" => named("Backspace"),
@@ -60,13 +87,17 @@ pub(crate) fn for_token(token: &str) -> Option<(&'static Art, Option<&str>)> {
         "<RMB>" => named("Right click"),
         "<MMB>" => named("Middle click"),
         "<MOUSE>" => named("Mouse"),
-        "WASD" => named("WASD"),
+        "WASD" => match super::meaning(17)? {
+            super::Meaning::Art(name) => named(name),
+            super::Meaning::Key(token) => for_token(token),
+        },
         "<UP>" => named("Up"),
         "<DOWN>" => named("Down"),
         "<LEFT>" => named("Left"),
         "<RIGHT>" => named("Right"),
         "<WHEELUP>" => named("Wheel up"),
         "<WHEELDOWN>" => named("Wheel down"),
+        "<WHEELUD>" => named("Wheel up/down"),
         other if other.starts_with('<') || other.is_empty() => None,
         short if short.chars().count() <= 2 => find("Letter").map(|art| (art, Some(short))),
         word => find("Word").map(|art| (art, Some(word))),

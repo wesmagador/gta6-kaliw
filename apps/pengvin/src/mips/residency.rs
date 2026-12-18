@@ -78,7 +78,7 @@ fn hand_out_whole(
     handle
 }
 
-fn release_whole(t: &At, handle: u64, size: u32) -> Option<u32> {
+fn release_whole(t: &At, handle: u64, size: u32, batch: Option<&mut Vec<u64>>) -> Option<u32> {
     if !streamed::is_handle(handle) {
         warn(Warn::NotHandle, || {
             format!("a whole range given back is no handle ({handle:#x})")
@@ -90,7 +90,11 @@ fn release_whole(t: &At, handle: u64, size: u32) -> Option<u32> {
     }
     let counted = locked(&t.state.small).remove(&handle);
     locked(&t.state.cpu_read).remove(&handle);
-    (t.layer.release)(handle);
+    if let Some(batch) = batch {
+        batch.push(handle);
+    } else {
+        (t.layer.release)(handle);
+    }
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || {
@@ -109,7 +113,7 @@ fn release_whole(t: &At, handle: u64, size: u32) -> Option<u32> {
     }
 }
 
-fn release_in_place(t: &At, handle: u64) {
+fn release_in_place(t: &At, handle: u64, batch: Option<&mut Vec<u64>>) {
     if !streamed::is_handle(handle) {
         warn(Warn::NotHandle, || {
             format!("an in-place range given back is no handle ({handle:#x})")
@@ -120,7 +124,11 @@ fn release_in_place(t: &At, handle: u64) {
         return;
     }
     locked(&t.state.cpu_read).remove(&handle);
-    (t.layer.release)(handle);
+    if let Some(batch) = batch {
+        batch.push(handle);
+    } else {
+        (t.layer.release)(handle);
+    }
 }
 
 fn set_levels(t: &At, handle: u64, first: u32) {
@@ -167,17 +175,21 @@ fn update(t: &At, job: usize) -> Done<u64> {
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the title's lock.
     unsafe {
+        let mut releases = Vec::new();
         each_entry(job, |entry| {
             let levels = entry.levels();
             // 0x122D5C
             if (levels & 7) as u8 > (levels >> 61) as u8 {
                 let texinfo = entry.texinfo();
                 if levels < 1 << 61 || u64::from(t.class(texinfo).n()) < levels >> 61 {
-                    drop_levels(t, texinfo, entry, &mut counter)?;
+                    drop_levels(t, texinfo, entry, &mut counter, Some(&mut releases))?;
                 }
             }
             Ok(())
         })?;
+        if !releases.is_empty() {
+            (t.layer.release_batch)(&releases);
+        }
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x122DBB
@@ -185,6 +197,7 @@ fn update(t: &At, job: usize) -> Done<u64> {
         }
         each_entry(job, |entry| {
             let texinfo = entry.texinfo();
+            t.sync_slot_drop(texinfo);
             let class = t.class(texinfo);
             let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
             if cur >= w {
@@ -396,7 +409,13 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     (t.layer.issued)(handle);
 }
 
-fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) -> Done<()> {
+fn drop_levels(
+    t: &At,
+    texinfo: usize,
+    entry: Entry,
+    counter: &mut i32,
+    mut batch: Option<&mut Vec<u64>>,
+) -> Done<()> {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -422,7 +441,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) -> Done<
         let size = t.round_size(u32::from(class.pages(class.first(cur))) << 12);
         // 0x43C4F49
         let texture = slot.texture();
-        if let Some(bytes) = release_whole(t, memory(texture), size) {
+        if let Some(bytes) = release_whole(t, memory(texture), size, batch.as_deref_mut()) {
             *counter = counter.wrapping_sub(bytes as i32);
         }
         set_memory(texture, 0);
@@ -430,7 +449,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) -> Done<
     } else if w == 0 {
         // 0x43C4EC9
         let (dword8, memory) = (slot.dword8(), entry.memory());
-        free_texture_va(t, slot.texture());
+        free_texture_va(t, slot.texture(), batch);
         memory != 0 || dword8 != 0
     } else {
         // 0x43C4F6D
@@ -455,10 +474,10 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) -> Done<
     Ok(())
 }
 
-fn free_texture_va(t: &At, texture: u64) {
+fn free_texture_va(t: &At, texture: u64, batch: Option<&mut Vec<u64>>) {
     let handle = memory(texture);
     if handle != 0 {
-        release_in_place(t, handle);
+        release_in_place(t, handle, batch);
         set_memory(texture, 0);
     }
 }
@@ -495,7 +514,7 @@ fn release_levels_with(t: &At, texinfo: usize, entry: Entry) -> u64 {
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
         // 0x121EE7
         if let Some(bytes) =
-            release_whole(t, entry.memory(), size).or((!small(size)).then_some(size))
+            release_whole(t, entry.memory(), size, None).or((!small(size)).then_some(size))
             && bytes != 0
         {
             t.pool_release(u64::from(bytes));
@@ -514,7 +533,7 @@ fn release_levels_with(t: &At, texinfo: usize, entry: Entry) -> u64 {
             .wrapping_add(0xFFFF)
             & 0x3FFF_0000;
         // 0x121E56, 0x121E62
-        release_in_place(t, entry.memory());
+        release_in_place(t, entry.memory(), None);
         // 0x121E73
         t.pool_release(u64::from(bytes));
     }
@@ -636,12 +655,10 @@ pub(super) extern "win64" fn slot_free_memory(texinfo: u64, at_texture: u64) -> 
 }
 
 fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
-    // SAFETY: the title's slot field.
-    let texture = unsafe { get::<u64>(at_texture) };
+    // SAFETY: the title's slot field and texinfo.
+    let (texture, index) = unsafe { (get::<u64>(at_texture), get::<u16>(texinfo + 6)) };
     if memory(texture) != 0 {
         let class = t.class(texinfo);
-        // SAFETY: the title's texinfo.
-        let index = unsafe { get::<u16>(texinfo + 6) };
         let slot = t.slot(texinfo);
         let requested = u32::from(slot.requested());
         let in_place = if requested != 0 {
@@ -651,7 +668,7 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
         };
         if in_place {
             // 0x516B649
-            free_texture_va(t, texture);
+            free_texture_va(t, texture, None);
         } else {
             // SAFETY: the title's texinfo; `tex_mip_slot_requested_bytes_q(its first dword, slot
             // index)`.
@@ -665,7 +682,7 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
             let size = t.round_size(bytes);
             // 0x516B682
             let owner = slot.texture();
-            let given = release_whole(t, memory(owner), size).or((!small(size)).then_some(size));
+            let given = release_whole(t, memory(owner), size, None).or((!small(size)).then_some(size));
             set_memory(owner, 0);
             if let Some(bytes) = given
                 && bytes != 0
@@ -675,6 +692,7 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
             }
         }
     }
+    t.clear_slot_drop(texinfo, index);
     // SAFETY: as above; `tex_mip_slot_push_free_q(texinfo)`.
     unsafe {
         put::<u64>(at_texture, 0);
@@ -683,7 +701,125 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
     texture
 }
 
-pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 6] {
+impl At {
+    fn set_slot_drop(&self, slot_index: u16, drop: u8) {
+        if slot_index == 0 {
+            return;
+        }
+        let cell = &self.state.slot_drop[usize::from(slot_index)];
+        if cell.load(Ordering::Relaxed) != drop {
+            cell.store(drop, Ordering::Release);
+        }
+    }
+
+    fn slot_drop(&self, slot_index: u16) -> u8 {
+        self.state.slot_drop[usize::from(slot_index)].load(Ordering::Acquire)
+    }
+
+    fn record_detail_drop(&self, texinfo: usize, slot_index: u16, drop: u8) {
+        if drop != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            map.insert(texinfo, drop);
+            self.state
+                .texinfo_drop_len
+                .store(map.len(), Ordering::Release);
+        } else if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            if map.remove(&texinfo).is_some() {
+                self.state
+                    .texinfo_drop_len
+                    .store(map.len(), Ordering::Release);
+            }
+        }
+        self.set_slot_drop(slot_index, drop);
+    }
+
+    fn sync_slot_drop(&self, texinfo: usize) {
+        // SAFETY: the title's texinfo has its u16 slot index at +6.
+        let slot_index = unsafe { get::<u16>(texinfo + 6) };
+        if slot_index == 0 {
+            return;
+        }
+        let drop = if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            locked(&self.state.texinfo_drop)
+                .get(&texinfo)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.set_slot_drop(slot_index, drop);
+    }
+
+    fn clear_slot_drop(&self, texinfo: usize, slot_index: u16) {
+        self.set_slot_drop(slot_index, 0);
+        if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            if map.remove(&texinfo).is_some() {
+                self.state
+                    .texinfo_drop_len
+                    .store(map.len(), Ordering::Release);
+            }
+        }
+    }
+}
+
+/// In place of `tex_request_top_detail_q(request) -> code` 0x4DE7DA0: the title's code, `min(entries - 1, 3)`,
+/// less the levels [`set_texture_detail`] drops from a request of [`LOWERED_GROUP`]. Every request's code is clamped to
+/// it, so a texture asks for, holds and counts that many fewer top levels; one that has no levels to spare keeps its smallest.
+pub(super) extern "win64" fn top_detail(request: u32) -> u32 {
+    top_detail_with(at(), request, DETAIL_DROP.load(Ordering::Relaxed))
+}
+
+fn top_detail_with(t: &At, request: u32, detail_drop: u8) -> u32 {
+    // SAFETY: the title's request rows, and the 8-byte texinfo (+0 key, +6 slot) a live request names.
+    let (texinfo, key, slot_index) = unsafe {
+        let row =
+            get::<usize>(t.g(t.m.globals.request_rows) + 8 * ((request >> 15) & 0xFF) as usize);
+        let texinfo = row + 8 * (request & 0x7FFF) as usize;
+        (texinfo, get::<u32>(texinfo), get::<u16>(texinfo + 6))
+    };
+    let top = (t.class_of(key).entries().wrapping_sub(1) as u8).min(3);
+    let drop = if request >> 29 == LOWERED_GROUP {
+        detail_drop
+    } else {
+        0
+    };
+    t.record_detail_drop(texinfo, slot_index, drop);
+    u32::from(top.saturating_sub(drop))
+}
+
+/// Bits 29..32 of a request: the group texture detail lowers, three in four requests in the city. The other groups
+/// (the player's among them) wait for their full top level: lowered, the title shows a placeholder model in their place.
+const LOWERED_GROUP: u32 = 5;
+
+/// In place of `tex_mip_slot_is_ready_q(key, slot, code) -> ready` 0x55CC120: the title checks
+/// `min(entries, code + 1) <= min(requested, resident)`. When [`top_detail`] lowered this slot's
+/// texture by `drop`, the slot caps at `min(entries - 1, 3) - drop + 1` levels and can never
+/// satisfy an unclamped `code`, stalling callers that wait on it (such as the pause map's outfit
+/// preview). Clamp only by the drop actually applied to that slot so unlowered requests still wait
+/// for their full top level and settled slots do not stall after a runtime `texture_detail` rise.
+pub(super) extern "win64" fn mip_ready(key: u32, slot_index: u16, code: u8) -> u8 {
+    mip_ready_with(at(), key, slot_index, code)
+}
+
+fn mip_ready_with(t: &At, key: u32, slot_index: u16, code: u8) -> u8 {
+    // SAFETY: the title's slot table pointer and a live slot index from the caller's texinfo.
+    let slot = unsafe { Slot(get::<usize>(t.g(t.m.globals.slots)) + 16 * usize::from(slot_index)) };
+    let shown = slot.requested().min(slot.resident());
+    let entries = t.class_of(key).entries();
+    let want = entries.min(u32::from(code) + 1);
+    let drop = t.slot_drop(slot_index);
+    let need = if drop == 0 || entries == 0 {
+        want
+    } else {
+        let top = (entries.wrapping_sub(1) as u8).min(3);
+        want.min(u32::from(top.saturating_sub(drop)) + 1)
+    };
+    u8::from(need <= u32::from(shown))
+}
+
+pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 8] {
     [
         (
             "mips.residency_update",
@@ -711,6 +847,8 @@ pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 6] {
             &m.slot_free_memory,
             slot_free_memory as *const () as usize,
         ),
+        ("mips.top_detail", &m.top_detail, top_detail as *const () as usize),
+        ("mips.mip_ready", &m.mip_ready, mip_ready as *const () as usize),
     ]
 }
 

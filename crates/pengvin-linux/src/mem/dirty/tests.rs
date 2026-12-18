@@ -9,6 +9,31 @@ use crate::mem::{self, Owner, Place, Released};
 
 const N: usize = 16;
 
+#[test]
+fn fast_drain_requires_a_kernel_with_the_non_present_page_fix() {
+    for (release, supported) in [
+        ("6.7.0", false),
+        ("6.8.9", false),
+        ("6.8.9-1-arch", false),
+        ("6.9.0-rc1", false),
+        ("6.8", false),
+        ("7.0", false),
+        ("", false),
+        ("linux", false),
+        ("6.8.10", true),
+        ("6.8.10-1-arch", true),
+        ("6.9.0", true),
+        ("6.12.1-zen1-1-zen", true),
+        ("7.3.8", true),
+    ] {
+        assert_eq!(
+            kernel::fast_drain_release(release),
+            supported,
+            "{release:?}"
+        );
+    }
+}
+
 struct Pages(usize);
 
 impl Pages {
@@ -287,16 +312,15 @@ fn the_first_every_watch_reset_preserves_an_outstanding_kernel_write() {
 }
 
 fn in_fresh_watch_process(test: &str) -> bool {
-    const CHILD: &str = "PENGVIN_TEST_FRESH_EVERY_WATCH";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
+    const CHILD: &str = "own-process";
+    if std::env::args().any(|a| a == CHILD) {
         assert!(!faults::every_activated());
         return true;
     }
 
     let test_path = format!("mem::dirty::tests::{test}");
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test_path, "--ignored", "--test-threads=1"])
-        .env(CHILD, test)
+        .args(["--exact", &test_path, "--ignored", "--test-threads=1", CHILD])
         .output()
         .unwrap();
     assert!(
@@ -986,6 +1010,48 @@ fn a_kernel_walk_that_fails_gives_back_what_it_reset_and_says_why() {
     );
 }
 
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn a_drain_rearms_a_replacement_mapping_and_clears_its_writes() {
+    let _serial = serial();
+    let pages = Pages::watched(Faults::Afforded);
+    check_remap(&pages, drain, kernel::fast_drain_supported());
+    let fallback = |at, len| collect(at, len, true, usize::MAX, true, false);
+    check_remap(&pages, fallback, false);
+}
+
+fn check_remap(
+    pages: &Pages,
+    drain: impl Fn(usize, usize) -> Result<(Written, bool), Refusal>,
+    fast: bool,
+) {
+    reset(pages.0, N * PAGE).unwrap();
+    pages.write(&[1], 2);
+    map_over(
+        pages.at(5),
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+    );
+    pages.write(&[5], 3);
+    let (listed, every) = drain(pages.at(1), 6 * PAGE).unwrap();
+    assert!(!every);
+    if fast {
+        assert_eq!(
+            listed.pages,
+            (1..7).map(|p| pages.at(p)).collect::<Vec<_>>()
+        );
+        assert_eq!(listed.blind, 6);
+        assert_eq!(drain(pages.0, N * PAGE).unwrap().0.pages, [pages.at(5)]);
+    } else {
+        assert_eq!(listed.pages, [pages.at(1), pages.at(5)]);
+        assert_eq!(listed.blind, 0);
+    }
+    assert!(drain(pages.0, N * PAGE).unwrap().0.pages.is_empty());
+    pages.write(&[5], 4);
+    assert_eq!(drain(pages.0, N * PAGE).unwrap().0.pages, [pages.at(5)]);
+}
+
 fn word_at(base: usize, page: usize, k: usize) -> &'static AtomicU64 {
     // SAFETY: an aligned word of a committed page of the test, only ever used as an atomic.
     unsafe { AtomicU64::from_ptr((base + page * PAGE + 8 * k) as *mut u64) }
@@ -1244,4 +1310,84 @@ fn guarded_write_marks_fault_watched_page_dirty() {
 
     pages.driver_drops(3, 1);
     assert!(!write(pages.at(3), &payload));
+}
+
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn parallel_pagemap_scan_drains_and_resets_large_watched_range() {
+    let _serial = serial();
+    const SIZE: usize = 24 << 20;
+    let base = mem::reserve(Place::Anywhere, SIZE, 64 << 10, Owner::Title).unwrap();
+    mem::commit(base, SIZE, Access::ReadWrite).unwrap();
+    watch(base, Faults::Afforded).unwrap();
+    reset(base, SIZE).unwrap();
+
+    // Touch pages across multiple 2 MiB PMD boundaries (start, interior, and end).
+    let offsets = [
+        0,
+        PAGE,
+        (2 << 20) - PAGE,
+        2 << 20,
+        (9 << 20) + 3 * PAGE,
+        (16 << 20) + PAGE,
+        SIZE - PAGE,
+    ];
+    for &off in &offsets {
+        // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+        unsafe { ((base + off) as *mut u8).write_volatile(0x5A) };
+    }
+    let expected: Vec<usize> = offsets.iter().map(|&off| base + off).collect();
+
+    let (found, every) = drain(base, SIZE).unwrap();
+    assert!(!every);
+    assert_eq!(found.blind, 0);
+    assert_eq!(found.pages, expected, "parallel PMD-aligned drain must return exact sorted pages");
+
+    let (second, _) = drain(base, SIZE).unwrap();
+    assert_eq!(second.blind, 0);
+    assert!(second.pages.is_empty(), "parallel drain must write-protect drained pages");
+
+    // Also exercise the chunked parallel helper directly so multi-chunk reassembly is covered even
+    // on hosts with fewer than 4 hardware threads.
+    for &off in &offsets {
+        // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+        unsafe { ((base + off) as *mut u8).write_volatile(0xA5) };
+    }
+    let mut direct = Vec::new();
+    kernel::drain_parallel_for_test(base, base + SIZE, &mut direct).unwrap();
+    assert_eq!(direct, expected, "chunked parallel helper must preserve exact sorted order");
+
+    mem::release(base).unwrap();
+}
+
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn parallel_pagemap_scan_reports_blind_on_chunk_error() {
+    let _serial = serial();
+    const SIZE: usize = 24 << 20;
+    let base = mem::reserve(Place::Anywhere, SIZE, 64 << 10, Owner::Title).unwrap();
+    mem::commit(base, SIZE, Access::ReadWrite).unwrap();
+    watch(base, Faults::Afforded).unwrap();
+    reset(base, SIZE).unwrap();
+    // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+    unsafe { (base as *mut u8).write_volatile(0x33) };
+
+    struct ClearFail;
+    impl Drop for ClearFail {
+        fn drop(&mut self) {
+            FAIL_AFTER_WALK.store(false, Ordering::Relaxed);
+        }
+    }
+    FAIL_AFTER_WALK.store(true, Ordering::Relaxed);
+    let _clear = ClearFail;
+    let (found, every) = drain(base, SIZE).unwrap();
+    assert!(!every);
+    assert_eq!(
+        found.blind,
+        SIZE / PAGE,
+        "a failing parallel chunk must report the entire row blind so no reset chunk loses writes"
+    );
+    assert_eq!(found.pages.len(), SIZE / PAGE);
+
+    mem::release(base).unwrap();
 }

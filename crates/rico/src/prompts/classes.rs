@@ -18,9 +18,32 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 type Lookup = unsafe extern "win64" fn(usize, usize, usize, *const u8, usize) -> usize;
 
+/// The title's pictures of the two triggers.
+const TRIGGERS: [i32; 2] = [35, 37];
+
+/// Whether `number` is a trigger's prompt: its picture, or the cap of a mouse button that is its
+/// key (`caps`; -1: not drawn).
+fn is_trigger(number: i32, caps: [i32; 2]) -> bool {
+    TRIGGERS.contains(&number) || (number >= 0 && caps.contains(&number))
+}
+
 fn shown_as(number: i32) -> i32 {
+    if let Some(picture) = super::pressed_picture(number) {
+        return super::controller_picture(picture)
+            .or_else(|| super::control_scheme_picture(picture))
+            .unwrap_or(picture);
+    }
     if let Some(picture) = super::controller_picture(number) {
         return picture;
+    }
+    if let Some(picture) = super::control_scheme_picture(number) {
+        return picture;
+    }
+    if is_trigger(number, [-1; 2]) && crate::keyboard_events::typing_screen_up() {
+        crate::keyboard_events::note_trigger_prompt();
+        if let Some(typing) = super::typing_picture() {
+            return typing;
+        }
     }
     if matches!(number, 27 | 28)
         && let Some(cap) = super::lock_on_cap()
@@ -33,16 +56,35 @@ fn shown_as(number: i32) -> i32 {
             return w;
         }
     }
+    // A stick axis's picture in a vehicle (W/S, A/D art): the keys whose stick lines hold that axis
+    // there (the forklift's forks on Shift / Ctrl), when two keys do.
+    if let Some(code) = axis_picture_source(number)
+        && let Some(cap) = super::vehicle_stick_cap(code, None, crate::keyboard_events::vehicle_stick_keys(code))
+    {
+        return cap;
+    }
     if let Some((code, a, b)) = super::pad_source_of_picture(number) {
         // No key does it here: "?", so a missing binding shows.
         let unbound = super::unbound_cap();
-        return super::live_key_cap(code, a, b).unwrap_or(if unbound >= 0 {
-            unbound
-        } else {
-            number
+        return super::live_key_cap(code, a, b).unwrap_or_else(|| {
+            if unbound >= 0 {
+                super::log_unbound("class", number, code, a, b);
+                unbound
+            } else {
+                number
+            }
         });
     }
     number
+}
+
+/// The left stick's axis a whole-axis picture shows: 18 its Y (W/S), 19 its X (A/D).
+fn axis_picture_source(number: i32) -> Option<u32> {
+    match number {
+        18 => Some(0x3011),
+        19 => Some(0x3010),
+        _ => None,
+    }
 }
 
 /// A minigame's prompts fade out after it ends: its left-stick pictures keep its key this long.
@@ -63,6 +105,28 @@ fn minigame_lately() -> bool {
 fn live_shown(number: i32) -> i32 {
     type Kept = Vec<(i32, u8, std::time::Instant, i32)>;
     static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
+    // The typing test's letters change with every key: not kept. A trigger's prompt is its
+    // picture, or the cap of the mouse button that is its key.
+    if crate::keyboard_events::typing_screen_up()
+        && is_trigger(number, [super::key_cap_number("<RMB>"), super::key_cap_number("<LMB>")])
+    {
+        // The test is on only while this prompt is drawn: the screen's actions outlast it.
+        crate::keyboard_events::note_trigger_prompt();
+        if crate::keyboard_events::typing_on()
+            && let Some(typing) = super::typing_picture()
+        {
+            return typing;
+        }
+    }
+    // Opening the control scheme changes this picture without changing devices.
+    // Resolve it before the per-device cache so a key never sticks on the diagram.
+    if let Ok(cap) = u32::try_from(number)
+        && let Some(axis) = super::axis_pad_picture(cap)
+    {
+        return super::controller_picture(axis)
+            .or_else(|| super::control_scheme_picture(axis))
+            .unwrap_or(number);
+    }
     let pad = if !crate::keyboard_events::pad_first() {
         0u8
     } else if crate::keyboard_events::playstation() {
@@ -72,6 +136,15 @@ fn live_shown(number: i32) -> i32 {
     } else {
         1
     };
+    // The cache is keyed by picture and device, not by action. Never reuse
+    // quick equip's Tab for pickup, or cache the pickup key for the next LB.
+    if pad == 0 && super::title_icon(0x3008, 0, 0) == Some(number)
+        && super::control_scheme_picture(number).is_none()
+        && let Some(key) = crate::keyboard_events::pickup_picture_key(number as u32)
+        && let Some(cap) = super::key_cap_for_vk(key)
+    {
+        return cap;
+    }
     let now = std::time::Instant::now();
     {
         let kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
@@ -172,8 +245,7 @@ unsafe extern "win64" fn lookup(
             let live = name_for(&name[..at], number + super::LIVE_BASE as i32);
             (text, len) = (live.as_ptr(), live.len() - 1);
         } else if let Some((at, number)) = icon_number(name) {
-            // (Without a live icon for it, as with `dev.rico.live_prompts` off, the turned right stick
-            // is asked here: review of #1905.)
+            // (Without a live icon for it, the turned right stick is asked here: review of #1905.)
             if let Ok(n) = u32::try_from(number) {
                 crate::keyboard_events::note_prompt_picture(n);
             }
@@ -215,4 +287,17 @@ pub(super) unsafe fn install(base: usize) -> bool {
         ORIGINAL.store(original, Ordering::Relaxed);
     }
     placed.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_trigger;
+
+    #[test]
+    fn a_triggers_prompt_is_its_picture_or_its_mouse_buttons_cap() {
+        assert!(is_trigger(35, [-1; 2]) && is_trigger(37, [-1; 2]));
+        assert!(is_trigger(110, [110, 109]) && is_trigger(109, [110, 109]));
+        assert!(!is_trigger(30, [110, 109]));
+        assert!(!is_trigger(-1, [-1; 2]), "a cap not drawn is no prompt");
+    }
 }

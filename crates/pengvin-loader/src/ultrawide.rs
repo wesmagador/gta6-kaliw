@@ -12,8 +12,6 @@ mod rva {
     pub const RT_ALLOC_BRANCH2: usize = 0x193E202;
     pub const PAGE_POOL_INIT: usize = 0x1D488AC;
     pub const PAGE_POOL_RESERVE: usize = 0x5EB2780;
-    pub const PAGE_ARRAY_OLD: usize = 0x75EAEE0;
-    pub const PAGE_ARRAY_USERS: [usize; 4] = [0x2473FA4, 0x247407C, 0x24740EF, 0x5EB2790];
 
     pub const UI_PROJ_HOOK: usize = 0x4FA3227;
     pub const UI_PROJ_BACK_CMP: usize = 0x4FA322C;
@@ -126,11 +124,24 @@ mod rva {
 
 const HUD_SIZE_OFFSET: usize = 0x20;
 const HUD_MEM: usize = 0x2000;
-const PAGES_MEM: usize = 0x10_0000;
 pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static LIVE_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The applied output can differ from both the saved preset and the window.
+pub fn live_output_aspect() -> Option<f32> {
+    let aspect = f32::from_bits(LIVE_ASPECT.load(std::sync::atomic::Ordering::Acquire));
+    (aspect > 0.0).then_some(aspect)
+}
+
 static LIVE_UI_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn publish_layout(rx: u32, ry: u32, uh: u32) {
+    use std::sync::atomic::Ordering::Release;
+    LIVE_ASPECT.store((rx as f32 / ry as f32).to_bits(), Release);
+    LIVE_UI_HEIGHT.store(uh, Release);
+}
 
 /// Live scaled UI height in layout pixels (e.g. `2160` at `hud_scale=1.0`, `1600` at `hud_scale=1.35`).
 pub fn live_ui_height() -> Option<f32> {
@@ -139,6 +150,53 @@ pub fn live_ui_height() -> Option<f32> {
 }
 
 type Patch = (usize, Vec<u8>, Vec<u8>);
+
+/// What the boot patches were built with: a live size change rebuilds them for the new size, within what boot
+/// allocated (the title's back-buffer pools, page pool and render heaps are sized once, at boot).
+#[derive(Clone, Copy)]
+struct Boot {
+    native_render: bool,
+    fsr_active: bool,
+    px: u64,
+    ui_px: u64,
+    hud_addr: Option<usize>,
+    menu_cave: bool,
+}
+
+static BOOT: std::sync::Mutex<Option<Boot>> = std::sync::Mutex::new(None);
+
+/// The UI size the HUD scaling draws at for `rx`x`ry` (the output size when the HUD isn't scaled).
+fn ui_size(rx: u32, ry: u32, hud_scale: f64) -> (Option<f64>, u32, u32) {
+    let k = compute_hud_k(rx, ry, hud_scale);
+    let (uw, uh) = k.map_or((rx, ry), |k| ((rx as f64 * k).round() as u32, (ry as f64 * k).round() as u32));
+    (k, uw, uh)
+}
+
+/// Whether the boot patches can move to `rx`x`ry` while the title runs: no more pixels than boot sized the pools
+/// for, and the same HUD scaling shape (its stubs and the menu cave are there or not from boot on).
+pub fn live_size_fits(rx: u32, ry: u32, hud_scale: f64) -> bool {
+    let Some(boot) = *BOOT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    fits(&boot, rx, ry, hud_scale)
+}
+
+fn fits(boot: &Boot, rx: u32, ry: u32, hud_scale: f64) -> bool {
+    let (k, uw, uh) = ui_size(rx, ry, hud_scale);
+    u64::from(rx) * u64::from(ry) <= boot.px
+        && u64::from(uw) * u64::from(uh) <= boot.ui_px
+        && k.is_some() == boot.hud_addr.is_some()
+        && k.is_some_and(|k| k > 1.001) == boot.menu_cave
+}
+
+/// Moves the boot patches to `rx`x`ry` while the title runs. Every size the patches take is a fixed-width
+/// immediate in code of the same layout, so only those bytes are written: no jump or instruction changes.
+pub fn apply_live_size(base: usize, rx: u32, ry: u32, aspect_override: Option<f32>, hud_scale: f64) -> bool {
+    let Some(boot) = *BOOT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    if !fits(&boot, rx, ry, hud_scale) {
+        tracing::warn!("ultrawide: {rx}x{ry} doesn't fit what boot allocated; it applies on the next launch");
+        return false;
+    }
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, boot.native_render, boot.fsr_active, None, Some(boot))
+}
 
 fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
@@ -728,6 +786,7 @@ fn loading_art_cave() -> (Vec<u8>, usize) {
     (a.c, mode_at)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_boot_patches(
     base: usize,
     rx: u32,
@@ -736,14 +795,172 @@ pub fn apply_boot_patches(
     hud_scale: f64,
     native_render: bool,
     fsr_active: bool,
+    pool_min: Option<(u64, u64)>,
+) -> bool {
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, native_render, fsr_active, pool_min, None)
+}
+
+/// The patches that size the title's render heaps, 64K page pool and back-buffer pools: boot only, since the
+/// title allocates them once.
+#[allow(clippy::too_many_arguments)]
+fn boot_pools(
+    base: usize,
+    rx: u32,
+    ry: u32,
+    uw: u32,
+    uh: u32,
+    pool_px: Option<u64>,
+    pool_min: Option<(u64, u64)>,
+    patches: &mut Vec<Patch>,
+) -> bool {
+    let heap = |row: usize| rva::RT_HEAP_TABLE + row + 8 + 2 * 8;
+    let Some(x_cur) = read_img(base, heap(0x50), 8) else { return false };
+    let orig_x = u64::from_le_bytes(x_cur.clone().try_into().unwrap());
+    let mut x_size = orig_x;
+    const POOL_LIMIT: u64 = 0xfff0_0000;
+    if let Some(px) = pool_px {
+        let mut raw_size = (x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff;
+        if raw_size >= POOL_LIMIT && resolution::native_tall((rx, ry))
+            && let Some((mb, _)) = crate::pool_sizes::sized(u64::from(rx) * u64::from(ry))
+        {
+            raw_size = mb << 20;
+        }
+        x_size = raw_size.min(POOL_LIMIT);
+        // Only redirect RT allocator directly to title memory when > 4 GB (e.g. native 8K)
+        if raw_size >= POOL_LIMIT {
+            patches.push((rva::RT_ALLOC_BRANCH1, hex("7514"), hex("eb14")));
+            patches.push((rva::RT_ALLOC_BRANCH2, hex("742c"), hex("9090")));
+        }
+    }
+    if let Some((min_pool_2_mb, _)) = pool_min {
+        x_size = x_size.max((min_pool_2_mb << 20).min(POOL_LIMIT));
+    }
+    if x_size != orig_x {
+        patches.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
+    }
+    let Some(s_cur) = read_img(base, heap(0), 8) else { return false };
+    if u64::from_le_bytes(s_cur.clone().try_into().unwrap()) < x_size {
+        patches.push((heap(0), s_cur, x_size.to_le_bytes().to_vec()));
+    }
+
+    let min_transient_pages = pool_min.map_or(0, |(_, mb)| mb * 16);
+    if let Some(px) = pool_px {
+        let pages = ((STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).max(min_transient_pages))
+            .min(crate::transient_pages::ROOM_PAGES);
+        if pages > crate::transient_pages::room() {
+            tracing::warn!("ultrawide: the title's page array has no room for the page pool's {pages} pages");
+            return false;
+        }
+        let pages = pages as u32;
+        let mut c = vec![0x90; 7];
+        c.push(0xbe);
+        c.extend(pages.to_le_bytes());
+        c.extend(hex("4889f148c1e110e8"));
+        c.extend(rel(rva::PAGE_POOL_RESERVE, rva::PAGE_POOL_INIT + c.len() + 4));
+        patches.push((
+            rva::PAGE_POOL_INIT,
+            hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"),
+            c,
+        ));
+        tracing::info!("ultrawide: grew 64K page pool to {pages} pages ({} MB)", (pages as u64 * 64) / 1024);
+    } else if min_transient_pages > STOCK_POOL_PAGES as u64 {
+        if min_transient_pages > crate::transient_pages::room() {
+            tracing::warn!("ultrawide: the title's page array has no room for the page pool's {min_transient_pages} pages");
+            return false;
+        }
+        let mb = min_transient_pages / 16;
+        patches.push((
+            rva::PAGE_POOL_INIT,
+            crate::pool_sizes::TRANSIENT.bytes.to_vec(),
+            crate::pool_sizes::transient_code(mb),
+        ));
+        tracing::info!("ultrawide: grew 64K page pool to {min_transient_pages} pages ({mb} MB) for high graphics");
+    } else if read_img(base, rva::PAGE_POOL_INIT, 5) == Some(hex("b890120000")) {
+        patches.push((rva::PAGE_POOL_INIT, hex("b890120000"), hex("b8602c0000")));
+    }
+
+    let pool = (((rx as u64) * (ry as u64) * 8 + 0x200000 + 0xffff) & !0xffff) as u32;
+    let mut pool_s = ((((rx as u64) * (ry as u64) + (uw as u64) * (uh as u64)) * 12 + 0x200000 + 0xffff) & !0xffff)
+        .max(0x5200000) as u32;
+    let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
+    if crate::settings::settings().separate_ui {
+        let Ok(bytes) = u32::try_from(resolution::tiled_pool((rx, ry), (uw, uh))) else { return false };
+        pool_x = pool_x.max(bytes);
+        pool_s = pool_s.max(bytes);
+    }
+    let Some(cur_pool) = read_img(base, resolution::BACK_BUFFER_POOLS.at, 10) else { return false };
+    let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
+        let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
+        pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
+        pool_x = pool_x.max(cur_x);
+        if cur_x > 0x4000000 {
+            pool_x = pool_x.max(pool_s);
+        }
+        cur_pool
+    } else {
+        resolution::BACK_BUFFER_POOLS.bytes.to_vec()
+    };
+    let new_pool = resolution::pool_code(pool_s, pool_x);
+    if new_pool != expected_pool {
+        patches.push((resolution::BACK_BUFFER_POOLS.at, expected_pool, new_pool));
+    }
+    true
+}
+
+/// The live half of `patch_for_size`: only the bytes that differ from what is there are written, run by run.
+/// Refuses (writing nothing) when a run is more than an immediate's 8 bytes: then the code itself differs.
+fn write_changed_bytes(base: usize, patches: &[Patch], rx: u32, ry: u32, uh: u32) -> bool {
+    let mut runs = Vec::new();
+    for (site, _, new) in patches {
+        let Some(cur) = read_img(base, *site, new.len()) else { return false };
+        for (at, len) in changed_runs(&cur, new) {
+            if len > 8 {
+                tracing::warn!("ultrawide: live {rx}x{ry} would rewrite {len} bytes of code at +{:#x}; not applied", site + at);
+                return false;
+            }
+            runs.push((site + at, &new[at..at + len]));
+        }
+    }
+    for (at, bytes) in &runs {
+        if !write_img(base, *at, bytes) {
+            tracing::warn!("ultrawide: mprotect failed at +{at:#x}");
+            return false;
+        }
+    }
+    publish_layout(rx, ry, uh);
+    tracing::info!("ultrawide: live size {rx}x{ry}: {} values rewritten", runs.len());
+    true
+}
+
+/// The runs of bytes where `new` differs from `cur`, as (offset, length).
+pub(crate) fn changed_runs(cur: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in (0..new.len()).filter(|&i| cur[i] != new[i]) {
+        match runs.last_mut() {
+            Some((at, len)) if *at + *len == i => *len += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
+/// Builds the patches for `rx`x`ry` and writes them. At boot (`live` None) every site must hold the title's own
+/// bytes and the pools are sized here; live, the sites hold what boot wrote and the pools stay as boot made them.
+#[allow(clippy::too_many_arguments)]
+fn patch_for_size(
+    base: usize,
+    rx: u32,
+    ry: u32,
+    aspect_override: Option<f32>,
+    hud_scale: f64,
+    native_render: bool,
+    fsr_active: bool,
+    pool_min: Option<(u64, u64)>,
+    live: Option<Boot>,
 ) -> bool {
     let mut patches: Vec<Patch> = Vec::new();
     let (w, h) = (rx as f64, ry as f64);
-    let hud_k = compute_hud_k(rx, ry, hud_scale);
-    let (uw, uh) = hud_k.map_or((rx, ry), |k| {
-        ((w * k).round() as u32, (h * k).round() as u32)
-    });
-    LIVE_UI_HEIGHT.store(uh, std::sync::atomic::Ordering::Release);
+    let (hud_k, uw, uh) = ui_size(rx, ry, hud_scale);
 
     for i in 0..5usize {
         let at = rva::PRESET_TABLE + 16 * i;
@@ -767,87 +984,14 @@ pub fn apply_boot_patches(
     let render_px = (rx as u64) * (ry as u64) * if native_render { 9 } else { 4 } / 4;
     let ui_px = hud_k.map_or(0, |k| (w * k * h * k) as u64);
     let pool_px = (render_px > 3840 * 2160 || ui_px > 6450 * 2700).then_some(render_px.max(ui_px));
-
-    let heap = |row: usize| rva::RT_HEAP_TABLE + row + 8 + 2 * 8;
-    let Some(x_cur) = read_img(base, heap(0x50), 8) else { return false };
-    let mut x_size = u64::from_le_bytes(x_cur.clone().try_into().unwrap());
-    if let Some(px) = pool_px {
-        let raw_size = (x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff;
-        x_size = raw_size.min(0xfff0_0000);
-        patches.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
-        // Only redirect RT allocator directly to title memory when > 4 GB (e.g. native 8K)
-        if raw_size >= 0xfff0_0000 {
-            patches.push((rva::RT_ALLOC_BRANCH1, hex("7514"), hex("eb14")));
-            patches.push((rva::RT_ALLOC_BRANCH2, hex("742c"), hex("9090")));
-        }
-    }
-    let Some(s_cur) = read_img(base, heap(0), 8) else { return false };
-    if u64::from_le_bytes(s_cur.clone().try_into().unwrap()) < x_size {
-        patches.push((heap(0), s_cur, x_size.to_le_bytes().to_vec()));
-    }
-
-    if let Some(px) = pool_px {
-        if let Some(pages_addr) = alloc_near_image(base, PAGES_MEM) {
-            let pages_rva = pages_addr.wrapping_sub(base);
-            let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
-            let mut c = vec![0x90; 7];
-            c.push(0xbe);
-            c.extend(pages.to_le_bytes());
-            c.extend(hex("4889f148c1e110e8"));
-            c.extend(rel(rva::PAGE_POOL_RESERVE, rva::PAGE_POOL_INIT + c.len() + 4));
-            patches.push((
-                rva::PAGE_POOL_INIT,
-                hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"),
-                c,
-            ));
-            for d in rva::PAGE_ARRAY_USERS {
-                patches.push((
-                    d,
-                    rel(rva::PAGE_ARRAY_OLD, d + 4).to_vec(),
-                    rel(pages_rva, d + 4).to_vec(),
-                ));
-            }
-            tracing::info!(
-                "ultrawide: grew 64K page pool to {pages} pages ({} MB) @ {pages_addr:#x}",
-                (pages as u64 * 64) / 1024
-            );
-        } else {
-            tracing::warn!("ultrawide: alloc_near_image failed for page pool expansion");
-            return false;
-        }
-    } else if read_img(base, rva::PAGE_POOL_INIT, 5) == Some(hex("b890120000")) {
-        patches.push((rva::PAGE_POOL_INIT, hex("b890120000"), hex("b8602c0000")));
+    let mut hud_addr = live.and_then(|b| b.hud_addr);
+    if live.is_none() && !boot_pools(base, rx, ry, uw, uh, pool_px, pool_min, &mut patches) {
+        return false;
     }
 
     // 5. Series S FSR4 1080p guard (skip if our AMD Vulkan FSR4/3.1 will patch renderer 7)
     if !fsr_active && (rx, ry) != (1920, 1080) && read_img(base, rva::RENDERER_CMOV, 3) != Some(hex("909090")) {
         patches.push((rva::RENDERER_CMOV, hex("0f45c1"), hex("909090")));
-    }
-
-    let pool = (((rx as u64) * (ry as u64) * 8 + 0x200000 + 0xffff) & !0xffff) as u32;
-    let mut pool_s = ((((rx as u64) * (ry as u64) + (uw as u64) * (uh as u64)) * 12 + 0x200000 + 0xffff) & !0xffff)
-        .max(0x5200000) as u32;
-    let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
-    if separate {
-        let Ok(bytes) = u32::try_from(resolution::tiled_pool((rx, ry), (uw, uh))) else { return false };
-        pool_x = pool_x.max(bytes);
-        pool_s = pool_s.max(bytes);
-    }
-    let Some(cur_pool) = read_img(base, resolution::BACK_BUFFER_POOLS.at, 10) else { return false };
-    let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
-        let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
-        pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
-        pool_x = pool_x.max(cur_x);
-        if cur_x > 0x4000000 {
-            pool_x = pool_x.max(pool_s);
-        }
-        cur_pool
-    } else {
-        resolution::BACK_BUFFER_POOLS.bytes.to_vec()
-    };
-    let new_pool = resolution::pool_code(pool_s, pool_x);
-    if new_pool != expected_pool {
-        patches.push((resolution::BACK_BUFFER_POOLS.at, expected_pool, new_pool));
     }
 
     if !separate {
@@ -966,7 +1110,8 @@ pub fn apply_boot_patches(
     }
 
     if let Some(k) = hud_k {
-        if let Some(hud_addr) = alloc_near_image(base, HUD_MEM) {
+        hud_addr = hud_addr.or_else(|| alloc_near_image(base, HUD_MEM));
+        if let Some(hud_addr) = hud_addr {
             let hud_rva = hud_addr.wrapping_sub(base);
             ui_size_at = hud_rva + HUD_SIZE_OFFSET;
             let (code, mut sites) = hud_stubs(rx, ry, k, hud_rva);
@@ -981,16 +1126,18 @@ pub fn apply_boot_patches(
                 j.push(0x90);
                 patches.push((rva::SETVP, hex("56574883ec68"), j));
             }
-            tracing::info!(
+            if live.is_none() {
+                tracing::info!(
                 "ultrawide: armed 4K-proportion HUD/menu scaling k={k:.4} (ui={uw}x{uh}) @ {hud_addr:#x}"
-            );
+                );
+            }
         } else {
             tracing::warn!("ultrawide: alloc_near_image failed for HUD scale stubs");
             if separate { return false; }
         }
     }
 
-    if resolution::three_by_two((rx, ry)) && let Some(scale) = resolution::asked_render_scale() {
+    if live.is_none() && resolution::native_tall((rx, ry)) && let Some(scale) = resolution::asked_render_scale() {
         let site = &resolution::OWN_SCALE;
         patches.push((site.at, site.bytes.to_vec(), resolution::own_scale_code(scale)));
     }
@@ -1007,6 +1154,9 @@ pub fn apply_boot_patches(
     // Note: `.text` tail padding beyond VirtualSize (0x5F40966..0x5F409FF) is 0xCC on Windows
     // PE loaders (which copy SizeOfRawData) and 0x00 on native pengvin-loader (which copies
     // VirtualSize); accept all-0x00 when the expected cave is all-0xCC padding.
+    if live.is_some() {
+        return write_changed_bytes(base, &patches, rx, ry, uh);
+    }
     let mut bad = Vec::new();
     for (site, expected, _) in &patches {
         let actual = read_img(base, *site, expected.len());
@@ -1033,6 +1183,15 @@ pub fn apply_boot_patches(
             return false;
         }
     }
+    publish_layout(rx, ry, uh);
+    *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
+        native_render,
+        fsr_active,
+        px: u64::from(rx) * u64::from(ry),
+        ui_px: u64::from(uw) * u64::from(uh),
+        hud_addr,
+        menu_cave: hud_k.is_some_and(|k| k > 1.001),
+    });
     tracing::info!(
         separate,
         "ultrawide: applied {} patches for {rx}x{ry} (aspect={aspect:.4}, ui={uw}x{uh}, hud_k={hud_k:?}, native_pool={}, fsr={fsr_active})",
@@ -1040,4 +1199,106 @@ pub fn apply_boot_patches(
         pool_px.is_some()
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A live size change writes only the values in the code: for any two sizes the generated code has the same
+    /// length and differs in runs no longer than an 8-byte immediate.
+    #[test]
+    fn the_generated_code_of_two_sizes_differs_only_in_values() {
+        let sizes = [(3440, 1440), (2560, 1080), (1720, 720), (1920, 804), (5120, 1440), (1280, 540)];
+        for (a, b) in sizes.iter().flat_map(|a| sizes.iter().map(move |b| (*a, *b))) {
+            let name = format!("{}x{} -> {}x{}", a.0, a.1, b.0, b.1);
+            let pair = |(w, h): (u32, u32)| -> Vec<Vec<u8>> {
+                let k = compute_hud_k(w, h, 1.0).unwrap_or(1.0);
+                let (hud, sites) = hud_stubs(w, h, k, 0x7000_0000);
+                let mut code = vec![resolution::output_code(w, h), ui_proj_cave(w as f64, h as f64), menu_cave(w, h, k, 0x1234), hud];
+                code.extend(sites.into_iter().map(|(_, _, new)| new));
+                code
+            };
+            for (i, (x, y)) in pair(a).iter().zip(pair(b)).enumerate() {
+                assert_eq!(x.len(), y.len(), "case {name}: piece {i} length");
+                let long = changed_runs(x, &y).into_iter().find(|&(_, len)| len > 8);
+                assert_eq!(long, None, "case {name}: piece {i} rewrites code");
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_size_fits_only_within_what_boot_allocated() {
+        let boot = |(w, h): (u32, u32)| {
+            let (k, uw, uh) = ui_size(w, h, 1.0);
+            Boot {
+                native_render: true,
+                fsr_active: false,
+                px: u64::from(w) * u64::from(h),
+                ui_px: u64::from(uw) * u64::from(uh),
+                hud_addr: k.map(|_| 0x7000_0000),
+                menu_cave: k.is_some_and(|k| k > 1.001),
+            }
+        };
+        let cases = [
+            ("smaller, same aspect", (3440, 1440), (2560, 1080), true),
+            ("the same size", (3440, 1440), (3440, 1440), true),
+            ("bigger than boot", (2560, 1080), (3440, 1440), false),
+            ("smaller 16:9 on a 21:9 boot", (3440, 1440), (1920, 1080), true),
+        ];
+        for (name, at_boot, live, want) in cases {
+            assert_eq!(fits(&boot(at_boot), live.0, live.1, 1.0), want, "case {name}");
+        }
+        // The pools bound it even where the UI's own size would fit.
+        let roomy_ui = Boot { ui_px: u64::MAX, ..boot((2560, 1080)) };
+        assert!(!fits(&roomy_ui, 3440, 1440, 1.0), "output bigger than the boot pools");
+
+        // The HUD's shape is set at boot: a scaled HUD's stubs, and the menu cave of a HUD drawn above 1x.
+        // 3440x1440 draws its UI at 1.5x of 1x HUD; 3840x2160 at 1x, so a HUD of 1.5 shrinks it.
+        let hud_boot = |(w, h): (u32, u32), hud: f64| {
+            let (k, uw, uh) = ui_size(w, h, hud);
+            let shape = Boot { hud_addr: k.map(|_| 0x7000_0000), menu_cave: k.is_some_and(|k| k > 1.001), ..boot((w, h)) };
+            Boot { ui_px: u64::from(uw) * u64::from(uh), ..shape }
+        };
+        let roomy = |b: Boot| Boot { ui_px: u64::MAX, ..b };
+        let hud_cases = [
+            ("the boot's own HUD scale", hud_boot((3440, 1440), 1.0), (3440, 1440, 1.0), true),
+            ("a bigger UI than boot drew", hud_boot((3440, 1440), 1.0), (3440, 1440, 0.8), false),
+            ("HUD scaled only after boot", roomy(hud_boot((3840, 2160), 1.0)), (3840, 2160, 1.5), false),
+            ("menu cave only after boot", roomy(hud_boot((3840, 2160), 1.5)), (3840, 2160, 0.8), false),
+        ];
+        for (name, at_boot, (w, h, hud), want) in hud_cases {
+            assert_eq!(fits(&at_boot, w, h, hud), want, "case {name}");
+        }
+    }
+
+    /// When the page array could not be moved, the stock array holds fewer pages than the high-graphics minimum:
+    /// boot refuses to size the page pool past it instead of queueing a pool the array cannot index.
+    #[test]
+    fn a_high_graphics_page_pool_beyond_the_stock_array_is_refused() {
+        let (_, transient_mb) = crate::pool_sizes::high_graphics_minimum();
+        assert!(transient_mb * 16 > crate::transient_pages::room(), "the stock array must be too small");
+        // Zeroed pages up to the last site `boot_pools` reads, with the title's page pool code in place.
+        let mut image = vec![0u8; rva::RT_HEAP_TABLE + 0x100];
+        let init = crate::pool_sizes::TRANSIENT.bytes;
+        image[rva::PAGE_POOL_INIT..rva::PAGE_POOL_INIT + init.len()].copy_from_slice(init);
+
+        let mut patches = Vec::new();
+        let sized = boot_pools(
+            image.as_ptr() as usize,
+            1920,
+            1200,
+            3840,
+            2160,
+            None,
+            Some(crate::pool_sizes::high_graphics_minimum()),
+            &mut patches,
+        );
+
+        assert!(!sized, "an oversized page pool was accepted");
+        assert!(
+            patches.iter().all(|(at, _, _)| *at != rva::PAGE_POOL_INIT),
+            "the page pool was queued"
+        );
+    }
 }

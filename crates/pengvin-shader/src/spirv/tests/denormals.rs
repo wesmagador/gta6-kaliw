@@ -324,6 +324,10 @@ fn mixed_fma_flushes_its_single_precision_sources_and_result() {
     for inputs in [[1, 0x7f7f_ffff, 0], [0x9e80_0000, 0x2000_0000, 0]] {
         agrees("v_fma_mix_f32", &inputs, 1, std::slice::from_ref(&mix), nvidia());
     }
+    let partial = Target { partial_hw_f32_flush: true, ..nvidia() };
+    let mods = Mods { clamp: true, opsel_hi: 0b110, opsel: 0b100, ..Mods::default() };
+    let mix = assemble("v_fma_mix_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(2)], mods).unwrap();
+    agrees("v_fma_mix_f32", &[0x8000_0000, 0x8000_3c00], 1, &[mix], partial);
 }
 
 #[test]
@@ -387,7 +391,10 @@ fn the_flush_is_integer_operations_alone() {
         }
         n
     };
-    let (ours, theirs) = (count(&alone(&floor, nvidia())), count(&alone(&floor, Target::default())));
+    let (ours, theirs) = (
+        count(&alone(&floor, nvidia())),
+        count(&alone(&floor, Target { nvidia_shapes: true, ..Target::default() })),
+    );
     let mut added: Vec<(u32, i32)> = ours.iter().map(|(&op, &k)| (op, k - theirs.get(&op).copied().unwrap_or(0))).filter(|&(_, k)| k != 0).collect();
     added.sort_unstable();
     let declared = [(OP_CAPABILITY, -1), (OP_EXECUTION_MODE, -1)];
@@ -2151,4 +2158,75 @@ fn fma_mix_f32_all_f16_skips_settle_and_mixed_joins_fused_group() {
             "clamped mixed v_fma_mix_f32 {inputs:08x?}"
         );
     }
+}
+
+#[test]
+fn masked_wave32_readfirstlane_rejoins_the_subgroup_before_broadcast() {
+    let target = Target { partial_hw_f32_flush: true, ..nvidia() };
+    let ops = [
+        assemble("v_cmpx_eq_i32", None, &[Arg::Code(132), Arg::V(0)], Mods::default()).unwrap(),
+        mov(1, 42),
+        assemble("v_readfirstlane_b32", Some(Arg::S(4)), &[Arg::V(1)], Mods::default()).unwrap(),
+    ];
+    let words = module(&[], 1, &ops, true, target);
+    let insts = spirv_insts(&words);
+    let read = insts.iter().position(|&(op, _)| op == OP_GROUP_NON_UNIFORM_BROADCAST).unwrap();
+    let scope = insts[read].1[2];
+    let ty = insts[read].1[0];
+    let zero = insts.iter().find(|&&(op, a)| op == OP_CONSTANT && a[0] == ty && a[2] == 0).unwrap().1[1];
+    let mut block = insts[..read].iter().rev().take_while(|(op, _)| *op != OP_LABEL);
+    assert!(block.any(|&(op, a)| op == OP_CONTROL_BARRIER && a == [scope, scope, zero]));
+}
+
+#[test]
+fn omod_skips_negative_zero_canonicalization_only_when_zero_sign_is_unobserved() {
+    let rdna2 = Target {
+        gfx: super::super::HostGfx::Gfx10_3,
+        ..Target::default()
+    };
+    let has_neg_zero_cmp = |words: &[u32]| {
+        let neg_zero_ids: Vec<u32> = spirv_insts(words)
+            .into_iter()
+            .filter(|&(op, a)| op == OP_CONSTANT && a.get(2) == Some(&0x8000_0000))
+            .map(|(_, a)| a[1])
+            .collect();
+        spirv_insts(words).into_iter().any(|(op, a)| {
+            op == OP_I_EQUAL && a[2..].iter().any(|id| neg_zero_ids.contains(id))
+        })
+    };
+
+    // Unobserved zero sign: `v_add_f32 v2, v1, v1 div:2` consumed only by `v_add_f32 v0, v2, 1.0`.
+    let unobserved = [
+        assemble(
+            "v_add_f32",
+            Some(Arg::V(2)),
+            &[Arg::V(1), Arg::V(1)],
+            Mods { omod: 3, ..Mods::default() },
+        )
+        .unwrap(),
+        assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::Code(242)], Mods::default()).unwrap(),
+    ];
+    let w_unobs = module(&[0], 1, &unobserved, true, rdna2);
+    assert!(
+        !has_neg_zero_cmp(&w_unobs),
+        "omod must elide `-0.0` canonicalization when all consumers ignore zero sign"
+    );
+    assert_eq!(stored(&w_unobs, &[0x8000_0000]), model(&[0x8000_0000], 1, &unobserved));
+
+    // Observed zero sign: `v_add_f32 v0, v1, v1 div:2` stored directly must canonicalize `-0.0 -> +0.0`.
+    let observed = [
+        assemble(
+            "v_add_f32",
+            Some(Arg::V(0)),
+            &[Arg::V(1), Arg::V(1)],
+            Mods { omod: 3, ..Mods::default() },
+        )
+        .unwrap(),
+    ];
+    let w_obs = module(&[0], 1, &observed, true, rdna2);
+    assert!(
+        has_neg_zero_cmp(&w_obs),
+        "omod must keep `-0.0` canonicalization when zero sign is observable"
+    );
+    assert_eq!(stored(&w_obs, &[0x8000_0000]), 0);
 }

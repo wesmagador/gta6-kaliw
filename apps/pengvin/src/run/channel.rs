@@ -27,25 +27,39 @@ use serde::{Deserialize, Serialize};
 
 use super::session::ResultsPresentation;
 use crate::benchmark::{
-    Event, EventKind, FocusLoss, Gtt, HudSamplerSpan, MonotonicNs, RouteHash, RunOutcome, Segment,
+    Event, EventKind, FocusLoss, HudSamplerSpan, MonotonicNs, RouteHash, RunOutcome, Segment,
     measured_hud_levels,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Progress {
-    pub done: u64,
-    pub total: u64,
-    pub compiled: u64,
-    pub cached: u64,
-    pub failed: u64,
-    pub seconds: u64,
-}
+pub use pengvin_core::measurement::Progress;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
-    Performance { batch: Box<pengvin_gpu::light::Batch> },
-    BenchmarkPrepare { request: u64 },
+    Coverage {
+        first: bool,
+        all: bool,
+        poisoned: Option<String>,
+    },
+    Readings {
+        data: pengvin_core::measurement::Readings,
+    },
+    Probed {
+        hash: Option<String>,
+        micros: u64,
+        peak_ram: u64,
+        cached: bool,
+    },
+    Performance {
+        batch: Box<pengvin_gpu::light::Batch>,
+    },
+    Dispatches {
+        rows: Vec<[u64; 6]>,
+        paths: Vec<pengvin_core::measurement::ComputePath>,
+    },
+    BenchmarkPrepare {
+        request: u64,
+    },
     BenchmarkRun {
         run_id: String,
         payload: Box<Message>,
@@ -60,8 +74,6 @@ pub enum Message {
     BenchmarkStartupTimedOut,
     /// The title lost a run before its flush was written: the host ends that attempt with what it has.
     BenchmarkAbandoned,
-    /// Sent at a run's start: whether the display or pacing the PengVIn page applied differs from boot.
-    BenchmarkDisplayChanged { changed: bool },
     BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
     Started,
     Progress(Progress),
@@ -69,6 +81,10 @@ pub enum Message {
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    View(pengvin_core::measurement::view::View),
+    RouteMarker { at_us: u64 },
+    RouteProgress { permille: u32 },
+    Dwell { entering: bool, at_us: u64 },
     RouteDone,
     RouteLost { why: String },
     BenchmarkRoute {
@@ -94,12 +110,6 @@ pub enum Message {
     BenchmarkEvent {
         event: Event,
     },
-    BenchmarkMemory {
-        event: Event,
-        psi: Option<f64>,
-        vram: Option<f64>,
-        gtt: Option<Gtt>,
-    },
     BenchmarkFlush {
         seq: u64,
         at_ns: MonotonicNs,
@@ -113,6 +123,27 @@ pub struct Channel(Mutex<File>);
 impl Channel {
     pub fn adopt(fd: RawFd) -> Self {
         Self(Mutex::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+    }
+
+    pub fn flush_instruments(&self) {
+        use pengvin_core::measurement::{Readings, instruments};
+        let data = instruments::drain();
+        if data.rows.is_empty() {
+            if data.dropped > 0 {
+                self.send(&Message::Readings { data });
+            }
+            return;
+        }
+        for (i, rows) in data.rows.chunks(128).enumerate() {
+            let dropped = if i == 0 { data.dropped } else { 0 };
+            self.send(&Message::Readings {
+                data: Readings {
+                    rows: rows.to_vec(),
+                    dropped,
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     pub fn send(&self, message: &Message) {
@@ -223,12 +254,15 @@ struct Producer {
     origin: BenchmarkOrigin,
     lost: u64,
     presents: Vec<PresentSample>,
+    shown_presents: Vec<pengvin_gpu::frame::ShownPresent>,
     hud_samples: Vec<pengvin_gpu::frame::HudSample>,
     hud_sampler_incomplete: bool,
     boundaries: Vec<SegmentBoundary>,
     focus_losses: Vec<FocusLoss>,
     measured: bool,
     upscaling: Option<(pengvin_gpu::upscaler::Dispatch, u64)>,
+    rush_hour: bool,
+    peak_vram: Option<u64>,
     next_memory: Instant,
     sampling: bool,
     /// Whether frame generation served the title when sampling stopped: it may resume after.
@@ -239,12 +273,10 @@ struct Producer {
 }
 
 pub(crate) fn install_benchmark(
-    origin_ns: u64,
-    ack_fd: RawFd,
-    presentation: ResultsPresentation,
-    interactive: bool,
+    benchmark: &super::session::TitleBenchmark,
     channel: &'static Channel,
 ) -> anyhow::Result<()> {
+    let super::session::TitleBenchmark { origin_ns, ack_fd, presentation, interactive, boot_limit } = *benchmark;
     let ack = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ack_fd) });
     if unsafe { libc::fcntl(ack_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -272,6 +304,7 @@ pub(crate) fn install_benchmark(
     .ok_or_else(|| anyhow::anyhow!("benchmark child sink already installed"))?;
     install_benchmark_flight_hooks(BenchmarkFlightHooks {
         origin_ns,
+        boot_limit,
         route_hash,
         event: |_, _| {},
         accepted_presents,
@@ -426,6 +459,7 @@ fn absorb(run: &mut Producer, batch: Option<PresentSamples>) {
     run.lost += batch.newly_lost_events;
     run.hud_samples.extend(batch.hud_samples);
     run.hud_sampler_incomplete |= batch.hud_sampler_incomplete;
+    run.shown_presents.extend(batch.shown_presents);
     for sample in batch.samples {
         run.presents.push(sample);
         run.unsent.push(Message::BenchmarkEvent { event: sample.into() });
@@ -441,12 +475,15 @@ impl Producer {
             generated: None,
             lost: u64::from(!sampling),
             presents: Vec::new(),
+            shown_presents: Vec::new(),
             hud_samples: Vec::new(),
             hud_sampler_incomplete: !sampling,
             boundaries: Vec::new(),
             focus_losses: Vec::new(),
             measured: false,
             upscaling: None,
+            rush_hour: false,
+            peak_vram: None,
             next_memory: Instant::now(),
             no_present_progress: false,
             unsent: Vec::new(),
@@ -603,8 +640,9 @@ impl BenchmarkSink {
                     .filter(|run| run.id == id && run.measured)
                     && let Some(writing) = self.try_writing()
                 {
+                    run.peak_vram = run.peak_vram.max(sample.process_vram);
                     run.next_memory = Instant::now() + Duration::from_secs(1);
-                    let message = Message::BenchmarkMemory {
+                    let message = Message::BenchmarkEvent {
                         event: Event {
                             seq: next_seq(),
                             at_ns: self.elapsed(),
@@ -613,9 +651,6 @@ impl BenchmarkSink {
                                 vram_bytes: sample.process_vram,
                             },
                         },
-                        psi: sample.psi,
-                        vram: sample.vram,
-                        gtt: sample.gtt,
                     };
                     drop(state);
                     self.send_unlocked(writing, &id, vec![message]);
@@ -647,32 +682,33 @@ fn start_run(start: &BenchmarkStart<'_>) {
         return;
     }
     NEXT_SEQ.store(1, Ordering::Relaxed);
-    pengvin_core::hud::start_flight(benchmark_hud_now);
     let sampling = start_present_sampling(run_id, epoch, sink.origin_ns, next_seq);
     let mut run = Producer::new(run_id, origin, sampling);
     let hash = state.next_route.take();
+    run.rush_hour = hash
+        .as_ref()
+        .is_some_and(|hash| hash.0 == pengvin_loader::script_hook::builtin_benchmark_route_hash());
+    use pengvin_core::hud::Level;
+    pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
+    pengvin_core::hud::start_flight(
+        benchmark_hud_now,
+        if run.rush_hour {
+            Level::Mini
+        } else {
+            Level::Ultra
+        },
+    );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
         hash,
         launch,
         shader_object_cache: shader_object_cache.cloned(),
     });
-    let changed = display_changed(
-        pengvin_win32::window::fullscreen_changed(),
-        crate::pengvin_menu::enabled(),
-        crate::pengvin_menu::config::display_changed,
-    );
-    run.unsent.push(Message::BenchmarkDisplayChanged { changed });
     run.unsent.push(Message::BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics::current() });
     // Sent with the outbox, so the script thread does not write the channel at the run's start.
     run.unsent.push(Message::BenchmarkFrameGeneration { active: pengvin_gpu::frame_generation_running() });
     state.run = Some(run);
     sink.wake.notify_one();
-}
-
-/// Alt+Enter changes the window with the page off too; the page's own picks count only with it on.
-fn display_changed(window_changed: bool, page_on: bool, page_changed: impl FnOnce() -> bool) -> bool {
-    window_changed || (page_on && page_changed())
 }
 
 fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
@@ -696,7 +732,7 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             _ if !confirmed => String::new(),
             Provider::Fsr3 => format!("fsr3:{quality}"),
             Provider::Fsr4 => format!("fsr4:{quality}"),
-            Provider::Dlss => format!("dlss_m:{quality}"),
+            Provider::Dlss => format!("{}:{quality}", active.dlss().tag()),
             Provider::Xess => format!("xess:{quality}"),
             Provider::Unknown => String::new(),
         };
@@ -743,6 +779,17 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentEnded { segment } => Some((segment, false)),
                 _ => None,
             } {
+                if matches!(segment, BenchmarkSegment::Measured) {
+                    pengvin_gpu::frame::set_benchmark_measured(started);
+                    if crate::settings::get().display.ray_regeneration {
+                        use pengvin_gpu::external::rr;
+                        if started {
+                            rr::begin_measurement();
+                        } else if !rr::measurement_complete() {
+                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        }
+                    }
+                }
                 run.boundaries.push(SegmentBoundary {
                     segment: match segment {
                         BenchmarkSegment::Warmup => bench_stats::Segment::Warmup,
@@ -871,6 +918,7 @@ fn frozen_results(
             bench_stats::frame_intervals(presents, window).map(|(interval, sample)| FrameSample {
                 at_ns: interval.at_ns,
                 frame_ns: interval.frame_ns,
+                sim_to_present_ns: sample.timing.sim_to_present_ns,
                 cpu_busy_ns: sample.timing.cpu_busy_ns,
                 gpu_busy_ns: sample.timing.gpu_busy_ns,
                 segment: window.segment,
@@ -881,6 +929,7 @@ fn frozen_results(
         );
     }
     BenchmarkResults {
+        rush_hour: None,
         run_id: run_id.into(),
         origin,
         samples,
@@ -940,6 +989,7 @@ fn finish_run(run_id: &str) {
     let mut run = state.run.take().expect("matching benchmark run");
     let (samples, generated) = finish_sampling(&mut run, pengvin_gpu::frame_generation_running, stop_present_sampling);
     let hud_changes = pengvin_core::hud::flight_changes();
+    pengvin_gpu::frame::set_benchmark_uncapped(false);
     pengvin_core::hud::finish_flight();
     let job = FinishJob { run, silent, samples, hud_changes, generated };
     // A silent run ends the title right after, so it flushes before that; the card waits for nobody.
@@ -1021,6 +1071,7 @@ fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushPr
             .unwrap_or(BenchmarkExportAck::Failed),
     };
     let empty = || BenchmarkResults {
+        rush_hour: None,
         run_id: run_id.into(),
         origin,
         samples: Vec::new(),
@@ -1122,8 +1173,48 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
             }).collect()
         });
         sink.event(&mut run, sink.elapsed(), EventKind::HudRun { levels, sampler });
+        if !run.shown_presents.is_empty() {
+            let mut timestamps_ns: Vec<u64> = Vec::new();
+            let mut generated_count = 0u64;
+            let mut generated_known = true;
+            for sp in &run.shown_presents {
+                if sp.at_ns >= window.start_ns && sp.at_ns < window.end_ns {
+                    timestamps_ns.push(sp.at_ns);
+                    match sp.generated {
+                        Some(true) => generated_count += 1,
+                        Some(false) => {}
+                        None => generated_known = false,
+                    }
+                }
+            }
+            if !timestamps_ns.is_empty() {
+                timestamps_ns.sort_unstable();
+                sink.event(&mut run, sink.elapsed(), EventKind::ShownRun {
+                    timestamps_ns,
+                    generated_count: generated_known.then_some(generated_count),
+                });
+            }
+        }
     }
-    let results = frozen_results(&run_id, run.origin, &mut run.presents, &run.boundaries, hud_changes);
+    let mut results = frozen_results(
+        &run_id,
+        run.origin,
+        &mut run.presents,
+        &run.boundaries,
+        hud_changes,
+    );
+    if run.rush_hour
+        && let Some(&measured) = results
+            .windows
+            .iter()
+            .find(|w| w.segment == bench_stats::Segment::Measured)
+    {
+        results.rush_hour = Some(pengvin_core::measurement::rush_hour::breakdown(
+            &results.samples,
+            measured,
+            run.peak_vram,
+        ));
+    }
     tracing::info!(
         event = "benchmark_stats_frozen",
         run_id = %run_id,
@@ -1160,55 +1251,25 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     }
 }
 
-#[derive(Default)]
 struct Memory {
     ram: Option<u64>,
     process_vram: Option<u64>,
-    psi: Option<f64>,
-    vram: Option<f64>,
-    gtt: Option<Gtt>,
 }
 
 impl Memory {
     fn read() -> Self {
-        let mut sample = Self {
+        Self {
             ram: std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|text| kib(field(&text, "VmRSS:")?)),
-            psi: std::fs::read_to_string("/proc/pressure/memory")
-                .ok()
-                .and_then(|text| psi_some(&text)),
-            ..Self::default()
-        };
-        let mut card = None;
-        if let Some((name, clients)) = card_clients(pengvin_gpu::device_pci_pdev().as_deref()) {
-            let directory = Path::new("/sys/bus/pci/devices").join(&name);
-            sample.process_vram = clients
-                .values()
-                .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?));
-            sample.vram = budget_percent(&directory, "vram");
-            sample.gtt = budget_percent(&directory, "gtt").map(|percent| Gtt::Measured { percent });
-            card = Some(directory);
+            process_vram: card_clients(pengvin_gpu::device_pci_pdev().as_deref()).and_then(|(_, clients)| {
+                clients
+                    .values()
+                    .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
+            }),
         }
-        // The NVIDIA driver publishes no GTT budget and its `/dev/nvidia*` nodes carry no
-        // `drm-pdev`, so card_clients() alone cannot tell that GTT does not apply there. The
-        // Vulkan device answers when the sysfs directory or its vendor file is unavailable.
-        let vendor = card_vendor(card.as_deref(), pengvin_gpu::device_vendor_id);
-        if gtt_not_applicable(sample.gtt.is_some(), vendor) {
-            sample.gtt = Some(Gtt::NotApplicable);
-        }
-        // amdgpu publishes `mem_info_vram_*`; a proprietary NVIDIA driver does not, so fall back
-        // to the driver's budget for this process.
-        sample.vram = vram_percent(sample.vram, pengvin_gpu::device_memory_percent);
-        sample
     }
 }
-
-fn vram_percent(sysfs: Option<f64>, vulkan: impl FnOnce() -> Option<f64>) -> Option<f64> {
-    sysfs.or_else(vulkan)
-}
-
-const NVIDIA_VENDOR: u32 = 0x10de;
 
 /// Whether the card the process holds a node to is the Vulkan device the title runs on. A hybrid
 /// host can keep the display iGPU in fdinfo while the title runs on a discrete NVIDIA GPU whose
@@ -1216,20 +1277,6 @@ const NVIDIA_VENDOR: u32 = 0x10de;
 /// When the Vulkan slot is unknown (the backend is not up) the sysfs card stays the best guess.
 fn same_card(card: &str, vulkan: Option<&str>) -> bool {
     vulkan.is_none_or(|vulkan| vulkan == card)
-}
-
-/// GTT cannot be measured and does not apply on the proprietary NVIDIA driver.
-fn gtt_not_applicable(measured: bool, vendor: Option<u32>) -> bool {
-    !measured && vendor == Some(NVIDIA_VENDOR)
-}
-
-/// The card's PCI vendor: the kernel's sysfs attribute when the card was found, else the Vulkan
-/// device's vendor ID.
-fn card_vendor(directory: Option<&Path>, vulkan: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    let sysfs = directory
-        .and_then(|directory| std::fs::read_to_string(directory.join("vendor")).ok())
-        .and_then(|vendor| u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok());
-    sysfs.or_else(vulkan)
 }
 
 fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -1244,27 +1291,6 @@ fn kib(value: &str) -> Option<u64> {
         "KiB" | "kB" => number.checked_mul(1024),
         _ => None,
     }
-}
-
-fn psi_some(text: &str) -> Option<f64> {
-    let psi: f64 = field(text, "some ")?
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("avg10="))?
-        .parse()
-        .ok()?;
-    (psi.is_finite() && psi >= 0.0).then_some(psi)
-}
-
-fn budget_percent(directory: &Path, name: &str) -> Option<f64> {
-    let read = |field| {
-        std::fs::read_to_string(directory.join(format!("mem_info_{name}_{field}")))
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    };
-    let total = read("total")?;
-    (total > 0).then_some(100.0 * read("used")? as f64 / total as f64)
 }
 
 /// A character device on the card: a DRM node under `/dev/dri`, or one of the NVIDIA driver's
@@ -1345,7 +1371,7 @@ fn chosen_card<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::benchmark::{PresentOutcome, Verdict, stats};
+    use crate::benchmark::{PresentOutcome, stats};
     use pengvin_gpu::frame::PresentOutcome as GpuOutcome;
 
     /// A prepared sink writing to `path`, its acknowledgements read from `ack`; it never starts the pump.
@@ -1433,7 +1459,7 @@ mod tests {
     }
 
     fn no_samples() -> PresentSamples {
-        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, newly_lost_events: 0 }
+        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, shown_presents: Vec::new(), newly_lost_events: 0 }
     }
 
     #[test]
@@ -1497,6 +1523,7 @@ mod tests {
         // Act: the flush panics inside its own card.
         flush_shown(finish_job("run-no-card"), card, |job, _| {
             (card.show)(BenchmarkResults {
+                rush_hour: None,
                 run_id: job.run.id,
                 origin: BenchmarkOrigin::InGame,
                 samples: Vec::new(),
@@ -1668,20 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn the_display_check_counts_alt_enter_with_the_page_off() {
-        let cases = [
-            ("alt+enter, page off", true, false, false, true),
-            ("alt+enter, page on", true, true, false, true),
-            ("page pick", false, true, true, true),
-            ("page pick ignored with the page off", false, false, true, false),
-            ("nothing", false, true, false, false),
-        ];
-        for (case, window, page_on, page, want) in cases {
-            assert_eq!(display_changed(window, page_on, || page), want, "{case}");
-        }
-    }
-
-    #[test]
     fn a_selected_card_is_chosen_before_two_adapters_make_the_probe_ambiguous() {
         let igpu = "0000:00:02.0";
         let dgpu = "0000:03:00.0";
@@ -1725,6 +1738,7 @@ mod tests {
     #[test]
     fn a_silent_run_never_opens_the_results_screen() {
         let results = || pengvin_loader::script_hook::BenchmarkResults {
+            rush_hour: None,
             run_id: "fixture-1".into(),
             origin: BenchmarkOrigin::CommandLine,
             samples: Vec::new(),
@@ -1799,10 +1813,6 @@ mod tests {
         );
         assert_eq!(report.origin, BenchmarkOrigin::Landing);
 
-        assert_eq!(
-            crate::benchmark::validity::evaluate(&evidence).unwrap(),
-            Verdict::Yes
-        );
         assert_eq!(report.windows.len(), 3);
         assert_eq!(
             report
@@ -1812,7 +1822,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [16_000_000, 20_000_000]
         );
-        let export = stats::summarize(&evidence).unwrap().unwrap();
+        let export = stats::measured(&evidence).unwrap();
         let hud = bench_stats::segment_stats(&report.samples, bench_stats::Segment::Measured)
             .unwrap()
             .summary;
@@ -1834,45 +1844,6 @@ mod tests {
         ];
         for (name, path, want) in cases {
             assert_eq!(is_gpu_node(Path::new(path)), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_gpu_vendor_comes_from_sysfs_or_the_vulkan_device() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("vendor"), "0x10de\n").unwrap();
-        let cases = [
-            ("the sysfs card knows", Some(directory.path()), Some(0x1002), Some(0x10de)),
-            ("no sysfs card, the Vulkan device knows", None, Some(0x10de), Some(0x10de)),
-            ("nothing knows", None, None, None),
-        ];
-        for (name, card, vulkan, want) in cases {
-            assert_eq!(card_vendor(card, || vulkan), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn nvidia_gtt_is_not_applicable_even_without_a_sysfs_card() {
-        let cases = [
-            ("NVIDIA, no GTT to measure", false, Some(NVIDIA_VENDOR), true),
-            ("NVIDIA, a GTT budget exists", true, Some(NVIDIA_VENDOR), false),
-            ("AMD", false, Some(0x1002), false),
-            ("vendor unknown", false, None, false),
-        ];
-        for (name, measured, vendor, want) in cases {
-            assert_eq!(gtt_not_applicable(measured, vendor), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn vram_uses_the_amdgpu_counter_first_and_the_vulkan_budget_when_it_is_missing() {
-        let cases = [
-            ("amdgpu counter", Some(42.0), Some(7.0), Some(42.0)),
-            ("vulkan budget", None, Some(7.0), Some(7.0)),
-            ("neither", None, None, None),
-        ];
-        for (name, sysfs, vulkan, want) in cases {
-            assert_eq!(vram_percent(sysfs, || vulkan), want, "case {name}");
         }
     }
 }

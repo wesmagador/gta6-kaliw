@@ -1,4 +1,3 @@
-
 use std::collections::{HashMap, HashSet};
 
 use crate::gfx::{self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite};
@@ -212,17 +211,26 @@ fn token_for_pad(code: u32) -> Option<&'static str> {
 }
 
 const KEY_CAP_BASE: u32 = 100;
-const CONTROLLER_BASE: u32 = 200;
+const CONTROLLER_BASE: u32 = 600;
 const KEY_ART_BASE: u32 = 300;
+const CAP_ART_BASE: u32 = 700;
+const _: () = assert!(CAP_ART_BASE + KEY_CAP_BASE + KEY_CAPS.len() as u32 <= LIVE_BASE);
+const _: () = assert!(KEY_CAP_BASE + KEY_CAPS.len() as u32 <= KEY_ART_BASE);
 static KEY_ART: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
-pub(crate) fn built_as(number: i32) -> i32 {
+/// A live icon must build the drawing, since placing its own class would
+/// create another live icon inside it.
+fn drawing(number: i32, redrawn: &[u32]) -> i32 {
     match u32::try_from(number) {
-        Ok(n) if KEY_ART.read().is_ok_and(|art| art.binary_search(&n).is_ok()) => {
-            (KEY_ART_BASE + n) as i32
-        }
+        Ok(n) if is_key_cap(n) => (CAP_ART_BASE + n) as i32,
+        Ok(n) if redrawn.binary_search(&n).is_ok() => (KEY_ART_BASE + n) as i32,
         _ => number,
     }
+}
+
+pub(crate) fn built_as(number: i32) -> i32 {
+    let art = KEY_ART.read().ok();
+    drawing(number, art.as_deref().map_or(&[], Vec::as_slice))
 }
 
 const PLAYSTATION_BASE: u32 = 400;
@@ -232,11 +240,14 @@ const NINTENDO_BASE: u32 = 500;
 static NINTENDO_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 pub(crate) const LIVE_BASE: u32 = 1000;
 
-static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
-
-fn live_prompts_on() -> bool {
-    crate::settings::settings().rico.live_prompts
+/// What a trigger's prompt shows while the typing test is on: the key to press next, as any key
+/// prompt does (the word itself is on the HUD's panel).
+pub(crate) fn typing_picture() -> Option<i32> {
+    let left = crate::keyboard_events::typing_left()?;
+    Some(key_cap_number(left.get(..1)?)).filter(|&cap| cap >= 0)
 }
+
+static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
 pub(crate) fn is_live(number: u32) -> bool {
     LIVE_ICONS.read().is_ok_and(|live| live.binary_search(&number).is_ok())
@@ -249,6 +260,16 @@ fn remember_cap_key(cap: u32, vk: u32) {
     match held.iter_mut().find(|(c, _)| *c == cap) {
         Some(entry) => entry.1 = vk,
         None => held.push((cap, vk)),
+    }
+}
+
+// Whole-axis caps have no single key in CAP_KEYS. Recover the original
+// stick picture on a device switch or the controller diagram.
+fn axis_pad_picture(cap: u32) -> Option<i32> {
+    match *KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)? {
+        "<WHEELUD>" => title_icon(0x3013, 0, 0),
+        "<LIFT>" => title_icon(0x3011, 0, 0),
+        _ => None,
     }
 }
 
@@ -268,7 +289,34 @@ pub(crate) fn controller_picture_for_cap(cap: u32) -> Option<i32> {
     let source = action::cap_action(cap)
         .and_then(crate::keyboard_events::first_pad_source)
         .or_else(|| crate::keyboard_events::pad_source_of_key(vk))?;
-    title_icon(source, 0, 0).and_then(controller_picture)
+    title_icon(source, 0, 0).and_then(pressed_art)
+}
+
+fn pressed_art(number: i32) -> Option<i32> {
+    match pressed_picture(number) {
+        Some(cap) if u32::try_from(cap).is_ok_and(is_key_cap) => Some(cap),
+        picture => controller_picture(picture.unwrap_or(number)),
+    }
+}
+
+pub(crate) fn pressed_picture(number: i32) -> Option<i32> {
+    use crate::pad::layout::{self, Button};
+    if !crate::keyboard_events::pad_first() {
+        return None;
+    }
+    let asked = u32::try_from(number).ok()?;
+    let to = ICONS.iter().find_map(|&(n, controls)| match controls {
+        [control] if n == asked => Button::of_control(*control),
+        _ => None,
+    })?;
+    match layout::pressed_by(to) {
+        Some(from) if from == to => None,
+        Some(from) => {
+            let control = from.control()?;
+            ICONS.iter().find(|(_, controls)| *controls == [control]).map(|&(n, _)| n as i32)
+        }
+        None => Some(unbound_cap()).filter(|&cap| cap >= 0),
+    }
 }
 
 pub(crate) fn is_key_cap(number: u32) -> bool {
@@ -298,12 +346,23 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
         0x3010..=0x3013 if (a | b) & 1 != 0 => Some(a & 1 == 0),
         _ => return None,
     };
+    // In a vehicle the left stick's axes are the keys whose stick lines hold them (the forklift's
+    // MOVE FORKS showed W/S, which drive: the forks are Shift / Ctrl).
+    if let Some(cap) = vehicle_stick_cap(code, negative, crate::keyboard_events::vehicle_stick_keys(code)) {
+        return Some(cap);
+    }
     // The prompt's own action's key, when its maker named an action with one; else the key of
     // the source's first active action that has one, which may drive another action.
     let vk = action::source_action(code, a, b)
-        .and_then(crate::keyboard_events::own_key_of)
+        .and_then(|id| crate::keyboard_events::key_of_action(id, code, negative))
         .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative));
-    let Some(vk) = vk else {
+    let vk = vk.map(|vk| movement_key_for_left_stick(code, negative, vk));
+    if let Some(None) = vk {
+        // A left-stick prompt with no direction: the movement keys' art (WASD).
+        return token_for_pad(code).and_then(number_for_token).map(|n| n as i32);
+    }
+    let vk = vk.flatten();
+    let Some(vk) = vk.filter(|&vk| !numpad_on_right_stick(code, vk)) else {
         // The mouse is the right stick: a right-stick prompt no key drives shows the mouse.
         return mouse_cap_for(code);
     };
@@ -311,11 +370,61 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
     (cap >= 0).then_some(cap)
 }
 
-/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn.
+/// A numpad key found for a right-stick prompt: the numpad is only the right stick's spare (its
+/// native lines end on the scripts' right axes), the mouse is the stick. A lock-picking ring
+/// showed "Num 5" (INPUT_SCRIPT_RIGHT_AXIS_Y's key) where the mouse turns it.
+fn numpad_on_right_stick(code: u32, vk: u32) -> bool {
+    matches!(code, 0x3012 | 0x3013) && (0x60..=0x69).contains(&vk)
+}
+
+/// The cap for a vehicle's left-stick prompt from the keys holding its axis (`keys`: negative,
+/// positive): a direction's key, or for the whole axis both keys in one cap ("Shift/Ctrl").
+fn vehicle_stick_cap(code: u32, negative: Option<bool>, keys: (Option<u32>, Option<u32>)) -> Option<i32> {
+    let cap = key_cap_number(&vehicle_stick_token(code, negative, keys)?);
+    (cap >= 0).then_some(cap)
+}
+
+fn vehicle_stick_token(code: u32, negative: Option<bool>, keys: (Option<u32>, Option<u32>)) -> Option<String> {
+    if !matches!(code, 0x3010 | 0x3011) {
+        return None;
+    }
+    let token = |vk: u32| cap_token_for_vk(vk).map(str::to_string);
+    match (negative, keys) {
+        (Some(true), (Some(vk), _)) | (Some(false), (_, Some(vk))) => token(vk),
+        // The generic pair lists the positive half first.
+        (None, (Some(neg), Some(pos))) => Some(format!("{}/{}", token(pos)?, token(neg)?)),
+        _ => None,
+    }
+}
+
+/// A scroll-wheel key found for a left-stick prompt gives the movement key instead (W / S on the
+/// stick's Y, A / D on its X; `None`: no direction, the WASD art). Wheel lines on a stick half
+/// (document scrolling, the menus' wheel lines) came first: carrying a TV, MOVE showed the scroll
+/// wheel where W moves. Other keys and other sources are kept.
+fn movement_key_for_left_stick(code: u32, negative: Option<bool>, vk: u32) -> Option<u32> {
+    if !matches!(code, 0x3010 | 0x3011) || !matches!(vk, 0x81 | 0x82) {
+        return Some(vk);
+    }
+    let keys = crate::keyboard_events::move_keys();
+    Some(keys[match (code, negative?) {
+        (0x3011, true) => 0,
+        (0x3011, false) => 1,
+        (_, true) => 2,
+        (_, false) => 3,
+    }])
+}
+
+/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn. With the radio menu
+/// open (held open by a key, or opened by X) the scroll wheel is the stick's up / down (its tabs): the
+/// wheel's cap (the mouse with its wheel lit; the title draws the arrows). Asked only while held, a
+/// radio opened by X showed the plain mouse, as if the mouse moved the tabs.
 fn mouse_cap_for(code: u32) -> Option<i32> {
-    matches!(code, 0x3012 | 0x3013)
-        .then(|| key_cap_number("<MOUSE>"))
-        .filter(|&cap| cap >= 0)
+    let token = match code {
+        0x3013 if crate::keyboard_events::radio_wheel_open() => "<MMB>",
+        0x3012 | 0x3013 => "<MOUSE>",
+        _ => return None,
+    };
+    Some(key_cap_number(token)).filter(|&cap| cap >= 0)
 }
 
 /// picture `number` stands for, as its icon function takes them: the inverse of its tables
@@ -330,6 +439,38 @@ pub(crate) fn pad_source_of_picture(number: i32) -> Option<(u32, u8, u8)> {
     Some((0x3010 + (i / 2) as u32, (i % 2) as u8, 1))
 }
 
+/// The settings' CONTROL SCHEME page is up: its controller diagram asks the plain pad pictures
+/// (L3 = 16, …) outside any prompt, and a key cap for one is a guess (the first active action of
+/// that button with a key: on foot L3 read L Shift, sprint, where nitrous is G). Set by the menu's
+/// page hooks.
+static CONTROL_SCHEME_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The settings page (opened on its CONTROL SCHEME tab, the controller diagram) attaching or
+/// detaching.
+pub fn set_control_scheme_page(up: bool) {
+    CONTROL_SCHEME_UP.store(up, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// On the CONTROL SCHEME page a pad picture is the controller's own: the diagram is a reference for
+/// the pad, the keys are on the Key Bindings page. Key caps (100 up: the legends' keys) are kept.
+pub(crate) fn control_scheme_picture(number: i32) -> Option<i32> {
+    diagram_picture(number, CONTROL_SCHEME_UP.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn diagram_picture(number: i32, up: bool) -> Option<i32> {
+    let n = u32::try_from(number).ok()?;
+    if !up || !is_pad_picture(n) {
+        return None;
+    }
+    let drawn = ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) && meaning(n).is_some();
+    Some(if drawn { controller_art(n) } else { number })
+}
+
+/// A title pad picture (below the key caps' numbers), not one of RICO's.
+fn is_pad_picture(n: u32) -> bool {
+    n < KEY_CAP_BASE
+}
+
 pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     let n = u32::try_from(number).ok()?;
     if !(ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
@@ -338,6 +479,10 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     {
         return None;
     }
+    Some(controller_art(n))
+}
+
+fn controller_art(n: u32) -> i32 {
     let sony = crate::keyboard_events::playstation()
         && PLAYSTATION_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
     let nintendo = crate::keyboard_events::nintendo()
@@ -349,7 +494,7 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     } else {
         CONTROLLER_BASE
     };
-    Some((base + n) as i32)
+    (base + n) as i32
 }
 pub(crate) const KEY_CAPS: &[&str] = &[
     "<SPACE>",
@@ -455,9 +600,13 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "Num .",
     "Num /",
     "?",
+    "<WHEELUD>",
+    // A vehicle's left-stick axis on two keys (the forklift's forks, a plane's pitch).
+    "Shift/Ctrl",
+    "<LIFT>",
 ];
 
-fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
+pub(crate) fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
     const LETTERS: [&str; 26] = [
         "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
         "S", "T", "U", "V", "W", "X", "Y", "Z",
@@ -510,6 +659,48 @@ enum Meaning {
     Key(&'static str),
 }
 
+fn movement(directions: &[usize], default: Meaning) -> Meaning {
+    use crate::keyboard_events::MOVE_DEFAULTS;
+    const ARROWS: [u32; 4] = [0x26, 0x28, 0x25, 0x27];
+    let keys = crate::keyboard_events::move_keys();
+    if directions.iter().all(|&d| keys[d] == MOVE_DEFAULTS[d]) {
+        return default;
+    }
+    let tokens: Vec<&'static str> =
+        directions.iter().filter_map(|&d| cap_token_for_vk(keys[d])).collect();
+    let plain = |token: &str| token.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
+    let drawn = |token: &str| art::for_token(token).is_some_and(|(_, label)| label.is_none());
+    if tokens.len() != directions.len() {
+        return Meaning::Key("Move");
+    }
+    if let [token] = tokens[..] {
+        return Meaning::Key(if plain(token) || drawn(token) { token } else { "Move" });
+    }
+    if directions.iter().all(|&d| keys[d] == ARROWS[d]) {
+        return Meaning::Art(match directions {
+            [0, 1] => "Arrows up/down",
+            [2, 3] => "Arrows left/right",
+            _ => "Arrows all",
+        });
+    }
+    if !tokens.iter().all(|token| plain(token)) {
+        return Meaning::Key("Move");
+    }
+    let letters = tokens.len() == 4 && tokens.iter().all(|token| token.len() == 1);
+    Meaning::Key(kept_label(tokens.join(if letters { "" } else { " " })))
+}
+
+fn kept_label(text: String) -> &'static str {
+    static LABELS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut labels = LABELS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(known) = labels.iter().find(|known| **known == text) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(text.into_boxed_str());
+    labels.push(kept);
+    kept
+}
+
 fn meaning(number: u32) -> Option<Meaning> {
     use Meaning::{Art, Key};
     let pad = |code| token_for_pad(code).map(Key);
@@ -522,14 +713,14 @@ fn meaning(number: u32) -> Option<Meaning> {
         9 => Art("Arrows all"),
         10 => Art("Arrows up/down"),
         11 => Art("Arrows left/right"),
-        12 => Key("W"),
-        13 => Key("S"),
-        14 => Key("A"),
-        15 => Key("D"),
+        12 => movement(&[0], Key("W")),
+        13 => movement(&[1], Key("S")),
+        14 => movement(&[2], Key("A")),
+        15 => movement(&[3], Key("D")),
         16 => pad(0x300a)?,
-        17 | 20 | 58 => Art("WASD"),
-        18 => Art("W/S"),
-        19 => Art("A/D"),
+        17 | 20 | 58 => movement(&[0, 2, 1, 3], Art("WASD")),
+        18 => movement(&[0, 1], Art("W/S")),
+        19 => movement(&[2, 3], Art("A/D")),
         21 => Art("Mouse up"),
         22 => Art("Mouse down"),
         23 => Art("Mouse left"),
@@ -573,8 +764,9 @@ pub(crate) fn key_cap_number(token: &str) -> i32 {
 
 /// direction as the title picks it (tables 0x14619d170 / 0x14619d150, Series 1.0.2.1).
 pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
-    let number = icon_number_inner(code, a, b);
-    note_asked_action(code, a, b, number);
+    let asked = action::asking();
+    let number = icon_number_inner(code, a, b, asked.map(|(id, _)| id));
+    note_asked_action(code, a, b, number, asked);
     if cfg!(feature = "diagnostics") {
         log_prompt_picture(code, a, b, number);
     }
@@ -583,8 +775,7 @@ pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
 
 /// The action a picture is asked for ([`action::asking`]): logged, and kept for a key cap made
 /// with the keyboard in use, so the cap shows that action's button on a controller.
-fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
-    let asked = action::asking();
+fn note_asked_action(code: u32, a: u8, b: u8, number: i32, asked: Option<(u32, usize)>) {
     if cfg!(feature = "diagnostics") {
         action::log_asked(code, a, b, number, asked);
     }
@@ -619,13 +810,46 @@ fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
         b,
         number,
         in_wheel = crate::keyboard_events::IN_WHEEL.load(std::sync::atomic::Ordering::Relaxed),
+        vehicle_wheel = crate::keyboard_events::vehicle_wheel_up(),
         "prompts: a prompt asks its picture"
     );
 }
 
-fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
+// Choose while the maker still names the action. Picture 18 alone
+// also appears on unrelated axes, including aircraft pitch.
+fn lift_prompt(code: u32, a: u8, b: u8, action: Option<u32>) -> bool {
+    code == 0x3011 && (a | b) & 1 == 0 && action == Some(0x8a81_c00c)
+}
+
+// The excavator arm and forklift forks rise on negative Y. Only draw
+// these named keys when the active bindings drive the matching halves.
+fn lift_keys(keys: (Option<u32>, Option<u32>)) -> bool {
+    let (negative, positive) = keys;
+    negative.and_then(cap_token_for_vk) == Some("Ctrl")
+        && positive.and_then(cap_token_for_vk) == Some("Shift")
+}
+
+fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     if !ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return icon_number_for_code(code);
+    }
+    if lift_prompt(code, a, b, action)
+        && lift_keys(crate::keyboard_events::vehicle_stick_keys(code))
+    {
+        let cap = key_cap_number("<LIFT>");
+        if cap >= 0 {
+            return cap;
+        }
+    }
+    // The right stick's up / down as a whole (the title's own picture 27, the mouse moved up / down)
+    // scrolls lists: the radio menu's tabs (asked as it opens), the phone's messages. Its cap is the
+    // scroll wheel, except in a minigame, where the mouse moved is the stick.
+    let minigame = crate::keyboard_events::IN_MINIGAME.load(std::sync::atomic::Ordering::Relaxed);
+    if code == 0x3013 && (a | b) & 1 == 0 && (crate::keyboard_events::vehicle_wheel_up() || !minigame) {
+        let cap = key_cap_number("<WHEELUD>");
+        if cap >= 0 {
+            return cap;
+        }
     }
     let vk = code >> 16;
     if vk != 0 && code & 0xffff == 0x30ff {
@@ -635,6 +859,11 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
         if let Some(style) = crate::keyboard_events::wheel_style_prompt_key(vk) {
             return cap_token_for_vk(style).map_or(-1, key_cap_number);
         }
+        let vk = if crate::keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed) {
+            action.and_then(crate::keyboard_events::map_option_key).unwrap_or(vk)
+        } else {
+            vk
+        };
         let cap =
             cap_token_for_vk(crate::keyboard_events::prompt_key(vk)).map_or(-1, key_cap_number);
         if let Ok(cap) = u32::try_from(cap) {
@@ -647,7 +876,7 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
     {
         return picture;
     }
-    if let Some(picture) = title_icon(code, a, b).and_then(controller_picture) {
+    if let Some(picture) = title_icon(code, a, b).and_then(pressed_art) {
         return picture;
     }
     if let Some(cap) = live_key_cap(code, a, b) {
@@ -660,10 +889,52 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
         0x3010..=0x3013 if (a | b) & 1 == 0 => [19, 18, 28, 27][(code - 0x3010) as usize],
         0x3000..=0x3013 => match unbound_cap() {
             -1 => title_icon(code, a, b).unwrap_or(-1),
-            cap => cap,
+            cap => {
+                log_unbound("icon", cap, code, a, b);
+                cap
+            }
         },
         _ => -1,
     }
+}
+
+/// Logs a prompt that fell back to the unbound cap ("?"), once per source, picture and action,
+/// while `dev.rico.listen` (or the diagnostics feature) is on. The action and the source's
+/// active actions name the binding the prompt is missing.
+pub(crate) fn log_unbound(at: &'static str, number: i32, code: u32, a: u8, b: u8) {
+    if !crate::settings::settings().rico.listen && !cfg!(feature = "diagnostics") {
+        return;
+    }
+    let asked = action::source_action(code, a, b).or_else(|| action::asking().map(|(id, _)| id));
+    let id = asked.unwrap_or(0);
+    static SEEN: pengvin_probe::Mutex<Vec<(u32, u8, u8, i32, u32)>> =
+        pengvin_probe::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= 512 || seen.contains(&(code, a, b, number, id)) {
+            return;
+        }
+        seen.push((code, a, b, number, id));
+    }
+    let actions: Vec<String> = crate::keyboard_events::audit_source(code)
+        .iter()
+        .map(|&(id, vk, own)| match vk {
+            Some(vk) => format!("{id:08x}={vk:#x}{}", if own { "!" } else { "" }),
+            None => format!("{id:08x}=-"),
+        })
+        .collect();
+    tracing::warn!(
+        target: "prompts",
+        at,
+        code = format_args!("{code:#x}"),
+        a,
+        b,
+        number,
+        action = ?asked.map(|id| format!("{id:08x}")),
+        actions = %actions.join(" "),
+        pad_in_use = crate::keyboard_events::pad_first(),
+        "prompts: a prompt is the unbound cap (?); its source's actions name the binding it lacks"
+    );
 }
 
 pub(crate) fn lock_on_cap() -> Option<i32> {
@@ -1051,19 +1322,12 @@ pub(crate) fn key_caps(
     Ok(drawn)
 }
 
-fn art_on() -> bool {
-    crate::settings::settings().rico.icon_art
-}
-
 pub(crate) fn key_caps_with_art(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
     text: &dyn art::TextFonts,
 ) -> Result<Vec<u8>, Refusal> {
     let classic = key_caps(movie, glyph)?;
-    if !art_on() {
-        return Ok(classic);
-    }
     match icon_art(movie, text) {
         Ok(drawn) => {
             tracing::info!(
@@ -1122,7 +1386,6 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     };
     let mut replace: HashMap<u16, Vec<u16>> = HashMap::new();
     let mut add: Vec<gfx::NewIcon> = Vec::new();
-    let live_on = live_prompts_on();
     let mut wrappers: HashMap<u32, u16> = HashMap::new();
     let mut key_art = Vec::new();
     for (sprite, name) in &classes {
@@ -1137,20 +1400,16 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
             Meaning::Key(token) => art::for_token(token).ok_or("no art for a key")?,
         };
         let ids = draw(art, label, &mut alloc)?.ok_or("a title icon's text has no glyph")?;
-        if live_on {
-            add.push(gfx::NewIcon {
-                class: format!("{prefix}{}", KEY_ART_BASE + number),
-                sprite: alloc()?,
-                shapes: ids,
-                live: false,
-            });
-            key_art.push(number);
-            let wrapper = alloc()?;
-            wrappers.insert(number, wrapper);
-            replace.insert(*sprite, vec![wrapper]);
-        } else {
-            replace.insert(*sprite, ids);
-        }
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", KEY_ART_BASE + number),
+            sprite: alloc()?,
+            shapes: ids,
+            live: false,
+        });
+        key_art.push(number);
+        let wrapper = alloc()?;
+        wrappers.insert(number, wrapper);
+        replace.insert(*sprite, vec![wrapper]);
         let original = sprites.iter().find(|s| s.id == *sprite).and_then(|s| {
             let mut placed: Vec<(u16, u16)> = Vec::new();
             for p in &s.placements {
@@ -1184,8 +1443,18 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         };
         match draw(art, label, &mut alloc)? {
             Some(ids) => {
+                // Some lists place the class directly. Give it the same live child
+                // as the title's button classes and keep the drawing separate.
+                let wrapper = alloc()?;
+                wrappers.insert(number, wrapper);
                 add.push(gfx::NewIcon {
                     class: format!("{prefix}{number}"),
+                    sprite: alloc()?,
+                    shapes: vec![wrapper],
+                    live: false,
+                });
+                add.push(gfx::NewIcon {
+                    class: format!("{prefix}{}", CAP_ART_BASE + number),
                     sprite: alloc()?,
                     shapes: ids,
                     live: false,
@@ -1242,29 +1511,25 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         });
         switch.push(number);
     }
-    let mut live = Vec::new();
-    if live_on {
-        live.extend(
-            classes
-                .iter()
-                .filter_map(|(_, name)| icon_number(name))
-                .filter(|&n| n < KEY_CAP_BASE),
-        );
-        live.extend(&keys);
-        live.sort_unstable();
-        live.dedup();
-        for &number in &live {
-            let sprite = match wrappers.get(&number) {
-                Some(&sprite) => sprite,
-                None => alloc()?,
-            };
-            add.push(gfx::NewIcon {
-                class: format!("{prefix}{}", LIVE_BASE + number),
-                sprite,
-                shapes: Vec::new(),
-                live: true,
-            });
-        }
+    let mut live: Vec<u32> = classes
+        .iter()
+        .filter_map(|(_, name)| icon_number(name))
+        .filter(|&n| n < KEY_CAP_BASE)
+        .collect();
+    live.extend(&keys);
+    live.sort_unstable();
+    live.dedup();
+    for &number in &live {
+        let sprite = match wrappers.get(&number) {
+            Some(&sprite) => sprite,
+            None => alloc()?,
+        };
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", LIVE_BASE + number),
+            sprite,
+            shapes: Vec::new(),
+            live: true,
+        });
     }
     let frames = replace
         .keys()
@@ -1292,7 +1557,95 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     tracing::info!(
         title_icons = replace.len(),
         added = add.len(),
-        "prompts: icons by meaning, key caps from 100, controller originals from 200"
+        "prompts: icons by meaning, key caps from 100, controller originals from 600"
     );
     Ok(drawn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_icons_build_the_drawing_once_without_reentering_the_wrapper() {
+        let redrawn = [34, 36];
+        for (name, requested, expected) in [
+            ("wardrobe left key", 138, 838),
+            ("wardrobe right key", 126, 826),
+            ("redrawn bumper", 34, 334),
+            ("original button", 31, 31),
+            ("controller art", 636, 636),
+            ("no icon", -1, -1),
+        ] {
+            let art = drawing(requested, &redrawn);
+            assert_eq!(art, expected, "{name}");
+            assert_eq!(drawing(art, &redrawn), art, "{name} must be a leaf");
+        }
+    }
+
+    #[test]
+    fn a_vehicle_left_stick_prompt_shows_the_keys_holding_its_axis() {
+        let lift = Some(0x8a81_c00c);
+        assert!(lift_prompt(0x3011, 0, 0, lift));
+        assert!(lift_prompt(0x3011, 2, 0, lift));
+        for (code, a, b, action) in [
+            (0x3011, 1, 0, lift),
+            (0x3011, 0, 1, lift),
+            (0x3011, 1, 1, lift),
+            (0x3010, 0, 0, lift),
+            (0x3013, 0, 0, lift),
+            (0x3011, 0, 0, None),
+            (0x3011, 0, 0, Some(0x76a2_73f9)),
+        ] {
+            assert!(!lift_prompt(code, a, b, action), "{code:x} {a} {b} {action:?}");
+        }
+        // The forklift: Ctrl pushes the stick's Y negative, Shift positive.
+        let keys = (Some(0xa2), Some(0xa0));
+        assert!(lift_keys(keys));
+        assert!(!lift_keys((keys.1, keys.0)), "swapped bindings");
+        assert!(!lift_keys((None, keys.1)), "unbound raise");
+        assert!(!lift_keys((keys.0, Some(0x46))), "lower rebound to F");
+        assert_eq!(vehicle_stick_token(0x3011, None, keys).as_deref(), Some("Shift/Ctrl"));
+        assert_eq!(vehicle_stick_token(0x3011, Some(false), keys).as_deref(), Some("Shift"));
+        assert_eq!(vehicle_stick_token(0x3011, Some(true), keys).as_deref(), Some("Ctrl"));
+        assert_eq!(vehicle_stick_token(0x3011, None, (None, Some(0xa0))), None, "one key alone: as before");
+        assert_eq!(vehicle_stick_token(0x3012, None, keys), None, "the right stick: as before");
+    }
+
+    #[test]
+    fn a_left_stick_prompt_shows_the_movement_keys_not_the_wheel() {
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0x81), Some(0x57), "up: W");
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(false), 0x82), Some(0x53), "down: S");
+        assert_eq!(movement_key_for_left_stick(0x3010, Some(true), 0x81), Some(0x41), "left: A");
+        assert_eq!(movement_key_for_left_stick(0x3010, Some(false), 0x82), Some(0x44), "right: D");
+        assert_eq!(movement_key_for_left_stick(0x3011, None, 0x81), None, "no direction: the WASD art");
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0xa0), Some(0xa0), "Shift (forks) stays");
+        assert_eq!(movement_key_for_left_stick(0x3013, Some(true), 0x81), Some(0x81), "the right stick's wheel (radio tabs) stays");
+    }
+
+    #[test]
+    fn a_right_stick_prompt_shows_the_mouse_not_the_numpad() {
+        assert!(numpad_on_right_stick(0x3013, 0x65), "Num 5 on the right stick's Y: the mouse");
+        assert!(numpad_on_right_stick(0x3012, 0x64));
+        assert!(!numpad_on_right_stick(0x3013, 0x21), "PgUp (the radio's track) stays");
+        assert!(!numpad_on_right_stick(0x3011, 0x65), "a left-stick prompt keeps its key");
+    }
+
+    #[test]
+    fn combined_caps_recover_their_own_stick_axis() {
+        let cap =
+            |name: &str| KEY_CAP_BASE + KEY_CAPS.iter().position(|t| *t == name).unwrap() as u32;
+        assert_eq!(axis_pad_picture(cap("<WHEELUD>")), Some(27));
+        assert_eq!(axis_pad_picture(cap("<LIFT>")), Some(18));
+        for key in ["Shift/Ctrl", "<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
+            assert_eq!(axis_pad_picture(cap(key)), None);
+        }
+    }
+
+    #[test]
+    fn the_control_scheme_page_keeps_pad_pictures_only_while_up() {
+        assert_eq!(diagram_picture(16, false), None, "elsewhere: as before");
+        assert!(diagram_picture(16, true).is_some(), "L3 on the diagram: the controller's picture");
+        assert_eq!(diagram_picture(103, true), None, "a legend's key cap (Esc): kept");
+    }
 }

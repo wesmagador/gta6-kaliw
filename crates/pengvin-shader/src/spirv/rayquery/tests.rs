@@ -112,7 +112,7 @@ fn lift_and_validate_all_cached_rt_shaders() {
         opts.strip_custom_ext_for_validation = true;
 
         let mut cfg = Cfg::build(&native.code, opts.wave64, opts.vgprs).unwrap();
-        let plan = analyze(&cfg, opts.wave64);
+        let mut plan = analyze(&cfg, opts.wave64);
         for q in &plan.query_list {
             if let Some(cb) = &q.callback {
                 let check_inst = |orig_b: usize, ins: &crate::gfx10::Instruction| {
@@ -635,48 +635,6 @@ fn structures_compute_options() -> ShaderOptions {
     }
 }
 
-#[test]
-fn lifted_tlas_words_follow_the_descriptor_to_the_user_sgprs() {
-    use crate::gfx10::samplers::resolve;
-    use crate::spirv::{lifted_tlas_words, tlas_title_va};
-    let code = build_synthetic_bvh64_shader(false, false);
-    let words = lifted_tlas_words(&code, &structures_compute_options()).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    let [d0, d1] = words[0].clone().expect("the descriptor is in user SGPRs s[2:3]");
-    let start = |r: u8| match r {
-        2 => Some(0x1234_56ff),
-        3 => Some(0xabcd_0012),
-        _ => None,
-    };
-    let [w0, w1] = resolve(&[d0, d1], start, |_| None).unwrap();
-    assert_eq!(tlas_title_va(w0, w1), 0x0012_1234_5600);
-    let native = ShaderOptions { target: Target::default(), ..structures_compute_options() };
-    assert!(lifted_tlas_words(&code, &native).unwrap().is_empty());
-}
-
-#[test]
-fn lifted_tlas_words_follow_the_descriptor_through_a_table_load() {
-    use crate::gfx10::samplers::resolve;
-    use crate::spirv::{lifted_tlas_words, tlas_title_va};
-    let mut code: Vec<u8> = [0x3Du32 << 26 | 2 << 18 | 2 << 6, 0x7D << 25 | 0x40].iter().flat_map(|w| w.to_le_bytes()).collect();
-    code.extend(build_synthetic_bvh64_shader(false, false));
-    let words = lifted_tlas_words(&code, &structures_compute_options()).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    let [d0, d1] = words[0].clone().expect("the descriptor is loaded from s[0:1] + 0x40");
-    let start = |r: u8| match r {
-        0 => Some(0x0000_8000),
-        1 => Some(0x0000_0001),
-        _ => None,
-    };
-    let read = |at: u64| match at {
-        0x1_0000_8040 => Some(0x0bad_f000),
-        0x1_0000_8044 => Some(0x0010_0042),
-        _ => None,
-    };
-    let [w0, w1] = resolve(&[d0, d1], start, read).unwrap();
-    assert_eq!(tlas_title_va(w0, w1), 0x0042_0bad_f000);
-}
-
 fn bvh32_base_after_shifts(two_tlases: bool) -> (SsaProg, Value, Value, usize, usize) {
     let mut a = Gfx10Asm::new();
     let mut to_join = None;
@@ -713,16 +671,6 @@ fn bvh32_base_after_shifts(two_tlases: bool) -> (SsaProg, Value, Value, usize, u
         })
         .expect("the loop reads s[6:7]");
     (ir, lo, hi, block, first)
-}
-
-#[test]
-fn a_bvh32_descriptor_merged_from_two_shifts_is_not_resolved() {
-    let (ir, lo, hi, block, first) = bvh32_base_after_shifts(false);
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert_eq!(info.desc_at, Some((first, 2)));
-    let (ir, lo, hi, block, _) = bvh32_base_after_shifts(true);
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert_eq!(info.desc_at, None);
 }
 
 /// The third walk of CS_RTDistantLODLightShadow: the descriptor's second word is a constant made in the loop,
@@ -762,84 +710,22 @@ fn a_bvh32_constant_second_word_does_not_read_the_shifts_high_register() {
     assert!(info.base_hi_val.is_some());
 }
 
-fn root_param(root: crate::native::RootType, user_data: u8, sgprs: u32) -> crate::native::RootParam {
-    crate::native::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: user_data + 1 }
-}
-
-fn view_in_a_table_at(offset: u32) -> Vec<u8> {
-    let mut a = Gfx10Asm::new();
-    a.sop1(0x03, 1, iconst(0), None);
-    a.push(0x3D << 26 | 2 << 18 | 2 << 6);
-    a.push(0x7D << 25 | offset);
-    let mut code = a.bytes();
-    code.extend(build_synthetic_bvh64_shader(false, false));
-    code
-}
-
 #[test]
-fn a_view_in_a_table_traces_to_its_place() {
-    use crate::native::RootType;
-    use crate::spirv::{TlasView, Untraced, lifted_tlas_views};
-    let opts = structures_compute_options();
-    let table = [root_param(RootType::Table, 0, 1)];
-    let views = lifted_tlas_views(&view_in_a_table_at(0x40), &opts, &table).unwrap();
-    assert_eq!(views, [Ok(TlasView::Table { root_parameter: 1, dword: 0x10 })]);
-    let views = lifted_tlas_views(&view_in_a_table_at(0x44), &opts, &table).unwrap();
-    assert_eq!(views, [Err(Untraced::Misplaced { offset: 0x44 })]);
-    let descriptor = [root_param(RootType::Descriptor, 0, 2)];
-    let views = lifted_tlas_views(&view_in_a_table_at(0x40), &opts, &descriptor).unwrap();
-    assert_eq!(views, [Err(Untraced::Root { sgpr: 0, root: Some(RootType::Descriptor) })]);
-}
-
-#[test]
-fn a_view_at_a_run_time_heap_index_traces_to_the_heap() {
-    use crate::native::RootType;
-    use crate::spirv::{IndexSource, TlasView, lifted_tlas_views, lifted_tlas_words};
-    let program = |per_lane: bool| {
-        let mut a = Gfx10Asm::new();
-        if per_lane {
-            a.vop1(0x02, 8, vreg(0), None); // v_readfirstlane_b32 s8, v0
-        }
-        a.sop2(0x1E, 9, 8, iconst(5), None); // s_lshl_b32 s9, s8, 5
-        a.sop1(0x03, 7, iconst(0), None); // s_mov_b32 s7, 0
-        a.push(0x3D << 26 | 2 << 18 | 2 << 6 | 3); // s_load_dwordx4 s[2:5], s[6:7], s9
-        a.push(9 << 25);
-        a.sop2(0x0E, 3, 3, 0xFF, Some(0xFFFF)); // s_and_b32 s3, s3, 0xffff
-        let mut code = a.bytes();
-        code.extend(build_synthetic_bvh64_shader(false, false));
-        code
-    };
-    let opts = structures_compute_options();
-    let code = program(true);
-    let words = lifted_tlas_words(&code, &opts).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    assert!(words[0].is_err(), "{:?}", words[0]);
-    let layout = [root_param(RootType::ResourceHeap, 6, 1), root_param(RootType::Constants, 8, 1)];
-    assert_eq!(
-        lifted_tlas_views(&code, &opts, &layout).unwrap(),
-        [Ok(TlasView::Heap { root_parameter: 7, index: IndexSource::PerLane })]
-    );
-    assert_eq!(
-        lifted_tlas_views(&program(false), &opts, &layout).unwrap(),
-        [Ok(TlasView::Heap { root_parameter: 7, index: IndexSource::RootConstant { root_parameter: 9, dword: 0 } })]
-    );
-}
-
-#[test]
-fn a_view_in_user_sgprs_is_untraced() {
-    use crate::native::RootType;
-    use crate::spirv::{Untraced, lifted_tlas_views};
+fn traversal_stack_stays_live_through_the_last_hit_read() {
     let code = build_synthetic_bvh64_shader(false, false);
-    let layout = [root_param(RootType::Descriptor, 2, 2)];
-    let views = lifted_tlas_views(&code, &structures_compute_options(), &layout).unwrap();
-    assert_eq!(views, [Err(Untraced::NoViewLoad)]);
+    let cfg = Cfg::build(&code, false, 8).unwrap();
+    let plan = analyze(&cfg, false);
+    let last = plan.attr_loads.keys().map(|&(b, _)| b).max().unwrap();
+
+    assert!(plan.can_split_at(&cfg, *plan.query_list[0].loop_blocks.iter().min().unwrap()));
+    assert!(!plan.can_split_at(&cfg, last));
 }
 
 #[test]
 fn synthetic_bvh64_opaque_lifts_all_attr_landmines_and_respects_flags() {
     let code = build_synthetic_bvh64_shader(false, false);
     let mut cfg = Cfg::build(&code, false, 8).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1, "expected 1 lifted BVH64 query");
     assert!(!plan.has_any_callback());
     plan.apply_to_cfg(&mut cfg, false);
@@ -1543,7 +1429,7 @@ fn rebased_tlas_checks_title_address_and_bounds_before_accel_convert() {
 fn block_reads_keep_pre_loop_walk_inputs_live() {
     let code = build_synthetic_bvh64_shader(false, false);
     let mut cfg = Cfg::build(&code, false, 112).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1);
     let orig_x_vgpr = match plan.query_list[0].origin_srcs[0] {
         InputSrc::Reg(Reg::V(r)) => r as usize,
@@ -1605,6 +1491,46 @@ fn null_tlas_counter_emits_guarded_atomic_add_and_validates() {
     }
 }
 
+#[test]
+fn a_switched_off_part_gates_its_rays_on_the_live_word() {
+    const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+    // (case, option, whether the word's bit gates the trace)
+    let cases = [("no part", None, false), ("reflections", Some((WORD, 1u32 << 0)), true), ("shadows", Some((WORD, 1u32 << 2)), true)];
+    let code = build_synthetic_bvh64_shader(false, false);
+    for (name, part, gated) in cases {
+        let opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
+            wave64: false,
+            vgprs: 112,
+            user_sgpr_count: 6,
+            workgroup_size: [32, 1, 1],
+            target: Target { ray_nodes: RayNodes::Structures, ..Target::default() },
+            rq_part_off: part,
+            ..ShaderOptions::default()
+        };
+        let words = translate_gfx10_to_spirv(&code, &opts).expect("translates").words;
+        spirv_val(&words).unwrap_or_else(|e| panic!("case {name}: spirv-val: {e}"));
+        let mut insts = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            insts.push((words[i] & 0xFFFF, &words[i + 1..i + wc]));
+            i += wc;
+        }
+        let bit = part.map_or(u32::MAX, |(_, bit)| bit);
+        let bit_ids: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == bit).map(|(_, a)| a[1]).collect();
+        let zero_ids: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == 0).map(|(_, a)| a[1]).collect();
+        let masked: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_BITWISE_AND && a.len() == 4 && bit_ids.contains(&a[3])).map(|(_, a)| a[1]).collect();
+        let on: Vec<u32> = insts
+            .iter()
+            .filter(|(op, a)| *op == OP_I_EQUAL && a.len() == 4 && masked.contains(&a[2]) && zero_ids.contains(&a[3]))
+            .map(|(_, a)| a[1])
+            .collect();
+        let gates = insts.iter().any(|(op, a)| *op == OP_LOGICAL_AND && a.len() == 4 && (on.contains(&a[2]) || on.contains(&a[3])));
+        assert_eq!(gates, gated, "case {name}");
+    }
+}
+
 #[derive(Debug)]
 struct TlasKeyCheck {
     query_idx: usize,
@@ -1631,7 +1557,7 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
             (OP_VARIABLE, [_, id, SC_FUNCTION, ..]) => { fn_vars.insert(*id); }
             (OP_STORE, [ptr, value, ..]) => stores.entry(*ptr).or_default().push((idx, *value)),
             (OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, [_, _, address, ..]) => converts.push((idx, *address)),
-            (OP_LOAD | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
+            (OP_LOAD | OP_PHI | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
             | OP_I_ADD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT | OP_SELECT, [_, id, operands @ ..]) => {
                 defs.insert(*id, (op, operands.to_vec(), idx));
             }
@@ -1654,6 +1580,52 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
             }
         }
         None
+    };
+
+    // When `mem2reg` promotes VGPR `Function` variables to SSA, trace the SSA value directly
+    // (through `OpPhi` / `OpUConvert` / `OpBitcast` / `OpBitwiseAnd`) to verify it is non-zero
+    // and whether it carries an `OpSelect` EXEC-masking write.
+    let inspect_ssa_value = |root: u32| -> (bool, bool) {
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        let mut has_nonzero = false;
+        let mut has_select = false;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(&val) = const_u32.get(&id) {
+                if val != 0 {
+                    has_nonzero = true;
+                }
+                continue;
+            }
+            let Some(&(op, ref ops, _)) = defs.get(&id) else {
+                // Non-constant external/parameter/load value (not literal 0).
+                has_nonzero = true;
+                continue;
+            };
+            match op {
+                OP_SELECT => {
+                    has_nonzero = true;
+                    has_select = true;
+                }
+                OP_PHI => {
+                    for w in ops.iter().step_by(2) {
+                        stack.push(*w);
+                    }
+                }
+                OP_U_CONVERT | OP_BITCAST | OP_BITWISE_AND => {
+                    if let Some(&inner) = ops.first() {
+                        stack.push(inner);
+                    }
+                }
+                _ => {
+                    has_nonzero = true;
+                }
+            }
+        }
+        (has_nonzero, has_select)
     };
 
     let count_nonzero_before = |var: u32, load_idx: usize| -> usize {
@@ -1710,13 +1682,21 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
         };
 
         let (base_lo_var, base_lo_stores_before_load, base_lo_select_stores_before_load) =
-            unwrap_to_fn_var(lo_src).map_or((None, 0, 0), |(v, li)| {
-                (Some(v), count_nonzero_before(v, li), count_select_before(v, li))
-            });
+            unwrap_to_fn_var(lo_src).map_or_else(
+                || {
+                    let (nz, sel) = inspect_ssa_value(lo_src);
+                    (nz.then_some(lo_src), usize::from(nz), usize::from(sel))
+                },
+                |(v, li)| (Some(v), count_nonzero_before(v, li), count_select_before(v, li)),
+            );
         let (base_hi_var, base_hi_stores_before_load, base_hi_select_stores_before_load) =
-            unwrap_to_fn_var(hi_src).map_or((None, 0, 0), |(v, li)| {
-                (Some(v), count_nonzero_before(v, li), count_select_before(v, li))
-            });
+            unwrap_to_fn_var(hi_src).map_or_else(
+                || {
+                    let (nz, sel) = inspect_ssa_value(hi_src);
+                    (nz.then_some(hi_src), usize::from(nz), usize::from(sel))
+                },
+                |(v, li)| (Some(v), count_nonzero_before(v, li), count_select_before(v, li)),
+            );
 
         out.push(TlasKeyCheck {
             query_idx,
@@ -1848,7 +1828,7 @@ fn two_query_nvidia_shapes_keep_second_tlas_key_live() {
 
     let code = a.bytes();
     let mut cfg = Cfg::build(&code, false, 80).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 2, "expected both Q0 and Q1 to lift");
     plan.apply_to_cfg(&mut cfg, false);
 
@@ -1969,7 +1949,7 @@ fn paired_coop_barrier_ray_query_refuses_cleanly() {
         let mut code = base[..base.len() - 4].to_vec();
         code.extend(tail.iter().flat_map(|w| w.to_le_bytes()));
         let mut cfg = Cfg::build(&code, true, 112).unwrap();
-        let rq = analyze(&cfg, true);
+        let mut rq = analyze(&cfg, true);
         assert_eq!(rq.query_count(), 1, "{pattern}");
         assert!(rq.has_any_callback(), "{pattern}");
         rq.apply_to_cfg(&mut cfg, true);
@@ -2119,6 +2099,8 @@ fn merged_post_loop_single_phi_lifts_and_validates() {
     assert_eq!(plan.query_count(), 2);
     assert_eq!(plan.merged_queries.len(), 1, "expected 1 MergedQuery at B_merge");
     assert_eq!(plan.merged_queries[0].queries, vec![0, 1]);
+    let second = *plan.query_list[1].loop_blocks.iter().min().unwrap();
+    assert!(!plan.can_split_at(&cfg, second), "the join can still read either hit");
     assert!(plan.unrewritten_hit_loads.is_empty(), "{:?}", plan.unrewritten_hit_loads);
     assert!(
         plan.attr_loads.values().all(|al| al.source == AttrSource::Merged(0)),
@@ -2189,6 +2171,62 @@ fn merged_post_loop_cascaded_phi_lifts_and_validates() {
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate cascaded-PHI");
     assert!(!compiled.uses_bvh64);
     spirv_val(&compiled.words).expect("spirv-val cascaded-PHI");
+}
+
+/// Loads InstanceId for the hit in `hit_inst_v` of the walk over the TLAS whose `>> 8`
+/// is in `shr8_s`, and stores it at `store_off`.
+fn emit_instance_id_load(a: &mut Gfx10Asm, shr8_s: u32, hit_inst_v: u32, store_off: u32) {
+    a.vop1(0x01, 60, shr8_s, None);
+    a.vop1(0x01, 61, shr8_s + 1, None);
+    a.vop3(0x2FF, 60, 0, iconst(8), vreg(60), 0, 0);
+    a.vop2(0x1B, 60, 0xFF, 60, Some(0xFFFF_FF00));
+    a.vop2(0x16, 62, iconst(3), hit_inst_v, None);
+    a.vop1(0x01, 63, iconst(0), None);
+    a.vop3(0x2FF, 62, 0, iconst(6), vreg(62), 0, 0);
+    a.vop3(0x30F, 64, 106, vreg(60), vreg(62), 0, 0);
+    a.vop1(0x01, 65, vreg(61), None);
+    a.global_load(0x0C, 70, 64, 0x7D, 48);
+    a.global_store(0x1C, 1, 70, 0, store_off);
+}
+
+#[test]
+fn walks_share_a_ray_query_only_when_no_load_of_one_waits_across_the_other() {
+    for (loads_between, share) in [(true, true), (false, false)] {
+        let mut a = Gfx10Asm::new();
+        a.sop2(0x21, 6, 2, iconst(8), None);
+        a.sop2(0x21, 28, 24, iconst(8), None);
+        a.vop2(0x1A, 1, iconst(8), 0, None);
+        a.global_load(0x0E, 2, 1, 0, 0);
+        a.global_load(0x0E, 6, 1, 0, 16);
+        emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
+        if loads_between {
+            emit_instance_id_load(&mut a, 6, 24, 32);
+        }
+        emit_synthetic_opaque_bvh64_loop(&mut a, 24, 28, 32, 33);
+        if !loads_between {
+            emit_instance_id_load(&mut a, 6, 24, 32);
+        }
+        emit_instance_id_load(&mut a, 28, 32, 36);
+        a.sopp(0x01, 0);
+
+        let code = a.bytes();
+        let mut cfg = Cfg::build(&code, false, 80).unwrap();
+        let mut plan = analyze(&cfg, false);
+        assert_eq!(plan.query_count(), 2, "loads_between={loads_between}");
+        assert!(plan.merged_queries.is_empty(), "loads_between={loads_between}");
+        assert!(plan.unrewritten_hit_loads.is_empty(), "{:?}", plan.unrewritten_hit_loads);
+        plan.apply_to_cfg(&mut cfg, false);
+        assert_eq!(
+            plan.query_slot(0) == plan.query_slot(1),
+            share,
+            "loads_between={loads_between}"
+        );
+
+        let mut opts = structures_compute_options();
+        opts.vgprs = 80;
+        let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate two walks");
+        spirv_val(&compiled.words).expect("spirv-val two walks");
+    }
 }
 
 fn post_hit_program() -> Gfx10Asm {
@@ -2358,91 +2396,6 @@ fn peeled_writelane_old_dst_hit_origin_taints_and_refuses() {
     assert_refused_load(a, 0x0c, 70, 66, 0);
 }
 
-fn bindings_of(words: &[u32]) -> Vec<u32> {
-    spirv_ops(words).filter_map(|inst| match inst {
-        (OP_DECORATE, [_, DEC_BINDING, binding]) => Some(*binding),
-        _ => None,
-    }).collect()
-}
-
-#[test]
-fn a_top_level_by_slot_validates_and_binds_bindings_64_and_65() {
-    use crate::spirv::indexed_abi::{BINDING_TOP_LEVEL_KEYS, BINDING_TOP_LEVELS};
-    use crate::spirv::{Descriptors, TopLevel};
-    for (with_callback, wave64) in [(false, false), (true, false), (true, true)] {
-        let code = build_synthetic_bvh64_shader(with_callback, wave64);
-        let mut opts = ShaderOptions { wave64, ..structures_compute_options() };
-        opts.target.descriptors = Descriptors::Indexed;
-        let by_address = translate_gfx10_to_spirv(&code, &opts).expect("by title address");
-        opts.target.top_level = TopLevel::Slot;
-        let by_slot = translate_gfx10_to_spirv(&code, &opts).expect("by slot");
-        assert!(!by_slot.uses_bvh64);
-        spirv_val(&by_slot.words).expect("a top level by slot must pass spirv-val");
-        if !with_callback {
-            check_top_level_scan(&by_slot.words);
-        }
-        let ops = spirv_opcodes(&by_slot.words);
-        assert!(ops.contains(&OP_RAY_QUERY_INITIALIZE_KHR));
-        assert!(
-            !ops.contains(&OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR),
-            "no address-to-structure conversion by slot"
-        );
-        let bound = bindings_of(&by_slot.words);
-        assert!(bound.contains(&BINDING_TOP_LEVEL_KEYS) && bound.contains(&BINDING_TOP_LEVELS), "{bound:?}");
-
-        spirv_val(&by_address.words).expect("by title address must pass spirv-val");
-        assert!(bindings_of(&by_address.words).iter().all(|&b| b < BINDING_TOP_LEVEL_KEYS));
-        assert!(spirv_opcodes(&by_address.words).contains(&OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR));
-        opts.target.top_level = TopLevel::TitleAddress;
-        let again = translate_gfx10_to_spirv(&code, &opts).expect("by title address again");
-        assert_eq!(again.words, by_address.words);
-    }
-}
-
-fn check_top_level_scan(words: &[u32]) {
-    use crate::spirv::indexed_abi::{TOP_LEVEL_HASH_MUL, TOP_LEVEL_PROBE};
-    let ins = spirv_insts(words);
-    let initialised: std::collections::HashSet<u32> =
-        ins.iter().filter(|(op, o)| *op == OP_VARIABLE && o.len() == 4).map(|(_, o)| o[1]).collect();
-    let mut found_scan = false;
-    for (at, (op, _)) in ins.iter().enumerate() {
-        if *op != OP_LOOP_MERGE {
-            continue;
-        }
-        let header = ins[..at].iter().rposition(|(op, _)| *op == OP_LABEL).expect("a header label");
-        let entry = ins[..header].iter().rposition(|(op, _)| *op == OP_LABEL).map_or(0, |k| k + 1);
-        let stored: std::collections::HashSet<u32> = ins[entry..header]
-            .iter()
-            .filter(|(op, o)| *op == OP_STORE && initialised.contains(&o[0]))
-            .map(|(_, o)| o[0])
-            .collect();
-        found_scan |= stored.len() >= 3;
-    }
-    assert!(found_scan, "no loop is entered with its row, found and probe variables stored");
-
-    let consts: Vec<_> = ins.iter().filter(|(op, _)| *op == OP_CONSTANT).map(|(_, o)| *o).collect();
-    let (lo, hi) = (TOP_LEVEL_HASH_MUL as u32, (TOP_LEVEL_HASH_MUL >> 32) as u32);
-    assert!(consts.iter().any(|o| o.len() == 4 && o[2] == lo && o[3] == hi), "hash multiplier");
-    assert!(consts.iter().any(|o| o.len() == 3 && o[2] == TOP_LEVEL_PROBE));
-    use crate::spirv::ops::{OP_BITWISE_AND, OP_SELECT, OP_SHIFT_RIGHT_LOGICAL, OP_U_CONVERT};
-    let ids = |pred: &dyn Fn(&(u32, &[u32])) -> bool| -> Vec<u32> {
-        ins.iter().filter(|i| pred(i)).map(|(_, o)| o[1]).collect()
-    };
-    let mask = ids(&|(op, o)| *op == OP_CONSTANT && o.len() == 4 && o[2] == 0xffff && o[3] == 0);
-    assert!(!mask.is_empty(), "element mask");
-    let sixteen = ids(&|(op, o)| *op == OP_CONSTANT && o.len() == 3 && o[2] == 16);
-    assert!(
-        ins.iter().any(|(op, o)| *op == OP_SHIFT_RIGHT_LOGICAL && sixteen.contains(&o[3])),
-        "the key's high bits by a shift of 16"
-    );
-    let masked = ids(&|(op, o)| *op == OP_BITWISE_AND && (mask.contains(&o[2]) || mask.contains(&o[3])));
-    let elements = ids(&|(op, o)| *op == OP_U_CONVERT && masked.contains(&o[2]));
-    assert!(
-        ins.iter().any(|(op, o)| *op == OP_SELECT && elements.contains(&o[3])),
-        "the scan selects the key's element"
-    );
-}
-
 fn build_looped_synthetic_bvh64_shader() -> Vec<u8> {
     let mut a = Gfx10Asm::new();
 
@@ -2540,8 +2493,10 @@ fn build_looped_synthetic_bvh64_shader() -> Vec<u8> {
 fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
     let code = build_looped_synthetic_bvh64_shader();
     let mut cfg = Cfg::build(&code, false, 112).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1, "inner bvh64 loop must lift");
+    let start = *plan.query_list[0].loop_blocks.iter().min().unwrap();
+    assert!(!plan.can_split_at(&cfg, start), "inactive lanes can retain the previous iteration's hit");
     let orig_x = match plan.query_list[0].origin_srcs[0] {
         InputSrc::Reg(Reg::V(r)) => r,
         other => panic!("expected VGPR origin_srcs[0], got {other:?}"),
@@ -2576,7 +2531,9 @@ fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
         let defs: HashMap<u32, (u32, &[u32])> = ins
             .iter()
             .filter_map(|(op, o)| match *op {
-                OP_UNDEF | OP_LOAD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT if o.len() >= 2 => {
+                OP_UNDEF | OP_LOAD | OP_PHI | OP_SELECT | OP_BITCAST | OP_COMPOSITE_CONSTRUCT
+                    if o.len() >= 2 =>
+                {
                     Some((o[1], (*op, *o)))
                 }
                 _ => None,
@@ -2592,23 +2549,52 @@ fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
         assert_eq!(op_cc, OP_COMPOSITE_CONSTRUCT);
         let &(op_bc, bc_ops) = defs.get(&cc_ops[2]).expect("origin.x bitcast def");
         assert_eq!(op_bc, OP_BITCAST);
-        let &(op_ld, ld_ops) = defs.get(&bc_ops[2]).expect("origin.x load def");
-        assert_eq!(op_ld, OP_LOAD);
-        let orig_x_var = ld_ops[2];
-
-        let undef_stores = ins
-            .iter()
-            .filter(|(op, o)| {
-                *op == OP_STORE
-                    && o.len() >= 2
-                    && o[0] == orig_x_var
-                    && defs.get(&o[1]).is_some_and(|&(dop, _)| dop == OP_UNDEF)
-            })
-            .count();
-        assert_eq!(
-            undef_stores, 0,
-            "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs stored OpUndef into live origin.x var %{orig_x_var}"
-        );
+        match defs.get(&bc_ops[2]).copied() {
+            Some((OP_LOAD, ld_ops)) => {
+                let orig_x_var = ld_ops[2];
+                let undef_stores = ins
+                    .iter()
+                    .filter(|(op, o)| {
+                        *op == OP_STORE
+                            && o.len() >= 2
+                            && o[0] == orig_x_var
+                            && defs.get(&o[1]).is_some_and(|&(dop, _)| dop == OP_UNDEF)
+                    })
+                    .count();
+                assert_eq!(
+                    undef_stores, 0,
+                    "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs stored OpUndef into live origin.x var %{orig_x_var}"
+                );
+            }
+            _ => {
+                // Promoted to SSA on NVIDIA: verify no OpUndef flows into origin.x through Phis/Selects.
+                let mut stack = vec![bc_ops[2]];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(id) = stack.pop() {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some(&(dop, dops)) = defs.get(&id) {
+                        assert_ne!(
+                            dop, OP_UNDEF,
+                            "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs fed OpUndef into live origin.x SSA value %{id}"
+                        );
+                        match dop {
+                            OP_PHI => {
+                                for &v in dops[2..].iter().step_by(2) {
+                                    stack.push(v);
+                                }
+                            }
+                            OP_SELECT if dops.len() >= 5 => {
+                                stack.push(dops[3]);
+                                stack.push(dops[4]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2648,6 +2634,7 @@ fn execflow_tracks_ray_query_sgpr_writes_and_merge_snapshot_reads() {
 
     let mut plan = Plan::default();
     plan.query_list.push(Query {
+        stack: 0,
         header: 1,
         exit: 2,
         loop_blocks: HashSet::from([1]),
@@ -2655,8 +2642,6 @@ fn execflow_tracks_ray_query_sgpr_writes_and_merge_snapshot_reads() {
             base_lo: InputSrc::Const(0),
             base_hi: InputSrc::Const(0),
         },
-        tlas_desc: None,
-        tlas_view: None,
         origin_srcs: [InputSrc::Const(0); 3],
         dir_srcs: [InputSrc::Const(0); 3],
         tmax_src: InputSrc::Const(0),

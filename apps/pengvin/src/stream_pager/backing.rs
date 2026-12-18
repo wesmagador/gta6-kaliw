@@ -12,7 +12,7 @@
 //! Every block is shown at B, whatever kind of chunk made it: the allocator packs the CPU's
 //! (virtual) chunks from the bottom of the window and the GPU's (physical) from the top, so blocks
 //! are of one kind but where the two meet; nothing shows yet that the title never hands the card a
-//! virtual chunk's B address, so B is kept for them. With `dev.pager_vram` the allocator
+//! virtual chunk's B address, so B is kept for them. With card memory the allocator
 //! keeps the kinds in blocks of their own, and a block of placed chunks is shown whole and its
 //! B view bound to card memory once ([`ProviderBacking::place_in_vram`]); it is unbound before
 //! its views go, or when RAM chunks take it over idle.
@@ -48,15 +48,19 @@ pub(crate) trait Views {
     /// The title was handed `[at, at + len)` of a view again over kept backing, as at a mapping.
     fn handed_again(&mut self, at: usize, len: usize);
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
-    /// memory (`dev.pager_vram`).
+    /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
     /// Shows the card the block's RAM again at `b`; false when the card memory would not go.
     fn unbind_vram(&mut self, b: usize) -> bool;
+    /// Window-B addresses of bound blocks in the slab chosen for evacuation under `Pressure::Drain`.
+    fn drain_vram_blocks(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 pub(crate) struct UnifiedMemory;
 
-/// Pools made ahead by a thread of ours (`refill_stock`), 64 KiB and block-sized, so that a commit
+/// Pools made ahead by a thread of ours (`StockPlan::refill`), 64 KiB and block-sized, so that a commit
 /// on a title thread takes one and only maps it: making a pool asks the driver for its pages and
 /// maps its store for the CPU, which on the title's thread under its pager lock held the other
 /// title threads (bench 20261209-235023: 81 ms of each 100 ms of hitch frames).
@@ -73,7 +77,7 @@ fn stock_slot(len: usize) -> Option<usize> {
     }
 }
 
-/// How many pools of each size the stock keeps ready: 64 KiB pools for the sparse pages of
+/// Upper targets for the steady reserve: 64 KiB pools for the sparse pages of
 /// reserved ranges (about two seconds of the first stop's), and 128 blocks for the blocks title
 /// threads make past what is grown at load.
 pub(crate) const STOCK_TARGET: [usize; 2] = [2048, 128];
@@ -85,20 +89,52 @@ pub(crate) const STOCK_TARGET: [usize; 2] = [2048, 128];
 /// for about 670 MiB.
 const DENSE: usize = 8;
 
-/// Tops the stock up to [`STOCK_TARGET`]; called by a thread of ours. Returns how many it made.
-pub(crate) fn refill_stock(extra_blocks: usize) -> usize {
-    let mut made = 0;
-    for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
-        let have = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].len();
-        for _ in have..STOCK_TARGET[slot] + extra {
-            let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
-                break;
-            };
-            STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
-            made += 1;
-        }
+/// Only the pool maker changes the target. An empty stock before its first fill is
+/// expected. After that, a burst consuming half of either reserve within a poll
+/// doubles that reserve for the rest of the run. No live pools are taken back.
+pub(super) struct StockPlan {
+    target: [usize; 2],
+    started: bool,
+}
+
+impl StockPlan {
+    pub(super) fn new(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Self {
+        let target = if enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1) {
+            // 32 MiB of sparse pages plus 128 MiB of blocks on small-GTT cards.
+            [512, 64]
+        } else {
+            STOCK_TARGET
+        };
+        Self { target, started: false }
     }
-    made
+
+    fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
+        if self.started {
+            for ((target, left), max) in self.target.iter_mut().zip(have).zip(STOCK_TARGET) {
+                if left <= *target / 2 {
+                    *target = (*target * 2).min(max);
+                }
+            }
+        }
+        self.started = true;
+        self.target
+    }
+
+    pub(super) fn refill(&mut self, extra_blocks: usize) -> usize {
+        let mut made = 0;
+        let have = stock_levels();
+        let target = self.refill_target(have);
+        for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
+            for _ in have[slot]..target[slot] + extra {
+                let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+                    break;
+                };
+                STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
+                made += 1;
+            }
+        }
+        made
+    }
 }
 
 /// What a page of a recorded mapping cost: backed through blocks shown already (no call), a
@@ -142,15 +178,14 @@ fn push_run(runs: &mut Vec<(usize, usize, usize)>, start: usize, page: usize) {
     }
 }
 
+fn stock_levels() -> [usize; 2] {
+    STOCK.lock().unwrap_or_else(|e| e.into_inner()).each_ref().map(Vec::len)
+}
+
 /// Pools in the stock now, and the totals taken from it and made on the spot.
 pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
-    let have = STOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .each_ref()
-        .map(Vec::len);
     (
-        have,
+        stock_levels(),
         STOCK_TAKEN
             .each_ref()
             .map(|n| n.load(std::sync::atomic::Ordering::Relaxed)),
@@ -221,6 +256,10 @@ impl Views for UnifiedMemory {
             }
         }
     }
+
+    fn drain_vram_blocks(&self) -> Vec<usize> {
+        pengvin_gpu::pager_vram::drain_slab_blocks()
+    }
 }
 
 #[derive(Clone)]
@@ -252,7 +291,7 @@ struct Block {
     /// The kind of the commit that made it (with card memory on, of its last commit: one kind's
     /// live pages at a time).
     kind: Kind,
-    /// The card reads card memory under it, not its pool (`dev.pager_vram`, placed chunks).
+    /// The card reads card memory under it, not its pool (placed chunks).
     vram: bool,
     /// Kept with its pool until teardown, and passed over by hand-outs ([`Host::refuses`]): its
     /// views could not be taken away, the driver would not take its card memory back, or the
@@ -298,7 +337,7 @@ pub(crate) struct ProviderBacking<V = UnifiedMemory> {
     clock: u64,
     rollback_failed: bool,
     reserve_next: bool,
-    /// Placed chunks' blocks are bound to card memory at B (`dev.pager_vram`).
+    /// Placed chunks' blocks are bound to card memory at B.
     vram: bool,
     /// When the driver last refused a bind ([`VRAM_BIND_PAUSE`]).
     bind_refused: Option<Instant>,
@@ -389,7 +428,7 @@ impl<V: Views> ProviderBacking<V> {
         if len == 0 || card_len != len {
             return Err("empty or unequal windows");
         }
-        if (cpu.start | card.start | len) % PAGE != 0 {
+        if !(cpu.start | card.start | len).is_multiple_of(PAGE) {
             return Err("window base or size is not pager-page aligned");
         }
         if cpu != card && cpu.start < card.end && card.start < cpu.end {
@@ -418,12 +457,22 @@ impl<V: Views> ProviderBacking<V> {
     pub(crate) fn counts(&self) -> BackingCounts {
         let mut counts = BackingCounts {
             live: self.live.len() as u64,
-            live_bytes: self.live.values().map(|m| m.len as u64).sum(),
-            reserved_mapped_pages: self.live.values().map(|m| m.mapped.len() as u64).sum(),
             sealed: self.rollback_failed,
             cap: self.cap as u64,
             ..self.counts
         };
+        // What the blocks hold: reserved pages mapped in each block (those holding any), and the
+        // rest by use, for the stats line's footprint.
+        let mut reserved: BTreeMap<usize, u32> = BTreeMap::new();
+        if counts.reserved_commits != 0 {
+            for (&start, mapping) in self.live.iter().filter(|(_, m)| m.reserved) {
+                counts.reserved_mapped_pages += mapping.mapped.len() as u64;
+                for &index in &mapping.mapped {
+                    let at = start + index as usize * PAGE;
+                    *reserved.entry(self.blocks_of(at, PAGE).start).or_default() += 1;
+                }
+            }
+        }
         for (&index, block) in &self.blocks {
             let bytes = self.block_range(index).len() as u64;
             counts.backed_blocks += 1;
@@ -434,18 +483,6 @@ impl<V: Views> ProviderBacking<V> {
             counts.stuck += u64::from(block.stuck);
             counts.kinds[block.kind.class()] += 1;
             counts.vram_blocks += u64::from(block.vram);
-        }
-        // What the blocks hold: reserved pages mapped in each block (those holding any), and the
-        // rest by use, for the stats line's footprint.
-        let mut reserved: BTreeMap<usize, u32> = BTreeMap::new();
-        for (&start, mapping) in self.live.iter().filter(|(_, m)| m.reserved) {
-            for &index in &mapping.mapped {
-                let at = start + index as usize * PAGE;
-                *reserved.entry(self.blocks_of(at, PAGE).start).or_default() += 1;
-            }
-        }
-        for (&index, block) in &self.blocks {
-            let bytes = self.block_range(index).len() as u64;
             match reserved.get(&index) {
                 Some(&pages) => {
                     let bucket = (32 - pages.max(1).leading_zeros() as usize - 1).min(5);
@@ -529,7 +566,7 @@ impl<V: Views> ProviderBacking<V> {
         true
     }
 
-    /// Binds placed chunks' blocks to card memory at B from now on (`dev.pager_vram`):
+    /// Binds placed chunks' blocks to card memory at B from now on:
     /// only before any block is made, and only with distinct windows (A stays the RAM).
     pub(crate) fn place_in_vram(&mut self) -> bool {
         if !self.blocks.is_empty() || self.cpu == self.card {
@@ -607,7 +644,7 @@ impl<V: Views> ProviderBacking<V> {
             .filter(|(_, b)| {
                 b.vram && b.live == 0 && !b.stuck && match pressure {
                     Pressure::Drain => true,
-                    Pressure::Tight if !b.used => true,
+                    Pressure::Tight | Pressure::OnDemand if !b.used => true,
                     _ => b.used && b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE),
                 }
             })
@@ -620,6 +657,30 @@ impl<V: Views> ProviderBacking<V> {
                 self.blocks.get_mut(&index).unwrap().reclaimed = true;
                 self.counts.vram_reclaimed += 1;
                 done += 1;
+            }
+        }
+        // Under Drain, once no empty blocks remain, evacuate the bound live blocks of the
+        // sparsest slab back to RAM so `release_free_slabs` can actually return VRAM to the driver.
+        if pressure == Pressure::Drain && done < most {
+            for b in self.views.drain_vram_blocks() {
+                if done >= most {
+                    break;
+                }
+                if b < self.card.start || b >= self.card.end || !(b - self.card.start).is_multiple_of(GRAIN) {
+                    continue;
+                }
+                let index = (b - self.card.start) / GRAIN;
+                let Some(block) = self.blocks.get(&index) else {
+                    continue;
+                };
+                if !block.vram || block.stuck {
+                    continue;
+                }
+                if self.unbind_block(index) {
+                    self.blocks.get_mut(&index).unwrap().reclaimed = true;
+                    self.counts.vram_reclaimed += 1;
+                    done += 1;
+                }
             }
         }
         done
@@ -1261,7 +1322,7 @@ impl<V: Views> ProviderBacking<V> {
         match retire(&mut self.views, detached) {
             Ok(()) => true,
             Err(detached) => {
-                self.reattach(detached);
+                self.reattach(*detached);
                 false
             }
         }
@@ -1285,11 +1346,11 @@ pub(crate) struct Detached {
 /// thread waits behind a hide. Its addresses stop retiring once hidden. A view that would not go
 /// hands the pool back, for [`ProviderBacking::reattach`] under the owner's lock (its addresses
 /// stay retiring, marked failed, until then).
-pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Detached> {
+pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Box<Detached>> {
     for &(at, len) in &detached.views {
         if !views.hide(at, len) {
             detached.retiring.fail(&detached.range);
-            return Err(detached);
+            return Err(Box::new(detached));
         }
     }
     views.discard(detached.pool);
@@ -1583,7 +1644,7 @@ impl<V: Views> Host for ProviderBacking<V> {
     fn commit(&mut self, at: usize, len: usize, kind: Kind) -> bool {
         if self.rollback_failed
             || len == 0
-            || (at | len) % PAGE != 0
+            || !(at | len).is_multiple_of(PAGE)
             || at < self.cpu.start
             || at.checked_add(len).is_none_or(|end| end > self.cpu.end)
             || self
@@ -1607,6 +1668,7 @@ impl<V: Views> Host for ProviderBacking<V> {
             }
             self.reserve_next = false;
             self.counts.reserved_commits += 1;
+            self.counts.live_bytes += len as u64;
             self.live.insert(
                 at,
                 Mapping {
@@ -1620,6 +1682,7 @@ impl<V: Views> Host for ProviderBacking<V> {
         if !self.back(at, len, kind) {
             return false;
         }
+        self.counts.live_bytes += len as u64;
         self.live.insert(
             at,
             Mapping {
@@ -1636,6 +1699,7 @@ impl<V: Views> Host for ProviderBacking<V> {
             return false;
         }
         let mapping = self.live.remove(&at).unwrap();
+        self.counts.live_bytes -= len as u64;
         if mapping.reserved {
             for page in mapping.mapped {
                 self.let_page_go(at + page as usize * PAGE);
@@ -1698,6 +1762,8 @@ mod tests {
         /// Binds asked of the driver, refused or not.
         bind_asks: usize,
         refuse_unbind: bool,
+        /// Window-B addresses returned by `drain_vram_blocks` under `Pressure::Drain`.
+        drain_blocks: Vec<usize>,
     }
 
     impl Fake {
@@ -1776,6 +1842,10 @@ mod tests {
             }
             self.vram_calls.push((false, b));
             self.bound.remove(&b)
+        }
+
+        fn drain_vram_blocks(&self) -> Vec<usize> {
+            self.drain_blocks.iter().copied().filter(|b| self.bound.contains(b)).collect()
         }
     }
 
@@ -2077,7 +2147,7 @@ mod tests {
         assert_eq!(host.pages.len(), 2);
         assert_eq!(host.views.pools, [1, 2, 3]);
         assert_eq!(host.blocks[&1].live, 1);
-        assert_eq!(host.blocks[&1].shown, 0b11 << 0);
+        assert_eq!(host.blocks[&1].shown, 0b11);
         // A dense run of it (8 pages): through the block.
         assert_eq!(host.map_pages(block(1) + 16 * PAGE, 8 * PAGE, true), 8);
         assert_eq!(host.views.pools.len(), 3);
@@ -2122,7 +2192,7 @@ mod tests {
             !host.retiring.wait(block(0), PAGE),
             "failed: nothing shown there"
         );
-        host.reattach(detached);
+        host.reattach(*detached);
         let counts = host.counts();
         assert_eq!(
             (counts.stuck, counts.evicted, counts.backed_bytes),
@@ -2329,6 +2399,40 @@ mod tests {
         assert_eq!(host.counts().vram_unbind_failed, 1);
         assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
         assert_eq!(host.counts().vram_unbind_failed, 1);
+    }
+
+    #[test]
+    fn vram_reclaim_under_drain_evacuates_live_blocks_of_draining_slab_and_leaves_them_in_ram_until_empty() {
+        let mut host = vram_backing(Fake::default());
+        let (b1, b2, b3) = (B + GRAIN, B + 2 * GRAIN, B + 3 * GRAIN);
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.commit(block(2), PAGE, Kind::Gpu));
+        assert!(host.commit(block(3), PAGE, Kind::Gpu));
+        host.views.drain_blocks = vec![b1, b2];
+
+        let now = Instant::now();
+        // Open and Tight never evict live blocks.
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Tight), 0);
+
+        // Drain evacuates the draining slab's live blocks, respecting `most`.
+        assert_eq!(host.reclaim_vram(now, 1, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b1));
+        assert!(host.views.bound.contains(&b2));
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b2));
+        assert!(host.views.bound.contains(&b3), "unrelated live block stays in VRAM");
+
+        // Another commit into a live evacuated block stays in RAM (does not rebind while live > 0).
+        assert!(host.commit(block(1) + PAGE, PAGE, Kind::Gpu));
+        assert!(!host.views.bound.contains(&b1));
+
+        // Once all live pages in that block are gone, a fresh commit rebinds it to VRAM.
+        assert!(host.decommit(block(1), PAGE));
+        assert!(host.decommit(block(1) + PAGE, PAGE));
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.views.bound.contains(&b1));
+        assert_eq!(host.counts().vram_rebound, 1);
     }
 
     #[test]
@@ -2597,3 +2701,6 @@ mod tests {
         assert_eq!(host.counts().stuck, 0);
     }
 }
+
+#[cfg(test)]
+mod stock_tests;

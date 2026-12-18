@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use pengvin_gpu::vk::dlssg::xefg;
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
@@ -9,7 +10,45 @@ use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::settings::Settings;
 
-const FSR: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX";
+pub struct Download {
+    pub name: String,
+    pub url: String,
+    pub sha256: &'static str,
+}
+
+static LOCAL: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub fn saved(settings: &Settings) -> PathBuf {
+    settings.paths.deps.join("downloads")
+}
+
+pub(super) fn look_in(settings: &Settings) {
+    let packaged = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/pengvin/downloads")));
+    *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) =
+        std::iter::once(saved(settings)).chain(packaged).collect();
+}
+
+fn local(digest: &str) -> Option<PathBuf> {
+    let folders = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    folders.iter().find_map(|folder| find(folder, digest))
+}
+
+fn find(folder: &Path, digest: &str) -> Option<PathBuf> {
+    let mut entries: Vec<_> = std::fs::read_dir(folder).ok()?.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    entries.into_iter().find_map(|entry| {
+        let path = entry.path();
+        if entry.file_type().ok()?.is_dir() {
+            find(&path, digest)
+        } else {
+            verified(&path, digest).then_some(path)
+        }
+    })
+}
+
+pub(super) const FSR: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX";
 const CURL: [tool::Need; 1] = [tool::tool("curl", "curl", "curl", "curl")];
 
 #[derive(Clone, Copy)]
@@ -18,6 +57,8 @@ struct Piece {
     folder: &'static str,
     sha256: &'static str,
 }
+
+pub(super) const FSR_LICENSE: &str = "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb";
 
 const AMD: [Piece; 3] = [
     Piece {
@@ -33,7 +74,7 @@ const AMD: [Piece; 3] = [
     Piece {
         name: "license.md",
         folder: "docs",
-        sha256: "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
+        sha256: FSR_LICENSE,
     },
 ];
 
@@ -140,6 +181,11 @@ pub fn verified(path: &Path, digest: &str) -> bool {
 }
 
 pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    if let Some(found) = local(digest) {
+        reporter.note(&format!("using {}", found.display()));
+        std::fs::copy(&found, path).at(found.display())?;
+        return Ok(());
+    }
     tool::require("download", &CURL)?;
     let mut curl = Command::new("curl");
     curl.args([
@@ -156,7 +202,16 @@ pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Resul
     ])
     .arg(path)
     .arg(url);
-    tool::shows(&mut curl, reporter).map_err(Failure::Fetch)?;
+    tool::shows(&mut curl, reporter).map_err(|error| {
+        let folder = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+        Failure::Fetch(match folder {
+            Some(folder) => format!(
+                "{error}\nTo set it up without internet, run pengvin setup --save on a connected computer and copy what it saves into {}.",
+                folder.display()
+            ),
+            None => error,
+        })
+    })?;
     if tool::sha256_of(path).at(path.display())? != digest {
         return Err(Failure::Fetch(format!("SHA-256 mismatch for {url}")));
     }
@@ -196,6 +251,30 @@ impl Sdk {
             url: XESS,
             pieces: &XEFG,
         }
+    }
+
+    fn source(&self, piece: &Piece) -> Download {
+        if piece.name == xefg::ARCHIVE {
+            return Download {
+                name: PROGRAMS.rsplit('/').next().unwrap_or(PROGRAMS).to_owned(),
+                url: PROGRAMS.to_owned(),
+                sha256: PROGRAMS_SHA,
+            };
+        }
+        let url = match piece.folder {
+            NOTICES => format!("{NOTICES}/{}", piece.name),
+            "" => format!("{}/{}", self.url, piece.name),
+            folder => format!("{}/{folder}/{}", self.url, piece.name),
+        };
+        Download {
+            name: piece.name.to_owned(),
+            url,
+            sha256: piece.sha256,
+        }
+    }
+
+    pub fn downloads(&self) -> Vec<Download> {
+        self.pieces.iter().map(|piece| self.source(piece)).collect()
     }
 
     fn lacking(&self) -> impl Iterator<Item = &'static Piece> + '_ {
@@ -244,23 +323,16 @@ impl Sdk {
                 vulkan_programs(staging.path(), reporter)?;
                 continue;
             }
-            if p.folder == NOTICES {
-                fetch(
-                    &format!("{NOTICES}/{}", p.name),
-                    p.sha256,
-                    &staging.path().join(p.name),
-                    reporter,
-                )?;
-                continue;
+            if p.folder != NOTICES {
+                reporter.note(&format!("{}: downloading {}", self.name, p.name));
             }
-            let relative = if p.folder.is_empty() {
-                p.name.to_owned()
-            } else {
-                format!("{}/{}", p.folder, p.name)
-            };
-            let url = format!("{}/{relative}", self.url);
-            reporter.note(&format!("{}: downloading {}", self.name, p.name));
-            fetch(&url, p.sha256, &staging.path().join(p.name), reporter)?;
+            let source = self.source(p);
+            fetch(
+                &source.url,
+                source.sha256,
+                &staging.path().join(p.name),
+                reporter,
+            )?;
         }
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
@@ -276,4 +348,47 @@ impl Sdk {
         ));
         Ok(())
     }
+}
+
+pub fn apex_installed(settings: &Settings) -> bool {
+    use pengvin_gpu::vk::dlssg::apex;
+    let dir = settings.paths.apex_nr();
+    apex::has_models(&dir) && verified(&dir.join(apex::DLL), apex::SHA)
+}
+
+const ADDON: &str =
+    "https://github.com/apex-compute/ANR/releases/download/FG-V.B20/anr-fg-V.B20-addon.zip";
+const ADDON_SHA: &str = "750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae";
+
+pub fn apex_download() -> Download {
+    Download {
+        name: ADDON.rsplit('/').next().unwrap_or(ADDON).to_owned(),
+        url: ADDON.to_owned(),
+        sha256: ADDON_SHA,
+    }
+}
+
+pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
+    use pengvin_gpu::vk::dlssg::apex;
+    if apex_installed(settings) {
+        return Ok(());
+    }
+    let to = settings.paths.apex_package();
+    if to.exists() {
+        return Err(Failure::Config(format!("Incomplete Apex NR installation. Move {} aside and run pengvin setup apex-nr again.", to.display())));
+    }
+    tool::require("Apex NR", &UNZIP)?;
+    let parent = to.parent().unwrap();
+    std::fs::create_dir_all(parent).at(parent.display())?;
+    let staging = tempfile::tempdir_in(parent).at(parent.display())?;
+    let zip = staging.path().join("addon.zip");
+    let package = staging.path().join("package");
+    reporter.installing("Downloading Apex NR FG Beta from Apex Compute…");
+    fetch(ADDON, ADDON_SHA, &zip, reporter)?;
+    tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
+    let dir = package.join(apex::PROVIDER);
+    if !apex::has_models(&dir) || !verified(&dir.join(apex::DLL), apex::SHA) {
+        return Err(Failure::Fetch("Apex NR provider verification failed".into()));
+    }
+    std::fs::rename(&package, &to).at(to.display())
 }

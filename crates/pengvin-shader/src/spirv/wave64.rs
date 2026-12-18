@@ -187,7 +187,7 @@ pub(crate) fn compute_lds_hazards(cfg: &Cfg, wave64: bool) -> (bool, Vec<(bool, 
     (needs_sync, in_state)
 }
 
-fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
+pub(crate) fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
     let n = cfg.blocks.len();
     if n <= 1 {
         return false;
@@ -6603,6 +6603,12 @@ pub(crate) struct Wave64Vars {
     deferred_rfl_stride: u32,
 }
 
+/// Whether a 64-lane wave of `stage` can be lowered as a pair of 32-lane waves. The code-address
+/// analysis reads a wave that cannot as a native one (task.rs), so the two must agree.
+pub(super) fn may_pair(stage: ShaderStage, has_harness: bool) -> bool {
+    has_harness || matches!(stage, ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification)
+}
+
 impl Wave64Plan {
     pub fn analyze(
         cfg: &Cfg,
@@ -6614,11 +6620,7 @@ impl Wave64Plan {
     ) -> Self {
         let total_threads = wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1));
         let num_warps = total_threads.div_ceil(32).clamp(1, 32);
-        let stage_ok = has_harness
-            || matches!(
-                opts.stage,
-                ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification
-            );
+        let stage_ok = may_pair(opts.stage, has_harness);
         let has_s_barrier = cfg
             .blocks
             .iter()
@@ -7053,6 +7055,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn get_or_emit_w64_pair_sync_fn(&mut self) -> u32 {
+        crate::dependencies::record(8);
         if let Some(fn_id) = self.w64_pair_sync_fn {
             return fn_id;
         }
@@ -7582,6 +7585,7 @@ impl<'a> LoweringCtx<'a> {
         cont_live: Option<(&[bool; 128], bool, &[bool])>,
         coop_loops: &mut Vec<(u32, u32, bool)>,
     ) -> Result<bool, SpirvError> {
+        crate::dependencies::record(9);
         if region_is_coop_inlineable(region, block_yields, 0) {
             self.coop_inline_depth += 1;
             let res = self.lower_region(region);
@@ -7904,6 +7908,14 @@ impl<'a> LoweringCtx<'a> {
     /// With `maxPreferredMeshWorkGroupInvocations == 32`, multi-subgroup Mesh/Task workgroups run their subgroups serially between
     /// workgroup barriers: spin-waiting between warps deadlocks and non-uniform `OpControlBarrier(Workgroup)` is miscompiled.
     pub(crate) fn lower_coop_state_machine(&mut self) -> Result<(), SpirvError> {
+        crate::dependencies::record(10);
+        self.cooperative_machine(None)
+    }
+
+    pub(super) fn cooperative_machine(
+        &mut self,
+        mut trace: Option<&mut super::family::Trace>,
+    ) -> Result<(), SpirvError> {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7981,6 +7993,10 @@ impl<'a> LoweringCtx<'a> {
         let loop_body = self.b.alloc_id();
         let loop_cont = self.b.alloc_id();
         let loop_merge = self.b.alloc_id();
+        if let Some(t) = trace.as_deref_mut() {
+            t.pc = pc_var;
+            t.offset = self.b.boundary();
+        }
         self.b.branch(loop_hdr);
 
         self.b.label(loop_hdr);
@@ -8036,11 +8052,27 @@ impl<'a> LoweringCtx<'a> {
         let cur_pc = self.b.load(u32_ty, pc_var);
         let switch_merge = self.b.alloc_id();
         let default_lbl = self.b.alloc_id();
+        if let Some(t) = trace.as_deref_mut() {
+            t.mesh = Some(super::family::MeshTrace {
+                head: self.b.boundary(),
+                stream: 0,
+                tail: 0,
+                current: cur_pc,
+                state: state_var,
+                yielded: yield_var,
+                resume: inner_cont,
+                merge: switch_merge,
+                yes: c_true,
+                wait: c1,
+                done: c2,
+                end: end_pc,
+            });
+        }
         self.b.selection_merge(switch_merge);
 
         let prefix = self.b.take_body();
         let n_blocks = self.cfg.blocks.len();
-        let structured = self.cfg.structure().ok();
+        let structured = if trace.is_some() { None } else { self.cfg.structure().ok() };
         self.w64.coop = Some(CoopState {
             pc_var,
             state_var,
@@ -8051,7 +8083,9 @@ impl<'a> LoweringCtx<'a> {
             tmp_vars,
         });
 
-        if let Some(root_region) = structured {
+        if let Some(t) = trace.as_deref_mut() {
+            self.capture_mesh_cases(t)?;
+        } else if let Some(root_region) = structured {
             let block_yields = compute_block_yields(
                 self.cfg,
                 &self.w64.plan,
@@ -8138,10 +8172,16 @@ impl<'a> LoweringCtx<'a> {
             }
         }
 
-        let coop = self.w64.coop.take().expect("coop active");
+        let coop = self.w64.coop.take().ok_or_else(super::family::incompatible)?;
+        if trace.is_some() && coop.cases.len() > (u16::MAX as usize - 3) / 2 {
+            return Err(super::family::incompatible());
+        }
         let cases_body = self.b.take_body();
         self.b.put_body(prefix);
         self.b.switch(cur_pc, default_lbl, &coop.cases);
+        if let Some(t) = trace.as_deref_mut() {
+            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.stream = self.b.boundary();
+        }
         self.b.append_body(&cases_body);
 
         self.b.label(default_lbl);
@@ -8153,6 +8193,9 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(switch_merge);
         self.b.branch(inner_cont);
 
+        if let Some(t) = trace {
+            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.tail = self.b.boundary();
+        }
         self.b.label(inner_cont);
         self.b.branch(inner_hdr);
 
@@ -9710,6 +9753,7 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         plan: &UniformW64Plan,
     ) -> Result<(), SpirvError> {
+        crate::dependencies::record(11);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let ptr_wg_u32 = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
@@ -10452,6 +10496,7 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         plan: &MaskedComputePlan,
     ) -> Result<(), SpirvError> {
+        crate::dependencies::record(12);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let wg = self.b.const_u32(SCOPE_WORKGROUP);
@@ -10785,6 +10830,7 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         region: &Region,
     ) -> Result<bool, SpirvError> {
+        crate::dependencies::record(13);
         let block_yields = compute_block_yields(
             self.cfg,
             &self.w64.plan,

@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::x11::Pointer;
 
+mod color;
+pub use color::Luminance;
+
 
 type WlDisplay = c_void;
 type WlEventQueue = c_void;
@@ -38,13 +41,6 @@ struct WlInterface {
 }
 
 #[repr(C)]
-struct WlArray {
-    size: usize,
-    alloc: usize,
-    data: *mut c_void,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 union WlArgument {
     i: i32,
@@ -53,7 +49,6 @@ union WlArgument {
     s: *const c_char,
     o: *mut c_void,
     n: u32,
-    a: *mut WlArray,
     h: i32,
 }
 
@@ -860,6 +855,7 @@ struct WindowState {
     pending_height: i32,
     configured: bool,
     asked_size: (u32, u32),
+    fixed_output: Option<(u32, u32)>,
     compositor_size: Option<(u32, u32)>,
     fullscreen: bool,
     has_viewport: bool,
@@ -868,6 +864,7 @@ struct WindowState {
     destination_sent: Option<(u32, u32)>,
     keyboard_focus: bool,
     keys_down: Vec<u32>,
+    keyboard_layout: Option<crate::keyboard_layout::Layout>,
     pointer_entered: bool,
     pointer_enter_serial: u32,
     pointer_x: i32,
@@ -877,7 +874,8 @@ struct WindowState {
     side: [bool; 2],
     wheel: i32,
     scroll: f64,
-    frame_discrete: bool,
+    frame_discrete: Option<i32>,
+    frame_distance: f64,
     cursor_hidden: bool,
     pointer_locked: bool,
     has_relative_pointer: bool,
@@ -899,6 +897,7 @@ impl WindowState {
             pending_height: 0,
             configured: false,
             asked_size: (0, 0),
+            fixed_output: None,
             compositor_size: None,
             fullscreen: false,
             has_viewport: false,
@@ -907,6 +906,7 @@ impl WindowState {
             destination_sent: None,
             keyboard_focus: false,
             keys_down: Vec::new(),
+            keyboard_layout: None,
             pointer_entered: false,
             pointer_enter_serial: 0,
             pointer_x: 0,
@@ -916,7 +916,8 @@ impl WindowState {
             side: [false; 2],
             wheel: 0,
             scroll: 0.0,
-            frame_discrete: false,
+            frame_discrete: None,
+            frame_distance: 0.0,
             cursor_hidden: false,
             pointer_locked: false,
             has_relative_pointer: false,
@@ -927,9 +928,8 @@ impl WindowState {
     }
 
     fn set_initial_size(&mut self, width: u16, height: u16) {
-        self.client_width = u32::from(width.max(1));
-        self.client_height = u32::from(height.max(1));
         self.asked_size = (u32::from(width.max(1)), u32::from(height.max(1)));
+        (self.client_width, self.client_height) = self.fixed_output.unwrap_or(self.asked_size);
         self.pending_width = 0;
         self.pending_height = 0;
         self.configured = false;
@@ -944,7 +944,7 @@ impl WindowState {
             self.asked_size.0,
             self.asked_size.1,
             size(self.compositor_size),
-            size(self.named_output().or(self.outputs.first()).and_then(Output::pixels)),
+            size(self.screen_output().and_then(Output::pixels)),
         )
     }
 
@@ -979,6 +979,19 @@ impl WindowState {
         self.output_mut(id).name = Some(name);
     }
 
+    fn entered_output(&self) -> Option<&Output> {
+        let id = self.entered?;
+        self.outputs.iter().find(|o| o.id == id)
+    }
+
+    /// The output the title is sized for: the one `display.monitor` names, else the output the
+    /// surface has entered (for Automatic / compositor-placed fullscreen), else the first output.
+    fn screen_output(&self) -> Option<&Output> {
+        self.named_output()
+            .or_else(|| self.entered_output())
+            .or(self.outputs.first())
+    }
+
     fn named_output(&self) -> Option<&Output> {
         let wanted = self.wanted_output.as_deref()?;
         self.outputs
@@ -986,16 +999,24 @@ impl WindowState {
             .find(|o| o.name.as_deref() == Some(wanted))
     }
 
-    fn screen_size(&self) -> (u16, u16) {
-        self.named_output()
-            .or(self.outputs.first())
-            .and_then(Output::pixels)
-            .map_or((1920, 1080), |(w, h)| {
-                (
-                    w.min(u32::from(u16::MAX)) as u16,
-                    h.min(u32::from(u16::MAX)) as u16,
-                )
-            })
+    /// The outputs the title's window may be shown on: the one its surface has entered; before that, the one
+    /// `display.monitor` names if the window opens fullscreen (the compositor is asked for that one). Otherwise all
+    /// of them: the compositor places the window, and which output it takes is not known until the surface enters
+    /// one.
+    fn possible_outputs(&self, opens_fullscreen: bool) -> Vec<usize> {
+        match self.entered.or(self.named_output().filter(|_| opens_fullscreen).map(|o| o.id)) {
+            Some(id) => vec![id],
+            None => self.outputs.iter().map(|o| o.id).collect(),
+        }
+    }
+
+    fn screen_size(&self) -> Option<(u16, u16)> {
+        self.screen_output().and_then(Output::pixels).map(|(w, h)| {
+            (
+                w.min(u32::from(u16::MAX)) as u16,
+                h.min(u32::from(u16::MAX)) as u16,
+            )
+        })
     }
 
     fn fullscreen_pixels(&self, logical: (u32, u32)) -> Option<(u32, u32)> {
@@ -1018,6 +1039,10 @@ impl WindowState {
     }
 
     fn size_for(&mut self, configured: (u32, u32)) {
+        if let Some(output) = self.fixed_output {
+            self.destination = Some(fit_within(output, configured));
+            return;
+        }
         let scale = self.windowed_scale();
         if scale > 120 {
             let pixels = |l: u32| ((u64::from(l) * u64::from(scale) + 60) / 120) as u32;
@@ -1041,8 +1066,7 @@ impl WindowState {
     }
 
     fn screen_scale(&self) -> u32 {
-        self.named_output()
-            .or(self.outputs.first())
+        self.screen_output()
             .map_or(1, |o| o.scale.max(1) as u32)
     }
 
@@ -1071,11 +1095,12 @@ impl WindowState {
     /// down, so the surface never shows larger than the buffer's pixels (a size of 1 stays 1).
     fn windowed_destination(&self) -> Option<(u32, u32)> {
         let scale = u64::from(self.windowed_scale());
-        if scale <= 120 {
-            return None;
-        }
         let logical = |p: u32| ((u64::from(p) * 120 / scale) as u32).max(1);
-        Some((logical(self.client_width), logical(self.client_height)))
+        if let Some(output) = self.fixed_output {
+            let (w, h) = self.asked_size;
+            return Some(fit_within(output, (logical(w), logical(h))));
+        }
+        (scale > 120).then(|| (logical(self.client_width), logical(self.client_height)))
     }
 
     fn on_surface_enter(&mut self, id: usize) -> bool {
@@ -1107,12 +1132,13 @@ impl WindowState {
             .map(|o| self.describe_output(o.id))
             .collect::<Vec<_>>()
             .join(", ");
-        let chosen = match (self.wanted_output.as_deref(), self.named_output()) {
-            (Some(_), Some(o)) => self.describe_output(o.id),
-            (Some(wanted), None) => {
-                format!("{wanted} is not one of them: the compositor chooses")
+        let chosen = match (self.wanted_output.as_deref(), self.named_output(), self.screen_output()) {
+            (Some(_), Some(o), _) => self.describe_output(o.id),
+            (_, _, None) => "the compositor chooses (no outputs yet)".into(),
+            (Some(wanted), None, Some(o)) => {
+                format!("{wanted} is not one of them: the first, {}", self.describe_output(o.id))
             }
-            (None, _) => "the compositor chooses (display.monitor not set)".into(),
+            (None, _, _) => "compositor chooses output (display.monitor not set)".into(),
         };
         (all, chosen)
     }
@@ -1153,16 +1179,15 @@ impl WindowState {
         self.events.push_back(Event::Close);
     }
 
-    fn on_keyboard_enter(&mut self, pressed_evdev: &[u32]) {
+    fn on_keyboard_enter(&mut self) {
         self.keyboard_focus = true;
+        crate::steam_focus::keyboard_focus(true);
         self.keys_down.clear();
-        self.keys_down.extend_from_slice(pressed_evdev);
-        self.keys_down.sort_unstable();
-        self.keys_down.dedup();
     }
 
     fn on_keyboard_leave(&mut self) {
         self.keyboard_focus = false;
+        crate::steam_focus::keyboard_focus(false);
         self.keys_down.clear();
     }
 
@@ -1227,25 +1252,32 @@ impl WindowState {
 
     fn on_pointer_axis_discrete(&mut self, axis: u32, discrete: i32) {
         if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
-            self.frame_discrete = true;
-            self.wheel = self.wheel.saturating_sub(discrete);
+            self.frame_discrete = Some(self.frame_discrete.unwrap_or(0).saturating_add(discrete));
         }
     }
 
-    /// `wl_pointer.axis`: scroll distance, down positive; a notch per [`SCROLL_PER_NOTCH`] when no
-    /// `axis_discrete` came in the same frame (a touchpad, or a compositor that sends none).
-    fn on_pointer_axis(&mut self, axis: u32, value: i32) {
-        if axis != WL_POINTER_AXIS_VERTICAL_SCROLL || self.frame_discrete {
-            return;
+    fn on_pointer_axis(&mut self, axis: u32, value: i32, framed: bool) {
+        if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
+            self.frame_distance += fixed_to_f64(value);
+            // Pointers before version 5 have no frame event.
+            if !framed {
+                self.on_pointer_frame();
+            }
         }
-        self.scroll += fixed_to_f64(value);
-        let notches = (self.scroll / SCROLL_PER_NOTCH).trunc();
-        self.scroll -= notches * SCROLL_PER_NOTCH;
-        self.wheel = self.wheel.saturating_sub(notches as i32);
     }
 
+    // Hyprland can send distance before the matching discrete count.
+    // Wait for both before publishing any scroll to the input poller.
     fn on_pointer_frame(&mut self) {
-        self.frame_discrete = false;
+        let distance = std::mem::take(&mut self.frame_distance);
+        if let Some(ticks) = self.frame_discrete.take() {
+            self.wheel = self.wheel.saturating_sub(ticks);
+        } else if distance != 0.0 {
+            self.scroll += distance;
+            let notches = (self.scroll / SCROLL_PER_NOTCH).trunc();
+            self.scroll -= notches * SCROLL_PER_NOTCH;
+            self.wheel = self.wheel.saturating_sub(notches as i32);
+        }
     }
 
     fn take_wheel(&mut self) -> i32 {
@@ -1382,9 +1414,13 @@ impl Inner {
 
     fn fullscreen_output(&self) -> *mut WlProxy {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .named_output()
-            .map_or(ptr::null_mut(), |o| o.id as *mut WlProxy)
+        if state.wanted_output.is_none() {
+            ptr::null_mut()
+        } else {
+            state
+                .screen_output()
+                .map_or(ptr::null_mut(), |o| o.id as *mut WlProxy)
+        }
     }
 
     fn store_client_size(&self, w: u32, h: u32) {
@@ -2261,6 +2297,9 @@ unsafe extern "C" fn dispatch_seat(
             );
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.has_relative_pointer = false;
+            st.frame_distance = 0.0;
+            st.frame_discrete = None;
+            st.scroll = 0.0;
             st.on_pointer_leave();
         }
     }
@@ -2276,38 +2315,37 @@ unsafe extern "C" fn dispatch_keyboard(
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
     match opcode {
-        // keymap(format: u, fd: h, size: u) — we map physical evdev codes directly,
-        // so close the compositor's keymap fd immediately to avoid leaking descriptors.
+        // keymap(format: u, fd: h, size: u). Keep physical gameplay keys,
+        // and retain the compositor's layout separately for typing.
         0 => {
+            use std::os::fd::FromRawFd;
+            use std::os::unix::fs::FileExt;
+            let format = unsafe { (*args).u };
             let fd = unsafe { (*args.add(1)).h };
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
+            let size = unsafe { (*args.add(2)).u };
+            let layout = (|| {
+                if fd < 0 { return None; }
+                // SAFETY: wl_keyboard transfers ownership of this descriptor.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                if format != 1 || size == 0 || size > 16 * 1024 * 1024 { return None; }
+                let mut bytes = vec![0; size as usize];
+                file.read_exact_at(&mut bytes, 0).ok()?;
+                let text = CStr::from_bytes_with_nul(&bytes).ok()?;
+                crate::keyboard_layout::Layout::from_keymap(text)
+            })();
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).keyboard_layout = layout;
         }
         1 => {
             let surface = unsafe { (*args.add(1)).o };
-            let keys_arr = unsafe { (*args.add(2)).a };
             let our_surface = inner
                 .proxies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .surface;
             if surface == our_surface && !our_surface.is_null() {
-                let mut keys = Vec::new();
-                if !keys_arr.is_null() {
-                    let arr = unsafe { &*keys_arr };
-                    if !arr.data.is_null() && arr.size >= size_of::<u32>() {
-                        let count = arr.size / size_of::<u32>();
-                        // SAFETY: Wayland guarantees `wl_keyboard.enter`'s `keys`
-                        // array holds `uint32_t` evdev keycodes.
-                        let slice =
-                            unsafe { std::slice::from_raw_parts(arr.data.cast::<u32>(), count) };
-                        keys.extend_from_slice(slice);
-                    }
-                }
                 let awake = {
                     let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.on_keyboard_enter(&keys);
+                    state.on_keyboard_enter();
                     state.display_awake()
                 };
                 if awake {
@@ -2333,6 +2371,15 @@ unsafe extern "C" fn dispatch_keyboard(
                 .unwrap_or_else(|e| e.into_inner())
                 .on_keyboard_key(key, state);
         }
+        4 => {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(layout) = &mut state.keyboard_layout {
+                let (depressed, latched, locked, group) = unsafe {
+                    ((*args.add(1)).u, (*args.add(2)).u, (*args.add(3)).u, (*args.add(4)).u)
+                };
+                layout.modifiers(depressed, latched, locked, group);
+            }
+        }
         _ => {}
     }
     0
@@ -2340,7 +2387,7 @@ unsafe extern "C" fn dispatch_keyboard(
 
 unsafe extern "C" fn dispatch_pointer(
     user_data: *const c_void,
-    _target: *mut c_void,
+    target: *mut c_void,
     opcode: u32,
     _msg: *const WlMessage,
     args: *mut WlArgument,
@@ -2397,11 +2444,13 @@ unsafe extern "C" fn dispatch_pointer(
         }
         4 => {
             let (axis, value) = unsafe { ((*args.add(1)).u, (*args.add(2)).f) };
+            // SAFETY: the dispatcher receives the live wl_pointer proxy.
+            let framed = unsafe { (inner.wl.proxy_get_version)(target) } >= 5;
             inner
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_axis(axis, value);
+                .on_pointer_axis(axis, value, framed);
         }
         5 => {
             inner
@@ -2600,7 +2649,7 @@ impl Display {
         self.display
     }
 
-    pub fn screen_size(&self) -> (u16, u16) {
+    pub fn screen_size(&self) -> Option<(u16, u16)> {
         self.inner
             .state
             .lock()
@@ -2718,7 +2767,7 @@ impl Display {
             );
 
             let tl_ver = (wl.proxy_get_version)(xdg_toplevel);
-            let title = CString::new(name).unwrap_or_else(|_| c"PengVIn".to_owned());
+            let title = CString::new(name).unwrap_or_else(|_| c"PengVIn Title".to_owned());
             let mut title_args = [WlArgument { s: title.as_ptr() }];
             (wl.proxy_marshal_array_flags)(
                 xdg_toplevel,
@@ -2730,7 +2779,7 @@ impl Display {
             );
 
             let mut app_id_args = [WlArgument {
-                s: c"pengvin".as_ptr(),
+                s: c"pengvin-title".as_ptr(),
             }];
             (wl.proxy_marshal_array_flags)(
                 xdg_toplevel,
@@ -2850,12 +2899,14 @@ impl Display {
             proxies.xdg_toplevel = xdg_toplevel;
             {
                 let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.set_initial_size(width, height);
                 state.fullscreen = fullscreen;
                 state.has_viewport = !proxies.viewport.is_null();
+                if state.has_viewport {
+                    state.fixed_output = crate::settings::settings().fixed_output;
+                }
+                state.set_initial_size(width, height);
+                self.inner.store_client_size(state.client_width, state.client_height);
             }
-            self.inner
-                .store_client_size(u32::from(width.max(1)), u32::from(height.max(1)));
             (wl.display_flush)(self.display);
             Ok(surface)
         }
@@ -2992,6 +3043,20 @@ impl Display {
         crate::keys::held_evdev(state.keys_down.iter().copied())
     }
 
+    pub fn key_character(&self, vk: u8) -> Option<u32> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.keyboard_layout.as_ref().map(|layout| layout.character(vk))
+    }
+
+    pub fn key_down(&self, vk: u8) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.keyboard_focus
+            && state
+                .keys_down
+                .iter()
+                .any(|&code| crate::keys::virtual_key_evdev(code) == Some(vk))
+    }
+
     pub fn pointer(&self) -> Option<Pointer> {
         self.inner
             .state
@@ -3113,6 +3178,15 @@ impl Display {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_pointer_delta()
+    }
+
+    /// Adds motion Steam Input sent through XTest while the title has the pointer locked.
+    pub(crate) fn inject_pointer_motion(&self, dx: f64, dy: f64) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.keyboard_focus && state.pointer_locked {
+            state.rel_dx += dx;
+            state.rel_dy += dy;
+        }
     }
 
     pub fn wait_event(&self) -> Option<Event> {
@@ -3316,10 +3390,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wheel_counts_each_frame_once_in_either_event_order() {
+        let mut state = WindowState::new();
+        for (distance, ticks, first, expected) in [
+            (3840, 1, false, -1),
+            (-3840, -1, true, 1),
+            (3840, 2, false, -2),
+            (-7680, -2, true, 2),
+        ] {
+            if first {
+                state.on_pointer_axis_discrete(0, ticks);
+            }
+            state.on_pointer_axis(0, distance, true);
+            assert_eq!(state.take_wheel(), 0);
+            if !first {
+                state.on_pointer_axis_discrete(0, ticks);
+            }
+            state.on_pointer_frame();
+            assert_eq!(state.take_wheel(), expected);
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_keeps_its_remainder_across_discrete_frames() {
+        let mut state = WindowState::new();
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), 0);
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_axis_discrete(0, 1);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), -1);
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), -1);
+        state.on_pointer_axis(0, -3840, false);
+        assert_eq!(state.take_wheel(), 1);
+    }
+
+    /// What the title is told of the display is told once, so an output is the answer only if the window cannot be
+    /// shown on another.
+    #[test]
+    fn the_window_may_be_on_any_output_until_one_is_entered_or_asked_for() {
+        const A: usize = 0x10;
+        const B: usize = 0x20;
+        let cases = [
+            ("the one the surface entered, not the named one", &[A, B][..], Some("B"), true, Some(A), &[A][..]),
+            ("the named one of a window that opens fullscreen", &[A, B], Some("B"), true, None, &[B]),
+            ("a windowed window goes where the compositor puts it", &[A, B], Some("B"), false, None, &[A, B]),
+            ("several outputs and none named", &[A, B], None, true, None, &[A, B]),
+            ("a name no output has", &[A, B], Some("C"), true, None, &[A, B]),
+            ("the only output", &[A], None, false, None, &[A]),
+        ];
+        for (name, outputs, wanted, opens_fullscreen, entered, want) in cases {
+            let mut state = WindowState::new();
+            for &id in outputs {
+                state.on_output_name(id, if id == A { "A" } else { "B" }.into());
+            }
+            state.wanted_output = wanted.map(str::to_owned);
+            if let Some(id) = entered {
+                state.on_surface_enter(id);
+            }
+            assert_eq!(state.possible_outputs(opens_fullscreen), want, "case {name}");
+        }
+    }
+
+    #[test]
     fn layouts_match_wayland_util() {
         assert_eq!(size_of::<WlMessage>(), 24);
         assert_eq!(size_of::<WlInterface>(), 40);
-        assert_eq!(size_of::<WlArray>(), 24);
         assert_eq!(size_of::<WlArgument>(), 8);
     }
 
@@ -3375,6 +3514,23 @@ mod tests {
                 CStr::from_ptr((*inhibitor.methods).name).to_bytes(),
                 b"destroy"
             );
+        }
+    }
+
+    #[test]
+    fn fullscreen_goes_to_the_output_the_screen_size_comes_from() {
+        let output = |id, name: &str, mode| Output { id, name: Some(name.into()), mode: Some(mode), transform: 0, scale: 1 };
+        let mut state = WindowState::new();
+        state.outputs = vec![output(1, "DP-1", (3440, 1440)), output(2, "DP-2", (1920, 1080))];
+        let cases: [(&str, Option<&str>, usize, (u16, u16)); 3] = [
+            ("display.monitor not set: the first", None, 1, (3440, 1440)),
+            ("display.monitor names one", Some("DP-2"), 2, (1920, 1080)),
+            ("display.monitor names none of them: the first", Some("HDMI-1"), 1, (3440, 1440)),
+        ];
+        for (case, wanted, id, size) in cases {
+            state.wanted_output = wanted.map(str::to_owned);
+            assert_eq!(state.screen_output().map(|o| o.id), Some(id), "{case}");
+            assert_eq!(state.screen_size(), Some(size), "{case}");
         }
     }
 

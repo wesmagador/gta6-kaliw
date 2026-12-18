@@ -3,9 +3,6 @@ pub(crate) mod handle_views;
 pub(crate) mod indexed;
 pub(crate) mod native;
 pub(crate) mod slot;
-pub(crate) mod top_levels;
-
-use pengvin_shader::HostGfx;
 
 use crate::d3d12x::backend::{
     NativeImageHandle, SamplerDesc, VkCommandBuffer, VkFormat, VkImageView, VkPipelineLayout,
@@ -60,6 +57,20 @@ pub(crate) struct ImageSlotWords {
     pub slot: [u32; 8],
 }
 
+/// The title's bias, plus `log2(render / output)` on its anisotropic mipmapped samplers (its textures'), which it
+/// leaves at 0 at every render size: a texture is then sampled for the output's pixels, as the upscaler rebuilds them.
+/// shortcut: samplers the title made before a live upscaler change keep the old scale, until it remakes them.
+pub(crate) fn lod_bias(desc: &SamplerDesc) -> f32 {
+    world_bias(desc, pengvin_loader::resolution::render_scale())
+}
+
+fn world_bias(desc: &SamplerDesc, scale: Option<f32>) -> f32 {
+    match scale {
+        Some(scale) if desc.min >= 2 && desc.mip >= 2 && scale > 0.0 && scale < 1.0 => desc.bias + scale.log2(),
+        _ => desc.bias,
+    }
+}
+
 pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
     use crate::vk::ffi::{
         VK_SAMPLER_REDUCTION_MODE_MAX, VK_SAMPLER_REDUCTION_MODE_MIN,
@@ -98,7 +109,7 @@ pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
         address_u: vk_addr(desc.address[0]),
         address_v: vk_addr(desc.address[1]),
         address_w: vk_addr(desc.address[2]),
-        mip_lod_bias_bits: crate::vk::descriptors::canonical_f32_bits(desc.bias),
+        mip_lod_bias_bits: crate::vk::descriptors::canonical_f32_bits(lod_bias(desc)),
         anisotropy_enable: desc.anisotropy > 1 && (desc.mag >= 2 || desc.min >= 2),
         max_anisotropy_bits: crate::vk::descriptors::canonical_f32_bits(
             desc.anisotropy.clamp(1, 16) as f32,
@@ -123,13 +134,9 @@ pub(crate) enum DescriptorBackend {
 }
 
 impl DescriptorBackend {
-    pub(crate) fn new(
-        ctx: &'static VkContext,
-        mode: Descriptors,
-        host_gfx: HostGfx,
-    ) -> Result<Self, VkError> {
+    pub(crate) fn new(ctx: &'static VkContext, mode: Descriptors) -> Result<Self, VkError> {
         match mode {
-            Descriptors::Native => Ok(Self::Native(native::NativeDescriptors::new(ctx, host_gfx))),
+            Descriptors::Native => Ok(Self::Native(native::NativeDescriptors::new(ctx))),
             Descriptors::Indexed => indexed::IndexedDescriptors::new(ctx).map(|i| {
                 crate::d3d12x::slot_map::heaps_hold_indexed_handles();
                 Self::Indexed(Box::new(i))
@@ -189,10 +196,11 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => native.sampled_image_slot(view, key, vk_format, samples),
-            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples),
+            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples, extent),
         }
     }
 
@@ -203,13 +211,14 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => {
                 native.storage_image_slot(view, atomic_view, key, vk_format, samples)
             }
             Self::Indexed(indexed) => {
-                indexed.storage_image_slot(view, atomic_view, key, vk_format, samples)
+                indexed.storage_image_slot(view, atomic_view, key, vk_format, samples, extent)
             }
         }
     }
@@ -266,8 +275,8 @@ mod tests {
         let tsharp = [0x0012_3456, 0, 0, 0x9000_0000, 0, 0, 0, 0];
         let cbv = pad(encode_cbv_vsharp(0x0001_2345_6780, 256));
         let structured = pad(encode_structured_buffer_vsharp(0x0001_2345_6780, 64, 16));
-        let srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 7, 0, 0);
-        let uav = encode_image_handle(SDIM_2D, NUM_U32, true, false, 0, 9, 11);
+        let srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 7, 0);
+        let uav = encode_image_handle(SDIM_2D, NUM_U32, true, false, 9, 11);
         let sampler = pad(encode_sampler_handle(1024));
 
         let unasked = || -> bool { panic!("a T# is classed without asking") };
@@ -283,6 +292,41 @@ mod tests {
         assert!(held_by(&uav, || true).is_image());
         assert_eq!(held_by(&srv, || false), Held::Buffer);
         assert_eq!(held_by(&uav, || false), Held::Buffer);
+    }
+
+    #[test]
+    fn only_anisotropic_mipmapped_samplers_follow_the_render_scale() {
+        let at = |min, mip| SamplerDesc { min, mip, bias: 0.25, ..d_base() };
+        assert_eq!(world_bias(&at(3, 2), Some(0.5)), -0.75);
+        assert_eq!(world_bias(&at(2, 2), Some(2.0 / 3.0)), 0.25 + (2.0f32 / 3.0).log2());
+        assert_eq!(world_bias(&at(1, 2), Some(0.5)), 0.25, "trilinear: post and UI");
+        assert_eq!(world_bias(&at(3, 1), Some(0.5)), 0.25, "no mip blending");
+        assert_eq!(world_bias(&at(3, 2), None), 0.25);
+        assert_eq!(world_bias(&at(3, 2), Some(1.0)), 0.25, "native");
+    }
+
+    fn d_base() -> SamplerDesc {
+        SamplerDesc {
+            mag: 1,
+            min: 0,
+            mip: 2,
+            z: 0,
+            mode: 0,
+            address: [2, 3, 4],
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            bias: 0.0,
+            bias_secondary: 0.0,
+            anisotropy: 8,
+            compare: 0,
+            border: [0.0; 4],
+            unnormalized: false,
+            truncate: false,
+            cube_wrap: true,
+            aniso_override: false,
+            perf_mip: None,
+            perf_z: 0,
+        }
     }
 
     #[test]
