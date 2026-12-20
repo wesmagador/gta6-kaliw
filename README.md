@@ -8,93 +8,68 @@
 <h1 align="center">GTAKaliw</h1>
 
 <p align="center">
-  The Kaliw supremacy
+  <strong>The Kaliw supremacy</strong>
 </p>
 
-## Note
+<p align="center">
+  Windows x64 · Direct3D 12 · NVIDIA (RTX DLSS / FG / Reflex) &amp; AMD (FSR / XeSS) · Otimizado para 8 GB de VRAM &amp; 60 FPS
+</p>
 
-Windows is not and will not be supported. Nvidia support will come later.
+---
 
+## Edições / Branches
 
-## Requirements
+- **`main` (atual)**: **GTAKaliw Windows + NVIDIA/AMD Edition** — motor nativo Direct3D 12 (baseado em Vodka v0.8.1 / larp) com otimizações dedicadas para **placas de 8 GB de VRAM (ex.: RTX 4060)**, alvo padrão de **60 FPS** e compatibilidade total com **AmericasLauncher**.
+- **`linux`**: **GTAKaliw Linux Edition** — edição anterior baseada em PengVIn (Vulkan/RADV para Linux).
 
-- Linux with an AVX2-capable CPU.
-- AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, [Rustup](https://rustup.rs), a C compiler and glslang.
-- Radicle (optional, only if fetching signed upstream updates).
+## Otimizações incluídas na edição Windows + NVIDIA
 
-## Install
+- **Teto automático de 8 GB de VRAM (`LARP_VRAM_8GB_CAP`, ativo por padrão)**
+  - Placas da classe 8 GB recebem teto seguro de processo em **7.424 MiB** (7,25 GiB) e margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema.
+  - Pool automático de streaming reduzido para **42% da VRAM disponível (máximo 3.072 MiB)** em placas de 8 GB (em vez de 3.600 MiB), liberando folga real para **DLSS**, **Frame Generation / MFG** e **Ray Tracing**.
+  - Cache de mips mantidos (`kept_mips`) limitado a **96–192 MiB** em placas de 8 GB (override via `LARP_KEPT_MIPS_MB`).
+- **Menor uso de RAM (~500–640 MiB a menos em espera)**
+  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido de 512 MiB para **256 MiB** (override via `LARP_ARENA_KEEP`).
+  - Cache de descompressão DirectStorage/zlib reduzido para **160 / 256 / 384 MiB** conforme RAM do sistema (16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
+- **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
+  - `settings.ini` gerado com **`frame_rate = 60`** e **`reflex = boost`** por padrão.
+  - **`LARP_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
+  - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
+  - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
+  - Suporte completo a **DLSS-G / Multi-Frame Generation (2x–4x)**, **NVIDIA Ray Reconstruction**, **Reflex**, **FSR 4** e **XeSS**.
+  - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **Fat LTO** e alocador **mimalloc v3**.
+  - Frame pacing preciso com margem spin-wait de 1,5 ms para manter 60 FPS estáveis sem micro-travamentos de timer do Windows.
+- **Identidade GTAKaliw**
+  - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema crimson **KALIW**, mensagens de erro/CLI e ícones em `assets/`.
 
-Clone **GTAKaliw** from GitHub and build from source on Linux:
+## Como compilar no Windows
 
-```sh
-git clone https://github.com/wesmagador/gta6-kaliw.git GTAKaliw &&
-  cd GTAKaliw &&
-  cargo build --release --locked -p pengvin
+Requisitos:
+- Windows 10/11 x64
+- [Rustup](https://rustup.rs) (toolchain MSVC)
+- Visual Studio 2022 Build Tools (**Desktop development with C++** + Windows 10/11 SDK com `dxc.exe`)
+
+No *x64 Native Tools Command Prompt for VS 2022*:
+
+```bat
+set "DXC=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
+set "RUSTFLAGS=-C target-cpu=x86-64-v3"
+cargo build --release --locked -p larp
 ```
 
-To install the desktop entry and launch the GUI using the built binary:
+O executável é gerado em `target\release\vodka.exe` (mantém o nome interno de binário para compatibilidade direta com o **AmericasLauncher**).
 
-```sh
-./target/release/pengvin install --source .
-```
+## Configuração recomendada para RTX 4060 (8 GB) — 60+ FPS
 
-If you use [Radicle](https://radicle.xyz) for signed upstream updates, you can also run `./install.sh`.
+No menu **F10** dentro do jogo (ou em `settings.ini`):
+- `frame_rate = 60` (padrão)
+- `upscaler = dlss` (automático em NVIDIA)
+- `upscaler_mode = quality` (1080p) ou `balanced` (1440p)
+- `frame_generation = 2x` (para fluidez extra se usar monitor 120/144 Hz)
+- `reflex = boost` (padrão)
+- `texture_detail = full` (ou `1 level down` se usar Ray Reconstruction + Frame Gen juntos)
 
-## Credits
+## Créditos e Licença
 
-Maintained under the **Kaliw** identity (`wesmagador`), built upon upstream **PengVIn** and **larp**.
-
-- 2SHY
-- AnitaNothahit
-- Arisechikun
-- Boobaloo
-- Cadyx
-- cbd
-- cerealfordinner
-- Class
-- ClosetPie
-- Communist Austin Ayers
-- d@wgson
-- Dazd
-- deadkid14
-- Dot
-- ę
-- eryk (larp)
-- Exo
-- FLOPPY
-- Florens
-- Freaknd
-- Fufunatorious
-- goldfishdev
-- Hellbound
-- HeroOfOlympus
-- Hufflez
-- igotinfected
-- Keldix
-- Kroete
-- ligmaballs
-- lobomfz
-- LOCKhart
-- luke was here :)
-- Noranumi
-- owlw
-- P@bc
-- post
-- Raptorbk45
-- Rollins
-- sandhu-s
-- Semog
-- SenNerd
-- Smimo
-- tav5c
-- umceko
-- v.v
-- Valak
-- VC12
-- volcie
-- zocram
-
-## Extra credits
-
-my beautiful wife
+Mantido sob a identidade **Kaliw** (`wesmagador`), licenciado sob **GPL-3.0-or-later** (`LICENSE`).
+Construído sobre o excelente trabalho upstream de **Vodka** (`skuza-oss/vodka`), **larp**, **PengVIn** e todos os contribuidores da comunidade.

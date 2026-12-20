@@ -1,88 +1,54 @@
-# ---------------------------------------------------------------------------
-# RULE #1: nothing from the game (or any other proprietary source) is ever
-# committed.
-# Everything is built from files the user supplies at runtime.
+/target/
+/dist/
+/Run-Bench.ps1
+node_modules/
+/apps/launcher/src-tauri/target/
+/apps/launcher/dist/
+/launcher/src-tauri/target/
+/launcher/dist/
 
-# Build output
-/target*/
-/tests/fixtures/*/target/
-/mods/*/target/
-/mods/example-mod/Cargo.lock
-
-# Places people tend to drop data into. Keep data outside the repo instead.
-/game/
-/games/
-/data/
-/dump/
-/dumps/
-/extracted/
-/cache/
-/out/
-
-# Executables, libraries, symbols
-*.exe
-*.dll
-*.pdb
-*.lib
-*.sys
-*.obj
-*.exp
-*.ilk
-
-# Console packages and containers
-*.xvd
-*.xvc
-*.msixvc
-*.xsp
-*.cab
-*.msi
-
-# Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
-*.bin
-!/crates/pengvin-formats/src/bcpack-tables.bin
-!/crates/pengvin-vk/src/hud/font.bin
-!/mods/cheat-menu/src/font.bin
-!/mods/villain-wear/cac-menu/ui/tests/fixtures/thumbs/thumbs-atlas.bin
-!/first-uses/*.bin
-*.dat
-*.pak
-*.rpf
-*.dds
-*.ktx
-*.ktx2
-*.dxbc
-*.dxil
-*.cso
-*.spv
-*.wav
-*.xma
-*.ogg
-*.opus
-*.mp3
-*.mp4
-*.bik
-*.bk2
-*.awc
-*.zip
-*.7z
-*.rar
-
-# Editor / OS noise
-.vs/
-.idea/
-*.swp
-Thumbs.db
-.DS_Store
-
-# Fetched, built or written here
-/deps
-/local
-/probe/
-/bisect/
-/fix/
 *.log
-vkd3d-proton.cache*
+*.part
+*.zip
+*.dll
+*.exe
+*.pdb
+*.dmp
+*.mdmp
+*.rpf
+*.xvd
+*.xs
 
-# Python bytecode
-__pycache__/
-*.pyc
+# Local runtime downloads and game-derived data.
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+/sdl3-license.txt
+/.cache/
+/cache/
+/data/
+/dumps/
+/game/
+/logs/
+/saves/
+/storage/
+
+# Private developer captures include game-derived data.
+*.vkr
+*.vkt
+*.vkt.*.partial
+/replay-output/
+
+# Private instructions, outcomes and generated cache data.
+!/AGENTS.md
+/AGENTS.local.md
+/CLAUDE.local.md
+/.agents/local/
+/evals/runs/
+/pipelines/
+/shaders-cache/
+/warm-manifest-v1.bin
+/warm-manifest-v2-*.bin
+/blobs/
+/blobs-*/
