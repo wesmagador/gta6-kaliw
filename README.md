@@ -59,6 +59,12 @@ cargo build --release --locked -p larp
 
 O executável é gerado em `target\release\gtakaliw.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\gtakaliw.exe`.
 
+Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Se preferir baixar manualmente:
+
+```powershell
+.\scripts\get-runtimes.ps1 -Destination target\release
+```
+
 ## Configuração recomendada para RTX 4060 (8 GB) — 60+ FPS
 
 No menu **F10** dentro do jogo (ou em `settings.ini`):

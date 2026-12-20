@@ -38,6 +38,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+    ensure_runtimes();
     build_id();
 }
 
@@ -121,20 +122,89 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// The loader checks beside the executable and two directories above it.
-/// Only the usual `target/<triple>/<profile>` layout reaches the packager's
-/// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+/// Locates `<profile>` (`target\release`, `target\debug`, etc.) from `OUT_DIR`.
+fn profile_dir() -> Option<PathBuf> {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // Classic Cargo: <profile>/build/larp-<hash>/out
     // Newer Cargo build-dir layout: <profile>/build/larp/<hash>/out
-    let Some(bin) = cargo_out
+    cargo_out
         .ancestors()
         .skip(1)
         .find(|p| p.ends_with("build"))
         .and_then(Path::parent)
-    else {
-        println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
+        .map(Path::to_path_buf)
+}
+
+/// Downloads and verifies the required Windows runtime DLLs beside
+/// `gtakaliw.exe` on release builds when missing.
+fn ensure_runtimes() {
+    println!("cargo:rerun-if-env-changed=GTAKALIW_SKIP_RUNTIMES");
+    if !cfg!(windows)
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("PROFILE").as_deref() != Ok("release")
+        || std::env::var("GTAKALIW_SKIP_RUNTIMES").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let Some(bin) = profile_dir() else {
+        return;
+    };
+    const SENTINELS: [&str; 8] = [
+        "D3D12/D3D12Core.dll",
+        "SDL3.dll",
+        "dlss/nvngx_dlss.dll",
+        "dlss/nvngx_dlssd.dll",
+        "streamline/sl.interposer.dll",
+        "mfg/MFGUnlocker.dll",
+        "fsr/amd_fidelityfx_loader_dx12.dll",
+        "xess/libxess.dll",
+    ];
+    if SENTINELS.iter().all(|rel| bin.join(rel).is_file()) {
+        return;
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let script = repo.join("scripts").join("get-runtimes.ps1");
+    if !script.is_file() {
+        return;
+    }
+    let run = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script)
+        .arg("-Destination")
+        .arg(&bin)
+        .args(["-Components", "D3D12,DLSS,DLSSRR,Streamline,MFG,FSR,XeSS,SDL3"])
+        .output();
+    match run {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let detail = err.lines().next().unwrap_or("see scripts/get-runtimes.ps1");
+            println!(
+                "cargo:warning=GTAKaliw: automatic runtime download failed ({detail}). Run `scripts\\get-runtimes.ps1 -Destination \"{}\"` manually.",
+                bin.display()
+            );
+        }
+        Err(e) => {
+            println!(
+                "cargo:warning=GTAKaliw: could not start powershell.exe to download runtimes ({e}). Run `scripts\\get-runtimes.ps1 -Destination \"{}\"` manually.",
+                bin.display()
+            );
+        }
+    }
+}
+
+/// The loader checks beside the executable and two directories above it.
+/// Only the usual `target/<triple>/<profile>` layout reaches the packager's
+/// shader folder that way. Stage the same files beside other Cargo builds.
+fn stage_replacements(out: &Path, built: &[PathBuf]) {
+    let Some(bin) = profile_dir() else {
+        println!("cargo:warning=Cannot locate the profile folder from OUT_DIR");
         return;
     };
     if bin.ancestors().nth(2) == out.parent() {
