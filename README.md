@@ -19,7 +19,7 @@
 
 ## Edições / Branches
 
-- **`main` (atual)**: **GTAKaliw Windows + NVIDIA/AMD Edition** — motor nativo Direct3D 12 (baseado em Vodka v0.8.1 / larp) com otimizações dedicadas para **placas de 8 GB de VRAM (ex.: RTX 4060)**, alvo padrão de **60 FPS** e compatibilidade total com **AmericasLauncher**.
+- **`main` (atual)**: **GTAKaliw Windows + NVIDIA/AMD Edition** — runner e compilador de shaders próprio com motor nativo Direct3D 12, identidade visual **Azul Meia-Noite (Midnight Blue)**, otimizações dedicadas para **placas de 8 GB de VRAM (ex.: RTX 4060)**, alvo padrão de **60 FPS** e executável independente **`target\release\gtakaliw.exe`** (pronto para runner personalizável no **AmericasLauncher**).
 - **`linux`**: **GTAKaliw Linux Edition** — edição anterior baseada em PengVIn (Vulkan/RADV para Linux).
 
 ## Otimizações incluídas na edição Windows + NVIDIA
@@ -39,8 +39,8 @@
   - Suporte completo a **DLSS-G / Multi-Frame Generation (2x–4x)**, **NVIDIA Ray Reconstruction**, **Reflex**, **FSR 4** e **XeSS**.
   - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **Fat LTO** e alocador **mimalloc v3**.
   - Frame pacing preciso com margem spin-wait de 1,5 ms para manter 60 FPS estáveis sem micro-travamentos de timer do Windows.
-- **Identidade GTAKaliw**
-  - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema crimson **KALIW**, mensagens de erro/CLI e ícones em `assets/`.
+- **Identidade GTAKaliw (Azul Meia-Noite)**
+  - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema **Azul Meia-Noite (`KALIW`, `#1d4ed8` / `#070b16`)**, executável próprio **`gtakaliw.exe`**, mensagens de erro/CLI, ícones (`assets/` e `launcher/`) e compilador de shaders próprio.
 
 ## Como compilar no Windows
 
@@ -57,7 +57,7 @@ set "RUSTFLAGS=-C target-cpu=x86-64-v3"
 cargo build --release --locked -p larp
 ```
 
-O executável é gerado em `target\release\vodka.exe` (mantém o nome interno de binário para compatibilidade direta com o **AmericasLauncher**).
+O executável é gerado em `target\release\gtakaliw.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\gtakaliw.exe`.
 
 ## Configuração recomendada para RTX 4060 (8 GB) — 60+ FPS
 
@@ -71,5 +71,5 @@ No menu **F10** dentro do jogo (ou em `settings.ini`):
 
 ## Créditos e Licença
 
-Mantido sob a identidade **Kaliw** (`wesmagador`), licenciado sob **GPL-3.0-or-later** (`LICENSE`).
-Construído sobre o excelente trabalho upstream de **Vodka** (`skuza-oss/vodka`), **larp**, **PengVIn** e todos os contribuidores da comunidade.
+Mantido sob a identidade **GTAKaliw** (`wesmagador`), licenciado sob **GPL-3.0-or-later** (`LICENSE`).
+Baseado em código aberto sob GPL-3.0-or-later (Vodka `skuza-oss/vodka`, larp, PengVIn e contribuidores da comunidade).

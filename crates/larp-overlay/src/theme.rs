@@ -90,21 +90,21 @@ impl Theme {
     }
 
     pub const KALIW: Self = Self {
-        bg: Rgb::hex(0x0d0b0c),
-        panel: Rgb::hex(0x151214),
-        surface: Rgb::hex(0x1f1a1d),
-        hover: Rgb::hex(0x2a2327),
-        line: Rgb::hex(0x332a2e),
-        line_strong: Rgb::hex(0x4d3f45),
-        fg: Rgb::hex(0xf5f2f2),
-        muted: Rgb::hex(0xb4abae),
-        subtle: Rgb::hex(0x7c7477),
-        accent: Rgb::hex(0xd11430),
+        bg: Rgb::hex(0x070b16),
+        panel: Rgb::hex(0x0c1222),
+        surface: Rgb::hex(0x131c33),
+        hover: Rgb::hex(0x1b2747),
+        line: Rgb::hex(0x1f2d52),
+        line_strong: Rgb::hex(0x33497d),
+        fg: Rgb::hex(0xf0f4ff),
+        muted: Rgb::hex(0x9eb2d6),
+        subtle: Rgb::hex(0x6b7fa6),
+        accent: Rgb::hex(0x1d4ed8),
         on_accent: Rgb::hex(0xffffff),
-        ok: Rgb::hex(0x4cc38a),
-        warn: Rgb::hex(0xffb02e),
+        ok: Rgb::hex(0x38d9a9),
+        warn: Rgb::hex(0xfbbf24),
         on_warn: Rgb::hex(0x1a1200),
-        danger: Rgb::hex(0xff5c6c),
+        danger: Rgb::hex(0xff6b81),
     };
 
     pub const EMBER: Self = Self {
@@ -269,7 +269,7 @@ impl Theme {
         danger: Rgb::hex(0xffffff),
     };
 
-    /// The launcher sends `kaliw;accent=#d11430;...`. A named preset resets
+    /// The launcher sends `kaliw;accent=#1d4ed8;...`. A named preset resets
     /// the palette. Apply overrides before choosing text for the coloured fills.
     pub fn parse(spec: &str) -> Self {
         let mut theme = Self::KALIW;
@@ -321,8 +321,8 @@ impl Theme {
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 9] = [
-        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
+    const PRESETS: [&str; 10] = [
+        "kaliw", "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
     ];
 
     #[test]

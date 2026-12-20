@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA Launcher Design Tokens
+ * GTAKaliw Design Tokens
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -23,6 +23,24 @@
  * ============================================================================ */
 
 :root,
+:root[data-theme="kaliw"] {
+  color-scheme: dark;
+  --bg: #070b16;
+  --bg-elevated: #0c1222;
+  --surface: #131c33;
+  --surface-hover: #1b2747;
+  --border: #1f2d52;
+  --border-strong: #33497d;
+  --fg: #f0f4ff;
+  --fg-muted: #9eb2d6;
+  --fg-subtle: #6b7fa6;
+  --accent: #1d4ed8;
+  --accent-fg: #ffffff;
+  --ok: #38d9a9;
+  --warn: #fbbf24;
+  --danger: #ff6b81;
+}
+
 :root[data-theme="ember"] {
   color-scheme: dark;
   --bg: #0c0b0a;

@@ -1,1 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="256" height="256" role="img" aria-label="VODKA"><path fill="#ff7412" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/><path fill="#141210" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="GTAKaliw">
+  <defs>
+    <linearGradient id="gk-midnight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="55%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <clipPath id="gk-tile">
+      <rect x="0" y="0" width="256" height="256" rx="52" ry="52"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#gk-tile)">
+    <rect x="0" y="0" width="256" height="256" fill="#090d1a"/>
+    <circle cx="128" cy="136" r="96" fill="url(#gk-midnight)"/>
+    <g fill="#090d1a">
+      <rect x="24" y="132" width="208" height="8"/>
+      <rect x="24" y="152" width="208" height="9"/>
+      <rect x="24" y="174" width="208" height="10"/>
+      <rect x="24" y="198" width="208" height="11"/>
+    </g>
+    <path fill="#090d1a" d="M68 46H118V108L164 46H210L154 126L212 210H162L118 144V210H68Z" stroke="#090d1a" stroke-width="10" stroke-linejoin="round"/>
+    <path fill="#f8fafc" d="M76 54H110V116L160 54H196L142 126L198 202H160L110 136V202H76Z"/>
+  </g>
+</svg>
