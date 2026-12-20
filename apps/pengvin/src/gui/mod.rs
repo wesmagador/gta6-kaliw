@@ -1786,7 +1786,7 @@ impl App {
         drop(state);
         self.close_experiments();
         let error = next.exec();
-        self.app().set_update_message(s("Couldn’t restart PengVIn"));
+        self.app().set_update_message(s("Couldn’t restart GTAKaliw"));
         self.app().set_update_error(s(error.to_string()));
     }
 

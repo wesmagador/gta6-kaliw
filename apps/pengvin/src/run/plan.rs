@@ -233,7 +233,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
         TITLE_TUNABLES
     };
     set("GLIBC_TUNABLES", tunables);
-    set("PULSE_PROP_OVERRIDE", "application.name=PengVIn");
+    set("PULSE_PROP_OVERRIDE", "application.name=GTAKaliw");
     if title && settings.display.hud {
         set("MANGOHUD", "1");
         if let Some(config) = &settings.display.hud_config {

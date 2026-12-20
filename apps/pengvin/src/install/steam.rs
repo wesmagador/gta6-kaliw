@@ -19,7 +19,7 @@ pub enum Target {
 impl Target {
     fn name(self) -> &'static str {
         match self {
-            Self::Launcher => "PengVIn Launcher",
+            Self::Launcher => "GTAKaliw Launcher",
             Self::Title => "Grand Theft Auto VI",
         }
     }
@@ -153,7 +153,7 @@ impl Shortcut {
                 .truncate(false)
                 .open(config.join("pengvin-shortcuts.lock"))?;
             lock.try_lock()
-                .context("Another PengVIn window is adding a Steam shortcut")?;
+                .context("Another GTAKaliw window is adding a Steam shortcut")?;
             let path = config.join("shortcuts.vdf");
             let original = read_optional(&path)?;
             let (bytes, appid) = self

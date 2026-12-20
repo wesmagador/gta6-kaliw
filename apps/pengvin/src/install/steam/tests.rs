@@ -37,9 +37,9 @@ fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
     let (bytes, appid) = shortcut
         .update(EXISTING, Path::new("/steam/config"))
         .unwrap();
-    assert_eq!(appid, 0xc2b8500b); // Steam CRC32 of the quoted executable followed by the name.
+    assert_eq!(appid, 0xa0f36f1d); // Steam CRC32 of the quoted executable followed by the name.
     assert_eq!(entry(&bytes, "Other app"), entry(EXISTING, "Other app"));
-    let added = entry(&bytes, "PengVIn Launcher");
+    let added = entry(&bytes, "GTAKaliw Launcher");
     assert_eq!(
         vdf::get(&added, "LaunchOptions"),
         Some(&vdf::string(
@@ -72,11 +72,11 @@ fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
 
     assert_eq!(id, 0x87654321);
     assert_eq!(again, updated);
-    let kept = entry(&updated, "PengVIn Launcher");
+    let kept = entry(&updated, "GTAKaliw Launcher");
     assert_eq!(vdf::get(&kept, "LastPlayTime"), Some(&vdf::int(42)));
     assert_eq!(
         vdf::get(&kept, "tags"),
-        vdf::get(&entry(&customized, "PengVIn Launcher"), "tags")
+        vdf::get(&entry(&customized, "GTAKaliw Launcher"), "tags")
     );
 }
 
@@ -148,7 +148,7 @@ fn both_shortcuts_install_distinct_artwork_and_keep_a_backup() {
 
     assert_eq!(fs::read(config.join("shortcuts.vdf.bak")).unwrap(), before);
     assert_eq!(entry(&after, "Other app"), entry(EXISTING, "Other app"));
-    let launcher_entry = entry(&after, "PengVIn Launcher");
+    let launcher_entry = entry(&after, "GTAKaliw Launcher");
     let title_entry = entry(&after, "Grand Theft Auto VI");
     assert_ne!(
         vdf::get(&launcher_entry, "appid"),

@@ -42,7 +42,7 @@ fn one_click_on_each_tab_opens_its_page_after_the_opening() {
         (tab_center_x(&ui, "Settings"), Page::Settings),
         (tab_center_x(&ui, "Experiments"), Page::Experiments),
         (tab_center_x(&ui, "Benchmarks"), Page::Benchmark),
-        (tab_center_x(&ui, "PengVIn"), Page::Home),
+        (tab_center_x(&ui, "GTAKaliw"), Page::Home),
     ];
     for (x, _) in tabs {
         click(&ui, x, 32.0);
@@ -65,11 +65,11 @@ fn header_centers_pengvin_with_symmetric_wings_and_no_overlap() {
     let rects = common::tab_rects(&ui);
     assert_eq!(
         rects.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(),
-        vec!["Experiments", "Settings", "PengVIn", "Mods", "Benchmarks"]
+        vec!["Experiments", "Settings", "GTAKaliw", "Mods", "Benchmarks"]
     );
     let (_, home_x, home_w) = rects[2];
     let home_cx = home_x + home_w / 2.0;
-    assert!((home_cx - 680.0).abs() <= 1.0, "PengVIn center {home_cx} must sit on 680");
+    assert!((home_cx - 680.0).abs() <= 1.0, "GTAKaliw center {home_cx} must sit on 680");
 
     let settings_right = rects[1].1 + rects[1].2;
     let mods_left = rects[3].1;

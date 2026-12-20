@@ -493,7 +493,7 @@ fn save_to(file: &Path, sources: Vec<String>) -> Result<()> {
 /// kept as they are.
 pub fn add_to(file: &Path, input: &str) -> Result<SourceLink> {
     let link = SourceLink::parse(input)?;
-    ensure!(!link.is_builtin(), "That is PengVIn's own catalog, which is already listed.");
+    ensure!(!link.is_builtin(), "That is GTAKaliw's own catalog, which is already listed.");
     let mut raw = read_raw(file)?;
     let key = link.key();
     ensure!(
@@ -1029,7 +1029,7 @@ mod tests {
             "https://github.com/a/b/tree/--upload-pack=x",
             "https://github.com/a/b/tree/main/../../etc",
             "https://github.com/../b",
-            "https://github.com/%6cobomfz/PengVIn",
+            "https://github.com/%77esmagador/gta6-kaliw",
             "rad:notarid",
             "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/extra",
             "https://github.com/a/b c",
@@ -1078,7 +1078,7 @@ mod tests {
                 assert!(SourceLink::parse(&link).is_err(), "{link:?} should be rejected");
             }
         }
-        assert!(SourceLink::parse("https://github.com/lobomfz/PengVIn").unwrap().is_builtin());
+        assert!(SourceLink::parse("https://github.com/wesmagador/gta6-kaliw").unwrap().is_builtin());
         assert!(SourceLink::parse(&format!("rad:{RADICLE_RID}")).unwrap().is_builtin());
     }
 
@@ -1110,7 +1110,7 @@ mod tests {
         add_to(&file, "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
         let dup = add_to(&file, "github.com/leering/pandamart.git").unwrap_err().to_string();
         assert!(dup.contains("already added"), "{dup}");
-        let own = add_to(&file, "https://github.com/lobomfz/PengVIn").unwrap_err().to_string();
+        let own = add_to(&file, "https://github.com/wesmagador/gta6-kaliw").unwrap_err().to_string();
         assert!(own.contains("already listed"), "{own}");
 
         let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
@@ -1136,7 +1136,7 @@ mod tests {
         // others. Duplicates and PengVIn's own repo are not listed, and are not problems.
         fs::write(
             &file,
-            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://github.com/lobomfz/PengVIn']\n",
+            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://github.com/wesmagador/gta6-kaliw']\n",
         )
         .unwrap();
         let loaded = load_from(&file).unwrap();
@@ -1148,7 +1148,7 @@ mod tests {
         remove_from(&file, "https://github.com/A/B").unwrap();
         assert_eq!(
             read_raw(&file).unwrap(),
-            ["gitlab.com/x/y", "https://github.com/lobomfz/PengVIn", "https://github.com/c/d"]
+            ["gitlab.com/x/y", "https://github.com/wesmagador/gta6-kaliw", "https://github.com/c/d"]
         );
     }
 

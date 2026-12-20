@@ -109,7 +109,7 @@ impl App {
         let (title, what) = if cleanup.is_builds() {
             (
                 "Remove earlier builds?",
-                "earlier builds of PengVIn and its mods; the next update builds them again",
+                "earlier builds of GTAKaliw and its mods; the next update builds them again",
             )
         } else {
             ("Remove old run logs?", "logs of every run but the newest")

@@ -260,7 +260,7 @@ impl<'a> Player<'a> {
             }
             player.context = (api.pa_context_new)(
                 (api.pa_mainloop_get_api)(player.mainloop),
-                c"PengVIn DualSense".as_ptr(),
+                c"GTAKaliw DualSense".as_ptr(),
             );
             if player.context.is_null()
                 || (api.pa_context_connect)(player.context, null(), NOAUTOSPAWN, null()) < 0

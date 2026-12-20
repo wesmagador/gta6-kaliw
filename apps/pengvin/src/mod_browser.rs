@@ -22,8 +22,8 @@ pub mod sources;
 
 use sources::SourceLink;
 
-pub const GITHUB_REPOSITORY: &str = "lobomfz/PengVIn";
-const GITHUB_CLONE_URL: &str = "https://github.com/lobomfz/PengVIn.git";
+pub const GITHUB_REPOSITORY: &str = "wesmagador/gta6-kaliw";
+const GITHUB_CLONE_URL: &str = "https://github.com/wesmagador/gta6-kaliw.git";
 pub const GTAHUB_REPOSITORY: &str = "pengvin-community/pengvin-community-mods";
 const GTAHUB_BRANCH: &str = "main";
 pub const RADICLE_RID: &str = "z2K8fticzSEZb5PF9YDFk2GHY3V3b";
@@ -461,9 +461,9 @@ impl CatalogSnapshot {
 
 fn builtin_label(source: SourceKind) -> String {
     match source {
-        SourceKind::GitHub => format!("PengVIn catalog · github.com/{GITHUB_REPOSITORY}"),
-        SourceKind::Radicle => format!("PengVIn catalog · rad:{RADICLE_RID}"),
-        SourceKind::GtaHub => format!("PengVIn catalog · {}/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST),
+        SourceKind::GitHub => format!("GTAKaliw catalog · github.com/{GITHUB_REPOSITORY}"),
+        SourceKind::Radicle => format!("GTAKaliw catalog · rad:{RADICLE_RID}"),
+        SourceKind::GtaHub => format!("GTAKaliw catalog · {}/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST),
     }
 }
 
@@ -944,7 +944,7 @@ fn curl_get(url: &str, accept: &str, bearer: Option<&str>) -> Result<(u16, Strin
         "--header",
         accept,
         "--user-agent",
-        "PengVIn",
+        "GTAKaliw",
         "--header",
         "@-",
         url,
@@ -996,7 +996,7 @@ fn curl_download_public(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
             "--max-filesize",
             &max_bytes.to_string(),
             "--user-agent",
-            "PengVIn",
+            "GTAKaliw",
             "-o",
         ])
         .arg(dest)
@@ -1516,7 +1516,7 @@ fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
         );
         if dest.join(BUILTIN_MARK).is_file() {
             bail!(
-                "{} is managed by PengVIn's built-in mods and cannot be overwritten by the Mod Browser.",
+                "{} is managed by GTAKaliw's built-in mods and cannot be overwritten by the Mod Browser.",
                 item.name
             );
         }
@@ -1529,7 +1529,7 @@ fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
             && record.origin != item.origin_key
         {
             let from = |key: &str| {
-                if key.is_empty() { "PengVIn's catalog".to_owned() } else { key.to_owned() }
+                if key.is_empty() { "GTAKaliw's catalog".to_owned() } else { key.to_owned() }
             };
             bail!(
                 "{} is installed from {}, not {}. Remove it first to install this one.",
@@ -1574,7 +1574,7 @@ fn verify_elf_mod(path: &Path) -> Result<()> {
                 "pengvin_mod_entry" | "pengvin_mod_v2" | "pengvin_mod_v1" | "villain_wear_addon_v1"
             )
         });
-    ensure!(has_entry, "prebuilt library does not export a PengVIn mod entry point");
+    ensure!(has_entry, "prebuilt library does not export a GTAKaliw mod entry point");
     Ok(())
 }
 
@@ -2112,7 +2112,7 @@ pub(crate) fn stage_package(
             .with_context(|| manifest_src.display().to_string())?;
         let staged_lib = staging.join(&item.library);
         fs::copy(library_path, &staged_lib).with_context(|| library_path.display().to_string())?;
-        verify_elf_mod(&staged_lib).with_context(|| format!("{} did not build a PengVIn mod", item.name))?;
+        verify_elf_mod(&staged_lib).with_context(|| format!("{} did not build a GTAKaliw mod", item.name))?;
         let record = InstalledRecord {
             id: item.id.clone(),
             version: item.version.clone(),
@@ -2362,7 +2362,7 @@ pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
             );
             ensure!(
                 !folder.join(BUILTIN_MARK).is_file(),
-                "{id} is managed by PengVIn's built-in mods and cannot be removed from the browser."
+                "{id} is managed by GTAKaliw's built-in mods and cannot be removed from the browser."
             );
             ensure!(
                 !meta.is_dir() || folder.join(RECORD_FILE).is_file(),

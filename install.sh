@@ -45,7 +45,7 @@ box_needed() {
 
 enter_box() {
   command -v distrobox >/dev/null ||
-    stop "Install Distrobox first: on this system PengVIn builds in a box of its own."
+    stop "Install Distrobox first: on this system GTAKaliw builds in a box of its own."
   local script reply reported code=0
   if [[ -f ${BASH_SOURCE[0]:-} ]]; then
     script=$(<"${BASH_SOURCE[0]}")
@@ -89,7 +89,7 @@ box_tools() {
 
 find_radicle() {
   local folder folders
-  rad=$(command -v rad) || stop "Install Radicle to get PengVIn updates."
+  rad=$(command -v rad) || stop "Install Radicle to get GTAKaliw updates."
   IFS=: read -ra folders <<<"$PATH"
   for folder in "${folders[@]}"; do
     if [[ $folder == /* && -x $folder/rad && -x $folder/git-remote-rad ]]; then
@@ -153,7 +153,7 @@ sync_release() {
   if [[ ! -d $store ]]; then
     [[ $sources == false ]] || return 0
     until asked=$SECONDS; "$rad" seed --no-fetch --scope followed "rad:$rid" >&2; do
-      ((SECONDS - asked >= 5)) || stop "Could not add PengVIn to Radicle." 20
+      ((SECONDS - asked >= 5)) || stop "Could not add GTAKaliw to Radicle." 20
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
   fi
@@ -168,7 +168,7 @@ sync_release() {
   # Every run looks up the seeds again, so one found since the last run gets its turn.
   until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
     peers=()
-    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
+    ((SECONDS < give_up)) || stop "Could not sync GTAKaliw. Check your connections with '$rad_shown node status'." 20
     sleep 3
   done
 }
@@ -280,7 +280,7 @@ build_release() {
   save_revision
   progress build
   [[ $clean == false ]] || clean_builds
-  step "Building PengVIn"
+  step "Building GTAKaliw"
   (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
   "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
@@ -353,7 +353,7 @@ installed() {
 }
 
 main() {
-  [[ $(uname -sm) == 'Linux x86_64' ]] || stop "PengVIn runs on x86-64 Linux, and this is $(uname -sm)"
+  [[ $(uname -sm) == 'Linux x86_64' ]] || stop "GTAKaliw runs on x86-64 Linux, and this is $(uname -sm)"
   [[ $(id -u) != 0 ]] || stop "Run this as your own user, not as root."
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
@@ -406,7 +406,7 @@ main() {
     sync_release
     synced=true
   fi
-  [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
+  [[ -d $store ]] || stop "Check for updates to download GTAKaliw with Radicle." 20
   read_signed
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"
@@ -446,9 +446,9 @@ main() {
   exec 9>&-
   if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
     setsid -f "$pengvin" gui </dev/null >/dev/null 2>&1
-    step "PengVIn is open, and it is in your application menu from now on"
+    step "GTAKaliw is open, and it is in your application menu from now on"
   else
-    step "PengVIn is in your application menu"
+    step "GTAKaliw is in your application menu"
   fi
 }
 

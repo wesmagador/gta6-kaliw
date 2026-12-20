@@ -159,7 +159,7 @@ fn shoulders_step_through_the_tabs_and_stop_at_both_ends() {
 fn a_page_opened_with_the_mouse_leaves_the_keyboard_focus_alone() {
     let (surface, ui) = launcher(Page::Settings);
     let played = plays(&ui);
-    let (tx, ty) = common::tab_center(&ui, "PengVIn");
+    let (tx, ty) = common::tab_center(&ui, "GTAKaliw");
     let position = LogicalPosition::new(tx, ty);
     let button = PointerEventButton::Left;
 

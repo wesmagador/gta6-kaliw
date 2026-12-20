@@ -253,11 +253,11 @@ fn shortcut(exe: &Path) -> Result<(), Failure> {
     let exe = launch(exe, Distrobox::current().as_ref())?;
     // Let desktops resolve the running title without adding a second menu item.
     let title = format!(
-        "[Desktop Entry]\nType=Application\nName=PengVIn Title\nExec={exe} run\nIcon=pengvin-title\nNoDisplay=true\nStartupWMClass=pengvin-title\nTerminal=false\n"
+        "[Desktop Entry]\nType=Application\nName=GTAKaliw Title\nExec={exe} run\nIcon=pengvin-title\nNoDisplay=true\nStartupWMClass=pengvin-title\nTerminal=false\n"
     );
     std::fs::write(&title_entry, title).at(title_entry.display())?;
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=PengVIn Launcher\nComment=Set up and run the title\nExec={exe} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n"
+        "[Desktop Entry]\nType=Application\nName=GTAKaliw Launcher\nComment=Set up and run the title\nExec={exe} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n"
     );
     std::fs::write(&entry, text).at(entry.display())
 }

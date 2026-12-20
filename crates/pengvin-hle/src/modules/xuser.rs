@@ -48,7 +48,7 @@ pub(crate) const XUID: u64 = 0x0009_0000_0000_0001;
 pub(crate) const LOCAL_ID: u64 = 1;
 /// "Player", or the project's name when the splash (`title.splash`) is on: its sign-in screen shows it.
 fn gamertag(splash: bool) -> &'static str {
-    if splash { "PengVIn" } else { "Player" }
+    if splash { "GTAKaliw" } else { "Player" }
 }
 
 /// The only user; a handle is its address, duplicating and closing are free.

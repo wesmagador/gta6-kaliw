@@ -325,7 +325,7 @@ impl Capture {
             }
         }
         let settings = &mut report.settings;
-        settings.push(("PengVIn", format!("{} ({})", self.version, self.build)));
+        settings.push(("GTAKaliw", format!("{} ({})", self.version, self.build)));
         settings.push(("CPU", self.cpu.clone()));
         if let Some(s) = end {
             settings.push(("CPU affinity", s.affinity.clone()));

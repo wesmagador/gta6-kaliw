@@ -490,7 +490,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_VERBOSE, b"Verbose Event Logging\0"),
     (H_DESC_VERBOSE, b"Records menu events in pengvin-menu.log.\0"),
 
-    (H_OPT_ABOUT_VER, b"PengVIn Version\0"),
+    (H_OPT_ABOUT_VER, b"GTAKaliw Version\0"),
     (H_OPT_ABOUT_BUILD, b"Build\0"),
     (H_OPT_ABOUT_TITLE, b"Console\0"),
     (H_OPT_ABOUT_GPU, b"Graphics Device\0"),
@@ -510,7 +510,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_NEED_FSR4, b"Requires AMD FSR 4.\0"),
     (H_DIS_FRAME_GEN, b"Choose FSR, DLSS or XeSS upscaling.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Controlled by the upscaler.\0"),
-    (H_DIS_RT_NOT_LOADED, b"Requires Load Ray Tracing in the PengVIn launcher.\0"),
+    (H_DIS_RT_NOT_LOADED, b"Requires Load Ray Tracing in the GTAKaliw launcher.\0"),
     (H_DIS_NEED_RT_CUSTOM, b"Requires Ray Tracing set to Custom.\0"),
 ];
 
@@ -1186,7 +1186,7 @@ fn leak_cstr(s: String) -> &'static [u8] {
 
 fn about_strings() -> &'static AboutStrings {
     ABOUT_STRINGS.get_or_init(|| {
-        let ver_desc = leak_cstr(format!("PengVIn {}", env!("CARGO_PKG_VERSION")));
+        let ver_desc = leak_cstr(format!("GTAKaliw {}", env!("CARGO_PKG_VERSION")));
         let build_desc = leak_cstr(format!(
             "{GIT_HASH} ({COMMIT_DATE})\n{} {}",
             std::env::consts::OS,

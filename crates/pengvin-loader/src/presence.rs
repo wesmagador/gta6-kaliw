@@ -17,7 +17,7 @@ use crate::script_hook::{Cells, Native, Natives};
 /// Discord's detectable application for the title (from discord.com/api/v9/applications/detectable).
 const CLIENT_ID: &str = "1445160676522856458";
 /// The images Discord shows, from the default branch on a public Radicle seed: Discord loads images by link only.
-const ASSETS: &str = "https://seed.radicle.garden/raw/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/head/assets/discord";
+const ASSETS: &str = "https://raw.githubusercontent.com/wesmagador/gta6-kaliw/main/assets/discord";
 /// Discord takes about five activity updates in 20 s; one every 15 s stays well under.
 const SEND_EVERY: Duration = Duration::from_secs(15);
 /// Frames between reads of the player's state (about 3 s at 60 fps).
@@ -114,12 +114,12 @@ fn activity(line: Option<&Line>, started: Option<u64>, icon: &Icon) -> serde_jso
     let default_image = format!("{ASSETS}/logo.png");
     match icon {
         Icon::Pengvin => {
-            activity["assets"] = json!({ "large_image": default_image, "large_text": "PengVIn" });
+            activity["assets"] = json!({ "large_image": default_image, "large_text": "GTAKaliw" });
         }
         Icon::Discord => {}
         Icon::Custom { large, small } => {
             let large_image = valid_url(large.as_deref()).unwrap_or(&default_image);
-            let mut assets = json!({ "large_image": large_image, "large_text": "PengVIn" });
+            let mut assets = json!({ "large_image": large_image, "large_text": "GTAKaliw" });
             if let Some(small_image) = valid_url(small.as_deref()) {
                 assets["small_image"] = json!(small_image);
             }
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(payload["state"], "Gone Fishing");
         assert_eq!(payload["timestamps"]["start"], 1_700_000_000);
         assert_eq!(payload["assets"]["large_image"], format!("{ASSETS}/logo.png"));
-        assert_eq!(payload["assets"]["large_text"], "PengVIn");
+        assert_eq!(payload["assets"]["large_text"], "GTAKaliw");
         assert!(payload["assets"].get("small_image").is_none());
         assert!(payload["assets"].get("small_text").is_none());
 

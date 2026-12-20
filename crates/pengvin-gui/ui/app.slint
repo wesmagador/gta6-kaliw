@@ -652,7 +652,7 @@ component WordmarkTab inherits Pressable {
     min-width: mark.width + root.pad-x * 2;
     preferred-width: self.min-width;
     feedback: false; focus-ring: false;
-    accessible-role: tab; accessible-label: "PengVIn"; accessible-item-selected: root.selected;
+    accessible-role: tab; accessible-label: "GTAKaliw"; accessible-item-selected: root.selected;
     mark := Wordmark {
         x: round((parent.width - self.width) / 2 / 1px) * 1px;
         y: round((parent.height - self.height) / 2 / 1px) * 1px + 1px;
@@ -991,7 +991,7 @@ component FluxerButton inherits Pressable {
             VerticalLayout { alignment: center; Glyph { name: "arrow-up-right"; colour: root.hovered ? Ink.text : Ink.muted; width: 14px; height: 14px; } }
         }
     }
-    Tooltip { text: @markdown("Join the PengVIn Fluxer community"); }
+    Tooltip { text: @markdown("Join the GTAKaliw community"); }
 }
 
 // A part of Home in the opening: it fades up from a little below its place as t goes from 0 to 1.
@@ -2282,9 +2282,9 @@ component UpdatesPage inherits Rectangle {
     property <string> title: root.restoring ? "Roll back to build " + App.previous-builds[root.selected].short + "?"
         : root.busy ? (App.stopping ? "Cancelling update" : App.job)
         : App.update-message != "" ? App.update-message : App.restart-offered ? "Restart to use the installed build"
-        : !App.has-install ? "PengVIn is not installed" : App.update-offer != "" ? "Update available"
+        : !App.has-install ? "GTAKaliw is not installed" : App.update-offer != "" ? "Update available"
         : root.failed ? "Couldn’t check for updates" : App.checking ? "Checking for updates"
-        : root.current ? "PengVIn is up to date" : "PengVIn";
+        : root.current ? "GTAKaliw is up to date" : "GTAKaliw";
     property <string> detail: root.restoring ? App.previous-builds[root.selected].date + " · " + App.previous-builds[root.selected].subject + ". Older builds may not support channel switching."
         : root.busy ? App.update-progress.detail : root.failed ? root.error : !App.has-install ? App.running : "";
     property <int> step: App.update-progress.stage == UpdateStage.sync ? 0 : App.update-progress.stage == UpdateStage.verify ? 1
@@ -2326,7 +2326,7 @@ component UpdatesPage inherits Rectangle {
                     }
                     VerticalLayout { alignment: center;
                         if root.busy && App.update-progress.stage != UpdateStage.install: StopAction {}
-                        if !root.busy && App.restart-offered: Action { label: "Restart PengVIn"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
+                        if !root.busy && App.restart-offered: Action { label: "Restart GTAKaliw"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
                         if root.restoring: HorizontalLayout {
                             spacing: Ink.space-3;
                             Action { label: "Cancel"; activate => { root.selected = -1; }
@@ -2337,7 +2337,7 @@ component UpdatesPage inherits Rectangle {
                             }
                         }
                         if !root.restoring && !root.busy && !App.restart-offered && !App.checking: Action {
-                            label: root.failed ? "Try again" : root.recheck ? "Check again" : App.has-install ? "Update and restart" : "Install PengVIn";
+                            label: root.failed ? "Try again" : root.recheck ? "Check again" : App.has-install ? "Update and restart" : "Install GTAKaliw";
                             icon: root.recheck ? "refresh" : "download";
                             kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
                             activate => { if root.recheck { App.check-updates(); } else { App.update(); } }
@@ -2392,7 +2392,7 @@ component UpdatesPage inherits Rectangle {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
                 if App.has-install: Row { title: "Earlier builds"; control-width: 120px;
-                    help: App.space-measuring ? "Measuring…" : App.space-builds != "" ? App.space-builds + ". The next update builds PengVIn again." : "Nothing to remove";
+                    help: App.space-measuring ? "Measuring…" : App.space-builds != "" ? App.space-builds + ". The next update builds GTAKaliw again." : "Nothing to remove";
                     Action { label: "Remove…"; enabled: App.free && !App.space-measuring && App.space-builds != ""; activate => { App.review-cleanup(0); } }
                 }
                 Row { title: "Old run logs"; control-width: 120px; divider: App.space-error != "";
@@ -3242,14 +3242,14 @@ component FluxerModal inherits Rectangle {
                                 accessible-role: AccessibleRole.none;
                             }
                         }
-                        Text { text: "Join PengVIn on Fluxer"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; }
+                        Text { text: "Join GTAKaliw on Fluxer"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; }
                     }
                     VerticalLayout { alignment: center;
                         IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.fluxer-open = false; } }
                     }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
-                BodyText { text: "Get news, test builds, and help in the PengVIn Fluxer community."; }
+                BodyText { text: "Get news, test builds, and help in the GTAKaliw community."; }
                 Rectangle {
                     height: Ink.control-height;
                     border-radius: Ink.control-radius;
@@ -3307,7 +3307,7 @@ component FluxerModal inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "PengVIn Launcher";
+    title: "GTAKaliw Launcher";
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;

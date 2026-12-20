@@ -300,7 +300,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                 entry.help = match display.upscaler {
                     Upscaler::Off => "Requires upscaling.",
                     Upscaler::Title if display.render_scale.is_some() => "Overridden by render scale.",
-                    Upscaler::Title if !resolved.settings.title.menu => "Requires the PengVIn page in the pause menu (General).",
+                    Upscaler::Title if !resolved.settings.title.menu => "Requires the GTAKaliw page in the pause menu (General).",
                     _ => "",
                 };
             }
@@ -540,7 +540,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 ("Vulkan driver", "Patched RADV not installed.".to_owned(), CheckAction::Setup)
             }
             Failure::Driver(_) => ("Vulkan driver", readable(problem.message(), &home), CheckAction::None),
-            _ => ("PengVIn", readable(problem.message(), &home), CheckAction::None),
+            _ => ("GTAKaliw", readable(problem.message(), &home), CheckAction::None),
         };
         check(title, detail, Mark::Problem, action)
     }).collect();

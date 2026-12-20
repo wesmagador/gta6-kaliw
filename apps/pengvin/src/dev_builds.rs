@@ -10,8 +10,8 @@ use crate::run::{Reporter, child};
 use crate::setup::tool;
 
 /// Where dev builds come from: the one repository pull requests are opened on.
-pub const REPOSITORY: &str = "lobomfz/PengVIn";
-const REMOTE: &str = "https://github.com/lobomfz/PengVIn.git";
+pub const REPOSITORY: &str = "wesmagador/gta6-kaliw";
+const REMOTE: &str = "https://github.com/wesmagador/gta6-kaliw.git";
 /// More would make a build nobody can tell apart from main.
 pub const MAX_PULLS: usize = 16;
 /// The GitHub API gives 100 a page; open pull requests past this many pages are found by number.
@@ -294,7 +294,7 @@ pub fn open_pulls() -> Result<Vec<Pull>, Failure> {
             "--header",
             "X-GitHub-Api-Version: 2022-11-28",
         ])
-        .args(["--user-agent", "PengVIn"])
+        .args(["--user-agent", "GTAKaliw"])
         // The token goes in on stdin, where other users' process lists do not show it.
         .args(["--header", "@-"])
         .arg(url)

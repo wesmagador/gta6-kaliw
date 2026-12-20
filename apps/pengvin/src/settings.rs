@@ -135,10 +135,10 @@ pengvin_core::section! {
         #[help = "Every add-on reads as owned. Off, none does."]
         pub add_ons: bool = true,
         #[title = "Splash screen"]
-        #[help = "PengVIn's startup screen."]
+        #[help = "GTAKaliw's startup screen."]
         pub splash: bool = true,
-        #[title = "PengVIn page in pause menu"]
-        #[help = "Adds a PengVIn page to the pause menu, to change display settings while you play."]
+        #[title = "GTAKaliw page in pause menu"]
+        #[help = "Adds a GTAKaliw page to the pause menu, to change display settings while you play."]
         pub menu: bool = true,
         #[title = "CPU affinity"]
         #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
@@ -155,7 +155,7 @@ pengvin_core::section! {
 }
 
 pengvin_core::choices!(DiscordIcon {
-    DiscordIcon::Pengvin => "PengVIn",
+    DiscordIcon::Pengvin => "GTAKaliw",
     DiscordIcon::Discord => "Discord default",
     DiscordIcon::Custom => "Custom",
 });
