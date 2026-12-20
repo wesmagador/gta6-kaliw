@@ -246,7 +246,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver took it. A pause while the processor limits
 /// the frame rate changes none of them: it is in [`Frames`] alone.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::Boost as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1216,7 +1216,10 @@ impl Frames {
     /// A call the driver refused is made again at the next tick. Until then
     /// the sleep goes by the mode the driver really has.
     fn pace(&mut self, api: &Api, boost: bool, policy: CpuSleep, verdict: u64, held: bool) -> bool {
-        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held);
+        // Keep Reflex On + Boost active during CPU-bound city stretches under
+        // Auto so NVIDIA GPUs stay locked at max clocks without downclocking.
+        let keep_boost = boost && policy == CpuSleep::Auto;
+        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held || keep_boost);
         if self.active && sleeps == self.paused {
             if api.give_mode(sleeps, sleeps && boost) == 0 {
                 self.paused = !sleeps;

@@ -255,11 +255,12 @@ fn ensure_runtimes() {
     let Some(bin) = profile_dir() else {
         return;
     };
-    const SENTINELS: [&str; 8] = [
+    const SENTINELS: [&str; 9] = [
         "D3D12/D3D12Core.dll",
         "SDL3.dll",
         "dlss/nvngx_dlss.dll",
         "dlss/nvngx_dlssd.dll",
+        "dlss/nvngx_latewarp.dll",
         "streamline/sl.interposer.dll",
         "mfg/MFGUnlocker.dll",
         "fsr/amd_fidelityfx_loader_dx12.dll",
@@ -284,7 +285,7 @@ fn ensure_runtimes() {
         .arg(&script)
         .arg("-Destination")
         .arg(&bin)
-        .args(["-Components", "D3D12,DLSS,DLSSRR,Streamline,MFG,FSR,XeSS,SDL3"])
+        .args(["-Components", "D3D12,DLSS,DLSSRR,DLSSLATEWARP,Streamline,MFG,FSR,XeSS,SDL3"])
         .output();
     match run {
         Ok(out) if out.status.success() => {}

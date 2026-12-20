@@ -124,7 +124,7 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
-            Target::Reflex => Some("on"),
+            Target::Reflex => Some("boost"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),

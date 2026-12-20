@@ -35,7 +35,7 @@
   - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido de 512 MiB para **256 MiB** (override via `LARP_ARENA_KEEP`).
   - Cache de descompressão DirectStorage/zlib reduzido para **160 / 256 / 384 MiB** conforme RAM do sistema (16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
-  - `settings.ini` gerado com **`frame_rate = 60`** e **`reflex = boost`** por padrão.
+  - `settings.ini` gerado com **`frame_rate = 60`** e **`reflex = boost`** por padrão (e **NVIDIA Reflex On + Boost** ativo mesmo com `reflex = default`, mantendo os clocks da GPU travados no máximo durante trechos limitados pela CPU com marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
   - **`LARP_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
   - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
   - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
@@ -62,7 +62,7 @@ cargo build --release --locked -p larp
 
 O executável é gerado em `target\release\gtakaliw.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\gtakaliw.exe`.
 
-Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Se preferir baixar manualmente:
+Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Se preferir baixar manualmente:
 
 ```powershell
 .\scripts\get-runtimes.ps1 -Destination target\release

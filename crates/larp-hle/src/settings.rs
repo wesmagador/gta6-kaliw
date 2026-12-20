@@ -370,8 +370,8 @@ fn ours(def: &Setting, value: Option<f64>) {
     match def.target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            Some(1.0) => Mode::On,
+            _ => Mode::Boost,
         }),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
