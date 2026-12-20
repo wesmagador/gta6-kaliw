@@ -2639,6 +2639,19 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Maximum evicted texture names tracked in the ghost list (`LARP_TEX_KEEP_HOT`).
+const KEPT_GHOST_CAP: usize = 2048;
+
+/// Hot-vs-cold kept mip eviction (`LARP_TEX_KEEP_HOT`), adapted from VIctory Bogdy V2.7:
+/// evicts one-off cold mip textures before actively reused ones at zero extra VRAM.
+fn tex_keep_hot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_TEX_KEEP_HOT") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    })
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2651,6 +2664,8 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+    /// True if reused from kept/live store or remembered from the ghost list.
+    reused: bool,
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -2669,6 +2684,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Bounded FIFO of recently evicted names so re-reads enter on the hot side.
+    ghosts: VecDeque<Name>,
+    ghost_set: HashSet<Name>,
 }
 
 #[test]
@@ -2728,6 +2746,7 @@ impl Store {
         } else {
             add(FROM_SHOWN, 1);
         }
+        s.reused = true;
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
     }
@@ -2747,7 +2766,11 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let was_ghost = self.ghost_set.remove(&name);
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, reused: was_ghost },
+        );
         true
     }
 
@@ -2842,6 +2865,18 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        if tex_keep_hot() {
+            let cold = self
+                .kept
+                .iter()
+                .find(|(_, name)| self.by_name.get(name).is_some_and(|s| !s.reused))
+                .map(|(&since, _)| since);
+            if let Some(since) = cold
+                && let Some(name) = self.kept.remove(&since)
+            {
+                return self.drop_named(frame, name);
+            }
+        }
         let (_, name) = self.kept.pop_first()?;
         self.drop_named(frame, name)
     }
@@ -2851,6 +2886,14 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        if self.ghost_set.insert(name) {
+            self.ghosts.push_back(name);
+            while self.ghosts.len() > KEPT_GHOST_CAP {
+                if let Some(old) = self.ghosts.pop_front() {
+                    self.ghost_set.remove(&old);
+                }
+            }
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);

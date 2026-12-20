@@ -288,6 +288,9 @@ struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     growth: Growth,
+    /// Backoff state for proactive empty card heap release (`LARP_EMPTY_HEAP_RELEASE_S`).
+    last_proactive_release_ms: u64,
+    proactive_backoff_shift: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -319,8 +322,14 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: [Mutex<Pool>; KINDS] =
-    [const { Mutex::new(Pool { heaps: Vec::new(), growth: Growth::Ready }) }; KINDS];
+static POOLS: [Mutex<Pool>; KINDS] = [const {
+    Mutex::new(Pool {
+        heaps: Vec::new(),
+        growth: Growth::Ready,
+        last_proactive_release_ms: 0,
+        proactive_backoff_shift: 0,
+    })
+}; KINDS];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -671,6 +680,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, free_bytes);
     }
     let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
+    let release_ms = if len != 0 && kind.on_card() { empty_heap_release_ms() } else { 0 };
     let mut pool = pool(kind);
     // A sweep may have run while a speculative CreateHeap was in the driver.
     if len == 0 && kind == Kind::Upload && !upload_growth_allowed() {
@@ -680,6 +690,13 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
+    }
+    if release_ms != 0 && pool.last_proactive_release_ms != 0 {
+        let now = crate::host::now_ms();
+        if now.saturating_sub(pool.last_proactive_release_ms) <= release_ms.saturating_mul(2) {
+            pool.proactive_backoff_shift = (pool.proactive_backoff_shift + 1).min(3);
+            pool.last_proactive_release_ms = 0;
+        }
     }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -766,25 +783,87 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
+/// Proactive empty card heap release (`LARP_EMPTY_HEAP_RELEASE_S`), adapted
+/// from VIctory Bogdy V2.7: frees idle empty card buffer heaps after 10 s
+/// (1 s at target) with exponential backoff if recreated soon after release.
+const DEFAULT_EMPTY_HEAP_RELEASE_MS: u64 = 10_000;
+const TARGET_EMPTY_HEAP_RELEASE_MS: u64 = 1_000;
+
+fn empty_heap_release_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| match std::env::var("LARP_EMPTY_HEAP_RELEASE_S") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => 0,
+            s => s
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| (1..=600).contains(&n))
+                .map_or(DEFAULT_EMPTY_HEAP_RELEASE_MS, |n| n * 1_000),
+        },
+        Err(_) => DEFAULT_EMPTY_HEAP_RELEASE_MS,
+    })
+}
+
+/// Releases cold, fully empty DEFAULT heaps under local memory pressure or
+/// proactively after `LARP_EMPTY_HEAP_RELEASE_S` seconds idle.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let pressure_idle = card_spare_idle_ms(f, crate::cardmem::tight_budget());
+    let base_proactive = empty_heap_release_ms();
+    if pressure_idle.is_none() && base_proactive == 0 {
+        return;
+    }
     let now = crate::host::now_ms();
+    let at_target = f.budget != 0 && f.used >= f.target();
     let released = CARD_KINDS.map(|kind| {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
+        let (idle_ms, proactive) = if f.over_budget() {
+            (OVER_BUDGET_IDLE_MS, false)
+        } else if at_target {
+            let ms = pressure_idle.unwrap_or(SPARE_IDLE_MS);
+            let capped = if base_proactive != 0 {
+                ms.min(TARGET_EMPTY_HEAP_RELEASE_MS)
+            } else {
+                ms
+            };
+            (capped, false)
+        } else if base_proactive != 0 {
+            (base_proactive << pool.proactive_backoff_shift, true)
+        } else {
+            return (kind, None, false);
+        };
+        let spare = pool
+            .heaps
+            .iter_mut()
             .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
             .and_then(Option::take);
-        (kind, spare)
+        if spare.is_some() && proactive {
+            if pool.last_proactive_release_ms != 0
+                && now.saturating_sub(pool.last_proactive_release_ms) >= base_proactive.saturating_mul(4)
+            {
+                pool.proactive_backoff_shift = pool.proactive_backoff_shift.saturating_sub(1);
+            }
+            pool.last_proactive_release_ms = now;
+        }
+        (kind, spare, proactive)
     });
-    // This sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
-    for (kind, spare) in released {
-        release(kind, spare);
+    // Under pressure, reclaim synchronously before returning. Below target,
+    // retire on the background reaper so driver teardown never stalls a frame.
+    let mut deferred = Vec::new();
+    for (kind, spare, proactive) in released {
+        if let Some(heap) = spare {
+            if proactive {
+                deferred.push((kind, heap));
+            } else {
+                release(kind, Some(heap));
+            }
+        }
+    }
+    if !deferred.is_empty() {
+        retire_heaps(deferred);
     }
 }
 
@@ -1169,11 +1248,21 @@ mod tests {
 
     #[test]
     fn small_upload_allocations_still_trigger_proactive_refill_when_room_is_low() {
-        let empty = Pool { heaps: Vec::new(), growth: Growth::Ready };
+        let empty = Pool {
+            heaps: Vec::new(),
+            growth: Growth::Ready,
+            last_proactive_release_ms: 0,
+            proactive_backoff_shift: 0,
+        };
         assert!(should_prefill_upload(true, Kind::Upload, &empty));
         assert!(!should_prefill_upload(false, Kind::Upload, &empty));
         assert!(!should_prefill_upload(true, Kind::Card, &empty));
-        let cooling = Pool { heaps: Vec::new(), growth: Growth::RetryAfter(100) };
+        let cooling = Pool {
+            heaps: Vec::new(),
+            growth: Growth::RetryAfter(100),
+            last_proactive_release_ms: 0,
+            proactive_backoff_shift: 0,
+        };
         assert!(!should_prefill_upload(true, Kind::Upload, &cooling));
     }
 

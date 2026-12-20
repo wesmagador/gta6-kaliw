@@ -104,11 +104,61 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
     }
 }
 
+/// Lean resident PSO mode (`LARP_PSO_LEAN`), adapted from VIctory Bogdy V2.7:
+/// caps preloaded resident pipelines and switches the default preload policy
+/// to `Drawn` on ≤ 8.5 GiB GPUs to cut driver VRAM and system commit charge.
+const PSO_LEAN_DEFAULT_MAX: u64 = 6_000;
+const PSO_LEAN_MIN_MAX: u64 = 2_000;
+
+fn pso_lean_max() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_PSO_LEAN_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(PSO_LEAN_DEFAULT_MAX, |n| n.max(PSO_LEAN_MIN_MAX))
+    })
+}
+
+fn pso_lean_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let explicit = std::env::var("LARP_PSO_LEAN").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    if let Some(on) = explicit {
+        return *ON.get_or_init(|| {
+            if on {
+                tracing::info!(max = pso_lean_max(), "pipelines: lean resident PSO mode active (LARP_PSO_LEAN)");
+            }
+            on
+        });
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    *ON.get_or_init(|| {
+        let m = host.adapter_memory();
+        let on = crate::cardmem::tight_budget() || (m > 0 && m <= (8704 << 20));
+        if on {
+            tracing::info!(max = pso_lean_max(), "pipelines: lean resident PSO mode active (LARP_PSO_LEAN)");
+        }
+        on
+    })
+}
+
 fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let use_drawn_default = crate::host::on_wine() || pso_lean_enabled();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), use_drawn_default);
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
@@ -302,6 +352,10 @@ fn preload_allowed_for(tier: u8) -> bool {
     let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
+    if pso_lean_enabled() && KEPT_PRELOADED.load(Ordering::Relaxed) >= pso_lean_max() {
+        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
     if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);

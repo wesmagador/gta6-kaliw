@@ -28,6 +28,9 @@
   - Placas da classe 8 GB recebem teto seguro de processo em **7.424 MiB** (7,25 GiB) e margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema.
   - Pool automático de streaming reduzido para **42% da VRAM disponível (máximo 3.072 MiB)** em placas de 8 GB (em vez de 3.600 MiB), liberando folga real para **DLSS**, **Frame Generation / MFG** e **Ray Tracing**.
   - Cache de mips mantidos (`kept_mips`) limitado a **96–192 MiB** em placas de 8 GB (override via `LARP_KEPT_MIPS_MB`).
+  - **Modo PSO enxuto (`LARP_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `LARP_PSO_LEAN_MAX=6000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
+  - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=10`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
+  - **LRU quente/frio + lista fantasma para mips (`LARP_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
 - **Menor uso de RAM (~500–640 MiB a menos em espera)**
   - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido de 512 MiB para **256 MiB** (override via `LARP_ARENA_KEEP`).
   - Cache de descompressão DirectStorage/zlib reduzido para **160 / 256 / 384 MiB** conforme RAM do sistema (16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
@@ -78,4 +81,4 @@ No menu **F10** dentro do jogo (ou em `settings.ini`):
 ## Créditos e Licença
 
 Mantido sob a identidade **GTAKaliw** (`wesmagador`), licenciado sob **GPL-3.0-or-later** (`LICENSE`).
-Baseado em código aberto sob GPL-3.0-or-later (Vodka `skuza-oss/vodka`, larp, PengVIn e contribuidores da comunidade).
+Baseado em código aberto sob GPL-3.0-or-later (Vodka `skuza-oss/vodka`, larp, PengVIn, VIctory Bogdy Engine V2.7.0 `rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk` e contribuidores da comunidade).
