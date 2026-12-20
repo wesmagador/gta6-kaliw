@@ -126,9 +126,14 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// shader folder that way. Stage the same files beside other Cargo builds.
 fn stage_replacements(out: &Path, built: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    // <profile>/build/larp-<hash>/out
-    let Some(bin) = cargo_out.ancestors().nth(2)
-        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+    // Classic Cargo: <profile>/build/larp-<hash>/out
+    // Newer Cargo build-dir layout: <profile>/build/larp/<hash>/out
+    let Some(bin) = cargo_out
+        .ancestors()
+        .skip(1)
+        .find(|p| p.ends_with("build"))
+        .and_then(Path::parent)
+    else {
         println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
         return;
     };
