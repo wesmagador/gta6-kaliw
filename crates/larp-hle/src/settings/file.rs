@@ -180,11 +180,11 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            // GTAKaliw Windows + NVIDIA 60 FPS defaults for fresh installs.
-            // Players can still change any key in settings.ini or live via F10.
+            // GTAKaliw Windows defaults for fresh installs.
+            // Players can still change any key in settings.ini or via F10 / GTAKaliw-Setup.cmd.
             let default_value = match s.key {
+                "resolution" => "1920x1080",
                 "frame_rate" => "60",
-                "reflex" => "boost",
                 _ => "default",
             };
             out.push_str(&format!("{} = {default_value}\n", s.key));

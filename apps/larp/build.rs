@@ -40,6 +40,7 @@ fn main() {
     }
     replacements();
     ensure_runtimes();
+    stage_setup_tool();
     build_id();
 }
 
@@ -302,6 +303,41 @@ fn ensure_runtimes() {
                 "cargo:warning=GTAKaliw: could not start powershell.exe to download runtimes ({e}). Run `scripts\\get-runtimes.ps1 -Destination \"{}\"` manually.",
                 bin.display()
             );
+        }
+    }
+}
+
+/// Copies the pre-launch configurator (`GTAKaliw-Setup.cmd` and helper scripts)
+/// beside `gtakaliw.exe` on Windows release builds so users can pick resolution
+/// and manage runtimes before opening the game.
+fn stage_setup_tool() {
+    if !cfg!(windows)
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("PROFILE").as_deref() != Ok("release")
+    {
+        return;
+    }
+    let Some(bin) = profile_dir() else {
+        return;
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let files = [
+        ("GTAKaliw-Setup.cmd", "GTAKaliw-Setup.cmd"),
+        ("scripts/gtakaliw-setup.ps1", "scripts/gtakaliw-setup.ps1"),
+        ("scripts/get-runtimes.ps1", "scripts/get-runtimes.ps1"),
+    ];
+    for (src_rel, dst_rel) in files {
+        let src = repo.join(src_rel);
+        println!("cargo:rerun-if-changed={}", src.display());
+        if !src.is_file() {
+            continue;
+        }
+        let dst = bin.join(dst_rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::copy(&src, &dst) {
+            println!("cargo:warning=GTAKaliw: could not stage {} ({e})", dst.display());
         }
     }
 }

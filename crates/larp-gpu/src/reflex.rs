@@ -246,7 +246,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver took it. A pause while the processor limits
 /// the frame rate changes none of them: it is in [`Frames`] alone.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::Boost as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static ACTIVE: AtomicBool = AtomicBool::new(false);

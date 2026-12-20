@@ -202,10 +202,6 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
     true
 }
 
-fn output() -> (u32, u32) {
-    super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size
-}
-
 fn option<'a>(s: &'a State, key: &str) -> Option<&'a Opt> {
     s.opts.iter().find(|o| o.def.key == key)
 }

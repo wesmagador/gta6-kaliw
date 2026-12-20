@@ -148,6 +148,47 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Applies GTAKaliw's embedded executable icon (resource ID 1) to the game's
+/// top-level window so taskbar, Alt+Tab and title bar match `gtakaliw.exe`.
+fn apply_window_icon(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: `hwnd` is valid and just created on this thread; resource ID 1
+    // is embedded by `apps/larp/build.rs` into `gtakaliw.exe`.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() {
+            return;
+        }
+        let instance = GetModuleHandleW(std::ptr::null());
+        if instance.is_null() {
+            return;
+        }
+        let big = wm::LoadImageW(
+            instance,
+            1 as *const u16,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_SHARED,
+        );
+        let small = wm::LoadImageW(
+            instance,
+            1 as *const u16,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_SHARED,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, big as isize);
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HICON, big as isize);
+        }
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as usize, small as isize);
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HICONSM, small as isize);
+        }
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -160,6 +201,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    apply_window_icon(hwnd);
 }
 
 /// A later subclass gets first refusal on cursor and mouse messages.

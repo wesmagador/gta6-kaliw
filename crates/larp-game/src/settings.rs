@@ -116,7 +116,8 @@ impl Target {
     /// single fixed value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Field { .. } => None,
+            Target::OutputSize { .. } => Some("1920x1080"),
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
@@ -124,7 +125,7 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
-            Target::Reflex => Some("boost"),
+            Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -340,10 +341,11 @@ impl Setting {
 
 
     /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
+    /// variable. Resolution is now also editable in `settings.ini` and the
+    /// F10 Display menu (applied on next start); `LARP_RESOLUTION` still
+    /// overrides it when passed by a launcher.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
+        false
     }
 }
 
@@ -1156,8 +1158,9 @@ mod tests {
     #[test]
     fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
-        assert!(def.at_launch());
+        assert!(matches!(def.when, When::Start(_)));
         assert_eq!(def.env, Some("LARP_RESOLUTION"));
+        assert_eq!(def.target.layer_default(), Some("1920x1080"));
         let (w, h) = output_choice(" 3440X1440 ").unwrap();
         assert_eq!((w, h), (3440, 1440));
         assert!(!title_lists(w, h));

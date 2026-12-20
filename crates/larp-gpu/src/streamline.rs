@@ -421,7 +421,30 @@ pub(crate) fn init(device: &ID3D12Device) {
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
-        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let env_val = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty());
+        let path = if let Some(val) = env_val {
+            let text = val.to_string_lossy();
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("0")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                return;
+            }
+            std::path::PathBuf::from(val)
+        } else if crate::dlssfg::asked_multi_frame() {
+            let Some(candidate) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("mfg").join("MFGUnlocker.dll")))
+                .filter(|p| p.is_file())
+            else {
+                return;
+            };
+            candidate
+        } else {
+            return;
+        };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; LARP_DLSS_INT8_FG)"
@@ -704,12 +727,41 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
-    // Its own folder first, then DLSS's (the module's comment).
-    let dlss = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty());
+    // Its own folder first, then DLSS's (the module's comment), plus any
+    // Reflex 2 Latewarp folder so NGX finds every model under custom runners.
+    let dlss: Option<std::ffi::OsString> = std::env::var_os("LARP_DLSS_PATH")
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let sub = exe_dir.join("dlss");
+            if sub.join("nvngx_dlss.dll").is_file() {
+                Some(sub.into_os_string())
+            } else if exe_dir.join("nvngx_dlss.dll").is_file() {
+                Some(exe_dir.into_os_string())
+            } else {
+                None
+            }
+        });
+    let mut plugin_dirs: Vec<std::ffi::OsString> = vec![dir.clone().into_os_string()];
+    let push_unique = |list: &mut Vec<std::ffi::OsString>, candidate: std::ffi::OsString| {
+        if candidate.is_empty() {
+            return;
+        }
+        let text = candidate.to_string_lossy();
+        if !list.iter().any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&text)) {
+            list.push(candidate);
+        }
+    };
+    if let Some(d) = dlss {
+        push_unique(&mut plugin_dirs, d);
+    }
+    if let Some(latewarp) = crate::framewarp::latewarp_search_dir() {
+        push_unique(&mut plugin_dirs, std::ffi::OsString::from(latewarp));
+    }
     let paths: &'static [*const u16] = Box::leak(
-        std::iter::once(dir.as_os_str())
-            .chain(dlss.as_deref())
-            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+        plugin_dirs
+            .iter()
+            .map(|p| Box::leak(wide(p.as_os_str()).into_boxed_slice()).as_ptr())
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );

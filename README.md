@@ -35,7 +35,9 @@
   - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido de 512 MiB para **256 MiB** (override via `LARP_ARENA_KEEP`).
   - Cache de descompressão DirectStorage/zlib reduzido para **160 / 256 / 384 MiB** conforme RAM do sistema (16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
-  - `settings.ini` gerado com **`frame_rate = 60`** e **`reflex = boost`** por padrão (e **NVIDIA Reflex On + Boost** ativo mesmo com `reflex = default`, mantendo os clocks da GPU travados no máximo durante trechos limitados pela CPU com marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
+  - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
+  - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).
+  - **Descoberta automática de DLSS + Streamline + Frame Generation**: mesmo sem variáveis de ambiente do launcher (runners personalizáveis), o `gtakaliw.exe` encontra automaticamente `dlss\`, `streamline\`, `fsr\`, `xess\`, `nvngx_latewarp.dll` e carrega `mfg\MFGUnlocker.dll` quando `3x`/`4x` estiver selecionado.
   - **`LARP_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
   - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
   - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
@@ -62,7 +64,7 @@ cargo build --release --locked -p larp
 
 O executável é gerado em `target\release\gtakaliw.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\gtakaliw.exe`.
 
-Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Se preferir baixar manualmente:
+Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Também é copiado o configurador pré-jogo **`GTAKaliw-Setup.cmd`** (tema Azul Meia-Noite) para escolher resolução, Frame Gen, Reflex e instalar/atualizar cada runtime ou aplicar o `NV-Profile` antes de iniciar o jogo. Se preferir baixar manualmente via terminal:
 
 ```powershell
 .\scripts\get-runtimes.ps1 -Destination target\release
@@ -70,12 +72,13 @@ Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica aut
 
 ## Configuração recomendada para RTX 4060 (8 GB) — 60+ FPS
 
-No menu **F10** dentro do jogo (ou em `settings.ini`):
+No menu **F10** dentro do jogo (ou em `GTAKaliw-Setup.cmd` / `settings.ini`):
+- `resolution = 1920x1080` (padrão)
 - `frame_rate = 60` (padrão)
 - `upscaler = dlss` (automático em NVIDIA)
 - `upscaler_mode = quality` (1080p) ou `balanced` (1440p)
 - `frame_generation = 2x` (para fluidez extra se usar monitor 120/144 Hz)
-- `reflex = boost` (padrão)
+- `reflex = on` (padrão; use `boost` se quiser travar o clock máximo da GPU)
 - `texture_detail = full` (ou `1 level down` se usar Ray Reconstruction + Frame Gen juntos)
 
 ## Créditos e Licença

@@ -239,7 +239,7 @@ options! {
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
         "resolution" => row("Resolution",
-            "The game sets this once when it starts. Change it in the launcher before you play."),
+            "Output resolution (1920x1080 default). Applies on next start; LARP_RESOLUTION overrides it."),
         "frame_rate" => row("Frame rate limit",
             "A steady lower limit can feel smoother than a higher frame rate that jumps around."),
     }
@@ -496,7 +496,6 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
 
 pub(super) fn kind(def: &Setting) -> Kind {
     match def.choices {
-        _ if def.key == "resolution" => Kind::Fixed,
         [a, b] if (a.text, b.text) == ("off", "on") => Kind::Switch,
         _ => entry(def.key).map_or(Kind::Stepper, |e| e.kind),
     }
@@ -568,7 +567,7 @@ mod tests {
             }
         }
         let control = |key: &str| kind(definitions().find(|s| s.key == key).unwrap());
-        assert_eq!(control("resolution"), Kind::Fixed);
+        assert_eq!(control("resolution"), Kind::Stepper);
         assert_eq!(control("rt_directional_shadows"), Kind::Stepper);
         assert_eq!(control("first_person_fov"), Kind::Slider);
         assert_eq!(choice("upscaler", "off"), "TAAU");

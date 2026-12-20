@@ -87,6 +87,10 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| match self.def.target {
+                Target::OutputSize { .. } => Some(size(1920, 1080)),
+                _ => None,
+            })
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -370,8 +374,8 @@ fn ours(def: &Setting, value: Option<f64>) {
     match def.target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
-            Some(1.0) => Mode::On,
-            _ => Mode::Boost,
+            Some(2.0) => Mode::Boost,
+            _ => Mode::On,
         }),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
@@ -686,9 +690,10 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.running) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i)) => format!("{} from settings.ini", o.def.choices[i].text),
+            (None, None) => "1920x1080 (GTAKaliw default)".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -703,13 +708,13 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for (`LARP_RESOLUTION`, `settings.ini`, or
+/// GTAKaliw's `1920x1080` default). Known from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the

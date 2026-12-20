@@ -292,6 +292,11 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Whether `frame_generation` asked for 3x or 4x (`ASKED >= 2`).
+pub(crate) fn asked_multi_frame() -> bool {
+    ASKED.load(Relaxed) >= 2
+}
+
 /// XeSS presents in this run. The swap chain settles that when it is made.
 pub fn xess_presents() -> bool {
     crate::xefg::presents()
