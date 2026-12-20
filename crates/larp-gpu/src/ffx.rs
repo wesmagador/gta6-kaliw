@@ -367,7 +367,18 @@ fn load() -> Result<String, String> {
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+        .or_else(|| {
+            let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let sub = dir.join("fsr");
+            if sub.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                Some(sub.to_string_lossy().into_owned())
+            } else if dir.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                Some(dir.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .ok_or("LARP_FSR_PATH unset (and no fsr\\amd_fidelityfx_loader_dx12.dll beside gtakaliw.exe)")?;
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect

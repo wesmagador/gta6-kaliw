@@ -879,7 +879,20 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = std::env::var("LARP_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let sub = dir.join("dlss");
+            if sub.join("nvngx_dlss.dll").is_file() {
+                Some(sub.to_string_lossy().into_owned())
+            } else if dir.join("nvngx_dlss.dll").is_file() {
+                Some(dir.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
     let mut extra_dirs: Vec<String> = Vec::new();
     for extra in [
         std::env::var("LARP_LATEWARP_PATH").ok(),

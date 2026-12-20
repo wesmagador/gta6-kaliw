@@ -36,10 +36,116 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        embed_icon();
     }
     replacements();
     ensure_runtimes();
     build_id();
+}
+
+fn rc_exe() -> PathBuf {
+    if let Some(named) = std::env::var_os("RC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    #[cfg(windows)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("rc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    "rc.exe".into()
+}
+
+/// Compiles and links the GTAKaliw icon and PE version metadata into
+/// `gtakaliw.exe` on MSVC builds without adding external build dependencies.
+fn embed_icon() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let icon = repo.join("assets").join("gtakaliw.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-env-changed=RC");
+    if !icon.is_file() {
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let rc_path = out_dir.join("gtakaliw.rc");
+    let res_path = out_dir.join("gtakaliw.res");
+    let icon_escaped = icon.display().to_string().replace('\\', "\\\\");
+    let ver = env!("CARGO_PKG_VERSION");
+    let mut parts = ver.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (maj, min, pat) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    let rc_src = format!(
+        "1 ICON \"{icon_escaped}\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {maj},{min},{pat},0\n\
+         PRODUCTVERSION {maj},{min},{pat},0\n\
+         FILEFLAGSMASK 0x3fL\n\
+         FILEFLAGS 0x0L\n\
+         FILEOS 0x40004L\n\
+         FILETYPE 0x1L\n\
+         FILESUBTYPE 0x0L\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904B0\"\n\
+             BEGIN\n\
+               VALUE \"CompanyName\", \"Kaliw\\0\"\n\
+               VALUE \"FileDescription\", \"GTAKaliw - The Kaliw supremacy\\0\"\n\
+               VALUE \"FileVersion\", \"{ver}\\0\"\n\
+               VALUE \"InternalName\", \"gtakaliw\\0\"\n\
+               VALUE \"OriginalFilename\", \"gtakaliw.exe\\0\"\n\
+               VALUE \"ProductName\", \"GTAKaliw\\0\"\n\
+               VALUE \"ProductVersion\", \"{ver}\\0\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x0409, 1200\n\
+           END\n\
+         END\n"
+    );
+    if let Err(e) = std::fs::write(&rc_path, rc_src) {
+        println!("cargo:warning=GTAKaliw: could not write icon resource script ({e})");
+        return;
+    }
+    let compiler = rc_exe();
+    match Command::new(&compiler)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .output()
+    {
+        Ok(out) if out.status.success() && res_path.is_file() => {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let out_txt = String::from_utf8_lossy(&out.stdout);
+            println!(
+                "cargo:warning=GTAKaliw: rc.exe failed ({} {})",
+                err.trim(),
+                out_txt.trim()
+            );
+        }
+        Err(e) => {
+            println!(
+                "cargo:warning=GTAKaliw: could not run {} to embed exe icon ({e})",
+                compiler.display()
+            );
+        }
+    }
 }
 
 /// Embeds `GTAKALIW_BUILD_ID` (falling back to `VODKA_BUILD_ID`, then `dev`)
