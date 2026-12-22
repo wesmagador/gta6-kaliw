@@ -1139,7 +1139,7 @@ fn try_layout(
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
+    let id = NEXT_ID.try_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
     Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
 }
 

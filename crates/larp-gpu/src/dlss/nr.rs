@@ -434,7 +434,7 @@ fn scale_name(scale: f32) -> String {
 
 /// Keep the saved preference, but require fresh guides when upscaling resumes.
 fn suspend() {
-    let _ = EPOCH.fetch_update(Relaxed, Relaxed, |current| {
+    let _ = EPOCH.try_update(Relaxed, Relaxed, |current| {
         (current > PENDING).then_some(PENDING)
     });
     ACTIVE_SCALE.store(0, Relaxed);

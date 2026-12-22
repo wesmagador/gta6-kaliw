@@ -138,7 +138,7 @@ impl Pass {
     }
 
     pub fn view(&self, device: &ID3D12Device, texture: &ID3D12Resource) -> Option<View<'_>> {
-        let mask = self.free.fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+        let mask = self.free.try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
             (free != 0).then(|| free & (free - 1))
         }).ok()?;
         let slot = mask.trailing_zeros();

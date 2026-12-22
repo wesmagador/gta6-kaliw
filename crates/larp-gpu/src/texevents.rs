@@ -1256,7 +1256,7 @@ mod shown {
 
         /// (Claims come and go without the registry's lock: no plain store.)
         fn change(&self, handle: u64, next: fn(u16) -> u16) {
-            let _ = self.0[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
+            let _ = self.0[bucket(handle)].try_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
         }
     }
 

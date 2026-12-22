@@ -2572,7 +2572,7 @@ mod instance_list {
 
     impl<'a> Permit<'a> {
         fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
-            active.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            active.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
                 n.checked_add(1).filter(|&next| next <= PERMITS)
             }).map_err(|_| Refusal::Permit)?;
             Ok(Self(active))
@@ -2602,7 +2602,7 @@ mod instance_list {
     static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
 
     fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
-        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+        next.try_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
             (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
         }).is_ok()
     }

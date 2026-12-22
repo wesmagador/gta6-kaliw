@@ -19,7 +19,7 @@ struct Total(AtomicU64);
 impl Total {
     fn record(&self, elapsed: Duration) {
         let us = elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
-        let _ = self.0.fetch_update(Relaxed, Relaxed, |old| {
+        let _ = self.0.try_update(Relaxed, Relaxed, |old| {
             let count = ((old >> 32) as u32).saturating_add(1);
             Some((u64::from(count) << 32) | u64::from((old as u32).saturating_add(us)))
         });

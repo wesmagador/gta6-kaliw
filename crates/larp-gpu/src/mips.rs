@@ -3506,7 +3506,7 @@ impl Snapshot {
     fn reserve(bytes: &[u8]) -> Option<Self> {
         let cap = staged_cap();
         STAGED
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .try_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
             .ok()?;
         let mut snapshot = Vec::new();
         if snapshot.try_reserve_exact(bytes.len()).is_err() {

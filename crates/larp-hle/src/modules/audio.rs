@@ -794,7 +794,7 @@ impl Context {
         // cursor in the same word. Preserve fields changed since our load.
         // SAFETY: same aligned context word as in get.
         let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
-        let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        let _ = cell.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some((old & !mask) | ((value << shift) & mask))
         });
     }

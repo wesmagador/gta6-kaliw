@@ -151,7 +151,7 @@ static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
     // A delayed thread with an older frame must not reopen the current one.
-    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+    last.try_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
 }
 
 /// Whether `pooled`, with no lease and no thread, is to be released now

@@ -508,7 +508,7 @@ fn reserve_release(
     if upload_limit < UPLOAD_LIMIT || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
         return None;
     }
-    pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+    pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
         used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
     }).ok()?;
     Some(DeferredBytes { pending, bytes })

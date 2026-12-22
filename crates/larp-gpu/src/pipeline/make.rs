@@ -291,7 +291,7 @@ impl PreloadChecks {
     // Invalidate any in-flight observation, even on a stride boundary. Keep
     // the paused bit: the next admission must still satisfy the resume margin.
     fn resample_drawn(&self) {
-        let _ = self.drawn.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+        let _ = self.drawn.try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
             let next = state.wrapping_add(Self::SAMPLE_STRIDE) & !(Self::SAMPLE_STRIDE - 1);
             Some((state & Self::PAUSED) | (next & !Self::PAUSED))
         });
@@ -1927,7 +1927,7 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     };
     if limit != 0 {
         // The list reader and the title may race to admit the same key.
-        if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
+        if count.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
             return;
         }
     } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {

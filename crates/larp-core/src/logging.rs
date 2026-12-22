@@ -204,7 +204,7 @@ impl Queue {
         // Count before publishing to the channel, even if the producer is
         // preempted just as the worker starts writing to a blocked pipe.
         self.submitted
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n & DIRECT_MODE == 0).then_some(n + 1)
             })
             .is_ok()
