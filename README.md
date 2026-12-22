@@ -24,10 +24,10 @@
 
 ## Otimizações incluídas na edição Windows + NVIDIA
 
-- **Teto automático de 6 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
-  - Placas da classe ≤ 8,5 GiB recebem teto seguro de processo em **6.144 MiB (6,0 GiB)** com margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override: `LARP_VRAM_CAP_MB=<n>`; desligar: `LARP_VRAM_6GB_CAP=0`).
+- **Teto automático de 6,5 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
+  - Placas da classe ≤ 8,5 GiB recebem teto seguro de processo em **6.656 MiB (6,5 GiB)** com margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override para placas físicas de 6 GB: `LARP_VRAM_CAP_MB=6144`; desligar: `LARP_VRAM_6GB_CAP=0`).
   - Pool automático de streaming reduzido para **36% da VRAM disponível (máximo 2.304 MiB)** em placas ≤ 8,5 GiB, deixando ampla folga de VRAM e RAM para **DLSS**, **Frame Generation** e **Ray Tracing**.
-  - **Gate de crescimento de copy slabs (`LARP_COPY_SLAB_BUDGET`, ativo por padrão)** com folga reduzida (`32 MiB`) e varredura ociosa mais rápida (`5 s`).
+  - **Copy slabs** mantêm folga reduzida (`32 MiB`) e varredura ociosa rápida (`5 s`). O gate estrito (`LARP_COPY_SLAB_BUDGET=1`) fica *opt-in* para evitar *spill* excessivo via PCIe em Series X.
   - Cache de mips mantidos (`kept_mips`) limitado a **64–128 MiB** em placas ≤ 8 GiB (override via `LARP_KEPT_MIPS_MB`).
   - **Modo PSO enxuto (`LARP_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `LARP_PSO_LEAN_MAX=4000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
   - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.

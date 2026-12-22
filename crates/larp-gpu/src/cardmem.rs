@@ -169,13 +169,13 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 const MARGIN_8GB_LEAST: u64 = 256 << 20;
-/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.0 GiB by default
-/// (override with `LARP_VRAM_CAP_MB=<n>`, or disable with `LARP_VRAM_6GB_CAP=0`
-/// / `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver overhead, and system RAM
-/// stay well within budget.
+/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.5 GiB (6656 MiB) by
+/// default (override with `LARP_VRAM_CAP_MB=<n>`, or disable with
+/// `LARP_VRAM_6GB_CAP=0` / `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver
+/// overhead, and system RAM stay within budget without spilling hot copies.
 const VRAM_8GB_CLASS: u64 = 8704 << 20;
 const VRAM_8GB_BUDGET_LIMIT: u64 = 8192 << 20;
-const VRAM_6GB_CAP: u64 = 6144 << 20;
+const VRAM_6GB_CAP: u64 = 6656 << 20;
 
 fn vram_cap_override_mb() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
@@ -194,18 +194,18 @@ fn vram_6gb_cap_enabled() -> bool {
             if let Ok(raw) = std::env::var(var) {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "0" | "off" | "false" | "no" => {
-                        tracing::info!("perf: 6 GB VRAM ceiling off ({var}={raw})");
+                        tracing::info!("perf: 6.5 GiB VRAM ceiling off ({var}={raw})");
                         return false;
                     }
                     "1" | "on" | "true" | "yes" => {
-                        tracing::info!("perf: 6 GB VRAM ceiling on (6144 MiB, {var}={raw})");
+                        tracing::info!("perf: 6.5 GiB VRAM ceiling on (6656 MiB, {var}={raw})");
                         return true;
                     }
                     _ => {}
                 }
             }
         }
-        tracing::info!("perf: 6 GB VRAM ceiling on (6144 MiB, LARP_VRAM_6GB_CAP)");
+        tracing::info!("perf: 6.5 GiB VRAM ceiling on (6656 MiB, LARP_VRAM_6GB_CAP)");
         true
     })
 }
@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 20 - 1);
         // A small budget keeps the 8 GB class minimum margin (256 MB).
         assert_eq!(f(4096 << 20).target(), (4096 - 256) << 20);
-        // A 6 GB capped card keeps 5% headroom (~307 MB) before DXGI spills.
+        // A 6.5 GiB capped card keeps 5% headroom (~333 MB) before DXGI spills.
         assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 20));
         // A large card (> 8 GiB) keeps the thirty-second margin.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
