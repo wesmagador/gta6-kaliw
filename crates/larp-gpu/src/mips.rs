@@ -2905,12 +2905,12 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-/// On 8 GB class cards (target ≤ 8 GiB), clamp idle kept mip textures to
-/// 96–192 MiB so VRAM stays available for DLSS, Frame Gen, and live scene textures.
+/// On ≤ 8 GB class cards (target ≤ 8 GiB), clamp idle kept mip textures to
+/// 64–128 MiB so VRAM stays available under a 6 GB budget.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| {
         if target > 0 && target <= (8192 << 20) {
-            (target / 36).clamp(96 << 20, 192 << 20)
+            (target / 48).clamp(64 << 20, 128 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -5251,8 +5251,8 @@ mod kept_limit_tests {
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 192 << 20);
-        assert_eq!(kept_limit(4320 << 20, None), 120 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 128 << 20);
+        assert_eq!(kept_limit(4320 << 20, None), 90 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

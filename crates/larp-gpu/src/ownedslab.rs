@@ -33,7 +33,7 @@ const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
-const SLACK: u64 = 64 << 20;
+const SLACK: u64 = 32 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -523,11 +523,7 @@ pub(crate) fn reserved() -> u64 {
 
 fn budget_gate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "perf: gate copy slab growth on card budget (LARP_COPY_SLAB_BUDGET)");
-        on
-    })
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB_BUDGET", "gate copy slab growth on card budget")
 }
 
 fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
@@ -552,7 +548,7 @@ pub(crate) fn sweep() {
     let (ms, frames) = if f.used > f.target() {
         (2_000, 60)
     } else if crate::cardmem::tight_budget() {
-        (10_000, 300)
+        (5_000, 150)
     } else {
         return;
     };

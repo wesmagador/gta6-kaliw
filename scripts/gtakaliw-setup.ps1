@@ -277,14 +277,25 @@ $cbFps     = New-RowCombo 314 'Limite de FPS'  @('60', '30', '40', '45', '90', '
 
 $btnSave = New-Object System.Windows.Forms.Button
 $btnSave.Text = 'Salvar configuracoes'
-$btnSave.Location = New-Object System.Drawing.Point(14, 358)
-$btnSave.Size = New-Object System.Drawing.Size(308, 36)
+$btnSave.Location = New-Object System.Drawing.Point(14, 356)
+$btnSave.Size = New-Object System.Drawing.Size(150, 38)
 $btnSave.BackColor = $cAccent
 $btnSave.ForeColor = [System.Drawing.Color]::White
 $btnSave.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnSave.FlatAppearance.BorderSize = 0
 $btnSave.Cursor = [System.Windows.Forms.Cursors]::Hand
 $leftPanel.Controls.Add($btnSave)
+
+$btnLowMem = New-Object System.Windows.Forms.Button
+$btnLowMem.Text = 'Preset 6GB VRAM / 8GB RAM'
+$btnLowMem.Location = New-Object System.Drawing.Point(172, 356)
+$btnLowMem.Size = New-Object System.Drawing.Size(150, 38)
+$btnLowMem.BackColor = $cSurface
+$btnLowMem.ForeColor = $cOk
+$btnLowMem.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnLowMem.FlatAppearance.BorderColor = $cBorder
+$btnLowMem.Cursor = [System.Windows.Forms.Cursors]::Hand
+$leftPanel.Controls.Add($btnLowMem)
 
 # Right Panel: Runtimes
 $rightPanel = New-Object System.Windows.Forms.Panel
@@ -444,6 +455,42 @@ $btnSave.Add_Click({
         $txtLog.AppendText("[OK] Configuracoes salvas em $SettingsPath (resolution=$($vals.resolution), fg=$($vals.frame_generation), reflex=$($vals.reflex)).`r`n")
     } catch {
         $txtLog.AppendText("ERRO ao salvar settings.ini: $_`r`n")
+    }
+})
+
+$btnLowMem.Add_Click({
+    $preset = @{
+        resolution       = '1920x1080'
+        display_mode     = 'borderless'
+        upscaler         = 'dlss'
+        upscaler_mode    = 'balanced'
+        texture_detail   = '1 level down'
+        draw_scale       = '80%'
+        crowd_density    = '75%'
+        traffic_density  = '75%'
+        frame_generation = 'off'
+        frame_generator  = 'default'
+        reflex           = 'on'
+        frame_rate       = '60'
+    }
+    try {
+        Write-IniValues -Path $SettingsPath -Values $preset
+        foreach ($pair in @(
+            @($cbRes, $preset.resolution),
+            @($cbDisplay, $preset.display_mode),
+            @($cbUpscale, $preset.upscaler),
+            @($cbUpMode, $preset.upscaler_mode),
+            @($cbFg, $preset.frame_generation),
+            @($cbFgType, $preset.frame_generator),
+            @($cbReflex, $preset.reflex),
+            @($cbFps, $preset.frame_rate)
+        )) {
+            $i = $pair[0].FindStringExact($pair[1])
+            if ($i -ge 0) { $pair[0].SelectedIndex = $i }
+        }
+        $txtLog.AppendText("[OK] Preset 6GB VRAM / 8GB RAM aplicado em $SettingsPath (1080p, DLSS Balanced, texture=1 level down, draw=80%, crowd/traffic=75%, FG off).`r`n")
+    } catch {
+        $txtLog.AppendText("ERRO ao aplicar preset 6GB/8GB: $_`r`n")
     }
 })
 

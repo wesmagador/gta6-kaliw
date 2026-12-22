@@ -107,7 +107,7 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
 /// Lean resident PSO mode (`LARP_PSO_LEAN`), adapted from VIctory Bogdy V2.7:
 /// caps preloaded resident pipelines and switches the default preload policy
 /// to `Drawn` on ≤ 8.5 GiB GPUs to cut driver VRAM and system commit charge.
-const PSO_LEAN_DEFAULT_MAX: u64 = 6_000;
+const PSO_LEAN_DEFAULT_MAX: u64 = 4_000;
 const PSO_LEAN_MIN_MAX: u64 = 2_000;
 
 fn pso_lean_max() -> u64 {

@@ -24,16 +24,19 @@
 
 ## Otimizações incluídas na edição Windows + NVIDIA
 
-- **Teto automático de 8 GB de VRAM (`LARP_VRAM_8GB_CAP`, ativo por padrão)**
-  - Placas da classe 8 GB recebem teto seguro de processo em **7.424 MiB** (7,25 GiB) e margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema.
-  - Pool automático de streaming reduzido para **42% da VRAM disponível (máximo 3.072 MiB)** em placas de 8 GB (em vez de 3.600 MiB), liberando folga real para **DLSS**, **Frame Generation / MFG** e **Ray Tracing**.
-  - Cache de mips mantidos (`kept_mips`) limitado a **96–192 MiB** em placas de 8 GB (override via `LARP_KEPT_MIPS_MB`).
-  - **Modo PSO enxuto (`LARP_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `LARP_PSO_LEAN_MAX=6000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
-  - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=10`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
+- **Teto automático de 6 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
+  - Placas da classe ≤ 8,5 GiB recebem teto seguro de processo em **6.144 MiB (6,0 GiB)** com margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override: `LARP_VRAM_CAP_MB=<n>`; desligar: `LARP_VRAM_6GB_CAP=0`).
+  - Pool automático de streaming reduzido para **36% da VRAM disponível (máximo 2.304 MiB)** em placas ≤ 8,5 GiB, deixando ampla folga de VRAM e RAM para **DLSS**, **Frame Generation** e **Ray Tracing**.
+  - **Gate de crescimento de copy slabs (`LARP_COPY_SLAB_BUDGET`, ativo por padrão)** com folga reduzida (`32 MiB`) e varredura ociosa mais rápida (`5 s`).
+  - Cache de mips mantidos (`kept_mips`) limitado a **64–128 MiB** em placas ≤ 8 GiB (override via `LARP_KEPT_MIPS_MB`).
+  - **Modo PSO enxuto (`LARP_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `LARP_PSO_LEAN_MAX=4000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
+  - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
   - **LRU quente/frio + lista fantasma para mips (`LARP_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
-- **Menor uso de RAM (~500–640 MiB a menos em espera)**
-  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido de 512 MiB para **256 MiB** (override via `LARP_ARENA_KEEP`).
-  - Cache de descompressão DirectStorage/zlib reduzido para **160 / 256 / 384 MiB** conforme RAM do sistema (16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
+- **Menor uso de RAM (meta ≤ 8 GB)**
+  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
+  - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
+  - Cache de descompressão DirectStorage/zlib reduzido para **0 / 64 / 96 / 160 MiB** conforme RAM do sistema (8 / 16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
+  - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
   - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).

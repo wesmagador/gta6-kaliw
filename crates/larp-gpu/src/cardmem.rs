@@ -169,18 +169,48 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 const MARGIN_8GB_LEAST: u64 = 256 << 20;
-/// Cards reporting ≤ 8.5 GiB local budget are treated as 8 GB class and capped
-/// strictly below 8 GiB so Windows DWM and driver overhead stay in VRAM.
+/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.0 GiB by default
+/// (override with `LARP_VRAM_CAP_MB=<n>`, or disable with `LARP_VRAM_6GB_CAP=0`
+/// / `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver overhead, and system RAM
+/// stay well within budget.
 const VRAM_8GB_CLASS: u64 = 8704 << 20;
 const VRAM_8GB_BUDGET_LIMIT: u64 = 8192 << 20;
-const VRAM_8GB_CAP: u64 = 7424 << 20;
+const VRAM_6GB_CAP: u64 = 6144 << 20;
 
-fn vram_8gb_cap_enabled() -> bool {
+fn vram_cap_override_mb() -> Option<u64> {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_VRAM_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+    })
+}
+
+fn vram_6gb_cap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_VRAM_8GB_CAP", "8 GB VRAM ceiling (7424 MiB cap)")
+    *ON.get_or_init(|| {
+        for var in ["LARP_VRAM_6GB_CAP", "LARP_VRAM_8GB_CAP"] {
+            if let Ok(raw) = std::env::var(var) {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" | "no" => {
+                        tracing::info!("perf: 6 GB VRAM ceiling off ({var}={raw})");
+                        return false;
+                    }
+                    "1" | "on" | "true" | "yes" => {
+                        tracing::info!("perf: 6 GB VRAM ceiling on (6144 MiB, {var}={raw})");
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tracing::info!("perf: 6 GB VRAM ceiling on (6144 MiB, LARP_VRAM_6GB_CAP)");
+        true
+    })
 }
 /// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST: u64 = 192 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -236,21 +266,28 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 }
 
 /// The system's local-memory budget as limited by the launch setting (and
-/// the automatic 8 GB safety ceiling on 8 GB class cards).
+/// the automatic 6 GB safety ceiling on ≤ 8.5 GiB class cards).
 pub(crate) fn effective_budget(system: u64) -> u64 {
-    capped_budget_for_class(system, ASKED.load(Relaxed), vram_8gb_cap_enabled())
+    let asked = ASKED.load(Relaxed);
+    if asked != 0 {
+        return capped_budget(system, asked);
+    }
+    if let Some(mb) = vram_cap_override_mb() {
+        return capped_budget(system, mb.saturating_mul(1 << 20));
+    }
+    capped_budget_for_class(system, 0, vram_6gb_cap_enabled())
 }
 
 fn capped_budget(system: u64, asked: u64) -> u64 {
     if asked == 0 { system } else { system.min(asked) }
 }
 
-fn capped_budget_for_class(system: u64, asked: u64, cap_8gb: bool) -> u64 {
+fn capped_budget_for_class(system: u64, asked: u64, cap_6gb: bool) -> u64 {
     if asked != 0 {
         return capped_budget(system, asked);
     }
-    if cap_8gb && system > 0 && system <= VRAM_8GB_CLASS {
-        return system.min(VRAM_8GB_CAP);
+    if cap_6gb && system > 0 && system <= VRAM_8GB_CLASS {
+        return system.min(VRAM_6GB_CAP);
     }
     system
 }
@@ -993,8 +1030,9 @@ mod tests {
         assert_eq!(capped_budget(14 * GIB, 0), 14 * GIB);
         assert_eq!(capped_budget(14 * GIB, 7 * GIB), 7 * GIB);
         assert_eq!(capped_budget(7 * GIB, 14 * GIB), 7 * GIB);
-        assert_eq!(capped_budget_for_class(8 * GIB, 0, true), VRAM_8GB_CAP);
-        assert_eq!(capped_budget_for_class(7200 << 20, 0, true), 7200 << 20);
+        assert_eq!(capped_budget_for_class(8 * GIB, 0, true), VRAM_6GB_CAP);
+        assert_eq!(capped_budget_for_class(7200 << 20, 0, true), VRAM_6GB_CAP);
+        assert_eq!(capped_budget_for_class(5500 << 20, 0, true), 5500 << 20);
         assert_eq!(capped_budget_for_class(12 * GIB, 0, true), 12 * GIB);
         assert_eq!(capped_budget_for_class(8 * GIB, 0, false), 8 * GIB);
         assert_eq!(capped_budget_for_class(8 * GIB, 6 * GIB, true), 6 * GIB);
@@ -1315,8 +1353,8 @@ mod tests {
         assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 20 - 1);
         // A small budget keeps the 8 GB class minimum margin (256 MB).
         assert_eq!(f(4096 << 20).target(), (4096 - 256) << 20);
-        // An 8 GB capped card keeps 5% headroom (~371 MB) before DXGI spills.
-        assert_eq!(f(VRAM_8GB_CAP).target(), VRAM_8GB_CAP - (VRAM_8GB_CAP / 20));
+        // A 6 GB capped card keeps 5% headroom (~307 MB) before DXGI spills.
+        assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 20));
         // A large card (> 8 GiB) keeps the thirty-second margin.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }

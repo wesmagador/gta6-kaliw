@@ -102,10 +102,10 @@ const MAX_ORDER: usize = 20;
 // Adapted from ExzoTikStyle's larpcity/larp#6758. This replaces the
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
-/// Lowered from 512 MiB to 256 MiB in GTAKaliw to trim idle system RAM while keeping fast reuse.
-const WARM_CAP_NORMAL: u64 = 256 << 20;
+/// Lowered to 96 MiB in GTAKaliw to keep process RAM lean on 8 GB systems while preserving reuse.
+const WARM_CAP_NORMAL: u64 = 96 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
-const WARM_CAP_LOW: u64 = 128 << 20;
+const WARM_CAP_LOW: u64 = 32 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
 const HEADROOM_LOW: u64 = 6 << 30;
@@ -443,10 +443,10 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    // GTAKaliw 8 GB VRAM tuning: keep streaming categories at 42% of available
-    // local memory (capped at 3072 MiB) on 8 GB class cards to leave ample room
-    // for DLSS, Frame Generation, ray tracing, and DWM without VRAM spill.
-    ((avail * 42) / 100).min(3072 << 20) & !0xFFFF
+    // GTAKaliw 6 GB VRAM / 8 GB RAM tuning: keep streaming categories at 36% of available
+    // local memory (capped at 2304 MiB) on ≤ 8.5 GiB class cards to leave headroom
+    // for DLSS, Frame Generation, ray tracing, and system RAM without VRAM spill.
+    ((avail * 36) / 100).min(2304 << 20) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -2417,7 +2417,7 @@ mod tests {
         const MIB: u64 = 1 << 20;
         for available in [6629u64, 7200u64] {
             let target = auto_category_target(0, available * MIB, 8 << 30, false);
-            assert_eq!(target, ((available * MIB * 42) / 100) & !0xFFFF);
+            assert_eq!(target, ((available * MIB * 36) / 100) & !0xFFFF);
             with_map_pool(3977 * MIB, 1, |t, _| {
                 let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
                 let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
@@ -2607,9 +2607,9 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 3072 * MIB);
-        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 2520 * MIB);
-        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 42 / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 2304 * MIB);
+        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 2160 * MIB);
+        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 36 / 100) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 8 << 30, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);

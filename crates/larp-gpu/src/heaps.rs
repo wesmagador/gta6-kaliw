@@ -177,8 +177,8 @@ fn selected_heap_size_with(
             geometry_heap_size(chunk, tight)
         }
         Kind::Card => card.unwrap_or_else(automatic),
-        // Preserve system memory heap sizing and the upload refill window.
-        Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
+        // Cap system-memory staging/upload/readback heaps at 64 MiB for lean 8 GB RAM footprint.
+        Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().clamp(32 << 20, 64 << 20),
     }
 }
 
@@ -356,8 +356,8 @@ static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 // It is independent of the texture arena, which itself needs upload heaps.
 static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-const UPLOAD_LIMIT: usize = 8;
-const UPLOAD_IDLE_MS: u64 = 10_000;
+const UPLOAD_LIMIT: usize = 3;
+const UPLOAD_IDLE_MS: u64 = 4_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -438,7 +438,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > 1 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
 }
 
@@ -784,9 +784,9 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 }
 
 /// Proactive empty card heap release (`LARP_EMPTY_HEAP_RELEASE_S`), adapted
-/// from VIctory Bogdy V2.7: frees idle empty card buffer heaps after 10 s
+/// from VIctory Bogdy V2.7: frees idle empty card buffer heaps after 5 s
 /// (1 s at target) with exponential backoff if recreated soon after release.
-const DEFAULT_EMPTY_HEAP_RELEASE_MS: u64 = 10_000;
+const DEFAULT_EMPTY_HEAP_RELEASE_MS: u64 = 5_000;
 const TARGET_EMPTY_HEAP_RELEASE_MS: u64 = 1_000;
 
 fn empty_heap_release_ms() -> u64 {
@@ -1014,16 +1014,16 @@ mod tests {
 
     #[test]
     fn upload_bursts_hold_spares_only_while_useful() {
-        assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
-        assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
+        assert!(trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
         assert!(trim_upload(1, Some(20), 20, 0, true));
         assert!(trim_upload(2, Some(20), 20, 1, false));
         assert!(!trim_upload(2, Some(20), 20, 1, true));
         assert!(trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, 1, true));
         assert_eq!(retire_on_return(1, 4, [2].into_iter()), Some(2));
-        assert_eq!(retire_on_return(UPLOAD_LIMIT, 8, 0..8), Some(8));
-        assert_eq!(retire_on_return(UPLOAD_LIMIT, 7, 0..7), None);
+        assert_eq!(retire_on_return(UPLOAD_LIMIT, 3, 0..3), Some(3));
+        assert_eq!(retire_on_return(UPLOAD_LIMIT, 2, 0..2), None);
     }
 
     #[test]
@@ -1177,7 +1177,7 @@ mod tests {
 
     #[test]
     fn buffer_heap_override_preserves_placement_and_other_pools() {
-        for (dedicated, system) in [(0, HEAP), (8 << 30, 64 << 20), (12 << 30, HEAP)] {
+        for (dedicated, system) in [(0, 64 << 20), (8 << 30, 64 << 20), (12 << 30, 64 << 20)] {
             let automatic = heap_size_for(dedicated);
             for (raw, mb) in [(" 32 ", 32), ("64", 64), ("128", 128)] {
                 let card = card_heap_override(raw);
