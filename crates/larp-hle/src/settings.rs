@@ -1640,7 +1640,7 @@ mod tests {
             opt.written()
         };
         assert_eq!(read(""), None);
-        assert_eq!(read(&file::default_text()), None);
+        assert_eq!(read(&file::default_text()), Some(0.58));
         for reset in ["default", "Auto"] {
             assert_eq!(read(&format!("upscaler_mode = performance\nupscaler_mode = {reset}\n")), None);
         }

@@ -73,16 +73,19 @@ Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica aut
 .\scripts\get-runtimes.ps1 -Destination target\release
 ```
 
-## Configuração recomendada para RTX 4060 (8 GB) — 60+ FPS
+## Preset padrão (6 GB VRAM / 8 GB RAM)
 
-No menu **F10** dentro do jogo (ou em `GTAKaliw-Setup.cmd` / `settings.ini`):
-- `resolution = 1920x1080` (padrão)
-- `frame_rate = 60` (padrão)
-- `upscaler = dlss` (automático em NVIDIA)
-- `upscaler_mode = quality` (1080p) ou `balanced` (1440p)
-- `frame_generation = 2x` (para fluidez extra se usar monitor 120/144 Hz)
-- `reflex = on` (padrão; use `boost` se quiser travar o clock máximo da GPU)
-- `texture_detail = full` (ou `1 level down` se usar Ray Reconstruction + Frame Gen juntos)
+Por padrão, o `settings.ini` gerado em novas instalações já vem pronto com o preset econômico (editável ao vivo no **F10** ou em `GTAKaliw-Setup.cmd`):
+- `resolution = 1920x1080`
+- `upscaler = default` (automático: DLSS em NVIDIA, FSR em AMD)
+- `upscaler_mode = balanced`
+- `texture_detail = 1 level down`
+- `draw_scale = 80%`
+- `crowd_density = 75%`
+- `traffic_density = 75%`
+- `frame_generation = default` (desligado; mude para `2x` se tiver sobra de VRAM/Hz)
+- `reflex = default` (`On`; use `boost` se quiser travar o clock máximo da GPU)
+- `frame_rate = 60`
 
 ## Créditos e Licença
 

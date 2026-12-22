@@ -180,11 +180,16 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            // GTAKaliw Windows defaults for fresh installs.
+            // GTAKaliw 6 GB VRAM / 8 GB RAM defaults for fresh installs.
             // Players can still change any key in settings.ini or via F10 / GTAKaliw-Setup.cmd.
             let default_value = match s.key {
                 "resolution" => "1920x1080",
                 "frame_rate" => "60",
+                "upscaler_mode" => "balanced",
+                "texture_detail" => "1 level down",
+                "draw_scale" => "80%",
+                "crowd_density" => "75%",
+                "traffic_density" => "75%",
                 _ => "default",
             };
             out.push_str(&format!("{} = {default_value}\n", s.key));
