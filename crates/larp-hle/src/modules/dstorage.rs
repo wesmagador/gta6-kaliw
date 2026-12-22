@@ -665,6 +665,8 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
+    } else if parallelism <= 16 {
+        base.min(4)
     } else {
         base
     }
@@ -835,7 +837,7 @@ enum ReadBoost {
 // The automatic shared-core pool alone needs a priority escape. Respect
 // configured worker counts and dedicated background placement.
 fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
-    !explicit && threads <= 12 && ecores == 0
+    !explicit && threads <= 16 && ecores == 0
         && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
@@ -2263,7 +2265,8 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
+        assert_eq!(streaming_workers(12, 16, 0), 4);
+        assert_eq!(streaming_workers(12, 24, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
@@ -2290,10 +2293,10 @@ mod queue_tests {
             (primary, burst_workers_for(base, primary, ecores))
         };
         assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (12, 0));
-        assert_eq!(pool(32, 15, 0), (12, 0));
-        assert_eq!(pool(32, 16, 0), (12, 0));
-        assert_eq!(pool(64, 16, 0), (16, 0));
+        assert_eq!(pool(32, 13, 0), (4, 2));
+        assert_eq!(pool(32, 15, 0), (4, 2));
+        assert_eq!(pool(32, 16, 0), (4, 2));
+        assert_eq!(pool(64, 16, 0), (4, 2));
         assert_eq!(pool(16, 16, 0), (4, 0));
         assert_eq!(pool(32, 16, 6), (6, 0));
         assert_eq!(pool(32, 17, 0), (12, 0));
@@ -2513,7 +2516,8 @@ mod queue_tests {
         for off in ["0", " off ", "FALSE", "no"] {
             assert!(!starvation_guard(Some(off), 12, 0, false));
         }
-        assert!(!starvation_guard(None, 13, 0, false));
+        assert!(starvation_guard(None, 16, 0, false));
+        assert!(!starvation_guard(None, 17, 0, false));
         assert!(!starvation_guard(None, 12, 4, false));
         assert!(!starvation_guard(None, 12, 0, true));
         for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {

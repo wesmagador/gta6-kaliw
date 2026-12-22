@@ -4040,8 +4040,9 @@ mod closing {
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
-            // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+            // Default on to offload ID3D12GraphicsCommandList::Close() from the submit thread.
+            // Opt out with `LARP_ASYNC_CLOSE=0` or `off`.
+            let on = crate::enabled_by_default("LARP_ASYNC_CLOSE");
             tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
             if !on {
                 return None;

@@ -794,6 +794,16 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const LAZY_COMMIT_MIN_BYTES: usize = 64 << 20;
+
+fn lazy_commit_section(size: usize, env: Option<&str>) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => size >= LAZY_COMMIT_MIN_BYTES,
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -828,9 +838,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let lazy = pool || lazy_commit_section(size, std::env::var("LARP_XMEM_LAZY_COMMIT").ok().as_deref());
+    let mut handle = if lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !lazy && !handle.is_null();
+    if lazy && !pool && !handle.is_null() {
+        tracing::info!(mb = size >> 20, "physical pages: reserved large section for on-demand commit (LARP_XMEM_LAZY_COMMIT)");
+    }
+    if !whole && !lazy {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -2299,5 +2313,18 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    #[test]
+    fn lazy_commit_section_respects_threshold_and_overrides() {
+        assert!(!lazy_commit_section(LAZY_COMMIT_MIN_BYTES - 1, None));
+        assert!(lazy_commit_section(LAZY_COMMIT_MIN_BYTES, None));
+        assert!(lazy_commit_section(6 << 30, None));
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!lazy_commit_section(6 << 30, Some(off)));
+        }
+        for on in ["1", "on", " ON ", "true", "yes"] {
+            assert!(lazy_commit_section(4096, Some(on)));
+        }
     }
 }

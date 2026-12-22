@@ -108,8 +108,8 @@ const WARM_CAP_NORMAL: u64 = 96 << 20;
 const WARM_CAP_LOW: u64 = 32 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
-const HEADROOM_LOW: u64 = 6 << 30;
-const HEADROOM_CRITICAL: u64 = 3 << 30;
+const HEADROOM_LOW: u64 = 3 << 30;
+const HEADROOM_CRITICAL: u64 = 1536 << 20;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 
 static ARENA_GEN: AtomicU64 = AtomicU64::new(0);

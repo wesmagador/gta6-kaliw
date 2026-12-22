@@ -173,6 +173,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_VRAM_8GB_CAP",
     "LARP_VRAM_6GB_CAP",
+    "LARP_XMEM_LAZY_COMMIT",
     "LARP_VRAM_CAP_MB",
     "LARP_PSO_LEAN",
     "LARP_PSO_LEAN_MAX",
@@ -1168,6 +1169,7 @@ mod tests {
             "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
             "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
             "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
+            "LARP_XMEM_LAZY_COMMIT",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
