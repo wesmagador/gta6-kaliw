@@ -130,7 +130,7 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 const OWN: u64 = LARGE / 2;
 /// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
 pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
-pub(crate) const CHUNK_TIGHT: u64 = 1 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
 /// Shorter than the 500 ms sparse idle window under pressure.
 const RECENT_EMPTY_MS: u64 = 450;
 /// Upload memory is cut from buffers of this size; a request over
@@ -1414,8 +1414,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_size_for_selects_1mib_on_tight_and_honors_valid_overrides() {
-        for (tight, default) in [(true, 1 << 20), (false, 4 << 20)] {
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
             assert_eq!(chunk_size_for(tight, None), default);
             for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
                 let chunk = chunk_size_for(tight, parse_chunk_override(raw));
@@ -2151,7 +2151,7 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 5] = [64 << 10, 256 << 10, CHUNK_TIGHT, 2 << 20, CHUNK_NORMAL];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
     let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
         let mut held = [0u64; STEPS.len()];
         let mut next = [0u64; STEPS.len()];

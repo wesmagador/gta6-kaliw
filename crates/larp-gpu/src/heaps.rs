@@ -361,7 +361,7 @@ static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 // It is independent of the texture arena, which itself needs upload heaps.
 static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-const UPLOAD_LIMIT: usize = 3;
+const UPLOAD_LIMIT: usize = 4;
 const UPLOAD_IDLE_MS: u64 = 4_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
@@ -375,7 +375,7 @@ pub(crate) fn low_ram() -> bool {
 // one sample and stay lean until both commit and physical RAM recover.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
-    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+    commit.min(physical) < if previous { 1536 << 20 } else { 1 << 30 }
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -385,9 +385,9 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
     if !ram {
         return UPLOAD_LIMIT;
     }
-    // Match the pipeline workers' critical floor. A failed sample must
-    // not relax an existing critical limit.
-    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 1 << 30))
+    // Match the tighter critical floor so streaming bursts keep a warm upload heap
+    // unless commit or physical RAM drops below 512 MiB.
+    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 512 << 20))
 }
 
 fn upload_growth_allowed() -> bool {
@@ -1027,8 +1027,8 @@ mod tests {
         assert!(!trim_upload(2, Some(20), 20, 1, true));
         assert!(trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, 1, true));
         assert_eq!(retire_on_return(1, 4, [2].into_iter()), Some(2));
-        assert_eq!(retire_on_return(UPLOAD_LIMIT, 3, 0..3), Some(3));
-        assert_eq!(retire_on_return(UPLOAD_LIMIT, 2, 0..2), None);
+        assert_eq!(retire_on_return(UPLOAD_LIMIT, 4, 0..4), Some(4));
+        assert_eq!(retire_on_return(UPLOAD_LIMIT, 3, 0..3), None);
     }
 
     #[test]
@@ -1054,7 +1054,7 @@ mod tests {
             }
             made
         };
-        for (free, expected) in [(gib, 1), (gib - 1, 20)] {
+        for (free, expected) in [(512 << 20, 1), ((512 << 20) - 1, 20)] {
             assert_eq!(allocations((free, 8 * gib)), expected);
             assert_eq!(allocations((8 * gib, free)), expected);
         }
@@ -1063,12 +1063,12 @@ mod tests {
     #[test]
     fn ram_pressure_requires_both_headrooms_to_recover() {
         let gib = 1 << 30;
-        for sample in [(gib, 8 * gib), (8 * gib, gib)] {
+        for sample in [(512 << 20, 8 * gib), (8 * gib, 512 << 20)] {
             assert!(ram_pressure(false, Some(sample)));
         }
-        assert!(!ram_pressure(false, Some((2 * gib, 2 * gib))));
-        assert!(ram_pressure(true, Some((3 * gib, 3 * gib - 1))));
-        assert!(!ram_pressure(true, Some((3 * gib, 3 * gib))));
+        assert!(!ram_pressure(false, Some((gib, gib))));
+        assert!(ram_pressure(true, Some((1536 << 20, (1536 << 20) - 1))));
+        assert!(!ram_pressure(true, Some((1536 << 20, 1536 << 20))));
         for previous in [true, false] {
             assert_eq!(ram_pressure(previous, None), previous);
         }
@@ -1138,9 +1138,9 @@ mod tests {
         use crate::hostmem::Pool::Geometry;
         use crate::pieces::{CHUNK_NORMAL, CHUNK_TIGHT};
 
-        assert_eq!(geometry_heap_size(CHUNK_TIGHT, true), 4 << 20);
+        assert_eq!(geometry_heap_size(CHUNK_TIGHT, true), 8 << 20);
         assert_eq!(geometry_heap_size(CHUNK_NORMAL, false), 32 << 20);
-        for chunk in [CHUNK_TIGHT, 2 << 20, CHUNK_NORMAL] {
+        for chunk in [1 << 20, CHUNK_TIGHT, CHUNK_NORMAL] {
             let kind = fixed_kind_with(Kind::Card, Geometry, chunk, || chunk);
             assert_eq!(kind, Kind::CardGeometryTiles);
             assert!(CARD_KINDS.contains(&kind));

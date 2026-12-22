@@ -135,13 +135,14 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
-    // GTAKaliw 8 GB RAM tuning (overridable with LARP_INFLATE_CACHE_MB):
-    // keeps decoded zlib working set ultra-lean to fit tight system RAM.
+    // GTAKaliw balanced RAM tuning (overridable with LARP_INFLATE_CACHE_MB):
+    // keeps decoded zlib working set fast for road/building streaming while
+    // staying far leaner than upstream's 512 MiB default.
     match ram {
-        Some(48..) => 160,
-        Some(24..) => 96,
-        Some(15..) => 64,
-        _ => 0,
+        Some(48..) => 256,
+        Some(24..) => 192,
+        Some(12..) => 128,
+        _ => 32,
     }
 }
 
@@ -1013,10 +1014,10 @@ pub(super) mod tests {
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
         cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
-        assert_eq!(budget_mb(Some(8)), 0);
-        assert_eq!(budget_mb(Some(16)), 64);
-        assert_eq!(budget_mb(Some(32)), 96);
-        assert_eq!(budget_mb(Some(64)), 160);
+        assert_eq!(budget_mb(Some(8)), 32);
+        assert_eq!(budget_mb(Some(16)), 128);
+        assert_eq!(budget_mb(Some(32)), 192);
+        assert_eq!(budget_mb(Some(64)), 256);
     }
 
     #[test]

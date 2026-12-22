@@ -378,15 +378,11 @@ fn limit_now(wanted: u8) -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlSleep {
-    /// Call `slReflexSleep` normally on native RTX 40/50 DLSS-G (and whenever
-    /// DLSS-G is off or `LARP_SL_REFLEX_LIMIT` is active), and skip
-    /// `slReflexSleep` only while a non-native DLSS-G unlocker (MFG Unlocker or
-    /// DLSS INT8 FG proxy) owns presentation. Keeps `slReflexSetOptions` and
-    /// every Reflex frame marker in all cases.
-    ///
-    /// The RTX 4090 native 2x ABBA test measured 17-20 stutters per lap
-    /// without sleep and 3.5-4 with sleep. In the RTX 3070 unlocker VIrage
-    /// A/B, skipping sleep improved frame pacing.
+    /// Call `slReflexSleep` only when native RTX 40/50 DLSS-G is running (or
+    /// when `LARP_SL_REFLEX_LIMIT` is active). When DLSS-G is off (or an
+    /// unlocked non-native DLSS-G stack owns presentation), skip
+    /// `slReflexSleep` to avoid stalling CPU-bound frames for 18–45 ms while
+    /// keeping `slReflexSetOptions` and every Reflex frame marker active.
     Auto,
     Always,
     Off,
@@ -411,7 +407,7 @@ const fn should_sl_sleep(
     limit_active: bool,
 ) -> bool {
     match policy {
-        SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker) || limit_active,
+        SlSleep::Auto => (dlss_fg_running && !dlss_fg_unlocker) || limit_active,
         SlSleep::Always => true,
         SlSleep::Off => false,
     }
@@ -1216,10 +1212,7 @@ impl Frames {
     /// A call the driver refused is made again at the next tick. Until then
     /// the sleep goes by the mode the driver really has.
     fn pace(&mut self, api: &Api, boost: bool, policy: CpuSleep, verdict: u64, held: bool) -> bool {
-        // Keep Reflex On + Boost active during CPU-bound city stretches under
-        // Auto so NVIDIA GPUs stay locked at max clocks without downclocking.
-        let keep_boost = boost && policy == CpuSleep::Auto;
-        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held || keep_boost);
+        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held);
         if self.active && sleeps == self.paused {
             if api.give_mode(sleeps, sleeps && boost) == 0 {
                 self.paused = !sleeps;
@@ -1587,13 +1580,14 @@ mod tests {
 
     #[test]
     fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs_in_auto_mode() {
-        // Native DLSS-G (unlocker = false): sleep runs in Auto mode.
-        assert!(should_sl_sleep(SlSleep::Auto, false, false, false));
+        // Native DLSS-G (unlocker = false): sleep runs in Auto mode only while DLSS-G is running or capped.
+        assert!(!should_sl_sleep(SlSleep::Auto, false, false, false));
         assert!(should_sl_sleep(SlSleep::Auto, true, false, false));
-        // Unlocker active + DLSS-G running: sleep skipped unless limit is active.
-        assert!(should_sl_sleep(SlSleep::Auto, false, true, false));
+        // Unlocker active or FG off: sleep skipped unless limit is active.
+        assert!(!should_sl_sleep(SlSleep::Auto, false, true, false));
         assert!(!should_sl_sleep(SlSleep::Auto, true, true, false));
         assert!(should_sl_sleep(SlSleep::Auto, true, true, true));
+        assert!(should_sl_sleep(SlSleep::Auto, false, false, true));
         // Explicit overrides.
         assert!(should_sl_sleep(SlSleep::Always, false, false, false));
         assert!(should_sl_sleep(SlSleep::Always, true, true, false));

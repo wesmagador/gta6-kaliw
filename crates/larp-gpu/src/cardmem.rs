@@ -123,12 +123,12 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under. On 8 GB class cards (≤ 8 GiB budget),
-    /// use a balanced 1/24 (~4.2%) margin (at least 192 MiB) so Ultra + RT has
-    /// full breathing room under the 6 GiB cap before Pressure thins textures.
+    /// use a balanced 4% (1/25) margin (at least 192 MiB) so the 6.25 GiB cap
+    /// targets an exact 6.0 GiB (6144 MiB) with Ultra + RT room and zero blur.
     /// Above 8 GiB, keep the thirty-second margin (at least [`MARGIN_LEAST`]).
     pub(crate) fn target(&self) -> u64 {
         let margin = if self.budget > 0 && self.budget <= VRAM_8GB_BUDGET_LIMIT {
-            (self.budget / 24).max(MARGIN_8GB_LEAST)
+            (self.budget / 25).max(MARGIN_8GB_LEAST)
         } else {
             (self.budget / 32).max(MARGIN_LEAST)
         };
@@ -169,13 +169,14 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 const MARGIN_8GB_LEAST: u64 = 192 << 20;
-/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.0 GiB (6144 MiB) by
-/// default (override with `LARP_VRAM_CAP_MB=<n>`, or disable with
-/// `LARP_VRAM_6GB_CAP=0` / `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver
-/// overhead, and system RAM stay within budget without spilling hot copies.
+/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.25 GiB (6400 MiB,
+/// targeting an exact 6144 MiB / 6.0 GiB) by default (override with
+/// `LARP_VRAM_CAP_MB=<n>`, or disable with `LARP_VRAM_6GB_CAP=0` /
+/// `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver overhead, and system RAM stay
+/// within budget without spilling hot copies or blurring near road textures.
 const VRAM_8GB_CLASS: u64 = 8704 << 20;
 const VRAM_8GB_BUDGET_LIMIT: u64 = 8192 << 20;
-const VRAM_6GB_CAP: u64 = 6144 << 20;
+const VRAM_6GB_CAP: u64 = 6400 << 20;
 
 fn vram_cap_override_mb() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
@@ -194,18 +195,18 @@ fn vram_6gb_cap_enabled() -> bool {
             if let Ok(raw) = std::env::var(var) {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "0" | "off" | "false" | "no" => {
-                        tracing::info!("perf: 6 GiB VRAM ceiling off ({var}={raw})");
+                        tracing::info!("perf: 6.25 GiB VRAM ceiling off ({var}={raw})");
                         return false;
                     }
                     "1" | "on" | "true" | "yes" => {
-                        tracing::info!("perf: 6 GiB VRAM ceiling on (6144 MiB, {var}={raw})");
+                        tracing::info!("perf: 6.25 GiB VRAM ceiling on (6400 MiB, target 6144 MiB, {var}={raw})");
                         return true;
                     }
                     _ => {}
                 }
             }
         }
-        tracing::info!("perf: 6 GiB VRAM ceiling on (6144 MiB, LARP_VRAM_6GB_CAP)");
+        tracing::info!("perf: 6.25 GiB VRAM ceiling on (6400 MiB, target 6144 MiB, LARP_VRAM_6GB_CAP)");
         true
     })
 }
@@ -416,9 +417,10 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-/// The most the card past its target but within budget asks for (the
-/// nearest band stays whole).
-const CARD_OVER_MOST: u32 = 2;
+/// The most the card past its target but within budget asks for: level 1 only
+/// thins far bands (0 and 1), keeping mid-near and near road textures (bands 2
+/// and 3) at full Ultra detail.
+const CARD_OVER_MOST: u32 = 1;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
@@ -1180,7 +1182,7 @@ mod tests {
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
                 assert_eq!(compaction_threshold_for(f, upscaler), legacy);
                 let want_margin = if budget <= VRAM_8GB_BUDGET_LIMIT {
-                    (budget / 24).max(MARGIN_8GB_LEAST)
+                    (budget / 25).max(MARGIN_8GB_LEAST)
                 } else {
                     (budget / 32).max(MARGIN_LEAST)
                 };
@@ -1200,9 +1202,9 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        // 8 GB class cards keep a balanced 1/24 (~4.2%) margin (at least 192 MiB).
+        // 8 GB class cards keep a balanced 4% (1/25) margin (at least 192 MiB).
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 24).max(MARGIN_8GB_LEAST));
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 25).max(MARGIN_8GB_LEAST));
     }
 
     #[test]
@@ -1307,7 +1309,7 @@ mod tests {
         assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
         let over = Sample { refused: covered, card_floor: Some(CARD_OVER_MOST), ..PRESSED };
-        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
+        assert!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE).is_empty());
     }
 
     #[test]
@@ -1349,12 +1351,12 @@ mod tests {
     #[test]
     fn a_small_cards_target_leaves_a_proactive_margin_under_8gb() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, 1/24 (~217 MB) margin under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 24 - 1);
+        // A 6 GB laptop's budget: 5226 MB, 4% (~209 MB) margin under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 25 - 1);
         // A small budget keeps the 8 GB class minimum margin (192 MB).
         assert_eq!(f(4096 << 20).target(), (4096 - 192) << 20);
-        // A 6.0 GiB capped card keeps 1/24 headroom (256 MiB -> 5888 MiB target) before DXGI spills.
-        assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 24));
+        // A 6.25 GiB capped card keeps 4% headroom (256 MiB -> 6144 MiB / 6.0 GiB target) before DXGI spills.
+        assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 25));
         // A large card (> 8 GiB) keeps the thirty-second margin.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
@@ -1367,7 +1369,7 @@ mod tests {
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
         let hot = Sample { refused: 5, pool_milli: 1000, ..OVER_TARGET };
-        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 3), [2, 3, 4]);
         let levels = run(&mut p, OVER_TARGET, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
@@ -1380,8 +1382,8 @@ mod tests {
             for (used, floor) in [
                 (0, 0),
                 (f.target(), 0),
-                (f.target() + 1, 2),
-                (budget, 2),
+                (f.target() + 1, CARD_OVER_MOST),
+                (budget, CARD_OVER_MOST),
                 (budget + 1, 4),
             ] {
                 assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
@@ -1403,21 +1405,21 @@ mod tests {
             }
             assert!(run(&mut p, over, 10_000).is_empty());
             let margin = Sample { card_floor: Some(Figures { used: f.budget, ..f }.pressure_floor()), ..CALM };
-            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
-            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
+            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2, 1]);
+            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [0]);
         }
     }
 
     #[test]
     fn brief_budget_crossings_reset_the_raise_and_recovery_timers() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
+        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1]);
         let over = Sample { card_floor: Some(MOST_PRESSURE), ..CALM };
         for _ in 0..10 {
             assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
             assert_eq!(p.step(OVER_TARGET), None);
         }
-        assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * 3), [2, 3, 4]);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
         assert_eq!(p.step(over), None);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
