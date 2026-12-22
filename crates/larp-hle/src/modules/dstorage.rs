@@ -666,7 +666,7 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     } else if parallelism <= 12 {
         base.min(2)
     } else if parallelism <= 16 {
-        base.min(4)
+        base.min(6)
     } else {
         base
     }
@@ -774,7 +774,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
-            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.burst_threshold = (burst_started > 0).then_some(started.max(4));
         }
         tracing::info!(
             workers = started,
@@ -2265,7 +2265,7 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 4);
+        assert_eq!(streaming_workers(12, 16, 0), 6);
         assert_eq!(streaming_workers(12, 24, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
@@ -2293,10 +2293,10 @@ mod queue_tests {
             (primary, burst_workers_for(base, primary, ecores))
         };
         assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (4, 2));
-        assert_eq!(pool(32, 15, 0), (4, 2));
-        assert_eq!(pool(32, 16, 0), (4, 2));
-        assert_eq!(pool(64, 16, 0), (4, 2));
+        assert_eq!(pool(32, 13, 0), (6, 2));
+        assert_eq!(pool(32, 15, 0), (6, 2));
+        assert_eq!(pool(32, 16, 0), (6, 2));
+        assert_eq!(pool(64, 16, 0), (6, 2));
         assert_eq!(pool(16, 16, 0), (4, 0));
         assert_eq!(pool(32, 16, 6), (6, 0));
         assert_eq!(pool(32, 17, 0), (12, 0));

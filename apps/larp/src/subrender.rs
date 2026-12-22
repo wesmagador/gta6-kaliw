@@ -302,11 +302,12 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+        // <= 16T (4C/8T, 6C/12T, 8C/16T) -> 6 recording threads matching cap6; 20T+ -> 8.
         assert_eq!(default_workers(8, 8), Some(6));
         assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
-        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 14), Some(6));
+        assert_eq!(default_workers(8, 16), Some(6));
+        assert_eq!(default_workers(8, 20), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
 
@@ -5188,6 +5189,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
+    }
+    if logical_frame_threads <= 16 {
+        return Some(BUILT + 1);
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }

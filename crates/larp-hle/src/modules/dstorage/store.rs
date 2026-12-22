@@ -24,7 +24,7 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! BCPack budget is `LARP_DSTORAGE_CACHE_GB` (256 GiB by default). Plain
-//! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (8192 MiB).
+//! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (16384 MiB).
 //! Both leave `LARP_KEEP_MIN_FREE_MB` free on the cache volume (4 GiB
 //! by default, minimum 2 GiB).
 
@@ -63,7 +63,7 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 256 << 20;
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 256;
-const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
+const DEFAULT_ZLIB_CAP_MB: u64 = 16384;
 // Allow for allocation rounding on both the data and index files.
 const DISK_MARGIN: u64 = 4 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -1416,7 +1416,7 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
-        assert_eq!(parse_zlib_cap_bytes(None), 8 << 30);
+        assert_eq!(parse_zlib_cap_bytes(None), 16 << 30);
         assert_eq!(parse_zlib_cap_bytes(Some("0")), 0);
         assert_eq!(parse_zlib_cap_bytes(Some(" 64 ")), 64 << 20);
         assert_eq!(parse_zlib_cap_bytes(Some("18446744073709551615")), u64::MAX);
