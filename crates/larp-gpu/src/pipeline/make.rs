@@ -175,7 +175,7 @@ const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     match (mode, tier) {
         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
-        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Drawn, TIER_DRAWN | TIER_PREDICTED) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
@@ -1774,11 +1774,35 @@ fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
+/// Defaults ON for ≤ 8.5 GiB GPUs (matching lean resident PSO mode) to avoid
+/// compiling ~75k unused PSOs and bloating driver VRAM and Windows commit.
+/// Override explicitly with `LARP_LAZY_PIPELINES=1` or `0`.
 pub(super) fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let explicit = std::env::var("LARP_LAZY_PIPELINES").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    if let Some(on) = explicit {
+        return *ON.get_or_init(|| on);
+    }
+    if crate::host::host().is_none() {
+        return false;
+    }
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let on = pso_lean_enabled();
+        if on {
+            tracing::info!(
+                "pipelines: lazy compilation active on <= 8.5 GiB GPU (LARP_LAZY_PIPELINES=0 disables)"
+            );
+        }
+        on
     })
 }
 
@@ -1850,16 +1874,25 @@ struct Predictions {
     siblings: bool,
 }
 
+fn parse_lazy_bool(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
 fn predictions() -> Predictions {
     static PLAN: OnceLock<Predictions> = OnceLock::new();
     *PLAN.get_or_init(|| {
-        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
-        let siblings = enabled("LARP_WARM_SIBLINGS");
-        if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
-            Predictions { cuts, siblings }
-        } else {
-            Predictions::default()
+        let lazy = lazy_pipelines();
+        let cuts_raw = std::env::var("LARP_CUT_PSO_PRELOAD").ok();
+        let cuts = parse_lazy_bool(cuts_raw.as_deref(), lazy);
+        let siblings = std::env::var_os("LARP_WARM_SIBLINGS").is_some_and(|v| v == "1");
+        let mode = preload_no_depth_mode();
+        Predictions {
+            cuts: cuts && matches!(mode, PreloadNoDepthMode::Auto | PreloadNoDepthMode::Drawn),
+            siblings: siblings && mode == PreloadNoDepthMode::Auto,
         }
     })
 }
@@ -1922,8 +1955,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     START.call_once(|| {
         // Listing can finish jobs before the progress thread even starts.
         let baseline = ProgressCounts::sample();
+        let replay_raw = std::env::var("LARP_LAZY_DRAWN_REPLAY").ok();
         let replay_drawn = lazy
-            && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
+            && parse_lazy_bool(replay_raw.as_deref(), true)
             && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
             && (!prior_draws().is_empty() || !prior_quads().is_empty());
         let predict_list = plan.cuts || (plan.siblings && !prior_draws().is_empty());
@@ -4820,7 +4854,8 @@ mod tests {
         assert!(!prediction_room(ram, Some(card)));
         use PreloadNoDepthMode::*;
         assert_eq!(preload_floor_for(Auto, TIER_PREDICTED), Some(floor));
-        for mode in [Off, Drawn, All, Force] {
+        assert_eq!(preload_floor_for(Drawn, TIER_PREDICTED), Some(PRELOAD_DRAWN_FLOOR_BYTES));
+        for mode in [Off, All, Force] {
             assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
         }
     }
@@ -5619,10 +5654,26 @@ mod tests {
             Some(PRELOAD_ALL_FLOOR_BYTES)
         );
 
-        // Drawn skips both unseen tiers; Off skips all.
+        // Drawn keeps drawn + predicted cut_pair PSOs and skips unseen shadow/other tiers; Off skips all.
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_NO_DEPTH_SHADOW), None);
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_NO_DEPTH_OTHER), None);
         assert!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_DRAWN).is_some());
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::Drawn, TIER_PREDICTED),
+            Some(PRELOAD_DRAWN_FLOOR_BYTES)
+        );
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_DRAWN), None);
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_PREDICTED), None);
+
+        // Lazy defaults helper honors explicit overrides and default value.
+        assert!(parse_lazy_bool(None, true));
+        assert!(!parse_lazy_bool(None, false));
+        assert!(parse_lazy_bool(Some("1"), false));
+        assert!(parse_lazy_bool(Some(" true "), false));
+        assert!(!parse_lazy_bool(Some("0"), true));
+        assert!(!parse_lazy_bool(Some("off"), true));
+        assert!(!parse_lazy_bool(Some("false"), true));
+        assert!(parse_lazy_bool(Some("unknown"), true));
 
         // RAM headroom check enforces both commit and physical free RAM floors.
         assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));

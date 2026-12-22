@@ -287,7 +287,7 @@ $btnSave.Cursor = [System.Windows.Forms.Cursors]::Hand
 $leftPanel.Controls.Add($btnSave)
 
 $btnLowMem = New-Object System.Windows.Forms.Button
-$btnLowMem.Text = 'Preset 6GB VRAM / 8GB RAM'
+$btnLowMem.Text = 'Preset Ultra PC (6GB VRAM)'
 $btnLowMem.Location = New-Object System.Drawing.Point(172, 356)
 $btnLowMem.Size = New-Object System.Drawing.Size(150, 38)
 $btnLowMem.BackColor = $cSurface
@@ -360,50 +360,37 @@ $btnAll.FlatAppearance.BorderSize = 0
 $btnAll.Cursor = [System.Windows.Forms.Cursors]::Hand
 $rightPanel.Controls.Add($btnAll)
 
-$lblNv = New-Object System.Windows.Forms.Label
-$lblNv.Text = 'NV-Profile:'
-$lblNv.ForeColor = $cMuted
-$lblNv.Location = New-Object System.Drawing.Point(210, 344)
-$lblNv.AutoSize = $true
-$rightPanel.Controls.Add($lblNv)
-
 function Invoke-NvProfile {
-    param([int]$Mb)
     $exe = Join-Path $TargetDir 'gtakaliw.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
         $txtLog.AppendText("AVISO: gtakaliw.exe nao encontrado em $TargetDir`r`n")
         return
     }
-    $txtLog.AppendText("> Aplicando NV-Profile --mb $Mb (pode pedir UAC)...`r`n")
+    $txtLog.AppendText("> Aplicando NV-Profile shader heap (0x001abc0f, pode pedir UAC)...`r`n")
     try {
-        $proc = Start-Process -FilePath $exe -ArgumentList @('nv-profile', '--mb', "$Mb") -Verb RunAs -Wait -PassThru
-        $txtLog.AppendText("[OK] NV-Profile saiu com codigo $($proc.ExitCode).`r`n")
+        $proc = Start-Process -FilePath $exe -ArgumentList @('nvprofile') -Verb RunAs -Wait -PassThru
+        switch ($proc.ExitCode) {
+            0 { $txtLog.AppendText("[OK] NV-Profile ativado com sucesso para $exe.`r`n") }
+            2 { $txtLog.AppendText("[AVISO] NV-Profile precisa de permissao de Administrador (codigo 2).`r`n") }
+            3 { $txtLog.AppendText("[INFO] NV-Profile nao aplicavel nesta GPU/driver (codigo 3).`r`n") }
+            default { $txtLog.AppendText("[AVISO] NV-Profile saiu com codigo $($proc.ExitCode).`r`n") }
+        }
     } catch {
         $txtLog.AppendText("AVISO: NV-Profile cancelado ou falhou: $_`r`n")
     }
 }
 
-$btnNv2048 = New-Object System.Windows.Forms.Button
-$btnNv2048.Text = '2048 MB'
-$btnNv2048.Location = New-Object System.Drawing.Point(286, 336)
-$btnNv2048.Size = New-Object System.Drawing.Size(80, 32)
-$btnNv2048.BackColor = $cSurface
-$btnNv2048.ForeColor = $cText
-$btnNv2048.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$btnNv2048.FlatAppearance.BorderColor = $cBorder
-$btnNv2048.Add_Click({ Invoke-NvProfile -Mb 2048 })
-$rightPanel.Controls.Add($btnNv2048)
-
-$btnNv1024 = New-Object System.Windows.Forms.Button
-$btnNv1024.Text = '1024 MB'
-$btnNv1024.Location = New-Object System.Drawing.Point(374, 336)
-$btnNv1024.Size = New-Object System.Drawing.Size(82, 32)
-$btnNv1024.BackColor = $cSurface
-$btnNv1024.ForeColor = $cText
-$btnNv1024.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$btnNv1024.FlatAppearance.BorderColor = $cBorder
-$btnNv1024.Add_Click({ Invoke-NvProfile -Mb 1024 })
-$rightPanel.Controls.Add($btnNv1024)
+$btnNvActivate = New-Object System.Windows.Forms.Button
+$btnNvActivate.Text = 'Ativar NV-Profile (Admin)'
+$btnNvActivate.Location = New-Object System.Drawing.Point(210, 336)
+$btnNvActivate.Size = New-Object System.Drawing.Size(246, 32)
+$btnNvActivate.BackColor = $cSurface
+$btnNvActivate.ForeColor = $cOk
+$btnNvActivate.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnNvActivate.FlatAppearance.BorderColor = $cBorder
+$btnNvActivate.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnNvActivate.Add_Click({ Invoke-NvProfile })
+$rightPanel.Controls.Add($btnNvActivate)
 
 $lblHint = New-Object System.Windows.Forms.Label
 $lblHint.Text = 'No AmericasLauncher, o jogo usa settings.ini (ou LARP_RESOLUTION se definido).'
@@ -462,12 +449,12 @@ $btnLowMem.Add_Click({
     $preset = @{
         resolution       = '1920x1080'
         display_mode     = 'borderless'
-        upscaler         = 'dlss'
-        upscaler_mode    = 'balanced'
-        texture_detail   = '1 level down'
-        draw_scale       = '80%'
-        crowd_density    = '75%'
-        traffic_density  = '75%'
+        upscaler         = 'default'
+        upscaler_mode    = 'quality'
+        texture_detail   = 'full'
+        draw_scale       = '100%'
+        crowd_density    = '100%'
+        traffic_density  = '100%'
         frame_generation = 'off'
         frame_generator  = 'default'
         reflex           = 'on'
@@ -488,9 +475,9 @@ $btnLowMem.Add_Click({
             $i = $pair[0].FindStringExact($pair[1])
             if ($i -ge 0) { $pair[0].SelectedIndex = $i }
         }
-        $txtLog.AppendText("[OK] Preset 6GB VRAM / 8GB RAM aplicado em $SettingsPath (1080p, DLSS Balanced, texture=1 level down, draw=80%, crowd/traffic=75%, FG off).`r`n")
+        $txtLog.AppendText("[OK] Preset Ultra PC (6GB VRAM) aplicado em $SettingsPath (1080p, DLSS/FSR Quality, texture=full, draw/crowd/traffic=100%, Reflex=on, FG=off).`r`n")
     } catch {
-        $txtLog.AppendText("ERRO ao aplicar preset 6GB/8GB: $_`r`n")
+        $txtLog.AppendText("ERRO ao aplicar preset Ultra PC: $_`r`n")
     }
 })
 
@@ -500,5 +487,27 @@ $btnAll.Add_Click({
 })
 
 $txtLog.AppendText("GTAKaliw pronto. Settings: $SettingsPath`r`n")
+$nvExeCheck = Join-Path $TargetDir 'gtakaliw.exe'
+if (Test-Path -LiteralPath $nvExeCheck) {
+    try {
+        $psiNv = New-Object System.Diagnostics.ProcessStartInfo
+        $psiNv.FileName = $nvExeCheck
+        $psiNv.Arguments = 'nvprofile'
+        $psiNv.RedirectStandardOutput = $true
+        $psiNv.RedirectStandardError = $true
+        $psiNv.UseShellExecute = $false
+        $psiNv.CreateNoWindow = $true
+        $pNv = [System.Diagnostics.Process]::Start($psiNv)
+        $outNv = $pNv.StandardOutput.ReadToEnd().Trim()
+        $pNv.WaitForExit()
+        if ($pNv.ExitCode -eq 0) {
+            $txtLog.AppendText("[OK] $outNv`r`n")
+        } elseif ($pNv.ExitCode -eq 2) {
+            $txtLog.AppendText("[AVISO] NV-Profile ainda NAO esta ativo! Clique em 'Ativar NV-Profile (Admin)' acima para ganho enorme de FPS.`r`n")
+        } elseif ($outNv) {
+            $txtLog.AppendText("[INFO] $outNv`r`n")
+        }
+    } catch {}
+}
 Update-RuntimeStatuses
 [void]$form.ShowDialog()

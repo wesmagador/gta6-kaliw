@@ -180,16 +180,20 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            // GTAKaliw 6 GB VRAM / 8 GB RAM defaults for fresh installs.
-            // Players can still change any key in settings.ini or via F10 / GTAKaliw-Setup.cmd.
+            // GTAKaliw Ultra PC (6 GB VRAM / 8 GB RAM) defaults for fresh installs.
+            // Engine-level lazy PSOs and tighter sparse heaps let Series X Ultra + RT fit
+            // comfortably; players can override any key in settings.ini, F10, or GTAKaliw-Setup.cmd.
             let default_value = match s.key {
                 "resolution" => "1920x1080",
                 "frame_rate" => "60",
-                "upscaler_mode" => "balanced",
-                "texture_detail" => "1 level down",
-                "draw_scale" => "80%",
-                "crowd_density" => "75%",
-                "traffic_density" => "75%",
+                "upscaler" => "default",
+                "upscaler_mode" => "quality",
+                "texture_detail" => "full",
+                "draw_scale" => "100%",
+                "crowd_density" => "100%",
+                "traffic_density" => "100%",
+                "reflex" => "on",
+                "frame_generation" => "off",
                 _ => "default",
             };
             out.push_str(&format!("{} = {default_value}\n", s.key));

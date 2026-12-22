@@ -970,8 +970,8 @@ mod host_ram_tests {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    const NORMAL_MS: u64 = 6_000;
+    const MODERATE_MS: u64 = 3_000;
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;

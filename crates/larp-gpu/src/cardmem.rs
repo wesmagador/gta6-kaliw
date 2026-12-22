@@ -123,12 +123,12 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under. On 8 GB class cards (≤ 8 GiB budget),
-    /// use a proactive 5% margin (at least 256 MiB) so compaction and cache drops
-    /// fire before DXGI spills to slow system RAM. Above 8 GiB, keep the
-    /// thirty-second margin (at least [`MARGIN_LEAST`]).
+    /// use a balanced 1/24 (~4.2%) margin (at least 192 MiB) so Ultra + RT has
+    /// full breathing room under the 6 GiB cap before Pressure thins textures.
+    /// Above 8 GiB, keep the thirty-second margin (at least [`MARGIN_LEAST`]).
     pub(crate) fn target(&self) -> u64 {
         let margin = if self.budget > 0 && self.budget <= VRAM_8GB_BUDGET_LIMIT {
-            (self.budget / 20).max(MARGIN_8GB_LEAST)
+            (self.budget / 24).max(MARGIN_8GB_LEAST)
         } else {
             (self.budget / 32).max(MARGIN_LEAST)
         };
@@ -168,14 +168,14 @@ impl Figures {
 /// room.)
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
-const MARGIN_8GB_LEAST: u64 = 256 << 20;
-/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.5 GiB (6656 MiB) by
+const MARGIN_8GB_LEAST: u64 = 192 << 20;
+/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.0 GiB (6144 MiB) by
 /// default (override with `LARP_VRAM_CAP_MB=<n>`, or disable with
 /// `LARP_VRAM_6GB_CAP=0` / `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver
 /// overhead, and system RAM stay within budget without spilling hot copies.
 const VRAM_8GB_CLASS: u64 = 8704 << 20;
 const VRAM_8GB_BUDGET_LIMIT: u64 = 8192 << 20;
-const VRAM_6GB_CAP: u64 = 6656 << 20;
+const VRAM_6GB_CAP: u64 = 6144 << 20;
 
 fn vram_cap_override_mb() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
@@ -194,18 +194,18 @@ fn vram_6gb_cap_enabled() -> bool {
             if let Ok(raw) = std::env::var(var) {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "0" | "off" | "false" | "no" => {
-                        tracing::info!("perf: 6.5 GiB VRAM ceiling off ({var}={raw})");
+                        tracing::info!("perf: 6 GiB VRAM ceiling off ({var}={raw})");
                         return false;
                     }
                     "1" | "on" | "true" | "yes" => {
-                        tracing::info!("perf: 6.5 GiB VRAM ceiling on (6656 MiB, {var}={raw})");
+                        tracing::info!("perf: 6 GiB VRAM ceiling on (6144 MiB, {var}={raw})");
                         return true;
                     }
                     _ => {}
                 }
             }
         }
-        tracing::info!("perf: 6.5 GiB VRAM ceiling on (6656 MiB, LARP_VRAM_6GB_CAP)");
+        tracing::info!("perf: 6 GiB VRAM ceiling on (6144 MiB, LARP_VRAM_6GB_CAP)");
         true
     })
 }
@@ -1180,7 +1180,7 @@ mod tests {
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
                 assert_eq!(compaction_threshold_for(f, upscaler), legacy);
                 let want_margin = if budget <= VRAM_8GB_BUDGET_LIMIT {
-                    (budget / 20).max(MARGIN_8GB_LEAST)
+                    (budget / 24).max(MARGIN_8GB_LEAST)
                 } else {
                     (budget / 32).max(MARGIN_LEAST)
                 };
@@ -1200,9 +1200,9 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        // 8 GB class cards keep a proactive 5% margin (at least 256 MiB).
+        // 8 GB class cards keep a balanced 1/24 (~4.2%) margin (at least 192 MiB).
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 20).max(MARGIN_8GB_LEAST));
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 24).max(MARGIN_8GB_LEAST));
     }
 
     #[test]
@@ -1349,12 +1349,12 @@ mod tests {
     #[test]
     fn a_small_cards_target_leaves_a_proactive_margin_under_8gb() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, 5% margin (~261 MB) under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 20 - 1);
-        // A small budget keeps the 8 GB class minimum margin (256 MB).
-        assert_eq!(f(4096 << 20).target(), (4096 - 256) << 20);
-        // A 6.5 GiB capped card keeps 5% headroom (~333 MB) before DXGI spills.
-        assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 20));
+        // A 6 GB laptop's budget: 5226 MB, 1/24 (~217 MB) margin under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 24 - 1);
+        // A small budget keeps the 8 GB class minimum margin (192 MB).
+        assert_eq!(f(4096 << 20).target(), (4096 - 192) << 20);
+        // A 6.0 GiB capped card keeps 1/24 headroom (256 MiB -> 5888 MiB target) before DXGI spills.
+        assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 24));
         // A large card (> 8 GiB) keeps the thirty-second margin.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }

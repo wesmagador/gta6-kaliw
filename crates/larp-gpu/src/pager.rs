@@ -443,10 +443,10 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    // GTAKaliw 6 GB VRAM / 8 GB RAM tuning: keep streaming categories at 36% of available
-    // local memory (capped at 2304 MiB) on ≤ 8.5 GiB class cards to leave headroom
-    // for DLSS, Frame Generation, ray tracing, and system RAM without VRAM spill.
-    ((avail * 36) / 100).min(2304 << 20) & !0xFFFF
+    // GTAKaliw 6 GB VRAM / 8 GB RAM tuning (Series X Ultra + RT): keep streaming categories
+    // at 38% of available local memory (capped at 2432 MiB) on ≤ 8.5 GiB class cards so Ultra
+    // geometry and textures stream cleanly without pop-in while staying inside 6 GB VRAM.
+    ((avail * 38) / 100).min(2432 << 20) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -2397,7 +2397,7 @@ mod tests {
     fn eight_gb_auto_target_reserves_small_categories_before_scaling() {
         const MIB: u64 = 1 << 20;
         let target = auto_category_target(0, 7200 * MIB, 8 << 30, false);
-        assert_eq!(target, 3024 * MIB);
+        assert_eq!(target, 2432 * MIB);
         // A 6000 MiB native pool leaves 5976 MiB after the small categories.
         with_map_pool(6000 * MIB, 1, |t, _| {
             let mut categories = [3984, 1992, 16, 8, 0, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
@@ -2417,7 +2417,7 @@ mod tests {
         const MIB: u64 = 1 << 20;
         for available in [6629u64, 7200u64] {
             let target = auto_category_target(0, available * MIB, 8 << 30, false);
-            assert_eq!(target, ((available * MIB * 36) / 100) & !0xFFFF);
+            assert_eq!(target, (((available * MIB * 38) / 100).min(2432 * MIB)) & !0xFFFF);
             with_map_pool(3977 * MIB, 1, |t, _| {
                 let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
                 let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
@@ -2607,9 +2607,9 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 2304 * MIB);
-        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 2160 * MIB);
-        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 36 / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 2432 * MIB);
+        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 2280 * MIB);
+        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 38 / 100) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 8 << 30, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);

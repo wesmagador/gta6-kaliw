@@ -134,6 +134,11 @@ const POOL_MB: u64 = 512;
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
+const POOL_CHUNK_TIGHT: u64 = 512 << 10;
+
+fn pool_chunk() -> u64 {
+    if tight_vram() { POOL_CHUNK_TIGHT } else { POOL_CHUNK }
+}
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -349,7 +354,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = if off() {
         None
     } else {
-        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+        Sparse::new(size, pool_chunk(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
     };
     let pool = match &sparse {
         Some(s) => {
@@ -2690,7 +2695,7 @@ fn tight_vram_for(dedicated: u64) -> bool {
 }
 
 fn slab_size(tight: bool) -> u64 {
-    if tight { 2 << 20 } else { crate::heaps::FIXED_TILE_HEAP }
+    if tight { 1 << 20 } else { crate::heaps::FIXED_TILE_HEAP }
 }
 
 /// A range larger than half a slab would leave room only for smaller
@@ -8926,7 +8931,7 @@ mod prebuilt_tests {
     #[test]
     fn slab_size_and_dedicated_cutoff_follow_physical_vram() {
         let gib = 1u64 << 30;
-        for (dedicated, mib) in [(0, 4), (8 * gib, 2), (10 * gib - 1, 2), (10 * gib, 4), (12 * gib, 4)] {
+        for (dedicated, mib) in [(0, 4), (8 * gib, 1), (10 * gib - 1, 1), (10 * gib, 4), (12 * gib, 4)] {
             let regular = slab_size(tight_vram_for(dedicated));
             assert_eq!(regular, mib << 20);
             let half = regular / 2;
@@ -9018,7 +9023,7 @@ mod prebuilt_tests {
         let lengths = |v: &[CompactCandidate]| v.iter().map(|c| c.old_len).collect::<Vec<_>>();
         let mut tight = found.clone();
         prioritize(&mut tight, 4, slab_size(true));
-        assert_eq!(lengths(&tight), [125 * mib, 3 * mib, 2 * mib, mib]);
+        assert_eq!(lengths(&tight), [125 * mib, mib, 3 * mib, 2 * mib]);
         prioritize(&mut found, 4, slab_size(false));
         assert_eq!(lengths(&found), [125 * mib, 3 * mib, mib, 2 * mib]);
         let mut budget = CompactBudget::default();

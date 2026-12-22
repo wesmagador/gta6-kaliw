@@ -98,7 +98,7 @@ fn allocator_flags() -> u32 {
 // The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
-const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_COMPACT: u64 = 16 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -549,7 +549,8 @@ mod tests {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
-        assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("32"), card(0, GIB)), 32 << 20);
+        assert_eq!(select_block_size(Some("16"), card(0, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
