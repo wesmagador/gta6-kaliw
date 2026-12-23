@@ -1795,8 +1795,10 @@ fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usiz
         2
     } else if logical <= 8 {
         3
-    } else {
+    } else if logical <= 16 {
         (logical / 2).min(8)
+    } else {
+        (logical / 2).min(12)
     }
 }
 
@@ -3551,7 +3553,7 @@ mod scheduler_tests {
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
         for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
-            (16, 8, 8), (24, 12, 8)]
+            (16, 8, 8), (20, 10, 10), (24, 12, 12), (32, 16, 12)]
         {
             assert_eq!(threads_for(logical, physical, None), expected);
             assert_eq!(threads_for(logical, physical, Some(7)), 7);

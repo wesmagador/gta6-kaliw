@@ -1,6 +1,6 @@
 //! Bounded per-thread lookup adapted from Bud-Open (LarpCity #1279,
-//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
-//! `LARP_TEXTURE_AT_CACHE=1`.
+//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Enabled by default;
+//! disable with `LARP_TEXTURE_AT_CACHE=0` or `off`.
 //!
 //! Weak entries and the raw handoff pin are adapted from recompdev/tequila
 //! 49973e7 (GPL-3.0). A live allocation can already be evicted, so both
@@ -13,15 +13,18 @@ use super::{Placed, This};
 use crate::host::FastMap;
 
 fn requested(raw: Option<&str>) -> bool {
-    raw.is_some_and(|raw| {
-        let s = raw.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    raw.map(str::trim).is_none_or(|s| {
+        !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
 }
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let on = requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        tracing::info!(on, "perf: per-thread texture_at lookup cache (LARP_TEXTURE_AT_CACHE)");
+        on
+    })
 }
 
 type Entries = FastMap<(u64, [u32; 14]), Weak<Placed>>;
@@ -91,19 +94,12 @@ mod tests {
     use crate::resource::placed_desc_key;
 
     #[test]
-    fn explicit_opt_in_only() {
-        for off in [
-            None,
-            Some(""),
-            Some("off"),
-            Some("0"),
-            Some("false"),
-            Some("typo"),
-        ] {
-            assert!(!requested(off));
+    fn default_on_with_explicit_opt_out() {
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!requested(Some(off)), "{off:?} should disable cache");
         }
-        for on in [" 1 ", "ON", "True"] {
-            assert!(requested(Some(on)));
+        for on in [None, Some(""), Some(" 1 "), Some("ON"), Some("True"), Some("typo")] {
+            assert!(requested(on), "{on:?} should leave cache enabled");
         }
     }
 
