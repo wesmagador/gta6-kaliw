@@ -17745,6 +17745,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     };
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
+    // Ensure coherent-heap pages committed on demand exist before NtWriteVirtualMemory.
+    crate::lazycommit::commit(dst as usize, len);
     if len == 0 || write(dst as usize, len) {
         return true;
     }

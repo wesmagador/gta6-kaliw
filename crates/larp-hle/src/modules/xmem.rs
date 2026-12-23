@@ -253,6 +253,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if on_demand {
         kind &= !MEM_COMMIT;
     }
+    let lazy = !on_demand && base.is_null() && larp_gpu::lazycommit::wants(asked_kind, flags, asked_protect, size);
+    if lazy {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -299,6 +303,9 @@ pub extern "system" fn XMemVirtualAlloc(
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
+    }
+    if lazy && !at.is_null() {
+        larp_gpu::lazycommit::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).

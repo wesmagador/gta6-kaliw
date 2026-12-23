@@ -143,6 +143,7 @@ mod vendor;
 pub use vendor::{TranslationFixture, TranslationProfile, stand_in_for};
 mod vmcalls;
 mod watch;
+pub mod lazycommit;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]

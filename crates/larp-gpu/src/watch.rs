@@ -2721,6 +2721,8 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
 pub fn kernel_write_begins(at: usize, len: usize) {
+    // Coherent heap committed on demand: kernel writes fault into no VEH handler.
+    crate::lazycommit::commit(at, len);
     write_begins(at, len);
 }
 
