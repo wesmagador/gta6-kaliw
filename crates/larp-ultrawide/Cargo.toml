@@ -12,3 +12,6 @@ miniz_oxide = "0.8"
 
 [features]
 sitex = []
+
+[lints]
+workspace = true
