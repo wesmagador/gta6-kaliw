@@ -435,6 +435,8 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                #[cfg(windows)]
+                tune_process_priority();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
@@ -447,6 +449,57 @@ fn main() -> Result<()> {
             std::process::exit(status)
         }
     }
+}
+
+#[cfg(any(windows, test))]
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+#[cfg(any(windows, test))]
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+#[cfg(any(windows, test))]
+fn parse_process_priority(raw: Option<&str>) -> Option<(&'static str, u32)> {
+    let value = raw.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS));
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "above_normal" | "above" | "1" | "on" | "true" => {
+            Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS))
+        }
+        "high" => Some(("high", HIGH_PRIORITY_CLASS)),
+        "normal" | "0" | "off" | "false" => None,
+        other => {
+            tracing::warn!(
+                value = other,
+                "process priority: unknown LARP_PROCESS_PRIORITY, falling back to above_normal"
+            );
+            Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn tune_process_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(process: *mut std::ffi::c_void, priority_class: u32) -> i32;
+    }
+
+    let raw = std::env::var("LARP_PROCESS_PRIORITY").ok();
+    let Some((label, class)) = parse_process_priority(raw.as_deref()) else {
+        tracing::info!(
+            class = "normal",
+            "process priority: keeping Windows priority class (LARP_PROCESS_PRIORITY)"
+        );
+        return;
+    };
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) != 0 };
+    tracing::info!(
+        class = label,
+        ok,
+        "process priority: set Windows priority class (LARP_PROCESS_PRIORITY)"
+    );
 }
 
 fn show_config() -> Result<()> {
@@ -532,5 +585,24 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn process_priority_parser_defaults_to_above_normal_and_supports_overrides() {
+        assert_eq!(parse_process_priority(None), Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS)));
+        assert_eq!(parse_process_priority(Some("")), Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS)));
+        assert_eq!(parse_process_priority(Some("  ")), Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS)));
+        for v in ["above_normal", "ABOVE", "1", "on", "true"] {
+            assert_eq!(parse_process_priority(Some(v)), Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS)), "{v}");
+        }
+        assert_eq!(parse_process_priority(Some("high")), Some(("high", HIGH_PRIORITY_CLASS)));
+        assert_eq!(parse_process_priority(Some("HIGH")), Some(("high", HIGH_PRIORITY_CLASS)));
+        for v in ["normal", "0", "off", "false", "OFF"] {
+            assert_eq!(parse_process_priority(Some(v)), None, "{v}");
+        }
+        assert_eq!(
+            parse_process_priority(Some("unknown_value")),
+            Some(("above_normal", ABOVE_NORMAL_PRIORITY_CLASS))
+        );
     }
 }
