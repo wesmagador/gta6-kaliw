@@ -813,17 +813,30 @@ impl Look {
     }
 }
 
+/// Margin below [`Figures::target`] kept free on tight (`< SHARE_UNDER`) cards
+/// when admitting shadow copies and ReBAR mapped windows to VRAM. Keeping this
+/// anchored to `target` (instead of `80% budget - 768 MiB`, which cut off at
+/// 4.25 GiB under the 6.25 GiB cap) concentrates hot buffers in VRAM and avoids
+/// PCIe shared-memory spills while staying safely under the 6.0 GiB target.
+const TIGHT_COPY_RESERVE: u64 = 256 << 20;
+/// Extra margin kept below [`Figures::target`] on tight cards when Ray
+/// Reconstruction or frame generation is active (`384 MiB` total reserve).
+const UPSCALER_ROOM: u64 = 128 << 20;
+
 /// Keep the placement reserve separate from texture pressure and compaction.
-/// An explicit zero restores the original cap, including its RR/FG allowance.
+/// An explicit `LARP_COPY_ADMIT_RESERVE_MB=0` or unset uses [`placement_cap`].
 fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
-    let room = match reserve {
-        Some(0) => return placement_cap(budget, upscaler),
-        Some(bytes) => bytes,
-        None if budget >= SHARE_UNDER => 0,
-        None if upscaler => 768 << 20,
-        None => 512 << 20,
-    };
-    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
+    match reserve {
+        Some(0) | None => placement_cap(budget, upscaler),
+        Some(bytes) => {
+            let base = if budget < SHARE_UNDER {
+                Figures { budget, system: budget, used: 0 }.target()
+            } else {
+                budget / 10 * 8
+            };
+            base.saturating_sub(bytes).max(budget / 2)
+        }
+    }
 }
 
 /// Nonblocking recheck for the shadow owner. The caller owns the mode
@@ -841,22 +854,20 @@ pub(crate) fn note_demotion(frame: u64) {
     placeline::COOLDOWN_UNTIL.fetch_max(frame.saturating_add(600), Relaxed);
 }
 
-/// What the copies leave on a card under [`SHARE_UNDER`] for Ray
-/// Reconstruction or frame generation, past the fifth: their own targets
-/// and input copies, and what NGX and Streamline make for themselves, which
-/// no pool names. An estimate, not a measurement: at a 1440p render the
-/// guides are about 100 MB and frame generation's input copies 30 to 45 MB
-/// a frame held, and the runtimes' own share is not reported.
-const UPSCALER_ROOM: u64 = 512 << 20;
-
-/// The legacy placement limit, still used for texture compaction: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// Placement limit for VRAM copies, ReBAR mapped windows, and texture
+/// compaction. On `< SHARE_UNDER` cards this tracks [`Figures::target`] minus
+/// [`TIGHT_COPY_RESERVE`] (plus [`UPSCALER_ROOM`] with RR/FG on), floored at
+/// half the budget, so hot copies stay in local VRAM instead of spilling over
+/// PCIe while still staying well below the target ceiling. Cards at or above
+/// [`SHARE_UNDER`] keep the four-fifths cap.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if budget < SHARE_UNDER {
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let reserve = TIGHT_COPY_RESERVE + if upscaler { UPSCALER_ROOM } else { 0 };
+        target.saturating_sub(reserve).max(budget / 2)
+    } else {
+        budget / 10 * 8
+    }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -1139,10 +1150,13 @@ mod tests {
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
+        let target = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 }.target();
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
+        assert_eq!(plain, target - TIGHT_COPY_RESERVE);
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, None), upscaled);
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, None), plain);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, Some(0)), upscaled);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, Some(0)), plain);
     }
@@ -1174,16 +1188,16 @@ mod tests {
     fn tight_copy_reserve_does_not_move_pressure_or_compaction() {
         for budget in [5226 << 20, 7064 << 20, SHARE_UNDER, 11500 << 20] {
             let f = Figures { budget, system: budget, used: 0 };
-            let base = budget / 10 * 8;
+            let tight = budget < SHARE_UNDER;
+            let base = if tight { f.target() } else { budget / 10 * 8 };
             for upscaler in [false, true] {
-                let tight = budget < SHARE_UNDER;
-                let reserve = if !tight { 0 } else if upscaler { 768 << 20 } else { 512 << 20 };
-                let legacy = base - if tight && upscaler { UPSCALER_ROOM } else { 0 };
-                assert_eq!(copy_placement_cap(budget, upscaler, None), base - reserve);
-                assert_eq!(copy_placement_cap(budget, upscaler, Some(0)), legacy);
+                let cap = placement_cap(budget, upscaler);
+                let expected_compact = f.target().saturating_sub(256 << 20).min(cap);
+                assert_eq!(copy_placement_cap(budget, upscaler, None), cap);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(0)), cap);
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(u64::MAX)), budget / 2);
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
-                assert_eq!(compaction_threshold_for(f, upscaler), legacy);
+                assert_eq!(compaction_threshold_for(f, upscaler), expected_compact);
                 let want_margin = if budget <= VRAM_8GB_BUDGET_LIMIT {
                     (budget / 25).max(MARGIN_8GB_LEAST)
                 } else {
@@ -1215,8 +1229,7 @@ mod tests {
         let card = |budget| Figures { budget, system: budget, used: 0 };
         let f = card(EIGHT_GB_BUDGET);
         let plain = compaction_threshold_for(f, false);
-        assert_eq!(plain, placement_cap(f.budget, false));
-        assert!(plain < f.target() - (256 << 20));
+        assert_eq!(plain, f.target() - TIGHT_COPY_RESERVE);
         assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
         for budget in [SHARE_UNDER, 16 * GIB] {
             assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
