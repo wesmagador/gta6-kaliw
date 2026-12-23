@@ -10104,7 +10104,7 @@ impl PreludeSends {
 
 fn card_prelude_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CARD_PRELUDE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_CARD_PRELUDE"))
 }
 
 fn card_needs_copy_wait(dirty: bool, copies: bool, zeros_pending: bool) -> bool {
