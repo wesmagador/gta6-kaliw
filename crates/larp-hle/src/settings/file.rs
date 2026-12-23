@@ -180,21 +180,52 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            // GTAKaliw Ultra PC (6 GB VRAM / 8 GB RAM) defaults for fresh installs.
-            // Engine-level lazy PSOs and tighter sparse heaps let Series X Ultra + RT fit
-            // comfortably; players can override any key in settings.ini, F10, or GTAKaliw-Setup.cmd.
+            // GTAKaliw balanced 1080p 30+ base FPS / 60 FPS FG (6 GB VRAM / 8 GB RAM)
+            // defaults verified on RTX 4060 8 GB + Ryzen 7 5700X with RT ON and full textures.
             let default_value = match s.key {
                 "resolution" => "1920x1080",
                 "frame_rate" => "60",
                 "upscaler" => "default",
-                "upscaler_mode" => "quality",
+                "upscaler_mode" => "performance",
+                "upscaler_sharpening" => "0.3",
                 "texture_detail" => "full",
-                "draw_scale" => "80%",
-                "crowd_density" => "75%",
-                "traffic_density" => "75%",
+                "draw_scale" => "60%",
+                "crowd_density" => "65%",
+                "traffic_density" => "65%",
+                "motion_blur" => "off",
                 "max_tex_upgrades_per_frame" => "20",
                 "reflex" => "on",
                 "frame_generation" => "off",
+                "directional_shadow_quality" => "low",
+                "global_illumination_quality" => "low",
+                "lighting_quality" => "low",
+                "local_shadow_quality" => "low",
+                "subsurface_scatter_quality" => "low",
+                "tessellation" => "low",
+                "volumetrics_quality" => "low",
+                "water_quality" => "medium",
+                "alpha_transmission" => "low",
+                "bvh_quality" => "low",
+                "decal_quality" => "medium",
+                "deepsurface_quality" => "low",
+                "fur_display_quality" => "low",
+                "hair_gpu_memory_budget" => "medium",
+                "hair_simulation_quality" => "low",
+                "pom_quality" => "low",
+                "rt_dynamic_shadows" => "off",
+                "shadow_alpha_shadow_quality" => "low",
+                "shadow_alpha_tinted_shadows" => "off",
+                "shadow_grass_shadows" => "low",
+                "shadow_particle_shadows" => "off",
+                "shadow_soft_shadows" => "low",
+                "ssro_sample_count" => "1",
+                "volumetrics_lighting_quality" => "low",
+                "water_lighting_quality" => "low",
+                "water_reflection_res_x" => "256",
+                "water_reflection_res_y" => "128",
+                "water_reflection_ssr" => "off",
+                "water_simulation_quality" => "low",
+                "water_surface_wave_sim_quality" => "low",
                 _ => "default",
             };
             out.push_str(&format!("{} = {default_value}\n", s.key));
