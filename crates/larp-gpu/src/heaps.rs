@@ -373,9 +373,14 @@ pub(crate) fn low_ram() -> bool {
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
 // one sample and stay lean until both commit and physical RAM recover.
+// Commit (RAM and page file not promised yet) counts as short later than RAM
+// itself: a full system drive kept it at 0.6 to 1.4 GB with over 4 GB of RAM
+// free, and the lean state had the streamer drop and read textures again.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
-    commit.min(physical) < if previous { 1536 << 20 } else { 1 << 30 }
+    let (commit_least, physical_least) =
+        if previous { (768 << 20, 1536 << 20) } else { (512 << 20, 1 << 30) };
+    commit < commit_least || physical < physical_least
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -1063,10 +1068,12 @@ mod tests {
     #[test]
     fn ram_pressure_requires_both_headrooms_to_recover() {
         let gib = 1 << 30;
-        for sample in [(512 << 20, 8 * gib), (8 * gib, 512 << 20)] {
+        for sample in [((512 << 20) - 1, 8 * gib), (8 * gib, gib - 1)] {
             assert!(ram_pressure(false, Some(sample)));
         }
-        assert!(!ram_pressure(false, Some((gib, gib))));
+        assert!(!ram_pressure(false, Some((512 << 20, gib))));
+        assert!(ram_pressure(true, Some(((768 << 20) - 1, 8 * gib))));
+        assert!(!ram_pressure(true, Some((768 << 20, 8 * gib))));
         assert!(ram_pressure(true, Some((1536 << 20, (1536 << 20) - 1))));
         assert!(!ram_pressure(true, Some((1536 << 20, 1536 << 20))));
         for previous in [true, false] {
