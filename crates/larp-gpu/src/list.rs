@@ -3395,6 +3395,13 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
 }
 
+pub(crate) use thin::Batch as ThinLists;
+/// `lists` closed, to be translated on another thread ([`thin::batch`]).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn thin_batch(lists: &[This]) -> Option<ThinLists> {
+    thin::batch(lists)
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
