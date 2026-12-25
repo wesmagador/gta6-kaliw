@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (on from 12 logical processors, `0` off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -49,17 +49,27 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+/// Whether a switch value enables the feature (`1`, `on`, `true`).
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// A set switch decides. Unset, the thread needs a processor to spare. VIctory
+/// Bogdy 3.0 (GPL-3.0) made it the default after its players' tests on AMD cards.
+fn wanted(value: Option<&str>, logical: usize) -> bool {
+    match value.filter(|v| !v.trim().is_empty()) {
+        Some(v) => opted_value(v),
+        None => logical >= 12,
+    }
+}
+
+/// Whether submit ahead is active. Tests ask for it themselves.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let logical = if cfg!(test) { 0 } else { crate::host::effective_frame_threads() };
+        if !wanted(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref(), logical) {
             return false;
         }
         if !crate::host::late() {
@@ -67,7 +77,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (LARP_SUBMIT_AHEAD, 0 = off): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -317,8 +327,16 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all, wanted};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_set_switch_wins_over_the_processor_count() {
+        assert!(wanted(None, 16) && wanted(None, 12) && wanted(Some(""), 16));
+        assert!(!wanted(None, 8));
+        assert!(!wanted(Some("0"), 16) && !wanted(Some("off"), 32));
+        assert!(wanted(Some("1"), 4));
+    }
 
     #[test]
     fn opt_in_parsing_accepts_expected_values() {

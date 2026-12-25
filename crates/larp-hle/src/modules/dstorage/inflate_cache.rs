@@ -137,56 +137,29 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
 fn budget_mb(ram: Option<u64>) -> usize {
     // GTAKaliw balanced RAM tuning (overridable with LARP_INFLATE_CACHE_MB):
     // keeps decoded zlib working set fast for road/building streaming while
-    // staying leaner than upstream's 512 MiB default.
+    // staying leaner than upstream's 512 MiB default. More than 128 MiB took the
+    // process past its 8 GB of RAM in Vice City.
     match ram {
-        Some(24..) => 256,
         Some(12..) => 128,
         _ => 32,
     }
 }
 
-/// With RAM and commit to spare the working set grows to 1 GiB. It shrinks back as new
-/// blocks come in once either runs short.
-const ROOMY_MB: usize = 1024;
-
-fn roomy(was: bool, ram: Option<u64>, room: Option<(u64, u64)>) -> bool {
-    let (commit, physical) = if was { (4 << 30, 3 << 30) } else { (6 << 30, 4 << 30) };
-    ram.is_some_and(|gib| gib >= 24) && room.is_some_and(|(c, p)| c >= commit && p >= physical)
-}
-
-/// The budget of each shard, with the room checked again every two seconds.
 fn budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = tests::LIMIT.get() {
         return limit;
     }
-    static FIXED: OnceLock<(Option<usize>, Option<u64>, std::time::Instant)> = OnceLock::new();
-    static LOOKED: AtomicU64 = AtomicU64::new(0);
-    static ROOMY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let &(asked, ram, began) = FIXED.get_or_init(|| {
-        let asked = std::env::var("LARP_INFLATE_CACHE_MB")
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|mb| mb.min(2048));
-        let ram = super::total_ram_gib();
-        tracing::info!(mb = asked.unwrap_or_else(|| budget_mb(ram)), fixed = asked.is_some(), "dstorage: decoded zlib working set");
-        (asked, ram, std::time::Instant::now())
-    });
-    if let Some(mb) = asked {
-        return mb * MIB / SHARDS;
-    }
-    let now = began.elapsed().as_secs() / 2 + 1;
-    let last = LOOKED.load(Relaxed);
-    if now != last && LOOKED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-        let was = ROOMY.load(Relaxed);
-        let is = roomy(was, ram, super::free_memory());
-        if is != was {
-            ROOMY.store(is, Relaxed);
-            tracing::info!(mb = if is { ROOMY_MB } else { budget_mb(ram) }, "dstorage: decoded zlib working set follows the free memory");
-        }
-    }
-    let mb = if ROOMY.load(Relaxed) { ROOMY_MB } else { budget_mb(ram) };
-    mb * MIB / SHARDS
+            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
+            .min(2048);
+        tracing::info!(mb, "dstorage: decoded zlib working set");
+        mb * MIB / SHARDS
+    })
 }
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
@@ -1042,15 +1015,8 @@ pub(super) mod tests {
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 32);
         assert_eq!(budget_mb(Some(16)), 128);
-        assert_eq!(budget_mb(Some(32)), 256);
-        assert_eq!(budget_mb(Some(64)), 256);
-        let gib = 1u64 << 30;
-        assert!(roomy(false, Some(31), Some((6 * gib, 4 * gib))));
-        assert!(!roomy(false, Some(31), Some((6 * gib - 1, 8 * gib))));
-        assert!(!roomy(false, Some(16), Some((16 * gib, 8 * gib))));
-        assert!(roomy(true, Some(31), Some((4 * gib, 3 * gib))));
-        assert!(!roomy(true, Some(31), Some((8 * gib, 3 * gib - 1))));
-        assert!(!roomy(true, Some(31), None));
+        assert_eq!(budget_mb(Some(32)), 128);
+        assert_eq!(budget_mb(Some(64)), 128);
     }
 
     #[test]

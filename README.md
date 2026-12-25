@@ -33,11 +33,11 @@
   - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
   - **LRU quente/frio + lista fantasma para mips (`LARP_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
 - **Menor uso de RAM (meta ≤ 8 GB)**
-  - Pool morno do pager (`WARM_CAP_NORMAL`) de **96 MiB** (`512 MiB` com 6+ GB livres de commit, `32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
+  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
-  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 / 256 MiB** conforme RAM do sistema (8 / 12 / 24+ GB; override via `LARP_INFLATE_CACHE_MB`). Com 24+ GB e memória livre, cresce até **1 GiB**.
-  - RAM reservada para o jogo (`LARP_HOLD_RAM`, ligado com 24+ GB): o Windows mantém as páginas do jogo na RAM em vez do arquivo de paginação.
+  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 MiB** conforme RAM do sistema (8 / 12+ GB; override via `LARP_INFLATE_CACHE_MB`).
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
+- **Envio adiantado (`LARP_SUBMIT_AHEAD`, ligado com 12+ threads)**: o preparo dos comandos sai da thread do jogo. Ligado por padrão a exemplo do VIctory Bogdy 3 (GPL-3.0); `LARP_SUBMIT_AHEAD=0` desliga.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
   - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).
@@ -81,7 +81,7 @@ Por padrão, o `settings.ini` gerado em novas instalações já vem pronto com o
 - `upscaler = default` (automático: DLSS em NVIDIA, FSR em AMD)
 - `upscaler_mode = balanced`
 - `texture_detail = 1 level down`
-- `draw_scale = 80%`
+- `draw_scale = 80%` (cai sozinho até 50% quando o jogo não segura 30 FPS e volta quando há folga; `LARP_AUTO_DRAW_DISTANCE=0` desliga)
 - `crowd_density = 75%`
 - `traffic_density = 75%`
 - `frame_generation = default` (desligado; mude para `2x` se tiver sobra de VRAM/Hz)
