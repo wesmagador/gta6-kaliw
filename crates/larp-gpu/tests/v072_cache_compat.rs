@@ -317,13 +317,18 @@ fn shipped_replacements() {
             "missing replacement: {name}"
         );
     }
-    for (name, digest) in names.iter().zip(sha256(&dir, &names)) {
-        assert_eq!(
-            digest,
-            expected[name.as_str()],
-            "v0.7.2 SHA-256 mismatch: {name}"
-        );
-    }
+    // Name every changed output at once, as lines for the table below.
+    let changed: Vec<String> = names
+        .iter()
+        .zip(sha256(&dir, &names))
+        .filter(|(name, digest)| digest != expected[name.as_str()])
+        .map(|(name, digest)| format!("{digest}  {name}"))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "changed replacement outputs:\n{}",
+        changed.join("\n")
+    );
 }
 
 // Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query

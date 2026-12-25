@@ -403,12 +403,12 @@ mod tests {
     }
 
     #[test]
-    fn ini_only_resolution_is_ignored() {
-        let resolve = || options("resolution=1280x720", &[], Console::SeriesX).unwrap();
-        assert!(resolve().canonical(device(), None).is_err());
-        let text = resolve().canonical(device(), Some((1920, 1080))).unwrap();
-        assert!(text.contains(r#""width":1920"#));
-        assert!(text.contains(r#""height":1080"#));
+    fn ini_resolution_is_the_size_without_a_startup_output() {
+        // GTAKaliw applies `resolution` from settings.ini, so it is known before the window is.
+        let settings = options("resolution=1280x720", &[], Console::SeriesX).unwrap();
+        let text = settings.canonical(device(), None).unwrap();
+        assert!(text.contains(r#""width":1280"#));
+        assert!(text.contains(r#""height":720"#));
     }
 
     #[test]
