@@ -35,7 +35,7 @@
 - **Menor uso de RAM (meta ≤ 8 GB)**
   - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
-  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 MiB** conforme RAM do sistema (8 / 12+ GB; override via `LARP_INFLATE_CACHE_MB`).
+  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 / 256 MiB** conforme RAM do sistema (8 / 12 / 24+ GB; override via `LARP_INFLATE_CACHE_MB`).
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).

@@ -302,11 +302,11 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // Below 16T (4C/8T, 6C/12T) -> 6 recording threads; 8C/16T and up -> 8.
+        // <= 16T (4C/8T, 6C/12T, 8C/16T) -> 6 recording threads matching cap6; 20T+ -> 8.
         assert_eq!(default_workers(8, 8), Some(6));
         assert_eq!(default_workers(8, 12), Some(6));
         assert_eq!(default_workers(8, 14), Some(6));
-        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 16), Some(6));
         assert_eq!(default_workers(8, 20), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -319,12 +319,6 @@ mod tests {
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
-
-        // 16T with deferred lists: 8 translators run beside them, so 6.
-        assert_eq!(workers_beside_translators(Some(8), true, 16), Some(6));
-        assert_eq!(workers_beside_translators(Some(8), false, 16), Some(8));
-        assert_eq!(workers_beside_translators(Some(8), true, 24), Some(8));
-        assert_eq!(workers_beside_translators(None, true, 16), None);
     }
 
     #[test]
@@ -5186,15 +5180,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// `6` below 16 effective title/frame logical processors, else half of them
-/// up to `8`: the recording threads translate their own lists unless
-/// `LARP_DEFER_LISTS` is asked for. Stays above [`BUILT`] (`5`) so the title's
-/// async-compute switch remains unchanged unless the user explicitly asks for `5`.
+/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
+/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
+/// 6 physical cores with 8 recording threads alongside 6 deferred-list
+/// translators and trims added-slot thunk/setter-replay work from 3 threads
+/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
+/// switch remains unchanged unless the user explicitly asks for `5`.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
     }
-    if logical_frame_threads < 16 {
+    if logical_frame_threads <= 16 {
         return Some(BUILT + 1);
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
@@ -5231,20 +5227,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
     let logical = larp_hle::modules::placement::effective_frame_threads();
-    let asked = std::env::var("LARP_SUBRENDER_WORKERS").ok();
-    let workers = resolve_workers(asked.as_deref(), most, logical);
-    if asked.is_some() {
-        return workers;
-    }
-    let deferred = std::env::var("LARP_DEFER_LISTS")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "auto"));
-    workers_beside_translators(workers, deferred, logical)
-}
-
-/// With deferred lists, up to 16 logical processors also run the threads that
-/// translate them: one recording thread more than the build's is enough.
-fn workers_beside_translators(workers: Option<usize>, deferred: bool, logical: usize) -> Option<usize> {
-    if deferred && logical <= 16 { workers.map(|n| n.min(BUILT + 1)) } else { workers }
+    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads

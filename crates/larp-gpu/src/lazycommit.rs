@@ -1,5 +1,5 @@
 //! Coherent title heaps committed on demand in 64 KiB chunks (`LARP_LAZY_COMMIT`, default ON),
-//! plus a one-shot post-startup working-set trim (`LARP_STARTUP_WS_TRIM`, default ON).
+//! plus a one-shot post-startup working-set trim (`LARP_STARTUP_WS_TRIM=1`, opt-in).
 //!
 //! Adapted from Sixmoon (`ea56a126` + `e7cc7e6a`). The title commits its general coherent heaps
 //! whole at start (`memtypes 0, 4, 5`: `XMemVirtualAlloc(0, size, MEM_COMMIT | MEM_RESERVE | 2 MiB,
@@ -252,12 +252,15 @@ fn install() {
 }
 
 /// Releases cold startup-only pages from the working set exactly once after startup
-/// render-phase warmup completes (`LARP_STARTUP_WS_TRIM`, default ON on native Windows).
+/// render-phase warmup completes (opt-in `LARP_STARTUP_WS_TRIM=1`, native Windows only).
+/// It empties the whole working set, 6.8 GB to 30 MB on a 32 GB PC with 10 GB free:
+/// Windows writes changed pages to the page file and the title faults them back in.
 /// Never runs during gameplay and is skipped under Wine.
 pub(crate) fn trim_startup_working_set() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        if crate::host::on_wine() || !crate::enabled_by_default("LARP_STARTUP_WS_TRIM") {
+        let asked = std::env::var("LARP_STARTUP_WS_TRIM").is_ok_and(|v| v.trim() == "1");
+        if crate::host::on_wine() || !asked {
             return;
         }
         #[cfg(windows)]
