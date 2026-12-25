@@ -622,7 +622,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(Config::load(base).unwrap(), populated(&loaded));
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
