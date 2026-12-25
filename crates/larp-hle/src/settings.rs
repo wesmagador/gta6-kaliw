@@ -26,6 +26,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod autodraw;
 mod file;
 mod menu;
 mod panels;
@@ -363,6 +364,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// The frame cap the title runs at, for the performance advisor's
 /// `FPS cap` limiter (`frame_rate`: ours, else the title's own; 0 none).
 fn note_frame_cap(fps: Option<f64>) {
+    autodraw::note_cap(fps);
     larp_gpu::overlay::advisor::note_frame_cap(fps.map(|v| v.round() as u32));
 }
 
@@ -1061,7 +1063,7 @@ pub unsafe fn applying(block: *mut u8) {
     if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate") {
         note_frame_cap(o.written().or(o.title));
     }
-    if let Some(scale) = draw_scale {
+    if let Some(scale) = autodraw::in_use(draw_scale) {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
         if first {
@@ -1290,7 +1292,14 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
-    if !QUEUED.load(Ordering::Acquire) {
+    // A change that cannot go in now stays due for a later frame.
+    static AUTO_DUE: AtomicBool = AtomicBool::new(false);
+    static AUTO_MS: AtomicU32 = AtomicU32::new(0);
+    if let Some(median) = autodraw::frame() {
+        AUTO_MS.store((median * 10.0) as u32, Ordering::Relaxed);
+        AUTO_DUE.store(true, Ordering::Relaxed);
+    }
+    if !QUEUED.load(Ordering::Acquire) && !AUTO_DUE.load(Ordering::Relaxed) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1344,8 +1353,18 @@ pub unsafe fn asking(manager: usize) {
             }
         }
     }
+    if AUTO_DUE.swap(false, Ordering::Relaxed)
+        && let Some(scale) = autodraw::in_use(draw_scale_value(&s.opts))
+    {
+        recalc_draw_scale = true;
+        given.push(format!(
+            "draw_scale={:.0}% (automatic, frames at {:.1} ms)",
+            scale * 100.0,
+            f64::from(AUTO_MS.load(Ordering::Relaxed)) / 10.0
+        ));
+    }
     if recalc_draw_scale {
-        let scale = draw_scale_value(&s.opts);
+        let scale = autodraw::in_use(draw_scale_value(&s.opts));
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }

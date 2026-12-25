@@ -1255,7 +1255,7 @@ mod tests {
             ("host.rs", "let wine = on_wine();"),
             (
                 "lazycommit.rs",
-                "if crate::host::on_wine() || !asked {",
+                "if crate::host::on_wine() || !crate::enabled_by_default(\"LARP_STARTUP_WS_TRIM\") {",
             ),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
