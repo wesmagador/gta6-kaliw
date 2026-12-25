@@ -1253,6 +1253,10 @@ mod tests {
             ),
             ("host.rs", "let wine = on_wine();"),
             ("host.rs", "let wine = on_wine();"),
+            (
+                "lazycommit.rs",
+                "if crate::host::on_wine() || !crate::enabled_by_default(\"LARP_STARTUP_WS_TRIM\") {",
+            ),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
             (
@@ -1266,7 +1270,7 @@ mod tests {
             ("pipeline/make.rs", "let default = if on_wine {"),
             (
                 "pipeline/make.rs",
-                "let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());",
+                "let use_drawn_default = crate::host::on_wine() || pso_lean_enabled();",
             ),
             ("pipeline/samplers.rs", "if crate::host::on_wine() || !nvidia(device) {"),
             (

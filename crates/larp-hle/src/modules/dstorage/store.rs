@@ -1,5 +1,7 @@
 //! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `LARP_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! results across runs. Decoded zlib is stored only with
+//! `LARP_DSTORAGE_STORE_ZLIB=1`: inflating a chunk again takes less time than
+//! writing it cost (VODKA 0.9.0 and recompdev/tequila keep it off as well).
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -24,7 +26,7 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! BCPack budget is `LARP_DSTORAGE_CACHE_GB` (256 GiB by default). Plain
-//! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (16384 MiB).
+//! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (8192 MiB).
 //! Both leave `LARP_KEEP_MIN_FREE_MB` free on the cache volume (4 GiB
 //! by default, minimum 2 GiB).
 
@@ -63,7 +65,7 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 256 << 20;
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 256;
-const DEFAULT_ZLIB_CAP_MB: u64 = 16384;
+const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
 // Allow for allocation rounding on both the data and index files.
 const DISK_MARGIN: u64 = 4 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -264,7 +266,7 @@ fn current_store() -> Option<&'static Store> {
 
 fn store_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
@@ -1284,7 +1286,7 @@ mod tests {
         assert!(wanted(&Request { options: ZLIB | MEMORY_SOURCE, ..req }, file).is_none());
         assert!(wanted(&req, None).is_none());
         assert!(wanted(&Request { options: 2, ..req }, file).is_some());
-        if std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() == Ok("0") {
+        if !store_zlib_enabled() {
             assert!(wanted(&req, file).is_none());
             LOCAL_STORE.set(None);
             return;
@@ -1416,7 +1418,7 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
-        assert_eq!(parse_zlib_cap_bytes(None), 16 << 30);
+        assert_eq!(parse_zlib_cap_bytes(None), 8 << 30);
         assert_eq!(parse_zlib_cap_bytes(Some("0")), 0);
         assert_eq!(parse_zlib_cap_bytes(Some(" 64 ")), 64 << 20);
         assert_eq!(parse_zlib_cap_bytes(Some("18446744073709551615")), u64::MAX);

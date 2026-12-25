@@ -9915,12 +9915,12 @@ impl State {
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
-    /// Default on (opt out with `LARP_CBV_SCRATCH_REUSE=0`/`off`) to reuse
-    /// deferred CBV scratch across indirect epochs on heavy draw frames.
+    /// Opt-in (`LARP_CBV_SCRATCH_REUSE=1`): p99 +14.7% while driving fast
+    /// (docs/engineering/lessons.md, ENG-0004).
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = opt_flag("LARP_CBV_SCRATCH_REUSE");
+            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
             tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
             on
         })
