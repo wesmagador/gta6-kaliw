@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        assert!(updated.contains("resolution = 1280x720 ; launch only"));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }
@@ -684,6 +684,6 @@ mod tests {
         for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_ok());
     }
 }

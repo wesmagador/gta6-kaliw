@@ -470,6 +470,15 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `config` as a load gives it back: on Linux with the paths it finds.
+    fn populated(config: &Config) -> Config {
+        #[allow(unused_mut)]
+        let mut config = config.clone();
+        #[cfg(target_os = "linux")]
+        crate::platform::Environment::capture().populate(&mut config).unwrap();
+        config
+    }
+
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -599,7 +608,7 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(Config::load(base).unwrap(), populated(&loaded));
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -721,7 +730,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(Config::load(base).unwrap(), populated(&config));
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 
@@ -976,7 +985,6 @@ mod tests {
         for values in [
             json!({"unknown":"default"}),
             json!({"frame_rate":"60\nbad=1"}),
-            json!({"resolution":"default"}),
             json!({"decoration_resolution_shift":"4"}),
         ] {
             fs::write(
