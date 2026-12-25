@@ -2337,6 +2337,7 @@ pub fn wait_until_all_made() {
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     crate::lazycommit::trim_startup_working_set();
+    crate::lazycommit::hold_ram();
     #[cfg(feature = "replay")]
     if let Some(dir) = crate::capture::folder() {
         capture_ready_graphics(dir);

@@ -104,10 +104,14 @@ const MAX_ORDER: usize = 20;
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
 /// Lowered to 96 MiB in GTAKaliw to keep process RAM lean on 8 GB systems while preserving reuse.
 const WARM_CAP_NORMAL: u64 = 96 << 20;
+/// Warm pool cap with commit to spare ([`HEADROOM_ROOMY`]): fewer pages given back to
+/// Windows and taken again while the world streams.
+const WARM_CAP_ROOMY: u64 = 512 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 32 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
+const HEADROOM_ROOMY: u64 = 6 << 30;
 const HEADROOM_LOW: u64 = 3 << 30;
 const HEADROOM_CRITICAL: u64 = 1536 << 20;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
@@ -132,7 +136,8 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
         None => WARM_CAP_NORMAL,
         Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
         Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW,
-        Some(_) => WARM_CAP_NORMAL,
+        Some(h) if h < HEADROOM_ROOMY => WARM_CAP_NORMAL,
+        Some(_) => WARM_CAP_ROOMY,
     }
 }
 
@@ -141,7 +146,7 @@ fn configured_warm_cap() -> u64 {
     *LIMIT.get_or_init(|| {
         std::env::var("LARP_ARENA_KEEP").ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+            .map_or(WARM_CAP_ROOMY, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -2834,7 +2839,9 @@ mod tests {
     #[test]
     fn warm_cap_scales_with_system_commit_headroom() {
         assert_eq!(warm_cap_for_headroom(None), WARM_CAP_NORMAL);
-        assert_eq!(warm_cap_for_headroom(Some(16 << 30)), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(16 << 30)), WARM_CAP_ROOMY);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_ROOMY)), WARM_CAP_ROOMY);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_ROOMY - 1)), WARM_CAP_NORMAL);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW)), WARM_CAP_NORMAL);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1)), WARM_CAP_LOW);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);

@@ -1,5 +1,6 @@
 //! Coherent title heaps committed on demand in 64 KiB chunks (`LARP_LAZY_COMMIT`, default ON),
-//! plus a one-shot post-startup working-set trim (`LARP_STARTUP_WS_TRIM=1`, opt-in).
+//! plus, once startup ends, RAM held for the process (`LARP_HOLD_RAM`, default ON) or the older
+//! one-shot working-set trim (`LARP_STARTUP_WS_TRIM=1`, opt-in).
 //!
 //! Adapted from Sixmoon (`ea56a126` + `e7cc7e6a`). The title commits its general coherent heaps
 //! whole at start (`memtypes 0, 4, 5`: `XMemVirtualAlloc(0, size, MEM_COMMIT | MEM_RESERVE | 2 MiB,
@@ -285,6 +286,95 @@ pub(crate) fn trim_startup_working_set() {
     });
 }
 
+const GIB: u64 = 1 << 30;
+
+/// RAM to hold for the process, given the installed RAM, what it has resident and what is free.
+/// Card memory kept in RAM and the driver are outside the working set and grow by about 6 GB
+/// after startup, so that much stays free for them and for Windows. `None`: not worth holding.
+fn ram_to_hold(total: u64, resident: u64, free: u64) -> Option<u64> {
+    if total < 23 * GIB {
+        return None;
+    }
+    let hold = (resident + 2 * GIB).min((resident + free).saturating_sub(6 * GIB)).min(total / 3);
+    (hold >= 4 * GIB).then_some(hold)
+}
+
+/// Asks Windows to keep the title's pages in RAM instead of the page file (`LARP_HOLD_RAM=0`
+/// leaves it to Windows). A minimum working set takes no commit and has no maximum.
+pub(crate) fn hold_ram() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if !crate::enabled_by_default("LARP_HOLD_RAM") {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetProcessWorkingSetSizeEx(process: *mut core::ffi::c_void, least: usize, most: usize, flags: u32) -> i32;
+            }
+            // QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE.
+            const FLAGS: u32 = 0x1 | 0x8;
+            // SAFETY: plain data the call fills in, with its size set.
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            // SAFETY: a sized structure.
+            if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+                return;
+            }
+            let Some(resident_mb) = crate::cardmem::host_memory_mb()[0] else { return };
+            let Some(mut hold) = ram_to_hold(m.ullTotalPhys, resident_mb << 20, m.ullAvailPhys) else {
+                tracing::info!(resident_mb, free_mb = m.ullAvailPhys >> 20, "title memory: too little RAM to hold any for the title (LARP_HOLD_RAM)");
+                return;
+            };
+            let privilege = allow_larger_working_set();
+            // Windows refuses more than it can promise: ask for less, a GiB at a time.
+            let mut ok = false;
+            let mut error = 0;
+            while !ok && hold >= 3 * GIB {
+                // SAFETY: the current process pseudo-handle and plain sizes.
+                ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), hold as usize, (hold + 4 * GIB) as usize, FLAGS) } != 0;
+                if !ok {
+                    error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    hold -= GIB;
+                }
+            }
+            tracing::info!(ok, hold_mb = hold >> 20, resident_mb, free_mb = m.ullAvailPhys >> 20, privilege, error, "title memory: RAM held for the title, away from the page file (LARP_HOLD_RAM)");
+        }
+    });
+}
+
+/// Turns on the "increase a process working set" privilege, which Windows gives every user
+/// switched off.
+#[cfg(windows)]
+fn allow_larger_working_set() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let name: Vec<u16> = "SeIncreaseWorkingSetPrivilege\0".encode_utf16().collect();
+    // SAFETY: plain output structures, a terminated name, and a token closed below.
+    unsafe {
+        let mut token = std::mem::zeroed();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut asked: TOKEN_PRIVILEGES = std::mem::zeroed();
+        asked.PrivilegeCount = 1;
+        asked.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        // The call can succeed without granting it: the last error then says so.
+        let ok = LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut asked.Privileges[0].Luid) != 0
+            && AdjustTokenPrivileges(token, 0, &asked, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+            && GetLastError() == 0;
+        CloseHandle(token);
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +407,16 @@ mod tests {
         HEAPS.write().unwrap().retain(|h| h.base != base);
         // SAFETY: test reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn ram_held_leaves_room_for_the_card_and_windows() {
+        let gib = |g: u64| g * GIB;
+        assert_eq!(ram_to_hold(gib(16), gib(7), gib(8)), None);
+        assert_eq!(ram_to_hold(gib(32), gib(7), gib(12)), Some(gib(9)));
+        assert_eq!(ram_to_hold(gib(32), gib(7), gib(6)), Some(gib(7)));
+        assert_eq!(ram_to_hold(gib(32), gib(7), gib(2)), None);
+        assert_eq!(ram_to_hold(gib(24), gib(9), gib(12)), Some(gib(8)));
     }
 
     #[test]

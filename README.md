@@ -33,9 +33,10 @@
   - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
   - **LRU quente/frio + lista fantasma para mips (`LARP_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
 - **Menor uso de RAM (meta ≤ 8 GB)**
-  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
+  - Pool morno do pager (`WARM_CAP_NORMAL`) de **96 MiB** (`512 MiB` com 6+ GB livres de commit, `32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
-  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 / 256 MiB** conforme RAM do sistema (8 / 12 / 24+ GB; override via `LARP_INFLATE_CACHE_MB`).
+  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 / 256 MiB** conforme RAM do sistema (8 / 12 / 24+ GB; override via `LARP_INFLATE_CACHE_MB`). Com 24+ GB e memória livre, cresce até **1 GiB**.
+  - RAM reservada para o jogo (`LARP_HOLD_RAM`, ligado com 24+ GB): o Windows mantém as páginas do jogo na RAM em vez do arquivo de paginação.
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).

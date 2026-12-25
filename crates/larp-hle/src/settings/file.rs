@@ -193,7 +193,7 @@ pub(super) fn default_text() -> String {
                 "draw_scale" => "80%",
                 "crowd_density" => "25%",
                 "traffic_density" => "25%",
-                "max_tex_upgrades_per_frame" => "20",
+                "max_tex_upgrades_per_frame" => "5",
                 "reflex" => "on",
                 "frame_generation" => "off",
                 "motion_blur" => "off",
