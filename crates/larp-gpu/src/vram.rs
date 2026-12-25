@@ -203,7 +203,7 @@ impl Model {
         let (num, den, cap) = if adapter.nvidia_wine {
             (1.0, self.stream_wine_divisor as f64, self.stream_wine_cap_mib)
         } else {
-            (0.42, 1.0, self.stream_cap_mib)
+            (38.0, 100.0, self.stream_cap_mib)
         };
         ((available * num * 16.0 / den).floor() / 16.0).min(cap as f64)
     }
@@ -353,13 +353,13 @@ mod tests {
     #[test]
     fn manual_streaming_cost_is_relative_to_the_pager_target() {
         for (gb, budget, nvidia_wine, stream_budget, delta) in [
-            (8, 7200, false, 3024, 0),
-            (8, 7600, false, 3072, 0),
-            (8, 6800, false, 2856, 0),
-            (8, 6801, false, 2856, 0),
+            (8, 7200, false, 2432, 0),
+            (8, 7600, false, 2432, 0),
+            (8, 6000, false, 2280, 0),
+            (8, 6001, false, 2280, 0),
             (10, 7200, false, 3977, 0),
             (12, 7200, false, 3600, -113),
-            (0, 7200, false, 3024, 0),
+            (0, 7200, false, 2432, 0),
             (0, 11000, false, 3977, 0),
             (8, 7200, true, 2400, 0),
             (8, 7200, true, 3600, 360),

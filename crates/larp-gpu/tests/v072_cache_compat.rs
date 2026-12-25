@@ -171,7 +171,8 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "166e4234f6dee1ad79e7d08bcb762b7b6fb540ba45a82ca0430f1d6720b3ec29",
+        // Re-pinned for the first-bind lock, which reaches no root signature or blob.
+        "cd3f2ef8a1c20dfc88d17864a8484d478330702db3e8f6a5aab0e71756b134fd",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -220,7 +221,8 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "258a724a4be19cc64745aa1a3f097b0ef5c82178fec659d3033d5fdf047c71f8",
+        // GTAKaliw's own build options, and the local shadow tile fix (07c93bfb77fecebb).
+        "c36803e4d180ce1300863b2e30b3e355486176da7727321d7b375ed8b4d8cc78",
     );
 }
 
