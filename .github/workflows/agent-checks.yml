@@ -90,6 +90,10 @@ jobs:
           check_suite -m unittest discover -s scripts/tests -p test_visual_compare.py
           check_suite -m unittest discover -s scripts/tests -p test_replay_stats.py
       - name: Verify release fixtures
+        env:
+          # The runner's own TEMP is an 8.3 short path, which path checks refuse.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: .\scripts\tests\release-check.ps1
       - name: Verify mock playtest and rollback
         run: .\scripts\tests\stage-playtest.ps1
