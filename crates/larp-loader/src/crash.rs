@@ -495,6 +495,16 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: the faulting thread's context for this exception.
+    if crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord }) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::frame_batch_take::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     if fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
@@ -547,7 +557,7 @@ fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     ok != 0 && copied == bytes.len()
 }
 
-fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     diagnostic_read(address, &mut bytes).then_some(bytes)
 }
@@ -793,6 +803,23 @@ fn report_to_sinks(
 fn report_line(out: &mut dyn Write, line: &str) {
     let _ = out.write_all(line.as_bytes());
     let _ = out.write_all(b"\n");
+}
+
+/// One line for a script's access to a field of no object ([`crate::script_guard`]), to stderr only.
+pub(crate) fn report_script_guard(write: bool, field: usize, program: u32, at: usize, n: u32) {
+    report_to_sinks(None, &mut SehStderr, |out| {
+        report_line(
+            out,
+            fixed!(
+                1000,
+                "script guard: a script ({program:#010x}) {} field {field:#x} of no object at {}: {}, and the title goes on ({n} so far)",
+                if write { "wrote" } else { "read" },
+                location(at).as_str(),
+                if write { "left out" } else { "read as zero" }
+            )
+            .as_str(),
+        )
+    });
 }
 
 /// At a title assertion the texture-request lists can show how wide a

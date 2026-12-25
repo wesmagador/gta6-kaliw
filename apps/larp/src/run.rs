@@ -282,6 +282,16 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // Two crashes the title goes on from (VODKA 0.9.1 and 0.9.0, by way of recompdev/tequila).
+    let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
+    if !off("LARP_SCRIPT_GUARD") {
+        let on = larp_loader::enable_script_guard(&hash, image.base());
+        tracing::info!(on, "script guard: a script's field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+    }
+    if !off("LARP_FRAME_BATCH_POOL") {
+        let on = larp_loader::enable_frame_batch_take(&hash, image.base());
+        tracing::info!(on, "frame batches: a batch that finds every context taken waits for one (LARP_FRAME_BATCH_POOL=0 turns it off)");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
