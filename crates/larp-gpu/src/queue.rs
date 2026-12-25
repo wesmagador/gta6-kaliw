@@ -387,6 +387,8 @@ pub(crate) struct Ahead {
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
+    /// Closed but not translated yet: `head` and `tail` come from it.
+    batch: Option<crate::list::ThinLists>,
 }
 
 // SAFETY: detached host command lists are Send, and the queue stays live until `release`,
@@ -404,6 +406,20 @@ impl Ahead {
             head,
             tail,
             lists: lists.len(),
+            batch: None,
+        }
+    }
+
+    /// The submission of a batch still being translated.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn later(this: This, batch: crate::list::ThinLists, lists: usize) -> Ahead {
+        Ahead {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            head: Vec::new(),
+            tail: Vec::new(),
+            lists,
+            batch: Some(batch),
         }
     }
 
@@ -411,8 +427,17 @@ impl Ahead {
         self.lists
     }
 
-    pub(crate) fn run(self) {
+    pub(crate) fn run(mut self) {
         let this = self.queue as This;
+        if let Some(mut batch) = self.batch.take() {
+            let began = std::time::Instant::now();
+            let lists = batch.translated();
+            crate::submitahead::translated(began.elapsed().as_micros() as u64);
+            // The batch keeps the lists of ours until their host sides are out.
+            self = Ahead::take(this, &lists);
+            crate::dlssfg::submitted(&lists);
+            drop(batch);
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -863,6 +888,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Translated and sent on the layer's thread: the title goes on.
+        // Diagnostics builds look at the lists here first.
+        #[cfg(not(feature = "diagnostics"))]
+        if !this.is_null() && crate::list::thin_on() && crate::submitahead::translates() {
+            let began = std::time::Instant::now();
+            if let Some(batch) = crate::list::thin_batch(lists) {
+                crate::submitahead::push_lists(Ahead::later(this, batch, lists.len()), began);
+                return;
+            }
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let mut batch = None;

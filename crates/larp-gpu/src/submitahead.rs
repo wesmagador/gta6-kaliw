@@ -84,6 +84,17 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether the wait for a submission's lists to be translated is the layer
+/// thread's too (`LARP_SUBMIT_AHEAD_TRANSLATE`, on with submit ahead, `0` off).
+/// On the title's thread it was behind 242 of 243 hitches in Vice City
+/// (Ryzen 7 5700X, 2026-12-25), 36 ms at the median. What a list names stays as
+/// it is until the list has run, and the signal behind it waits in the same line.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn translates() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && wanted(std::env::var("LARP_SUBMIT_AHEAD_TRANSLATE").ok().as_deref(), usize::MAX))
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
@@ -152,7 +163,10 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// The title's presents.
+const FRAMES: usize = LATE + 1;
+const TRANSLATE_US: usize = FRAMES + 1;
+const N: usize = TRANSLATE_US + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -206,6 +220,11 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
+/// The layer thread waited `us` for a submission's lists to be translated.
+pub(crate) fn translated(us: u64) {
+    add(TRANSLATE_US, us);
+}
+
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
@@ -215,6 +234,9 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
+    if matches!(why, Drain::Present) {
+        add(FRAMES, 1);
+    }
     if !busy() || WORKER.get() {
         return;
     }
@@ -291,6 +313,8 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    // `frames` covers the last second only, these counters the whole interval.
+    let frames = s[FRAMES].max(1) as f64;
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
@@ -301,7 +325,7 @@ pub(crate) fn line(frames: f64) {
         "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
-         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
+         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them ({:.3} of it waiting for lists to be translated), begun {:.3} ms after \
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
         per(s[CALLS]),
         per(s[LISTS]),
@@ -318,6 +342,7 @@ pub(crate) fn line(frames: f64) {
         ms(s[FULL_US]),
         per(s[FULL]),
         ms(s[RUN_US]),
+        ms(s[TRANSLATE_US]),
         s[DELAY_US] as f64 / 1e3 / runs as f64,
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],

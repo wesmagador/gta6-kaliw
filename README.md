@@ -37,7 +37,7 @@
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
   - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 MiB** conforme RAM do sistema (8 / 12+ GB; override via `LARP_INFLATE_CACHE_MB`).
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
-- **Envio adiantado (`LARP_SUBMIT_AHEAD`, ligado com 12+ threads)**: o preparo dos comandos sai da thread do jogo. Ligado por padrão a exemplo do VIctory Bogdy 3 (GPL-3.0); `LARP_SUBMIT_AHEAD=0` desliga.
+- **Envio adiantado (`LARP_SUBMIT_AHEAD`, ligado com 12+ threads)**: a espera pela tradução das listas e o preparo dos comandos saem da thread do jogo (`LARP_SUBMIT_AHEAD_TRANSLATE=0` devolve só a espera). Ligado por padrão a exemplo do VIctory Bogdy 3 (GPL-3.0); `LARP_SUBMIT_AHEAD=0` desliga.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
   - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).
@@ -81,7 +81,7 @@ Por padrão, o `settings.ini` gerado em novas instalações já vem pronto com o
 - `upscaler = default` (automático: DLSS em NVIDIA, FSR em AMD)
 - `upscaler_mode = balanced`
 - `texture_detail = 1 level down`
-- `draw_scale = 80%` (cai sozinho até 50% quando o jogo não segura 30 FPS e volta quando há folga; `LARP_AUTO_DRAW_DISTANCE=0` desliga)
+- `draw_scale = 80%`
 - `crowd_density = 75%`
 - `traffic_density = 75%`
 - `frame_generation = default` (desligado; mude para `2x` se tiver sobra de VRAM/Hz)

@@ -1,10 +1,13 @@
 //! Shortens the draw distance while the title misses its frame time and gives
-//! it back once there is room (`LARP_AUTO_DRAW_DISTANCE`, default on).
+//! it back once there is room (`LARP_AUTO_DRAW_DISTANCE=1`, opt-in).
 //!
 //! In Vice City the title's frame grows with what it draws: on a Ryzen 7 5700X
 //! about 33 ms at 5000 draws a frame, 37 ms at 7000 and 44 ms above 10000. Only
 //! the draw distance changes, never the resolution, ray tracing or textures. It
 //! starts from the player's own `draw_scale` and stops at 50%.
+//!
+//! Opt-in since it did not pay: at 50% for three minutes the median frame there
+//! stayed at 36 ms (2026-12-25).
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -89,8 +92,8 @@ impl Auto {
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_AUTO_DRAW_DISTANCE")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        std::env::var("LARP_AUTO_DRAW_DISTANCE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
