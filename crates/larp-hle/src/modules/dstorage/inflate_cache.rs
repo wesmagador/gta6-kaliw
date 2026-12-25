@@ -137,10 +137,9 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
 fn budget_mb(ram: Option<u64>) -> usize {
     // GTAKaliw balanced RAM tuning (overridable with LARP_INFLATE_CACHE_MB):
     // keeps decoded zlib working set fast for road/building streaming while
-    // staying leaner than upstream's 512 MiB default. PCs with 24 GB or more
-    // hold 384 MiB, so revisited streets are not inflated by the CPU again.
+    // staying leaner than upstream's 512 MiB default. More than 128 MiB took the
+    // process past its 8 GB of RAM in Vice City.
     match ram {
-        Some(24..) => 384,
         Some(12..) => 128,
         _ => 32,
     }
@@ -1016,8 +1015,8 @@ pub(super) mod tests {
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 32);
         assert_eq!(budget_mb(Some(16)), 128);
-        assert_eq!(budget_mb(Some(32)), 384);
-        assert_eq!(budget_mb(Some(64)), 384);
+        assert_eq!(budget_mb(Some(32)), 128);
+        assert_eq!(budget_mb(Some(64)), 128);
     }
 
     #[test]

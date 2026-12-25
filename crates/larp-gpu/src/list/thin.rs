@@ -65,18 +65,18 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
+/// Whether list calls are only written down (opt-in `LARP_DEFER_LISTS=1`, with a
 /// host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        // Opt-in here (`1`/`on`, or `auto`), on in VODKA. In Vice City on a Ryzen 7
+        // 5700X and RTX 4060 (2026-12-25) the median of 247 hitches waited 27.5 ms
+        // for these threads and 0 ms for the card. recompdev/tequila measured off
+        // against on with a 5800X3D: 29.8 to 11.9 hitches/min at the same average FPS.
+        let enabled = matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes" | "auto"));
         if !enabled {
             return false;
         }
