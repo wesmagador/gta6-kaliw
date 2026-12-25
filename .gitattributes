@@ -1,0 +1,2 @@
+# The sidecars are shipped byte for byte, and checked by SHA-256.
+shaders/replace/** text eol=lf

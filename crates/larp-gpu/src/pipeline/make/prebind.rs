@@ -66,7 +66,7 @@ fn exercise(
     if eligible(pending) {
         let start = Instant::now();
         // SAFETY: an open direct list and a live PSO of its device.
-        unsafe { scratch.list.SetPipelineState(&p.pso) };
+        p.first_bind.run(p.pso.as_raw() as usize, || unsafe { scratch.list.SetPipelineState(&p.pso) });
         *elapsed = Some(start.elapsed());
     }
     // SAFETY: exactly one close per open. SetPipelineState returns void,
