@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -160,7 +160,7 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            clear_private_data(this as usize);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -176,6 +176,26 @@ static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::ne
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Entries in [`PRIVATE`], written under its lock: with none, a final release
+/// takes no global lock (VODKA 0.9.0 #4696, by way of recompdev/tequila).
+static PRIVATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Removes `object`'s entries by key range, not by a walk of every entry.
+fn clear_private_data_in(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, object: usize) {
+    while let Some(key) = map.range((object, [0; 16])..=(object, [0xff; 16])).next().map(|(&key, _)| key) {
+        map.remove(&key);
+    }
+}
+
+fn clear_private_data(object: usize) {
+    if PRIVATE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut map = private_data();
+    clear_private_data_in(&mut map, object);
+    PRIVATE_COUNT.store(map.len(), Ordering::Release);
 }
 
 extern "system" fn get_private_data(
@@ -225,6 +245,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_COUNT.store(map.len(), Ordering::Release);
     S_OK
 }
 

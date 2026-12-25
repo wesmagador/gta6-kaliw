@@ -24,8 +24,8 @@
 
 ## Otimizações incluídas na edição Windows + NVIDIA
 
-- **Teto automático de 6,5 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
-  - Placas da classe ≤ 8,5 GiB recebem teto seguro de processo em **6.656 MiB (6,5 GiB)** com margem proativa de **5%** (mínimo 256 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override para placas físicas de 6 GB: `LARP_VRAM_CAP_MB=6144`; desligar: `LARP_VRAM_6GB_CAP=0`).
+- **Teto automático de 7 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
+  - Placas da classe ≤ 8,5 GiB recebem teto de processo em **7.168 MiB (7 GiB)** com margem proativa de **4%** (alvo de 6.881 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override para placas físicas de 6 GB: `LARP_VRAM_CAP_MB=6144`; desligar: `LARP_VRAM_6GB_CAP=0`).
   - Pool automático de streaming reduzido para **36% da VRAM disponível (máximo 2.304 MiB)** em placas ≤ 8,5 GiB, deixando ampla folga de VRAM e RAM para **DLSS**, **Frame Generation** e **Ray Tracing**.
   - **Copy slabs** mantêm folga reduzida (`32 MiB`) e varredura ociosa rápida (`5 s`). O gate estrito (`LARP_COPY_SLAB_BUDGET=1`) fica *opt-in* para evitar *spill* excessivo via PCIe em Series X.
   - Cache de mips mantidos (`kept_mips`) limitado a **64–128 MiB** em placas ≤ 8 GiB (override via `LARP_KEPT_MIPS_MB`).
@@ -35,7 +35,7 @@
 - **Menor uso de RAM (meta ≤ 8 GB)**
   - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
-  - Cache de descompressão DirectStorage/zlib reduzido para **0 / 64 / 96 / 160 MiB** conforme RAM do sistema (8 / 16 / 32 / 48+ GB; override via `LARP_INFLATE_CACHE_MB`).
+  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 / 384 MiB** conforme RAM do sistema (8 / 12 / 24+ GB; override via `LARP_INFLATE_CACHE_MB`).
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).

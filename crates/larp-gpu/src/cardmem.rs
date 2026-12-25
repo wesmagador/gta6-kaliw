@@ -123,8 +123,8 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under. On 8 GB class cards (≤ 8 GiB budget),
-    /// use a balanced 4% (1/25) margin (at least 192 MiB) so the 6.25 GiB cap
-    /// targets an exact 6.0 GiB (6144 MiB) with Ultra + RT room and zero blur.
+    /// use a balanced 4% (1/25) margin (at least 192 MiB) so the 7 GiB cap
+    /// targets 6.72 GiB (6881 MiB), under the 7 GB the player allows.
     /// Above 8 GiB, keep the thirty-second margin (at least [`MARGIN_LEAST`]).
     pub(crate) fn target(&self) -> u64 {
         let margin = if self.budget > 0 && self.budget <= VRAM_8GB_BUDGET_LIMIT {
@@ -169,14 +169,14 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 const MARGIN_8GB_LEAST: u64 = 192 << 20;
-/// Cards reporting ≤ 8.5 GiB local budget are capped to 6.25 GiB (6400 MiB,
-/// targeting an exact 6144 MiB / 6.0 GiB) by default (override with
+/// Cards reporting ≤ 8.5 GiB local budget are capped to 7 GiB (7168 MiB,
+/// targeting 6881 MiB / 6.72 GiB) by default (override with
 /// `LARP_VRAM_CAP_MB=<n>`, or disable with `LARP_VRAM_6GB_CAP=0` /
 /// `LARP_VRAM_8GB_CAP=0`) so Windows DWM, driver overhead, and system RAM stay
 /// within budget without spilling hot copies or blurring near road textures.
 const VRAM_8GB_CLASS: u64 = 8704 << 20;
 const VRAM_8GB_BUDGET_LIMIT: u64 = 8192 << 20;
-const VRAM_6GB_CAP: u64 = 6400 << 20;
+const VRAM_6GB_CAP: u64 = 7168 << 20;
 
 fn vram_cap_override_mb() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
@@ -195,18 +195,18 @@ fn vram_6gb_cap_enabled() -> bool {
             if let Ok(raw) = std::env::var(var) {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "0" | "off" | "false" | "no" => {
-                        tracing::info!("perf: 6.25 GiB VRAM ceiling off ({var}={raw})");
+                        tracing::info!("perf: 7 GiB VRAM ceiling off ({var}={raw})");
                         return false;
                     }
                     "1" | "on" | "true" | "yes" => {
-                        tracing::info!("perf: 6.25 GiB VRAM ceiling on (6400 MiB, target 6144 MiB, {var}={raw})");
+                        tracing::info!("perf: 7 GiB VRAM ceiling on (7168 MiB, target 6881 MiB, {var}={raw})");
                         return true;
                     }
                     _ => {}
                 }
             }
         }
-        tracing::info!("perf: 6.25 GiB VRAM ceiling on (6400 MiB, target 6144 MiB, LARP_VRAM_6GB_CAP)");
+        tracing::info!("perf: 7 GiB VRAM ceiling on (7168 MiB, target 6881 MiB, LARP_VRAM_6GB_CAP)");
         true
     })
 }
@@ -816,8 +816,8 @@ impl Look {
 /// Margin below [`Figures::target`] kept free on tight (`< SHARE_UNDER`) cards
 /// when admitting shadow copies and ReBAR mapped windows to VRAM. Keeping this
 /// anchored to `target` (instead of `80% budget - 768 MiB`, which cut off at
-/// 4.25 GiB under the 6.25 GiB cap) concentrates hot buffers in VRAM and avoids
-/// PCIe shared-memory spills while staying safely under the 6.0 GiB target.
+/// 4.25 GiB under the earlier 6.25 GiB cap) concentrates hot buffers in VRAM and avoids
+/// PCIe shared-memory spills while staying under the target.
 const TIGHT_COPY_RESERVE: u64 = 256 << 20;
 /// Extra margin kept below [`Figures::target`] on tight cards when Ray
 /// Reconstruction or frame generation is active (`384 MiB` total reserve).
@@ -1371,7 +1371,7 @@ mod tests {
         assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 25 - 1);
         // A small budget keeps the 8 GB class minimum margin (192 MB).
         assert_eq!(f(4096 << 20).target(), (4096 - 192) << 20);
-        // A 6.25 GiB capped card keeps 4% headroom (256 MiB -> 6144 MiB / 6.0 GiB target) before DXGI spills.
+        // A 7 GiB capped card keeps 4% headroom (286 MiB -> 6881 MiB target) before DXGI spills.
         assert_eq!(f(VRAM_6GB_CAP).target(), VRAM_6GB_CAP - (VRAM_6GB_CAP / 25));
         // A large card (> 8 GiB) keeps the thirty-second margin.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
