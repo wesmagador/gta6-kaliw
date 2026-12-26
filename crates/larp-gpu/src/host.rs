@@ -4976,7 +4976,7 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// more handed back at once: with 32 MiB kept, the rest was freed and made
 /// anew within the next frame, on the threads that translate lists.
 const SPARE_MOST: u64 = 96 << 20;
-/// The same while the card's use is over its target.
+/// The same while the card's use is over its whole budget.
 const SPARE_MOST_TIGHT: u64 = 32 << 20;
 /// The spare chunks (small, large) made ahead of need ([`ScratchAhead`]).
 const SPARE_AHEAD: [usize; 2] = [32, 4];
@@ -5290,13 +5290,18 @@ static CARD_CONST_SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
 static BIND_TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Whether the card's use is over its target, as last sampled at a submission.
 static SCRATCH_PRESSED: AtomicBool = AtomicBool::new(false);
+/// Whether it is over the whole budget, as last sampled there too.
+static SCRATCH_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 /// Scratch chunks since the last report: made by a thread that needed one,
 /// made ahead, and freed because the pool was full.
 static SCRATCH_CHURN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The bytes of spare chunks to keep now.
-fn spare_cap(pressed: bool) -> u64 {
-    if pressed { SPARE_MOST_TIGHT } else { SPARE_MOST }
+/// The bytes of spare chunks to keep now. Between the target and the budget
+/// they all stay: what a frame hands back the next one asks for again, so
+/// freeing it saves nothing and has the lists wait for a thousand new chunks
+/// in ten seconds. [`Spare::trim`] still frees the ones no frame took.
+fn spare_cap(over_budget: bool) -> u64 {
+    if over_budget { SPARE_MOST_TIGHT } else { SPARE_MOST }
 }
 
 pub(crate) fn bind_trimmed(bytes: u64) {
@@ -5412,6 +5417,7 @@ fn trim_idle_bind_spares() {
         TrimPressure::Target
     };
     SCRATCH_PRESSED.store(over, Ordering::Relaxed);
+    SCRATCH_OVER_BUDGET.store(figures.is_some_and(|f| f.over_budget()), Ordering::Relaxed);
     // Send only a pressure sample. If the worker is unavailable or busy,
     // skip the sweep, never fall back to releasing COM objects on Submit.
     static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<TrimPressure>>> = OnceLock::new();
@@ -5587,7 +5593,7 @@ fn make_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = spare_cap(SCRATCH_PRESSED.load(Ordering::Relaxed));
+        let cap = spare_cap(SCRATCH_OVER_BUDGET.load(Ordering::Relaxed));
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
