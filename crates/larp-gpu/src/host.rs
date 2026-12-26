@@ -4971,10 +4971,15 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them (capped at 64 MiB
-/// so idle `Pool::Bind` scratch never bloats VRAM).
-const SPARE_MOST: u64 = 64 << 20;
+/// The most bytes of chunks kept while no list holds them, with room on the
+/// card. A frame of the city resets some 200 lists at a chunk each, 50 MB and
+/// more handed back at once: with 32 MiB kept, the rest was freed and made
+/// anew within the next frame, on the threads that translate lists.
+const SPARE_MOST: u64 = 96 << 20;
+/// The same while the card's use is over its target.
 const SPARE_MOST_TIGHT: u64 = 32 << 20;
+/// The spare chunks (small, large) made ahead of need ([`ScratchAhead`]).
+const SPARE_AHEAD: [usize; 2] = [32, 4];
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
@@ -5221,11 +5226,12 @@ impl<T> Spare<T> {
     }
 
     fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
-        // Preallocate both stacks so returns never grow them under the lock.
         let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        // Preallocate both stacks for the larger cap, which can come later,
+        // so returns never grow them under the lock.
         Spare {
-            first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
-            full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
+            first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
+            full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
             bytes: 0,
             card_bytes: 0,
             is_card,
@@ -5282,6 +5288,16 @@ impl<T> Spare<T> {
 static SPARE_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static CARD_CONST_SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
 static BIND_TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Whether the card's use is over its target, as last sampled at a submission.
+static SCRATCH_PRESSED: AtomicBool = AtomicBool::new(false);
+/// Scratch chunks since the last report: made by a thread that needed one,
+/// made ahead, and freed because the pool was full.
+static SCRATCH_CHURN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes of spare chunks to keep now.
+fn spare_cap(pressed: bool) -> u64 {
+    if pressed { SPARE_MOST_TIGHT } else { SPARE_MOST }
+}
 
 pub(crate) fn bind_trimmed(bytes: u64) {
     BIND_TRIMMED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -5334,7 +5350,12 @@ impl<T> Spare<T> {
         if frame.saturating_sub(self.window_frame) < window {
             return removed;
         }
-        let floor = if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+        let floor = match level {
+            TrimPressure::OverBudget => 8 << 20,
+            TrimPressure::Target => 16 << 20,
+            // What is made ahead must not be trimmed and made again.
+            TrimPressure::Calm => SPARE_AHEAD[0] as u64 * SCRATCH_FIRST + SPARE_AHEAD[1] as u64 * SCRATCH_CHUNK,
+        };
         let mut budget = self.card_bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
         for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
             let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
@@ -5390,6 +5411,7 @@ fn trim_idle_bind_spares() {
     } else {
         TrimPressure::Target
     };
+    SCRATCH_PRESSED.store(over, Ordering::Relaxed);
     // Send only a pressure sample. If the worker is unavailable or busy,
     // skip the sweep, never fall back to releasing COM objects on Submit.
     static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<TrimPressure>>> = OnceLock::new();
@@ -5413,6 +5435,7 @@ fn bind_trim_worker(mut trim: impl FnMut(TrimPressure) + Send + 'static) -> Opti
 }
 
 fn trim_bind_on_worker(pressure: TrimPressure) {
+    report_scratch_churn();
     let frame = crate::frame::current();
     trim_scratch(&SPARE, &ALIVE, frame, pressure);
     if pressure != TrimPressure::Calm {
@@ -5434,27 +5457,112 @@ fn trim_bind_on_worker(pressure: TrimPressure) {
     }
 }
 
+impl<T> Spare<T> {
+    /// The size of the next chunk to make ahead, if one is wanted and fits.
+    fn wanted_ahead(&self) -> Option<u64> {
+        let size = if self.first.len() < SPARE_AHEAD[0] {
+            SCRATCH_FIRST
+        } else if self.full.len() < SPARE_AHEAD[1] {
+            SCRATCH_CHUNK
+        } else {
+            return None;
+        };
+        (self.bytes + size <= self.cap).then_some(size)
+    }
+
+    /// Whether so few chunks are left that more should be made ahead.
+    fn runs_low(&self) -> bool {
+        self.first.len() < SPARE_AHEAD[0] / 2 || self.full.len() < SPARE_AHEAD[1] / 2
+    }
+}
+
+/// Makes scratch chunks before lists need them (`LARP_SCRATCH_AHEAD=0`: off).
+/// Making one takes the driver's locks and can stand for milliseconds; on a
+/// translating thread the title's frame stands with it.
+struct ScratchAhead(Option<std::sync::mpsc::SyncSender<()>>);
+
+impl ScratchAhead {
+    fn start() -> Self {
+        if !default_enabled("LARP_SCRATCH_AHEAD") {
+            return Self(None);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let started = std::thread::Builder::new().name("larp-scratch-ahead".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                make_scratch_ahead();
+            }
+        });
+        if let Err(error) = &started {
+            tracing::warn!(%error, "scratch chunks: none made ahead");
+        }
+        Self(started.is_ok().then_some(tx))
+    }
+
+    /// Never waits: a full channel means the worker is about to look anyway.
+    fn wake() {
+        static AHEAD: OnceLock<ScratchAhead> = OnceLock::new();
+        if let Some(worker) = &AHEAD.get_or_init(Self::start).0 {
+            let _ = worker.try_send(());
+        }
+    }
+}
+
+fn make_scratch_ahead() {
+    let Some(host) = host() else { return };
+    while !SCRATCH_PRESSED.load(Ordering::Relaxed) {
+        let wanted = SPARE.lock().unwrap_or_else(|e| e.into_inner()).wanted_ahead();
+        let Some(size) = wanted else { return };
+        let Some(chunk) = make_chunk(host, size) else { return };
+        SCRATCH_CHURN[1].fetch_add(1, Ordering::Relaxed);
+        give_chunks(&mut vec![(chunk, size)]);
+    }
+}
+
+/// At most every ten seconds, and only when chunks were made or freed.
+fn report_scratch_churn() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 10_000 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let [waited, ahead, freed] = [0, 1, 2].map(|i| SCRATCH_CHURN[i].swap(0, Ordering::Relaxed));
+    if waited + ahead + freed != 0 {
+        tracing::info!(waited, ahead, freed, spare_bytes = SPARE_CARD_BYTES.load(Ordering::Relaxed),
+            "scratch chunks in ten seconds: made while a list waited, made ahead, freed");
+    }
+}
+
 /// Scratch chunks no list holds.
 static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
     std::sync::LazyLock::new(|| Mutex::new(Spare::with_budget(|c: &Chunk| c.card, crate::cardmem::tight_budget())));
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    let spare = {
+    let (spare, low) = {
         let mut pool = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = pool.take(size);
         if chunk.is_none() && matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) {
             pool.last_alloc_frame[usize::from(size == SCRATCH_CHUNK)] = crate::frame::current();
         }
         SPARE_CARD_BYTES.store(pool.card_bytes, Ordering::Relaxed);
-        chunk
+        (chunk, pool.runs_low())
     };
+    if low && !SCRATCH_PRESSED.load(Ordering::Relaxed) {
+        ScratchAhead::wake();
+    }
     if let Some(chunk) = spare {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
+    SCRATCH_CHURN[0].fetch_add(1, Ordering::Relaxed);
+    make_chunk(host, size)
+}
+
+/// A new scratch chunk, counted in [`ALIVE`].
+fn make_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, data) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
@@ -5479,7 +5587,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = spare_cap(SCRATCH_PRESSED.load(Ordering::Relaxed));
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
@@ -5497,6 +5605,7 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
         }
     }
     if !chunks.is_empty() {
+        SCRATCH_CHURN[2].fetch_add(chunks.len() as u64, Ordering::Relaxed);
         alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
         // Match the atomic counter's wrapping arithmetic even for rejected sizes.
         let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
@@ -5606,15 +5715,50 @@ mod scratch_pool_tests {
     }
 
     #[test]
-    fn tight_budget_caps_spare_admission_at_32_mib() {
-        for (tight, cap) in [(true, 32 << 20), (false, 64 << 20)] {
+    fn a_frame_of_the_city_is_kept_whole_with_room_on_the_card() {
+        let mut pool = Spare::with_budget(|_: &usize| true, true);
+        pool.cap = spare_cap(false);
+        // Some 200 lists reset at once, a few of them with a large chunk too.
+        let mut returned: Vec<_> = (0..200).map(|i| (i, SCRATCH_FIRST)).collect();
+        returned.extend((200..208).map(|i| (i, SCRATCH_CHUNK)));
+        pool.give(&mut returned);
+        assert!(returned.is_empty());
+        for _ in 0..200 {
+            assert!(pool.take(SCRATCH_FIRST).is_some());
+        }
+        assert_eq!(spare_cap(true), SPARE_MOST_TIGHT);
+    }
+
+    #[test]
+    fn chunks_made_ahead_stop_at_the_reserve_and_survive_a_calm_trim() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        assert!(pool.runs_low());
+        let mut made = 0;
+        while let Some(size) = pool.wanted_ahead() {
+            pool.give(&mut vec![(made, size)]);
+            made += 1;
+            assert!(made < 1000);
+        }
+        assert_eq!([pool.first.len(), pool.full.len()], SPARE_AHEAD);
+        assert!(!pool.runs_low());
+        for frame in [120, 240, 360, 480] {
+            assert!(pool.trim(frame, TrimPressure::Calm).is_empty());
+        }
+        pool.take(SCRATCH_FIRST);
+        pool.cap = 0;
+        assert_eq!(pool.wanted_ahead(), None);
+    }
+
+    #[test]
+    fn pressure_caps_spare_admission_at_32_mib() {
+        for (tight, cap) in [(true, 32 << 20), (false, 96 << 20)] {
             let mut pool = Spare::with_budget(|_: &usize| true, tight);
-            let mut returned = (0..17).map(|i| (i, SCRATCH_CHUNK)).collect();
+            let mut returned = (0..25).map(|i| (i, SCRATCH_CHUNK)).collect();
             pool.give(&mut returned);
             assert_eq!(pool.card_bytes, cap);
-            assert_eq!(returned.len(), 17 - (cap / SCRATCH_CHUNK) as usize);
+            assert_eq!(returned.len(), 25 - (cap / SCRATCH_CHUNK) as usize);
             assert!(pool.trim(45, TrimPressure::OverBudget).is_empty());
-            for frame in [90, 135, 180, 225] {
+            for frame in (90..=360).step_by(45) {
                 pool.trim(frame, TrimPressure::OverBudget);
             }
             assert_eq!(pool.card_bytes, 8 << 20);

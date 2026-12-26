@@ -4,6 +4,16 @@
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
+//! Launchers that install mods know VODKA's folder and not ours, so the mods
+//! of a VODKA installed for the player (`%LOCALAPPDATA%\vodka\mods`) load as
+//! well, after our own (`LARP_VODKA_MODS=0`: only our own). A file name found
+//! in both folders loads from ours.
+//!
+//! VISE is no file of a mods folder: its `xinput1_4.dll` stands beside the
+//! executable and starts `vise_core.dll`. Windows loads it from there for our
+//! import, unless the system's was loaded first; and one installed for VODKA
+//! it never finds. [`load_vise`] loads it by its path in both cases.
+//!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
 //! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. Choosing 3440x1440
@@ -118,8 +128,8 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
-/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `mods` beside the executable.
+/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, `mods`
+/// beside the executable, then VODKA's ([`vodka_dir`]).
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
@@ -130,7 +140,44 @@ fn mod_dirs() -> Vec<PathBuf> {
             dirs.push(dir);
         }
     }
+    if let Some(dir) = vodka_dir().map(|d| d.join("mods")).filter(|d| !dirs.contains(d)) {
+        dirs.push(dir);
+    }
     dirs
+}
+
+/// The folder VODKA is installed in for the player, whose mods we share.
+fn vodka_dir() -> Option<PathBuf> {
+    if std::env::var("LARP_VODKA_MODS").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?).join("vodka"))
+}
+
+/// The first of `dirs` with a whole VISE: its proxy and the core it starts.
+/// An `xinput1_4.dll` alone can be anything and is not ours to load.
+fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .find(|dir| dir.join("vise_core.dll").is_file() && dir.join("xinput1_4.dll").is_file())
+        .map(|dir| dir.join("xinput1_4.dll"))
+}
+
+/// Starts VISE if it is installed. Loading a proxy Windows already loaded
+/// from the same path only counts it once more.
+fn load_vise() {
+    let own = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let dirs: Vec<PathBuf> = own.into_iter().chain(vodka_dir()).collect();
+    let Some(proxy) = vise_proxy(&dirs) else { return };
+    match load_library(&proxy) {
+        Ok(()) => {
+            tracing::info!(path = %proxy.display(), "VISE loaded");
+            eprintln!("VISE loaded ({}).", proxy.display());
+        }
+        Err(code) => {
+            tracing::warn!(path = %proxy.display(), error = code, "VISE failed to load");
+            eprintln!("VISE did not load (Windows error {code}): running without it.");
+        }
+    }
 }
 
 /// Pending resolution patches. The title can still report a listed size
@@ -235,6 +282,7 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    load_vise();
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -268,7 +316,7 @@ pub fn load_mods() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders};
+    use super::{ModEvent, load_folders, vise_proxy};
     use std::path::PathBuf;
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
@@ -280,6 +328,22 @@ mod tests {
             |e| events.push(e),
         );
         events
+    }
+
+    #[test]
+    fn vise_is_its_proxy_with_its_core_and_our_own_copy_first() {
+        let root = std::env::temp_dir().join(format!("kaliw-vise-{}", std::process::id()));
+        let dirs = [root.join("own"), root.join("vodka")];
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("xinput1_4.dll"), b"").unwrap();
+        }
+        assert_eq!(vise_proxy(&dirs), None);
+        std::fs::write(dirs[1].join("vise_core.dll"), b"").unwrap();
+        assert_eq!(vise_proxy(&dirs), Some(dirs[1].join("xinput1_4.dll")));
+        std::fs::write(dirs[0].join("vise_core.dll"), b"").unwrap();
+        assert_eq!(vise_proxy(&dirs), Some(dirs[0].join("xinput1_4.dll")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
