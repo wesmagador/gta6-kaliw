@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod envfile;
 mod evidence;
 mod first_person_fov;
 mod heap_events;
@@ -288,6 +289,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: nothing ran before this, so no thread of ours is there yet.
+    let switches = unsafe { envfile::apply() };
     #[cfg(windows)]
     tune_allocator();
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
@@ -321,6 +324,9 @@ fn main() -> Result<()> {
         build = std::hint::black_box(BUILD_ID),
         "GTAKaliw build"
     );
+    if !switches.is_empty() {
+        tracing::info!(switches = switches.join(" "), "switches from kaliw.env");
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
