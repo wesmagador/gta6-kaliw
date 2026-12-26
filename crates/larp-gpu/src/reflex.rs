@@ -56,9 +56,8 @@
 //! the tick then goes without the sleep. The driver's low latency mode is
 //! paused with it ([`Frames::pace`]): left on, the driver makes up for the
 //! missing sleep by blocking inside `Present`. The markers go on, and with
-//! them the reports [`CpuBound`] reads. Only NVAPI allows that. Streamline
-//! asks for the sleep and the markers on every frame, so nothing of this
-//! applies to it ([`sl_sleep_now`]).
+//! them the reports [`CpuBound`] reads. Only NVAPI allows that. Through
+//! Streamline the ticks sleep for a frame limit alone ([`sl_sleep_now`]).
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -378,11 +377,13 @@ fn limit_now(wanted: u8) -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlSleep {
-    /// Call `slReflexSleep` only when native RTX 40/50 DLSS-G is running (or
-    /// when `LARP_SL_REFLEX_LIMIT` is active). When DLSS-G is off (or an
-    /// unlocked non-native DLSS-G stack owns presentation), skip
-    /// `slReflexSleep` to avoid stalling CPU-bound frames for 18–45 ms while
-    /// keeping `slReflexSetOptions` and every Reflex frame marker active.
+    /// Call `slReflexSleep` only while a limit is active
+    /// (`LARP_SL_REFLEX_LIMIT`), which is kept by it. Before each tick of a
+    /// title that fills both processor and card it made frame times uneven:
+    /// in the city at 20 to 28 FPS with 2x DLSS-G (RTX 4060) the change from
+    /// one frame to the next was 12 ms at the median with it and 0.5 to 2 ms
+    /// without. `slReflexSetOptions` and every frame marker, which DLSS-G
+    /// needs, go on.
     Auto,
     Always,
     Off,
@@ -400,14 +401,9 @@ fn parse_sl_sleep(value: &str) -> SlSleep {
     }
 }
 
-const fn should_sl_sleep(
-    policy: SlSleep,
-    dlss_fg_running: bool,
-    dlss_fg_unlocker: bool,
-    limit_active: bool,
-) -> bool {
+const fn should_sl_sleep(policy: SlSleep, limit_active: bool) -> bool {
     match policy {
-        SlSleep::Auto => (dlss_fg_running && !dlss_fg_unlocker) || limit_active,
+        SlSleep::Auto => limit_active,
         SlSleep::Always => true,
         SlSleep::Off => false,
     }
@@ -420,7 +416,7 @@ fn sl_sleep_policy() -> SlSleep {
         match policy {
             SlSleep::Auto => {}
             SlSleep::Always => {
-                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active");
+                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep before every game tick");
             }
             SlSleep::Off => {
                 tracing::info!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers");
@@ -431,12 +427,7 @@ fn sl_sleep_policy() -> SlSleep {
 }
 
 fn sl_sleep_now() -> bool {
-    should_sl_sleep(
-        sl_sleep_policy(),
-        matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
-        crate::streamline::dlss_fg_unlocker_active(),
-        GIVEN_LIMIT.load(Relaxed) != 0,
-    )
+    should_sl_sleep(sl_sleep_policy(), GIVEN_LIMIT.load(Relaxed) != 0)
 }
 
 /// `LARP_REFLEX_CPU_SLEEP`: the driver's sleep while the processor limits
@@ -989,14 +980,12 @@ fn give(wanted: u8, limit: u32) {
         if !given {
             tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
-            let unlocker = crate::streamline::dlss_fg_unlocker_active();
             let sleep = sl_sleep_policy();
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
                 limit_us = limit,
                 ?sleep,
-                unlocker,
-                sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker, limit != 0),
+                sleeps = should_sl_sleep(sleep, limit != 0),
                 markers_opt = crate::streamline::markers_to_optimize(),
                 "Reflex: through Streamline"
             );
@@ -1579,20 +1568,11 @@ mod tests {
     }
 
     #[test]
-    fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs_in_auto_mode() {
-        // Native DLSS-G (unlocker = false): sleep runs in Auto mode only while DLSS-G is running or capped.
-        assert!(!should_sl_sleep(SlSleep::Auto, false, false, false));
-        assert!(should_sl_sleep(SlSleep::Auto, true, false, false));
-        // Unlocker active or FG off: sleep skipped unless limit is active.
-        assert!(!should_sl_sleep(SlSleep::Auto, false, true, false));
-        assert!(!should_sl_sleep(SlSleep::Auto, true, true, false));
-        assert!(should_sl_sleep(SlSleep::Auto, true, true, true));
-        assert!(should_sl_sleep(SlSleep::Auto, false, false, true));
-        // Explicit overrides.
-        assert!(should_sl_sleep(SlSleep::Always, false, false, false));
-        assert!(should_sl_sleep(SlSleep::Always, true, true, false));
-        assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
-        assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
+    fn streamline_ticks_sleep_for_a_limit_or_when_forced() {
+        assert!(!should_sl_sleep(SlSleep::Auto, false));
+        assert!(should_sl_sleep(SlSleep::Auto, true));
+        assert!(should_sl_sleep(SlSleep::Always, false));
+        assert!(!should_sl_sleep(SlSleep::Off, true));
     }
 
     #[test]
