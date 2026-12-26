@@ -6,7 +6,8 @@
 //! has gone on for [`LONG_MS`] without running. Then it takes the stack of every
 //! thread of the process once, the held one first, and logs them by function,
 //! so the log shows both who waits and who works or holds meanwhile. At most
-//! [`MOST`] times a run and [`APART_MS`] apart, and only with the world drawn.
+//! [`MOST`] times a run and [`APART_MS`] apart, so that they cover a drive and
+//! not only its first minute, and only with the world drawn.
 //!
 //! A thread is stopped only while its registers and the top of its stack are
 //! copied. Unwinding, which can take locks the thread may hold, is done on the
@@ -16,8 +17,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 const SLOTS: usize = 32;
 const LONG_MS: u64 = 12;
-const APART_MS: u64 = 6_000;
-const MOST: u32 = 12;
+const APART_MS: u64 = 45_000;
+const MOST: u32 = 16;
 
 /// Per translating thread, when its chunk began (ms, 0: none) and its id.
 static SINCE: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -71,7 +72,7 @@ mod watch {
     const COPIED: usize = 48 << 10;
     const PAST: usize = 1 << 20;
     const FRAMES: usize = 28;
-    const SHOWN: usize = 14;
+    const SHOWN: usize = 20;
     /// Cycles in 2 ms under which a thread is not running.
     const STANDS: u64 = 1_000_000;
 
