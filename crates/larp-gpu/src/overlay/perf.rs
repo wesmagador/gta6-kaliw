@@ -239,6 +239,18 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
     assert!(process_threads(&buf, 43).is_empty());
 }
 
+/// Every five seconds, what the card and the processors did in the last one.
+pub(crate) fn load_line(gpu_percent: f64) {
+    if let Some(cpu) = cpu_percent() {
+        tracing::info!(
+            "load: card {gpu_percent:.0}%, processors {:.0}% by the title and {:.0}% by the whole PC, busiest thread {:.0}%",
+            cpu.own,
+            cpu.pc,
+            cpu.busiest_thread.unwrap_or(0.0)
+        );
+    }
+}
+
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what

@@ -85,7 +85,7 @@ Por padrão, o `settings.ini` gerado em novas instalações já vem pronto com o
 - `crowd_density = 75%`
 - `traffic_density = 75%`
 - `frame_generation = default` (desligado; mude para `2x` se tiver sobra de VRAM/Hz)
-- `reflex = default` (`On`; use `boost` se quiser travar o clock máximo da GPU)
+- `reflex = boost` (mantém o clock da GPU no máximo; `on` se quiser gastar menos energia)
 - `frame_rate = 60`
 
 ## Créditos e Licença
