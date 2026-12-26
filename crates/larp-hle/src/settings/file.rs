@@ -182,11 +182,11 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("; {tail}\n"));
             // GTAKaliw: Series X graphics at 1080p from a 720p base (DLSS Quality).
             // Every quality level not listed stays `default`, the title's own Series X
-            // value. The listed ones hold the CPU down (30 FPS base, population, draw
+            // value. The listed ones hold the CPU down (population, draw
             // distance, texture uploads per frame) or are screen effects kept off.
             let default_value = match s.key {
                 "resolution" => "1920x1080",
-                "frame_rate" => "30",
+                "frame_rate" => "60",
                 "upscaler_mode" => "quality",
                 "upscaler_sharpening" => "off",
                 "texture_detail" => "full",
@@ -194,7 +194,7 @@ pub(super) fn default_text() -> String {
                 "crowd_density" => "25%",
                 "traffic_density" => "25%",
                 "max_tex_upgrades_per_frame" => "20",
-                "reflex" => "on",
+                "reflex" => "boost",
                 "frame_generation" => "off",
                 "motion_blur" => "off",
                 "depth_of_field" => "off",

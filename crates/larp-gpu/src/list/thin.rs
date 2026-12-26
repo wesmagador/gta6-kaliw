@@ -1709,7 +1709,13 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
+            if let Some(slot) = slot {
+                crate::blocked::begins(slot);
+            }
             let (calls, closed) = translate(back, &chunk, self);
+            if let Some(slot) = slot {
+                crate::blocked::ends(slot);
+            }
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1826,6 +1832,7 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    crate::blocked::start();
     for i in 0..n {
         LIVE_WORKERS.fetch_add(1, AcqRel);
         let lifetime = WorkerLifetime;
