@@ -207,7 +207,7 @@ fn escape_cancels_even_when_confirm_releases_in_the_same_poll() {
         assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
         assert!(poll(&mut s, confirm | BACK, true, &[0x1b]));
         assert!(s.menu.open && s.menu.rebind.is_none());
-        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Rebind cancelled."));
+        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Reatribuição cancelada."));
         assert!(poll(&mut s, BACK, true, &[0x1b, b'K']));
         assert!(s.menu.open && s.menu.rebind.is_none());
     }
@@ -269,7 +269,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
         assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
         assert!(s.menu.open && s.menu.rebind.is_none());
         // A save attempt, including a failed one, reports a different note.
-        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Rebind cancelled."));
+        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Reatribuição cancelada."));
         assert_eq!(mnk::take_rebind_mouse_vk(), None);
         assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
         assert!(s.menu.open);
@@ -284,7 +284,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
         assert!(!rb.wait_release);
         assert_eq!(rb.next_key(b"K"), Some(b'K'));
         assert!(poll(&mut s, BACK, true, &[0x1b]));
-        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Rebind cancelled."));
+        assert_eq!(s.menu.status.as_ref().map(|s| s.text.as_str()), Some("Reatribuição cancelada."));
     }
 }
 
@@ -535,7 +535,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     let v = s.menu.shown.as_ref().unwrap();
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
     assert_eq!(row.control, Control::Fixed("PlayStation".into()));
-    assert_eq!(row.tag, Some("Environment".into()));
+    assert_eq!(row.tag, Some("Ambiente".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_PROMPTS"));
     for action in [Action::Step(-1), Action::Reset] {
         assert!(!act(&mut s, action, Instant::now()));
@@ -590,8 +590,8 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
     s.opts.iter_mut().find(|o| o.def.key == "hdr").unwrap().env = Some(("on".into(), 1.0));
     let v = view::build(&mut s);
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-    assert_eq!(row.tag, Some("Environment".into()));
-    assert_eq!(row.control, Control::Fixed("On".into()));
+    assert_eq!(row.tag, Some("Ambiente".into()));
+    assert_eq!(row.control, Control::Fixed("ativado".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_HDR"));
     for key in [CONFIRM, LEFT, RESET] {
         press(&mut s, key);
@@ -606,7 +606,7 @@ fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     let key = "reflection_quality";
     s.path = std::env::temp_dir().join(format!("larp-step-{}.ini", std::process::id()));
     s.opts.iter_mut().find(|o| o.def.key == key).unwrap().title = Some(0.0);
-    select(&mut s, Tab::Advanced, Item::Option(key));
+    select(&mut s, Tab::Quality, Item::Option(key));
     assert!(s.menu.shown.as_ref().unwrap().status.as_ref().unwrap().problem);
     let start = Instant::now();
     let held = |s: &mut State, ms| input::poll_at(s, RIGHT, true, &[], start + Duration::from_millis(ms));
@@ -664,10 +664,10 @@ fn mouse_uses_the_displayed_rows_and_drags_outside_until_release_or_focus_loss()
     v.scroll = 0.0;
     v.selected = 1;
     s.menu.items = vec![Some(switch), Some(item)];
-    let find = |x, target: fn(Target) -> bool| (0..640).map(|y| Point::new(x, y as f32))
+    let find = |x, target: fn(Target) -> bool| (0..1080).map(|y| Point::new(x, y as f32))
         .find(|&p| v.target(p).is_some_and(target)).unwrap();
     let above = find(80.0, |t| t == Target::Row(0));
-    let slider = find(560.0, |t| matches!(t, Target::Slider(1, _)));
+    let slider = find(740.0, |t| matches!(t, Target::Slider(1, _)));
     s.menu.shown = Some(v);
     let now = Instant::now();
     assert!(!mouse::handle(&mut s, Pointer::default(), above, now));
@@ -712,7 +712,7 @@ fn settings_mouse_clicks_the_displayed_switch_and_scrolls_both_ways() {
     let y = (0..larp_overlay::settings::SIZE.height as i32).step_by(4)
         .find(|&y| view.target(Point::new(80.0, y as f32)) == Some(Target::Row(row))).unwrap();
     let at = (0..larp_overlay::settings::SIZE.width as i32).step_by(8)
-        .map(|x| Point::new(x as f32, y as f32 + 18.0))
+        .map(|x| Point::new(x as f32, y as f32 + 32.0))
         .find(|&p| view.target(p) == Some(Target::Switch(row))).unwrap();
     let now = Instant::now();
     let hover = Pointer { moved: true, ..Pointer::default() };
@@ -749,8 +749,12 @@ fn a_setting_that_only_appeared_is_not_edited_when_the_change_before_it_is_not_s
     select(&mut s, Tab::Display, switch);
     press(&mut s, CONFIRM);
     let i = s.menu.items.iter().position(|&i| i == Some(fov)).unwrap();
+    if let Some(view) = s.menu.shown.as_mut() {
+        view.scroll = view.scroll_to(i);
+        s.menu.positions[s.menu.page].scroll = view.scroll;
+    }
     let view = s.menu.shown.as_ref().unwrap();
-    let at = (0..640).map(|y| Point::new(560.0, y as f32))
+    let at = (0..1080).map(|y| Point::new(740.0, y as f32))
         .find(|&p| matches!(view.target(p), Some(Target::Slider(row, _)) if row == i)).unwrap();
     let click = Pointer { down: true, pressed: true, moved: true, ..Pointer::default() };
     assert!(mouse::handle(&mut s, click, at, Instant::now()));
@@ -772,10 +776,10 @@ fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
         let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
         row.control.clone()
     };
-    assert_eq!(prompt(&s), Control::Button("Press again to reset".into()));
+    assert_eq!(prompt(&s), Control::Button("Pressione novamente".into()));
     input::suspend_at(&mut s, Instant::now());
     assert!(s.menu.open && !s.menu.armed);
-    assert_eq!(prompt(&s), Control::Button("Reset".into()));
+    assert_eq!(prompt(&s), Control::Button("Restaurar".into()));
 }
 
 #[test]
@@ -841,7 +845,7 @@ fn panel_edits_preview_before_save_round_trip_and_reset() {
         ("overlay_opacity", Action::Step(1), "85%", (TopLeft, 100, 85)),
     ] {
         assert!(file::default_text().contains(&format!("{key} = default\n")));
-        select(&mut s, Tab::Display, Item::Option(key));
+        select(&mut s, Tab::Hud, Item::Option(key));
         assert!(act(&mut s, action, now));
         assert_eq!(state(), expected);
         assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
@@ -874,10 +878,10 @@ fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
     let text = "[picture]\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
     s.file = file::File::parse(text);
     s.opts = crate::settings::options(&s.path, &s.file);
-    for (key, label) in [("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
+    for (key, label) in [("panel_position", "Inferior esquerdo"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
         let opt = option(&s, key).unwrap();
         crate::settings::ours(opt.def, opt.written());
-        select(&mut s, Tab::Display, Item::Option(key));
+        select(&mut s, Tab::Hud, Item::Option(key));
         let v = s.menu.shown.as_ref().unwrap();
         let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
         assert_eq!(row.control, Control::Fixed(label.into()));
@@ -898,9 +902,9 @@ fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
     let text = "[picture]\nmenu_scale = default\n";
     std::fs::write(&s.path, text).unwrap();
     let item = Item::Option("menu_scale");
-    select(&mut s, Tab::Display, item);
+    select(&mut s, Tab::Hud, item);
     let v = s.menu.shown.as_ref().unwrap();
-    let at = (0..640).map(|y| Point::new(560.0, y as f32))
+    let at = (0..1080).map(|y| Point::new(740.0, y as f32))
         .find(|&p| matches!(v.target(p), Some(Target::Slider(i, _)) if i == v.selected)).unwrap();
     let now = Instant::now();
     let down = Pointer { down: true, moved: true, ..Pointer::default() };
@@ -946,75 +950,82 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
             other => panic!("{other:?}"),
         };
         let fact = |name: &str| v.info.facts.iter().find(|(k, _)| k == name).unwrap().1.clone();
-        (value, row.tag.clone(), v.info.notice.clone(), fact("Applies"), fact("Ready now"), v.status.clone())
+        (value, row.tag.clone(), v.info.notice.clone(), fact("Aplica"), fact("Prontos agora"), v.status.clone())
     };
 
-    select(&mut s, Tab::Graphics, rate);
+    select(&mut s, Tab::Frames, rate);
     let (value, tag, notice, applies, ready, _) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), ("Off", None, None, "Now", "FSR"));
+    assert_eq!(
+        (value.as_str(), tag, notice, applies.as_str(), ready.as_str()),
+        ("desativado", None, None, "Passa a valer imediatamente.", "FSR")
+    );
 
-    // Auto works at once, through the generator that is there.
     assert!(act(&mut s, Action::Step(1), now));
     assert!(act(&mut s, Action::Release, now));
-    select(&mut s, Tab::Graphics, kind);
+    select(&mut s, Tab::Frames, kind);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str()), ("Auto (FSR)", None, None, "Now"));
+    assert_eq!(
+        (value.as_str(), tag, notice, applies.as_str()),
+        ("Automático (FSR)", None, None, "Passa a valer imediatamente.")
+    );
 
-    // DLSS warns as soon as it shows, before and after it is saved.
     assert!(act(&mut s, Action::Step(-1), now));
     for saved in [false, true] {
         if saved {
             assert!(act(&mut s, Action::Release, now));
             let said = s.menu.status.take().unwrap();
-            assert!(said.text.contains("DLSS") && said.text.contains("Restart required"), "{}", said.text);
+            assert!(said.text.contains("DLSS") && said.text.contains("Reinício necessário"), "{}", said.text);
         }
         for (item, name) in [(kind, "DLSS"), (rate, "2x")] {
             if !saved && item == rate { continue }
-            select(&mut s, Tab::Graphics, item);
+            select(&mut s, Tab::Frames, item);
             let (value, tag, notice, applies, _, status) = shown(&s);
             assert_eq!(value, name);
             let tag = tag.unwrap();
-            assert_eq!((tag.text.as_str(), tag.warn), ("Restart required", true));
-            assert_eq!(applies, "After a restart");
+            assert_eq!((tag.text.as_str(), tag.warn), ("Reinício necessário", true));
+            assert_eq!(applies, "Passa a valer ao reiniciar o jogo.");
             let notice = notice.unwrap();
-            assert!(notice.contains("Unlock frame generation") && notice.contains("pick FSR"), "{notice}");
+            assert!(notice.contains("Desbloquear geração de quadros") && notice.contains("escolha FSR"), "{notice}");
             assert!(status.unwrap().problem);
         }
     }
 
-    // FSR brings it back at once. Above its rate, the row says what runs.
-    select(&mut s, Tab::Graphics, kind);
+    select(&mut s, Tab::Frames, kind);
     assert!(act(&mut s, Action::Step(1), now));
     assert!(act(&mut s, Action::Release, now));
-    select(&mut s, Tab::Graphics, rate);
+    select(&mut s, Tab::Frames, rate);
     assert_eq!(shown(&s).1, None);
     assert!(act(&mut s, Action::Fraction(1.0), now));
     assert!(act(&mut s, Action::Release, now));
     s.menu.frame_gen.running = Some((larp_gpu::dlssfg::Backend::Fsr, 2));
-    select(&mut s, Tab::Graphics, rate);
+    select(&mut s, Tab::Frames, rate);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "2x maximum", "Now"));
-    assert_eq!(notice.unwrap(), "Active at 2x. FSR supports up to 2x.");
+    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "Máx. 2×", "Passa a valer imediatamente."));
+    assert_eq!(notice.unwrap(), "Ativo em 2×. FSR suporta até 2×.");
     let saved = std::fs::read_to_string(&s.path).unwrap();
     assert!(saved.contains("frame_generation = 4x") && saved.contains("frame_generator = fsr"), "{saved}");
 
-    // Back on Auto, with the unlocker loaded at launch, 4x just works.
-    select(&mut s, Tab::Graphics, kind);
+    select(&mut s, Tab::Frames, kind);
     assert!(act(&mut s, Action::Reset, now));
     s.menu.frame_gen.generators[0] = Ok(Cap { most: 4, known: true });
     s.menu.frame_gen.auto = Some(larp_gpu::dlssfg::Backend::Dlss);
-    for (item, name) in [(kind, "Auto (DLSS)"), (rate, "4x")] {
-        select(&mut s, Tab::Graphics, item);
+    for (item, name) in [(kind, "Automático (DLSS)"), (rate, "4x")] {
+        select(&mut s, Tab::Frames, item);
         let (value, tag, notice, applies, ready, _) = shown(&s);
-        assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), (name, None, None, "Now", "DLSS, FSR"));
+        assert_eq!(
+            (value.as_str(), tag, notice, applies.as_str(), ready.as_str()),
+            (name, None, None, "Passa a valer imediatamente.", "DLSS, FSR")
+        );
     }
 
-    // With upscaling off neither row applies now, and nothing is ready.
     s.menu.frame_gen.upscaling = false;
     for item in [kind, rate] {
-        select(&mut s, Tab::Graphics, item);
+        select(&mut s, Tab::Frames, item);
         let (_, tag, notice, applies, ready, _) = shown(&s);
-        assert_eq!((tag.unwrap().text.as_str(), applies.as_str(), ready.as_str()), ("Not running", "With upscaling on", "None"));
+        assert_eq!(
+            (tag.unwrap().text.as_str(), applies.as_str(), ready.as_str()),
+            ("Sem upscaling", "Requer upscaling DLSS, FSR ou XeSS.", "Nenhum")
+        );
         assert!(notice.unwrap().contains("upscaling"));
     }
     std::fs::remove_file(s.path).unwrap();
@@ -1030,11 +1041,37 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
     s.menu.frame_gen = Live { upscaling: true, ..Live::default() };
     s.menu.frame_gen.generators[0] = Err(Blocked::NotInstalled);
     for (key, label) in [("frame_generator", "DLSS"), ("frame_generation", "2x")] {
-        select(&mut s, Tab::Graphics, Item::Option(key));
+        select(&mut s, Tab::Frames, Item::Option(key));
         let v = s.menu.shown.as_ref().unwrap();
         let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
         assert_eq!(row.control, Control::Fixed(label.into()));
-        assert_eq!(row.tag.as_ref().unwrap().text, "Not installed");
-        assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
+        assert_eq!(row.tag.as_ref().unwrap().text, "Não instalado");
+        assert!(v.info.notice.as_ref().unwrap().contains("não está instalada"));
     }
+}
+
+#[test]
+fn reset_tab_confirmation_cancels_with_back_and_resets_only_active_tab() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-reset-tab-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\nfirst_person = on\nupscaler = fsr\n").unwrap();
+    s.file = file::File::parse("[picture]\nfirst_person = on\nupscaler = fsr\n");
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for o in &mut s.opts {
+        o.env = None;
+    }
+    select(&mut s, Tab::Display, Item::Option("first_person"));
+    press(&mut s, RESET_TAB);
+    assert!(s.menu.open && s.menu.ask_reset);
+    assert!(s.menu.shown.as_ref().unwrap().ask_reset.is_some());
+    press(&mut s, BACK);
+    assert!(s.menu.open && !s.menu.ask_reset);
+    assert!(option(&s, "first_person").unwrap().wanted.is_some());
+    press(&mut s, RESET_TAB);
+    press(&mut s, CONFIRM);
+    assert!(s.menu.open && !s.menu.ask_reset);
+    assert_eq!(option(&s, "first_person").unwrap().wanted, None);
+    assert!(option(&s, "upscaler").unwrap().wanted.is_some());
+    std::fs::remove_file(s.path).unwrap();
 }

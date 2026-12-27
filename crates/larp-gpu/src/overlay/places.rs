@@ -277,8 +277,8 @@ fn same_target(old: &SettingsView, new: &SettingsView, point: Point) -> bool {
     // A setting can appear or disappear without changing the number of
     // rows. Reset can also move to another selection at the same position.
     let row = match target {
-        Some(Target::Reset) if old.selected == new.selected => old.selected,
-        Some(Target::Reset) => return false,
+        Some(Target::Reset | Target::OptionChoice(_)) if old.selected == new.selected => old.selected,
+        Some(Target::Reset | Target::OptionChoice(_)) => return false,
         Some(Target::Row(i) | Target::Previous(i) | Target::Next(i) | Target::Switch(i)
             | Target::Slider(i, _) | Target::Press(i)) => i,
         _ => return true,
@@ -343,6 +343,7 @@ mod tests {
                 label: "Shadows".into(), control: Control::Switch(false), changed: false, tag: None,
             })],
             info: Default::default(), status: None, hints: vec![], hover: None,
+            prompt: Default::default(), ask_reset: None,
         };
         let output = Output {
             size: (1901, 1067), percent: 85, opacity: 80, position: PanelPosition::TopLeft,
@@ -352,7 +353,7 @@ mod tests {
             (fit.x as f32 + p.x * fit.scale) / output.size.0 as f32,
             (fit.y as f32 + p.y * fit.scale) / output.size.1 as f32,
         ];
-        let at = (0..640).map(|y| Point::new(100.0, y as f32 + 0.5))
+        let at = (0..1080).map(|y| Point::new(100.0, y as f32 + 0.5))
             .find(|&p| view.target(p) == Some(Target::Row(0))).unwrap();
         show_settings(view.clone());
         assert!(settings_point(cursor(at)).is_none());

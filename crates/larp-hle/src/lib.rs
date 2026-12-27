@@ -16,6 +16,7 @@ mod host;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+pub mod pause_sidebar;
 pub mod population;
 mod registry;
 pub mod rainrange;

@@ -97,11 +97,21 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
     }
     let action = match target {
         Target::Tab(page) => Action::Tab(page),
+        Target::PrevTab => {
+            let count = Tab::ALL.len();
+            Action::Tab((s.menu.page + count - 1) % count)
+        }
+        Target::NextTab => Action::Tab((s.menu.page + 1) % Tab::ALL.len()),
         Target::Close => Action::Close(0),
         Target::Previous(_) => Action::Step(-1),
         Target::Next(_) => Action::Step(1),
         Target::Press(_) | Target::Switch(_) => Action::Press,
+        Target::OptionChoice(idx) => Action::PickChoice(idx),
         Target::Reset => Action::Reset,
+        Target::ResetTab => Action::AskResetTab,
+        Target::ConfirmSelection if s.menu.ask_reset => Action::ConfirmResetTab,
+        Target::ConfirmSelection => Action::Press,
+        Target::CancelReset => Action::CancelResetTab,
         Target::Slider(_, fraction) => {
             s.menu.drag = s.menu.selected().map(|item| Drag::Slider(item, transform));
             Action::Fraction(fraction)

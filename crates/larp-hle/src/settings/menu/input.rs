@@ -67,7 +67,7 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     dirty |= std::mem::take(&mut s.menu.armed);
     if s.menu.rebind.take().is_some() {
         mnk::set_capturing_rebind(false);
-        s.menu.report(Ok(()), "Rebind cancelled.");
+        s.menu.report(Ok(()), "Reatribuição cancelada.");
         dirty = true;
     }
     view::refresh(s, now, dirty);
@@ -185,8 +185,17 @@ fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
 }
 
 fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
+    if menu.ask_reset {
+        if keys & BACK != 0 {
+            return Some(Action::CancelResetTab);
+        }
+        return (keys & CONFIRM != 0).then_some(Action::ConfirmResetTab);
+    }
     if keys & BACK != 0 {
         return Some(Action::Close(BACK_SOURCES));
+    }
+    if keys & RESET_TAB != 0 {
+        return Some(Action::AskResetTab);
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
         let count = Tab::ALL.len();
@@ -230,10 +239,10 @@ fn capture(s: &mut State, escape: bool, confirming: bool, raw_vks: &[u8]) -> boo
     s.menu.rebind = None;
     s.menu.repeat = None;
     if vk == 0x1b {
-        s.menu.report(Ok(()), "Rebind cancelled.");
+        s.menu.report(Ok(()), "Reatribuição cancelada.");
     } else {
         let binding = (vk != 0x2e).then_some(vk);
-        let message = if binding.is_some() { "Key bound." } else { "Binding cleared." };
+        let message = if binding.is_some() { "Tecla atribuída." } else { "Atalho removido." };
         s.menu.report(controls::bind(index, binding), message);
     }
     true
@@ -245,6 +254,7 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     let menu = &mut s.menu;
     menu.open = false;
     menu.armed = false;
+    menu.ask_reset = false;
     menu.drag = None;
     menu.hover = None;
     menu.shown = None;

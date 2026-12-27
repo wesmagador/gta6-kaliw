@@ -310,8 +310,8 @@ mod tests {
                          PanelPosition::BottomLeft, PanelPosition::BottomRight] {
             let hud = |size, zoom| raster(size, fit::corner(screen, size, zoom, position).unwrap());
             assert!(hud(full, 100).intersects(&large));
-            assert!(!hud(full, 100).intersects(&small));
-            assert!(!hud(compact, 75).intersects(&large));
+            assert!(hud(full, 100).intersects(&small));
+            assert!(!hud(compact, 75).intersects(&small));
         }
         assert_eq!(PLACES.last(), Some(&Place::Middle));
     }

@@ -3,15 +3,18 @@
 //! A theme may also be a full launcher theme string. The same scale applies to every view.
 
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
-use larp_overlay::settings::{Control, Info, Row, Setting, Status, Tag};
+use larp_overlay::settings::{Control, Info, InputPrompt, ResetPrompt, Row, Setting, Status, Tag};
 use larp_overlay::{KeyHint, Limiter, Notice, PerfView, Picture, Pool, SettingsView, Theme, Vram};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-const VERSION: &str = "0.7.8-beta.4";
-const TABS: [&str; 5] = ["Graphics", "Display", "Controls", "Key bindings", "Advanced"];
+const VERSION: &str = "0.8.1";
+const TABS: [&str; 8] = [
+    "TELA", "CONTROLES", "ATALHOS", "HUD E ESTATÍSTICAS",
+    "MEMÓRIA", "UPSCALING", "QUADROS", "QUALIDADE",
+];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -123,39 +126,54 @@ fn main() -> Result<(), Box<dyn Error>> {
     perf.full = Some(Box::new(full));
     save("f9-everything", perf.draw(&theme, scale))?;
 
-    for (tab, name) in TABS.iter().enumerate() {
-        let file = format!("f10-{}", name.to_lowercase().replace(' ', "-"));
-        save(&file, settings(tab).draw(&theme, scale))?;
+    for (tab, name) in [(0, "tela"), (5, "upscaling"), (6, "quadros"), (7, "qualidade")] {
+        save(&format!("f10-{name}"), settings(tab).draw(&theme, scale))?;
     }
+    let mut modal = settings(6);
+    modal.ask_reset = Some(ResetPrompt {
+        title: "REDEFINIR ABA?".into(),
+        body: "Restaurar todas as opções desta aba para os valores padrão?".into(),
+        yes: "SIM".into(),
+        no: "NÃO".into(),
+    });
+    save("f10-reset-modal", modal.draw(&theme, scale))?;
     save("f10-graphics-blocked", blocked_frame_generation().draw(&theme, scale))?;
     Ok(())
 }
 
-/// DLSS frame generation picked in a session that did not load it, with the
-/// longest advice F10 gives.
+/// DLSS frame generation picked in a session that did not load it.
 fn blocked_frame_generation() -> SettingsView {
-    let mut view = settings(0);
+    let mut view = settings(6);
     let selected = view.rows.iter()
-        .position(|row| matches!(row, Row::Setting(s) if s.label == "Frame generation")).unwrap();
-    view.rows.insert(selected + 1, step("Frame generation type", "DLSS", 1, 4));
-    for (row, value) in [(selected, "4x"), (selected + 1, "DLSS")] {
+        .position(|row| matches!(row, Row::Setting(s) if s.label == "Geração de quadros")).unwrap();
+    if let Some(pos) = view.rows.iter().position(|row| matches!(row, Row::Setting(s) if s.label == "Gerador de quadros")) {
+        view.rows[pos] = step("Gerador de quadros", "DLSS", 1, 4);
+        view.selected = pos;
+    } else {
+        view.rows.insert(selected + 1, step("Gerador de quadros", "DLSS", 1, 4));
+        view.selected = selected + 1;
+    }
+    let gen_row = view.selected;
+    for (row, value) in [(selected, "4×"), (gen_row, "DLSS")] {
         let Row::Setting(setting) = &mut view.rows[row] else { unreachable!() };
         setting.control = Control::Stepper { value: value.into(), index: 1, count: 4 };
         setting.changed = true;
-        setting.tag = Some(Tag { text: "Restart required".into(), warn: true });
+        setting.tag = Some(Tag { text: "Reinício necessário".into(), warn: true });
     }
-    view.selected = selected + 1;
     view.info = Info {
-        title: "Frame generation type".into(),
-        notice: Some("DLSS was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation \
-                      or DLSS INT8 in the launcher, then restart the game. To use frame generation now, pick FSR.".into()),
-        about: "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the \
-                launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart.".into(),
-        facts: [("Applies", "After a restart"), ("Generating now", "Off"), ("Ready now", "FSR"), ("Default", "Auto (FSR)")]
+        title: "Gerador de quadros".into(),
+        notice: Some("O DLSS não foi carregado ao iniciar o jogo. Em RTX 20 e 30, ative Desbloquear geração de quadros \
+                      ou DLSS INT8 no launcher e reinicie o jogo. Para usar agora, escolha FSR.".into()),
+        about: "DLSS funciona em RTX 40 e 50. FSR e XeSS geram 2× em GPUs NVIDIA e AMD. XeSS aplica ao reiniciar.".into(),
+        facts: [("Aplica", "Após reiniciar"), ("Gerando agora", "Desativado"), ("Prontos agora", "FSR"), ("Padrão", "Automático (FSR)")]
             .map(|(name, value)| (name.into(), value.into())).into(),
+        default_label: Some("Padrão (Camada): Automático (FSR)".into()),
+        options: vec![("Automático (FSR)".into(), false), ("DLSS".into(), true), ("FSR".into(), false), ("XeSS".into(), false)],
+        apply_note: Some("Passa a valer ao reiniciar o jogo.".into()),
+        footnote: Some("Padrão: o valor que a camada escolhe (entre parênteses).".into()),
         reset: true,
     };
-    view.status = Some(Status { text: "Frame generation is not running.".into(), problem: true });
+    view.status = Some(Status { text: "Geração de quadros não está ativa.".into(), problem: true });
     view
 }
 
@@ -235,135 +253,93 @@ fn slider(label: &str, value: &str, fraction: f32) -> Row {
     setting(label, Control::Slider { value: value.into(), fraction })
 }
 
-fn key(label: &str, text: &str) -> Row {
-    setting(label, Control::Key { text: text.into(), listening: false })
-}
-
 fn settings(tab: usize) -> SettingsView {
     use Control::{Fixed, Switch};
-    let (rows, about, applies, default) = match TABS[tab] {
-        "Graphics" => (
+    let (rows, title, about, default_label, options, apply_note) = match TABS[tab] {
+        "TELA" => (
             vec![
-                group("Image quality"),
+                group("SAÍDA DE VÍDEO"),
+                step("Modo de tela", "Sem bordas", 1, 2),
+                setting("Resolução", Fixed("1920×1080".into())),
+                step("Limite de FPS", "60", 3, 5),
+                group("BRILHO E HDR"),
+                slider("Gama", "15", 0.5),
+                setting("HDR", Switch(false)),
+                group("CÂMERA"),
+                setting("Primeira pessoa", Switch(false)),
+            ],
+            "Modo de tela",
+            "Alt+Enter alterna entre janela e sem bordas enquanto você joga.",
+            "Padrão (Camada): Sem bordas",
+            vec![("Janela".into(), false), ("Sem bordas".into(), true)],
+            "Passa a valer imediatamente.",
+        ),
+        "UPSCALING" => (
+            vec![
+                group("UPSCALER"),
                 step("Upscaling", "DLSS", 1, 4),
-                step("Upscaling mode", "Quality", 3, 6),
+                step("Modo de upscaling", "Qualidade", 3, 6),
                 Row::Setting(Setting {
-                    label: "Sharpness".into(),
+                    label: "Nitidez".into(),
                     control: Control::Slider { value: "0.2".into(), fraction: 0.2 },
                     changed: true,
                     tag: None,
                 }),
-                step("Sharpening filter", "RCAS", 0, 3),
+                step("Filtro de nitidez", "RCAS", 0, 3),
+                group("RAY TRACING E IA"),
                 setting("Ray Reconstruction", Switch(false)),
-                group("Smoothness and response"),
-                step("Frame generation", "Off", 0, 4),
-                step("NVIDIA Reflex", "On", 1, 3),
-                setting("Reflex Frame Warp", Switch(false)),
-                group("Detail"),
-                step("Texture quality", "Full", 2, 3),
-                slider("Draw distance", "100%", 0.8),
-                slider("Pedestrian density", "100%", 0.8),
-                slider("Traffic density", "100%", 0.8),
+                setting("Renderização Neural", Switch(false)),
             ],
-            "Renders below your screen's resolution and rebuilds a sharp picture from it. \
-             TAAU is the game's own upscaler. DLSS needs an RTX GPU.",
-            "Now, the picture resets once", "DLSS",
+            "Upscaling",
+            "Reconstrói uma imagem nítida a partir de menos pixels. TAAU é o upscaler nativo do jogo. DLSS requer GPU RTX.",
+            "Padrão (Camada): DLSS",
+            vec![("TAAU".into(), false), ("DLSS".into(), true), ("FSR".into(), false), ("XeSS".into(), false)],
+            "Passa a valer imediatamente (reinicia o quadro uma vez).",
         ),
-        "Display" => (
+        "QUADROS" => (
             vec![
-                group("Screen"),
-                step("Display mode", "Borderless", 1, 2),
-                setting("Resolution", Fixed("1920×1080".into())),
-                step("Frame rate limit", "120", 4, 5),
-                group("Brightness and HDR"),
-                slider("Gamma", "15", 0.5),
-                setting("HDR", Switch(false)),
-                group("Camera"),
-                setting("First-person view", Switch(false)),
-                group("Overlays"),
-                step("Performance overlay size", "100%", 1, 5),
-                step("Performance alerts", "Auto", 1, 3),
+                group("GERAÇÃO DE QUADROS"),
+                step("Geração de quadros", "desativado", 0, 4),
+                step("Gerador de quadros", "FSR", 2, 4),
+                group("LATÊNCIA"),
+                setting("Reflex Frame Warp", Switch(true)),
+                step("NVIDIA Reflex", "boost", 2, 3),
             ],
-            "Alt+Enter switches between them while you play.", "Now", "Borderless",
+            "Geração de quadros",
+            "Quadros gerados entre os quadros do jogo: um, dois ou três para cada quadro (2× a 4×; o FSR cria um). Requer upscaling DLSS, FSR ou XeSS.",
+            "Padrão (Camada): desativado",
+            vec![("desativado".into(), true), ("2×".into(), false), ("3×".into(), false), ("4×".into(), false)],
+            "Passa a valer imediatamente.",
         ),
-        "Controls" => (
+        _ => (
             vec![
-                group("Mouse"),
-                slider("Aim sensitivity", "0.0020", 0.5),
-                slider("Weapon wheel sensitivity", "0.135", 3.0 / 7.0),
-                setting("Invert Y axis", Switch(false)),
-                setting("Scroll wheel switches weapons", Switch(true)),
-                group("Keyboard"),
-                step("Sprint input", "Tap", 0, 4),
-                setting("Extra PC keys", Switch(true)),
-                setting("Match controller layout", Switch(true)),
-                step("Button icons", "Auto", 0, 4),
-                group("Driving"),
-                setting("Keyboard vehicle controls", Switch(true)),
-                step("Camera auto-center", "Auto", 1, 3),
-                group("Controller"),
-                slider("Left stick sensitivity", "100%", 6.0 / 11.0),
-                step("Left stick response", "Linear", 0, 2),
+                group("DETALHES E DENSIDADE"),
+                step("Qualidade de texturas", "Completa", 2, 3),
+                slider("Distância de desenho", "100%", 0.8),
+                slider("Densidade de pedestres", "100%", 0.8),
+                slider("Densidade de tráfego", "100%", 0.8),
+                group("EFEITOS DE TELA"),
+                setting("Desfoque de movimento", Switch(false)),
+                setting("Profundidade de campo", Switch(true)),
+                setting("Correção da chuva", Switch(true)),
             ],
-            "The [ and ] keys also change this while you play.", "Now", "0.0020",
+            "Qualidade de texturas",
+            "Reduza esta opção primeiro se ficar sem VRAM. Cada nível abaixo reduz pela metade a resolução das texturas transmitidas.",
+            "Padrão (Camada): Completa",
+            vec![("Um quarto".into(), false), ("Metade".into(), false), ("Completa".into(), true)],
+            "Passa a valer ao reiniciar o jogo.",
         ),
-        "Key bindings" => (
-            vec![
-                group("On foot"),
-                key("Move forward", "W"),
-                key("Move backward", "S"),
-                key("Move left", "A"),
-                key("Move right", "D"),
-                key("Sprint / Confirm", "Shift, Enter"),
-                key("Jump / Climb", "Space, X"),
-                key("Crouch", "Ctrl"),
-                key("Look behind", "C, Mouse3"),
-                key("Dive underwater", "Ctrl"),
-                group("Combat"),
-                key("Fire", "Mouse1"),
-                key("Aim", "Mouse2"),
-                key("Reload / Cancel", "R, Backspace"),
-                key("Weapon wheel", "Tab"),
-                key("Take cover", "Q, Mouse5"),
-                group("Defaults"),
-                setting("Reset mouse and keyboard", Control::Button("Reset".into())),
-            ],
-            "Also accelerates. Click the key, then press the new one. Esc cancels.", "Now", "W",
-        ),
-        "Advanced" => (
-            vec![
-                group("Rendering"),
-                step("Temporal anti-aliasing", "1", 1, 3),
-                step("Motion blur strength", "1", 3, 6),
-                Row::Heading {
-                    title: "Engine overrides".into(),
-                    note: Some("Console settings that were never tested on PC. Some do nothing, \
-                                and some can break the picture.".into()),
-                    major: true,
-                },
-                group("Shadows and ray tracing"),
-                step("Sun shadows", "2", 2, 4),
-                step("Local light shadows", "2", 2, 4),
-                setting("Ray-traced sun shadows", Switch(true)),
-                group("Lighting and fog"),
-                step("Global illumination", "2", 2, 4),
-                step("Fog and light shafts", "2", 2, 4),
-                group("Water and reflections"),
-                step("Water", "2", 2, 4),
-                step("Reflections", "2", 2, 4),
-                step("Mirrors", "2", 2, 4),
-            ],
-            "Smooths jagged edges by blending several frames.", "Now", "1",
-        ),
-        _ => unreachable!(),
     };
-    let Row::Setting(first) = &rows[1] else { unreachable!() };
     let info = Info {
-        title: first.label.clone(),
+        title: title.into(),
         notice: None,
         about: about.into(),
-        facts: vec![("Applies".into(), applies.into()), ("Default".into(), default.into())],
-        reset: false,
+        facts: vec![],
+        default_label: Some(default_label.into()),
+        options,
+        apply_note: Some(apply_note.into()),
+        footnote: Some("Padrão: o valor que a camada escolhe (entre parênteses).".into()),
+        reset: true,
     };
     SettingsView {
         version: VERSION.into(),
@@ -377,11 +353,10 @@ fn settings(tab: usize) -> SettingsView {
         scroll: 0.0,
         info,
         status: None,
-        hints: vec![
-            hint(&["↑", "↓"], "Move"), hint(&["←", "→"], "Change"),
-            hint(&["Tab"], "Next tab"), hint(&["F10"], "Hide"),
-        ],
+        hints: vec![],
         hover: None,
+        prompt: InputPrompt::Xbox,
+        ask_reset: None,
     }
 }
 
@@ -397,13 +372,28 @@ fn png(path: &Path, picture: &Picture) -> io::Result<()> {
     let mut data = vec![0x78, 0x01]; // zlib, no compression
     let mut row = Vec::with_capacity(1 + picture.width as usize * 4);
     let (mut a, mut b) = (1u32, 0u32);
-    for (y, pixels) in picture.pixels.chunks_exact(picture.width as usize).enumerate() {
+    let width = picture.width as usize;
+    for (y, (pixels, alphas)) in picture.pixels.chunks_exact(width).zip(picture.alpha.chunks_exact(width)).enumerate() {
         row.clear();
         row.push(0);
         let span = picture.span(y as u32);
-        for (x, rgb) in pixels.iter().enumerate() {
-            row.extend_from_slice(rgb);
-            row.push(if span.contains(&(x as u32)) { 255 } else { 0 });
+        for (x, (&rgb, &alpha)) in pixels.iter().zip(alphas).enumerate() {
+            let alpha = if span.contains(&(x as u32)) { alpha } else { 0 };
+            if alpha == 0 {
+                row.extend_from_slice(&[0, 0, 0, 0]);
+            } else if alpha == 255 {
+                row.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            } else {
+                // Composite over a dark pause-screen backdrop so previews stay legible.
+                let inv = u16::from(255 - alpha);
+                let bg = [18u16, 16, 22];
+                row.extend_from_slice(&[
+                    (u16::from(rgb[0]) + (bg[0] * inv + 127) / 255).min(255) as u8,
+                    (u16::from(rgb[1]) + (bg[1] * inv + 127) / 255).min(255) as u8,
+                    (u16::from(rgb[2]) + (bg[2] * inv + 127) / 255).min(255) as u8,
+                    255,
+                ]);
+            }
         }
         for &byte in &row {
             a = (a + u32::from(byte)) % 65521;

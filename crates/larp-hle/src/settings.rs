@@ -42,8 +42,8 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 pub(crate) use menu::first_binding_row;
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend};
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET_TAB, RIGHT, TOGGLE, UP,
+    input, input_with_keys,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -169,9 +169,23 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Lock-free copy of `State::applied` for `pause_sidebar::maybe_chain`.
+static APPLIED: AtomicBool = AtomicBool::new(false);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_applied() -> bool {
+    APPLIED.load(Ordering::Acquire)
+}
+
+/// Opens the settings overlay directly from GTA VI's native Pause Menu sidebar.
+/// Sets `held = !0` so the activating Enter/A press never edits the first row.
+pub fn open_from_pause() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    menu::open_from_pause(s);
+}
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
@@ -1014,6 +1028,9 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first {
+        APPLIED.store(true, Ordering::Release);
+    }
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -1886,7 +1903,9 @@ mod tests {
         };
         press(TOGGLE);
         press(NEXT_PAGE);
-        press(UP); // Wrap to performance alerts at the bottom of Display.
+        press(NEXT_PAGE);
+        press(NEXT_PAGE);
+        press(UP); // Wrap to performance alerts at the bottom of HUD E ESTATÍSTICAS.
         for (action, label, mode) in [
             (LEFT, "auto", Mode::Auto),
             (LEFT, "off", Mode::Off),
@@ -1945,6 +1964,8 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
+        press(NEXT_PAGE);
+        press(NEXT_PAGE);
         press(NEXT_PAGE);
         press(UP);
         press(UP); // Overlay opacity
@@ -2167,11 +2188,13 @@ mod tests {
         let contents = "[picture]\nray_reconstruction = off\n";
         let off = parse(def, "off").unwrap();
         let on = parse(def, "on").unwrap();
+        let mut initial_menu = menu::Menu::default();
+        initial_menu.page = 5; // Tab::Upscaling
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
             opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
-            menu: menu::Menu::default(),
+            menu: initial_menu,
             manager: None,
             live: false,
             applied: false,

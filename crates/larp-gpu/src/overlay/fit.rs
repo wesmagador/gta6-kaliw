@@ -30,13 +30,13 @@ pub(super) fn settings((width, height): (u32, u32), percent: u32) -> Option<Fit>
     if width == 0 || height == 0 {
         return None;
     }
-    // Fit the whole design to a 1600 x 900 reference frame. The same
-    // transform drives glyph rasterization and inverse pointer mapping.
-    let base = (width as f32 / 1600.0).min(height as f32 / 900.0);
-    let margin = (12.0 * base).round() as u32;
+    // Full-screen 1920 x 1080 GTA VI pause-menu design. At 100% on any 16:9
+    // display it fills the viewport edge-to-edge; the same transform drives
+    // glyph rasterization and inverse pointer mapping.
+    let base = (width as f32 / SIZE.width).min(height as f32 / SIZE.height);
     let scale = (base * (percent.clamp(75, 115) as f32 / 100.0))
-        .min((width - 2 * margin) as f32 / SIZE.width)
-        .min((height - 2 * margin) as f32 / SIZE.height);
+        .min(width as f32 / SIZE.width)
+        .min(height as f32 / SIZE.height);
     let x = (width - (SIZE.width * scale).round().max(1.0) as u32) / 2;
     let y = (height - (SIZE.height * scale).round().max(1.0) as u32) / 2;
     Some(Fit { x, y, scale, most: SIZE.width })
@@ -145,9 +145,9 @@ mod tests {
         });
         let graph = view.size();
         for (output, menu, hud, with_graph, banner) in [
-            ((1920, 1080), (1272, 756), (269, 114), (269, 173), (384, 86)),
-            ((2560, 1440), (1696, 1008), (358, 152), (358, 230), (512, 115)),
-            ((3840, 2160), (2544, 1512), (538, 228), (538, 346), (768, 173)),
+            ((1920, 1080), (1920, 1080), (269, 114), (269, 173), (384, 86)),
+            ((2560, 1440), (2560, 1440), (358, 152), (358, 230), (512, 115)),
+            ((3840, 2160), (3840, 2160), (538, 228), (538, 346), (768, 173)),
         ] {
             let pixels = |size: Size, fit: Fit| {
                 ((size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)
@@ -192,8 +192,8 @@ mod tests {
         ] {
             for percent in [75, 100, 115] {
                 let panel = settings(output, percent).unwrap();
-                let base = (output.0 as f32 / 1600.0).min(output.1 as f32 / 900.0);
-                assert_eq!(panel.scale, base * (percent as f32 / 100.0));
+                let base = (output.0 as f32 / SIZE.width).min(output.1 as f32 / SIZE.height);
+                assert_eq!(panel.scale, (base * (percent as f32 / 100.0)).min(base));
                 let w = (SIZE.width * panel.scale).round() as u32;
                 let h = (SIZE.height * panel.scale).round() as u32;
                 assert!(w + 2 * panel.x <= output.0 && w + 2 * panel.x + 1 >= output.0);
@@ -206,7 +206,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(settings((3440, 1440), 100).unwrap().scale, 1.6);
+        let wide = settings((3440, 1440), 100).unwrap();
+        assert!((wide.scale - 1440.0 / 1080.0).abs() < 1e-4);
     }
 
     #[test]

@@ -30,11 +30,17 @@ pub struct TextStyle {
     pub face: Face,
     /// The em size, in design units.
     pub size: f32,
+    /// Horizontal width percentage (100 = normal, 76 = condensed display).
+    pub condense: u8,
 }
 
 impl TextStyle {
     pub const fn new(face: Face, size: f32) -> Self {
-        Self { face, size }
+        Self { face, size, condense: 100 }
+    }
+
+    pub const fn condensed(face: Face, size: f32, condense: u8) -> Self {
+        Self { face, size, condense }
     }
 }
 
@@ -70,6 +76,7 @@ enum Mark {
 struct Pen {
     font: &'static FontRef<'static>,
     unit: f32,
+    xscale: f32,
     tracking: f32,
     previous: Option<GlyphId>,
     advance: f32,
@@ -80,6 +87,7 @@ impl Pen {
         Self {
             font: style.face.font(),
             unit: style.size.max(0.0) / EM,
+            xscale: f32::from(style.condense.clamp(40, 150)) / 100.0,
             tracking: if style.face == Face::ItalicBlack { -0.01 * EM } else { 0.0 },
             previous: None,
             advance: 0.0,
@@ -87,7 +95,7 @@ impl Pen {
     }
 
     fn width(&self) -> f32 {
-        self.advance * self.unit
+        self.advance * self.unit * self.xscale
     }
 
     fn push(&mut self, c: char) -> (Mark, f32) {
@@ -188,6 +196,7 @@ pub fn baseline(middle: f32, style: TextStyle) -> f32 {
 struct Key {
     face: Face,
     size_bits: u32,
+    condense: u8,
     glyph: GlyphId,
     quarter: u8,
 }
@@ -205,7 +214,11 @@ impl Mask {
         let font = key.face.font();
         // ab_glyph's scale is ascent minus descent, not the em size.
         let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / EM;
-        let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
+        let px_scale = ab_glyph::PxScale {
+            x: scale * (f32::from(key.condense) / 100.0),
+            y: scale,
+        };
+        let glyph = key.glyph.with_scale_and_position(px_scale, point(f32::from(key.quarter) * 0.25, 0.0));
         let Some(outline) = font.outline_glyph(glyph) else {
             return Self::default(); // Spaces.
         };
@@ -305,6 +318,7 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
                     let key = Key {
                         face: style.face,
                         size_bits: pixels.to_bits(),
+                        condense: style.condense.clamp(40, 150),
                         glyph,
                         quarter: quarters.rem_euclid(4) as u8,
                     };

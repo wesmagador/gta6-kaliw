@@ -66,6 +66,7 @@ impl Steps {
         let last = self.order.len().checked_sub(1)?;
         let index = match action {
             Action::Fraction(f) => (f.clamp(0.0, 1.0) * last as f32).round() as usize,
+            Action::PickChoice(idx) if idx <= last => idx,
             Action::Press if switch => usize::from(self.at == Some(0)),
             Action::Step(d) => self.at.map_or(0, |at| at.saturating_add_signed(d as isize).min(last)),
             _ => return None,
@@ -102,7 +103,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
                 return false;
             }
             if s.menu.armed {
-                s.menu.report(controls::reset(Id::ResetDefaults), "Mouse and keyboard reset.");
+                s.menu.report(controls::reset(Id::ResetDefaults), "Mouse e teclado restaurados.");
             }
             s.menu.armed = !s.menu.armed;
             return true;
@@ -142,11 +143,56 @@ pub(super) fn flush(s: &mut State) -> bool {
     s.menu.status.as_ref().is_none_or(|s| !s.problem)
 }
 
+/// Resets every changeable option and control in the active tab to default.
+pub(super) fn reset_tab(s: &mut State) {
+    s.menu.pending = None;
+    let items: Vec<Item> = s.menu.items.iter().filter_map(|&i| i).collect();
+    let mut count = 0usize;
+    let mut failed = false;
+    for item in items {
+        match item {
+            Item::Option(key) => {
+                if let Some(o) = s.opts.iter().position(|o| o.def.key == key)
+                    && s.opts[o].env.is_none()
+                    && !s.opts[o].def.at_launch()
+                    && s.opts[o].wanted.is_some()
+                {
+                    change(s, o, None);
+                    if s.menu.status.as_ref().is_some_and(|st| st.problem) {
+                        failed = true;
+                        break;
+                    }
+                    count += 1;
+                }
+            }
+            Item::Control(id) if id != Id::ResetDefaults => {
+                if controls::fixed(id).is_none() && !controls::is_default(id) {
+                    if let Err(err) = controls::reset(id) {
+                        s.menu.report(Err(err), "");
+                        failed = true;
+                        break;
+                    }
+                    count += 1;
+                }
+            }
+            Item::Control(_) => {}
+        }
+    }
+    if !failed {
+        let msg = if count == 0 {
+            "Esta aba já está no padrão.".into()
+        } else {
+            format!("Aba redefinida ({count} ajustes restaurados).")
+        };
+        s.menu.report(Ok(()), &msg);
+    }
+}
+
 fn commit(s: &mut State, item: Item, index: Pick) {
     match item {
         Item::Control(id) => {
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));
-            s.menu.report(result, &format!("{} saved.", controls::words(id).0));
+            s.menu.report(result, &format!("{} salvo.", controls::words(id).0));
         }
         Item::Option(key) => {
             let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return };
@@ -182,7 +228,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         if previews(def) {
             ours(def, opt.written());
         }
-        s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
+        s.menu.report(Err("Não foi possível salvar settings.ini. Verifique as permissões do arquivo.".into()), "");
         tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
         return;
     }
@@ -190,11 +236,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let value = to.map_or_else(|| "Padrão".into(), |i| catalog::choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({tag})"),
-        None if later => ", from the next start".into(),
+        None if later => ", ao reiniciar".into(),
         None => String::new(),
     };
     s.menu.report(Ok(()), &format!("{label}: {value}{suffix}"));

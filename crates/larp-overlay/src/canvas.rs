@@ -113,6 +113,158 @@ impl Canvas {
         }
     }
 
+    /// A canvas filled with a smooth 4-corner bilinear gradient premultiplied
+    /// by `percent` opacity (40..=100).
+    pub fn plum_backdrop(
+        size: Size,
+        scale: f32,
+        percent: u32,
+        tl: Rgb,
+        bl: Rgb,
+        tr: Rgb,
+        br: Rgb,
+    ) -> Self {
+        let mut canvas = Self::panel(size, scale, tl, percent);
+        let (w, h) = (canvas.width as usize, canvas.height as usize);
+        if w == 0 || h == 0 {
+            return canvas;
+        }
+        let fx = (w.saturating_sub(1)).max(1) as f32;
+        let fy = (h.saturating_sub(1)).max(1) as f32;
+        let opacity = canvas.opacity;
+        for y in 0..h {
+            let ty = y as f32 / fy;
+            let left = tl.mix(bl, ty);
+            let right = tr.mix(br, ty);
+            let row = y * w;
+            for x in 0..w {
+                let col = left.mix(right, x as f32 / fx);
+                canvas.pixels[row + x] = premultiply(col, opacity);
+            }
+        }
+        canvas
+    }
+
+    /// An opaque horizontal linear gradient from `left` to `right`.
+    pub fn h_gradient(&mut self, rect: Rect, left: Rgb, right: Rgb) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        if ![l, r, t, b].iter().all(|v| v.is_finite()) || l >= r || t >= b {
+            return;
+        }
+        let span = (r - l).max(1.0);
+        let y0 = self.rows.start.max(t.floor() as i32);
+        let y1 = self.rows.end.min(b.ceil() as i32);
+        let x0 = self.columns.start.max(l.floor() as i32);
+        let x1 = self.columns.end.min(r.ceil() as i32);
+        for y in y0..y1 {
+            let vy = overlap(t, b, y as f32);
+            let row = y as usize * self.width as usize;
+            for x in x0..x1 {
+                let vx = overlap(l, r, x as f32);
+                let cov = vx * vy;
+                let tcol = ((x as f32 + 0.5 - l) / span).clamp(0.0, 1.0);
+                let col = left.mix(right, tcol);
+                paint(&mut self.pixels[row + x as usize], &mut self.alpha[row + x as usize], col, 255, cov);
+            }
+        }
+    }
+
+    /// Porter-Duff src-over translucent tint rectangle (preserves premultiplied alpha).
+    pub fn tint_rect(&mut self, rect: Rect, radius: f32, colour: Rgb, cover: f32) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        if ![l, r, t, b, radius, cover].iter().all(|v| v.is_finite()) || l >= r || t >= b || cover <= 0.0 {
+            return;
+        }
+        let cover = cover.min(1.0);
+        let radius = (radius * s).max(0.0).min((r - l) * 0.5).min((b - t) * 0.5);
+        let y0 = self.rows.start.max(t.floor() as i32);
+        let y1 = self.rows.end.min(b.ceil() as i32);
+        let x0 = self.columns.start.max(l.floor() as i32);
+        let x1 = self.columns.end.min(r.ceil() as i32);
+        for y in y0..y1 {
+            let py = y as f32;
+            let vy = overlap(t, b, py);
+            let dy = (t + radius - py - 0.5).max(py + 0.5 - (b - radius));
+            let row = y as usize * self.width as usize;
+            for x in x0..x1 {
+                let px = x as f32;
+                let dx = (l + radius - px - 0.5).max(px + 0.5 - (r - radius));
+                let edge = if dx > 0.0 && dy > 0.0 && radius > 0.0 {
+                    (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0)
+                } else {
+                    vy * overlap(l, r, px)
+                };
+                if edge <= 0.0 {
+                    continue;
+                }
+                let src_a = cover * edge;
+                let inv = 1.0 - src_a;
+                let i = row + x as usize;
+                let old_a = f32::from(self.alpha[i]) / 255.0;
+                let out_a = (src_a + old_a * inv).clamp(0.0, 1.0);
+                let out_rgb = std::array::from_fn(|k| {
+                    let old_p = f32::from(self.pixels[i][k]);
+                    let src_p = f32::from(colour.0[k]) * src_a;
+                    (src_p + old_p * inv).round().clamp(0.0, out_a * 255.0) as u8
+                });
+                self.pixels[i] = out_rgb;
+                self.alpha[i] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// A `/` leaning parallelogram tab (top leaned right by `slant/2`, bottom left by `slant/2`).
+    /// When `solid` is true, covered pixels become opaque (`alpha = 255`); otherwise src-over tint.
+    pub fn slanted_tab(&mut self, rect: Rect, slant: f32, colour: Rgb, cover: f32, solid: bool) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        let slant_px = slant * s;
+        if ![l, r, t, b, slant_px, cover].iter().all(|v| v.is_finite()) || l >= r || t >= b || cover <= 0.0 {
+            return;
+        }
+        let h = (b - t).max(1.0);
+        let half = slant_px.abs() * 0.5;
+        let y0 = self.rows.start.max(t.floor() as i32);
+        let y1 = self.rows.end.min(b.ceil() as i32);
+        let x0 = self.columns.start.max((l - half - 1.0).floor() as i32);
+        let x1 = self.columns.end.min((r + half + 1.0).ceil() as i32);
+        let cover = cover.min(1.0);
+        for y in y0..y1 {
+            let py = y as f32;
+            let vy = overlap(t, b, py);
+            let off = slant_px * ((py + 0.5 - t) / h - 0.5);
+            let left = l - off;
+            let right = r - off;
+            let row = y as usize * self.width as usize;
+            for x in x0..x1 {
+                let edge = vy * overlap(left, right, x as f32);
+                if edge <= 0.0 {
+                    continue;
+                }
+                let i = row + x as usize;
+                if solid {
+                    paint(&mut self.pixels[i], &mut self.alpha[i], colour, 255, edge * cover);
+                } else {
+                    let src_a = cover * edge;
+                    let inv = 1.0 - src_a;
+                    let old_a = f32::from(self.alpha[i]) / 255.0;
+                    let out_a = (src_a + old_a * inv).clamp(0.0, 1.0);
+                    self.pixels[i] = std::array::from_fn(|k| {
+                        (f32::from(colour.0[k]) * src_a + f32::from(self.pixels[i][k]) * inv)
+                            .round()
+                            .clamp(0.0, out_a * 255.0) as u8
+                    });
+                    self.alpha[i] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }

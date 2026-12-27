@@ -42,6 +42,7 @@ pub(crate) const PAD_BACK: u32 = 0x400;
 pub(crate) const BACK_PADS: usize = 5;
 pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
 pub(crate) const RESET: u32 = SCRIPT_BACK << 1;
+pub const RESET_TAB: u32 = RESET << 1;
 const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,11 +92,12 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    page: usize,
+    pub(super) page: usize,
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
     rebind: Option<Rebind>,
     armed: bool,
+    ask_reset: bool,
     held: u32,
     back_ids: [u64; BACK_PADS],
     repeat: Option<(u32, Instant)>,
@@ -142,12 +144,27 @@ enum Action {
     Select(Item),
     Tab(usize),
     Step(i32),
+    PickChoice(usize),
     Press,
     Fraction(f32),
     Reset,
+    AskResetTab,
+    ConfirmResetTab,
+    CancelResetTab,
     Scroll(f32),
     Release,
     Close(u32),
+}
+
+pub(super) fn open_from_pause(s: &mut State) {
+    s.menu.open = true;
+    s.menu.swallow = None;
+    s.menu.ask_reset = false;
+    // Prevent the activating Enter/A press from editing the first row.
+    s.menu.held = !0;
+    s.menu.repeat = None;
+    pointer::set_open(true);
+    view::refresh(s, Instant::now(), true);
 }
 
 fn act(s: &mut State, action: Action, now: Instant) -> bool {
@@ -155,6 +172,25 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
         Action::Close(sources) => {
             change::flush(s);
             input::close(s, sources, now);
+        }
+        Action::AskResetTab => {
+            if !change::flush(s) {
+                return true;
+            }
+            s.menu.ask_reset = true;
+            s.menu.hover = None;
+        }
+        Action::CancelResetTab => {
+            if !s.menu.ask_reset {
+                return false;
+            }
+            s.menu.ask_reset = false;
+            s.menu.hover = None;
+        }
+        Action::ConfirmResetTab => {
+            s.menu.ask_reset = false;
+            s.menu.hover = None;
+            change::reset_tab(s);
         }
         Action::Tab(page) => {
             if s.menu.page == page {

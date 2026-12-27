@@ -490,9 +490,9 @@ fn alert_key_waits_for_the_settings_menu() {
     // F10 open: F11 is the menu's (its key rebinding hears it), never
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
-    // Tab three times to Key bindings, then move to the first binding and press Enter.
+    // Tab twice to ATALHOS (Key bindings), then move to the first binding and press Enter.
     let downs = std::iter::repeat_n(0x28, crate::settings::first_binding_row());
-    for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
+    for vk in [0x09; 2].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
     // Fullscreen must leave the rebind listening for F11 even if Alt lifts first.
@@ -549,8 +549,8 @@ pub(crate) fn is_alt(vk: u8) -> bool {
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down, Q, E, F.
+    const KEYS: [(u8, u32); 14] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -562,14 +562,18 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (0x2E, menu::RESET),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (b'Q', menu::PREV_PAGE),
+        (b'E', menu::NEXT_PAGE),
+        (b'F', menu::RESET_TAB),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
         (X, menu::RESET),
+        (Y, menu::RESET_TAB),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -639,6 +643,10 @@ fn menu_page_and_reset_shortcuts() {
     }
     assert_eq!(held(0, &[0x2E]), RESET);
     assert_eq!(held(X, &[]), RESET);
+    assert_eq!(held(0, &[b'Q']), PREV_PAGE);
+    assert_eq!(held(0, &[b'E']), NEXT_PAGE);
+    assert_eq!(held(0, &[b'F']), crate::settings::RESET_TAB);
+    assert_eq!(held(Y, &[]), crate::settings::RESET_TAB);
 }
 
 #[test]
@@ -767,6 +775,8 @@ fn menu_input(
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let pause_key = pad.buttons & MENU != 0 || raw_vks.iter().any(|&vk| matches!(vk, 0x1B | 0x50));
+    crate::pause_sidebar::maybe_chain(pause_key);
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
     if chord && closing & crate::settings::TOGGLE != 0 {

@@ -1,5 +1,6 @@
-//! The F10 settings: what they show, how they are drawn, and what lies
-//! under the pointer. What a setting means and does is the owner's.
+//! The settings menu (Pause -> "Configurações Avançadas" / F10):
+//! what it shows, how it is drawn in the GTA VI pause-menu visual style,
+//! and what lies under the pointer.
 
 use crate::canvas::Picture;
 use crate::geometry::{Point, Size};
@@ -11,8 +12,26 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
-/// The panel's size; it is always the same.
-pub const SIZE: Size = Size::new(1060.0, 630.0);
+/// The full-screen 16:9 reference design size, matching GTA VI's pause menu.
+pub const SIZE: Size = Size::new(1920.0, 1080.0);
+
+/// Which device glyphs the footer prompts and tab badges display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputPrompt {
+    #[default]
+    KeyboardMouse,
+    Xbox,
+    PlayStation,
+}
+
+/// Full-screen confirmation prompt (e.g. resetting all options in a tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetPrompt {
+    pub title: String,
+    pub body: String,
+    pub yes: String,
+    pub no: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
@@ -28,16 +47,20 @@ pub struct SettingsView {
     /// How far the list is scrolled, in design units.
     pub scroll: f32,
     pub info: Info,
-    /// What just happened: "Upscaling mode: Balanced".
+    /// What just happened: "Modo de upscaling: Equilibrado".
     pub status: Option<Status>,
     pub hints: Vec<KeyHint>,
     /// What the pointer is on, to light it.
     pub hover: Option<Target>,
+    /// Active input device for footer/tab glyphs.
+    pub prompt: InputPrompt,
+    /// When `Some`, shows the full-screen reset confirmation dialog.
+    pub ask_reset: Option<ResetPrompt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
-    /// `major` starts a part of the page, with a line above.
+    /// `major` starts a part of the page, with a subtle divider above.
     Heading { title: String, note: Option<String>, major: bool },
     Setting(Setting),
 }
@@ -48,7 +71,7 @@ pub struct Setting {
     pub control: Control,
     /// Differs from its default.
     pub changed: bool,
-    /// "Next start", "Environment".
+    /// "Reiniciar", "Ambiente", etc.
     pub tag: Option<Tag>,
 }
 
@@ -83,9 +106,17 @@ pub struct Info {
     /// What to do about a choice that does not work, above the description.
     pub notice: Option<String>,
     pub about: String,
-    /// "Applies" "Now", "Default" "On".
+    /// "Aplica" "Agora", "Padrão" "Ativado".
     pub facts: Vec<(String, String)>,
-    /// Offers "Reset to default".
+    /// Optional "Padrão: ..." line shown at the top of the Opções list.
+    pub default_label: Option<String>,
+    /// Selectable choices shown under "Opções"; `true` marks the current value.
+    pub options: Vec<(String, bool)>,
+    /// Pink status/apply line, e.g. "Passa a valer imediatamente."
+    pub apply_note: Option<String>,
+    /// Explanatory note shown below the pink apply line.
+    pub footnote: Option<String>,
+    /// Offers "Restaurar padrão".
     pub reset: bool,
 }
 
@@ -100,6 +131,8 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
     Tab(usize),
+    PrevTab,
+    NextTab,
     Close,
     /// A setting's row, beside its control.
     Row(usize),
@@ -110,21 +143,26 @@ pub enum Target {
     Slider(usize, f32),
     /// A key binding or a button.
     Press(usize),
+    /// A clickable choice inside the right-hand "Opções" list.
+    OptionChoice(usize),
     Reset,
+    ResetTab,
+    ConfirmSelection,
+    CancelReset,
     /// The scroll bar, and the scroll the pointer means.
     Scrollbar(f32),
 }
 
 impl SettingsView {
     pub fn draw(&self, theme: &Theme, scale: f32) -> Picture {
-        self.draw_with_opacity(theme, scale, 100)
+        self.draw_with_opacity(theme, scale, 82)
     }
 
     pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
         draw::panel(self, theme, scale, opacity)
     }
 
-    /// What is at `at`, in design units from the panel's top left corner.
+    /// What is at `at`, in design units from the top left corner (`0..1920, 0..1080`).
     pub fn target(&self, at: Point) -> Option<Target> {
         layout::target(self, at)
     }
@@ -134,7 +172,8 @@ impl SettingsView {
     pub fn slider_fraction(&self, row: usize, at: Point) -> f32 {
         match self.rows.get(row) {
             Some(Row::Setting(setting)) if matches!(setting.control, Control::Slider { .. }) => {
-                crate::widgets::slider_fraction(layout::control_rect(&setting.control, at.y), at.x)
+                let rect = layout::control_rect(&setting.control, at.y);
+                layout::slider_fraction(rect, at.x)
             }
             _ => 0.0,
         }
