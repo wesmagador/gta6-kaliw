@@ -53,12 +53,25 @@ pub struct Host {
     /// Pads, keys and mouse are kept from the game: a panel of ours has them. Nothing else may ever do that, no test either: whoever sits there can
     /// always take over. Asked once a frame and for every message.
     pub held_out: fn() -> bool,
+    /// The pads of a frame on their way to the game, and whether its window is in front: buttons that mean something else are taken out.
+    pub shortcuts: fn(&mut pad::PadState, bool),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
 
 fn held_out() -> bool {
     HOST.get().is_some_and(|host| (host.held_out)())
+}
+
+fn shortcuts(pad: &mut pad::PadState, focused: bool) {
+    if let Some(host) = HOST.get() {
+        (host.shortcuts)(pad, focused);
+    }
+}
+
+/// The game shows a menu, a map or anything else that is not its world.
+pub fn in_a_menu() -> bool {
+    mouselook::menu_or_paused().is_some()
 }
 
 /// The number of the frame being made, and whether the world has been drawn.

@@ -1,7 +1,12 @@
-use super::*;
+//! The keys that open the mods' own menus, and combinations of a pad that press them. (Shared, see `list.rs`.)
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use super::host;
+use super::list::{Entry, Kind, plain};
 
 #[derive(Debug, Clone)]
 pub(super) struct Hotkey {
@@ -12,7 +17,7 @@ pub(super) struct Hotkey {
     pub original: u8,
 }
 
-pub(in crate::settings::menu) fn value<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(text: &'a str, field: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (k, v) = line.split([';', '#']).next()?.split_once('=')?;
         k.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case(field).then_some(v.trim())
@@ -40,7 +45,7 @@ pub(super) fn label(vk: u8) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x13 => "Pause".into(),
         0x91 => "ScrollLock".into(),
-        _ => crate::modules::gameinput::mnk::vk_name(vk),
+        _ => host::vk_name(vk),
     }
 }
 
@@ -63,7 +68,7 @@ pub(super) fn discover(root: &Path, stem: &str, kind: Kind) -> Option<Hotkey> {
     Some(Hotkey { path, field: field.into(), decimal, vk, original: vk })
 }
 
-pub(in crate::settings::menu) fn modify(path: &Path, field: &str, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+pub(crate) fn modify(path: &Path, field: &str, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
     let old = match fs::read_to_string(path) {
         Ok(s) if plain(path, false) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_none() => None,
@@ -94,11 +99,11 @@ pub(in crate::settings::menu) fn modify(path: &Path, field: &str, before: Option
         if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n') }
         updated.push_str(&format!("{field}={new}\n"));
     }
-    super::super::super::save(path, old.as_deref(), &updated).map_err(|e| format!("Falha ao salvar: {e}"))
+    host::save(path, old.as_deref(), &updated).map_err(|e| format!("Falha ao salvar: {e}"))
 }
 
 fn store() -> Option<PathBuf> {
-    std::env::current_exe().ok()?.parent().map(|p| p.join("kaliw-mods.ini"))
+    host::home().map(|p| p.join("kaliw-mods.ini"))
 }
 
 pub(super) fn saved() -> BTreeMap<String, u32> {
@@ -197,7 +202,7 @@ pub(crate) fn poll_shortcuts(buttons: &mut u32, focused: bool, busy: bool) {
         if send(vk, true) { state.release = None; }
     }
     if let Some((mask, vk)) = state.transition(*buttons, focused && !busy)
-        && crate::mouselook::menu_or_paused().is_none() && safe_press(vk) && send(vk, false)
+        && !host::in_a_menu() && safe_press(vk) && send(vk, false)
     {
         state.suppress = mask;
         state.release = Some((vk, now + Duration::from_millis(85)));

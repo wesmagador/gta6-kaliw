@@ -29,7 +29,11 @@ const BUSY: &str = "Another native session may be running";
 /// Lets a tester start it on a Radeon card, as in VODKA Continued.
 const ANY_RADEON: &str = "LARP_NATIVE_RADEON";
 
-const FIRST_WINDOWS: u32 = 26100;
+/// Windows 10 2004. What it needs of Windows and the card is checked by its own
+/// preparation, which names what is missing before the title opens.
+const FIRST_WINDOWS: u32 = 19041;
+/// Windows 11 24H2: the one upstream tests with.
+const TESTED_WINDOWS: u32 = 26100;
 const NVIDIA: u32 = 0x10de;
 const AMD: u32 = 0x1002;
 
@@ -44,7 +48,7 @@ pub struct Run<'a> {
 /// Why this PC does not run it, in the player's words.
 fn refused(build: u32, vendor: Option<u32>, any_radeon: bool) -> Option<&'static str> {
     if build < FIRST_WINDOWS {
-        return Some("Ele precisa do Windows 11 24H2 ou mais novo.");
+        return Some("Ele precisa do Windows 10 2004 ou mais novo.");
     }
     (vendor == Some(AMD) && !any_radeon)
         .then_some("Ele ainda não é confiável em placas Radeon: a placa pode parar de responder logo após o início.")
@@ -142,7 +146,7 @@ struct Job(OwnedHandle);
 impl Job {
     fn new() -> std::io::Result<Job> {
         use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
         // SAFETY: plain calls; the handle is ours, the structure as long as said.
@@ -153,7 +157,7 @@ impl Job {
             }
             let job = Job(OwnedHandle::from_raw_handle(job));
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             let set = SetInformationJobObject(
                 job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
@@ -196,9 +200,14 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
         let size = crate::mods::settings_ini_resolution(run.settings);
         child.env("LARP_RESOLUTION", size.as_deref().unwrap_or("1920x1080"));
     }
-    // The options of the built-in VI-Ultrawide, for `LARP_ULTRAWIDE=1`.
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("ultrawide"))) {
-        child.env("LARP_ULTRAWIDE_DIR", dir);
+    if let Ok(exe) = std::env::current_exe() {
+        // The options of the built-in VI-Ultrawide, for `LARP_ULTRAWIDE=1`.
+        if let Some(dir) = exe.parent() {
+            child.env("LARP_ULTRAWIDE_DIR", dir.join("ultrawide"));
+        }
+        // For its Mods and Online pages: who we are, and how we were started,
+        // to be started so again on another server.
+        child.env("KALIW_EXE", exe).env("KALIW_PID", std::process::id().to_string()).env("KALIW_ENV", began_with());
     }
     let (folders, vise) = crate::mods::for_native();
     child.env("KALIW_MODS_DIRS", folders);
@@ -207,6 +216,16 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
     }
     child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     child
+}
+
+/// Our own variables, one a line, as `native/crates/hustler-pc/src/panels/online.rs` reads them.
+fn began_with() -> String {
+    let ours = |name: &str| ["LARP_", "VODKA_"].iter().any(|of| name.to_ascii_uppercase().starts_with(of));
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, value)| ours(name) && !value.contains(['\r', '\n']))
+        .map(|(name, value)| format!("{name}={value}\n"))
+        .collect()
 }
 
 enum Said {
@@ -374,7 +393,12 @@ pub fn play(run: &Run) -> bool {
     };
     let vendor = card_vendor();
     let any_radeon = std::env::var(ANY_RADEON).is_ok_and(|v| v.trim() == "1");
-    if let Some(why) = refused(windows_build(), vendor, any_radeon) {
+    let build = windows_build();
+    if (FIRST_WINDOWS..TESTED_WINDOWS).contains(&build) {
+        tracing::warn!(build, "native renderer: older than the Windows it is tested with");
+        eprintln!("Renderizador nativo: testado só no Windows 11 24H2 ou mais novo. Se algo faltar, o renderizador normal assume.");
+    }
+    if let Some(why) = refused(build, vendor, any_radeon) {
         give_up(run.settings, why);
         return false;
     }
@@ -427,7 +451,8 @@ mod tests {
     fn it_is_refused_where_it_cannot_run() {
         for vendor in [None, Some(NVIDIA), Some(0x8086)] {
             assert_eq!(refused(26100, vendor, false), None);
-            assert!(refused(22631, vendor, true).unwrap().contains("24H2"));
+            assert_eq!(refused(22631, vendor, false), None);
+            assert!(refused(18363, vendor, true).unwrap().contains("2004"));
         }
         assert!(refused(26200, Some(AMD), false).unwrap().contains("Radeon"));
         assert_eq!(refused(26200, Some(AMD), true), None);

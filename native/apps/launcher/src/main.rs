@@ -68,6 +68,11 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
     cmd
 }
 
+/// How many shaders are made at a time while the player waits, of so many processors: three quarters of them.
+fn threads(processors: usize) -> usize {
+    (processors * 3).div_ceil(4).clamp(1, 256)
+}
+
 /// "auto", or a size: the game says what it makes of one it does not have.
 fn is_size(text: &str) -> bool {
     let number = |n: &str, least: u32, most: u32| n.parse().is_ok_and(|n: u32| (least..=most).contains(&n));
@@ -356,12 +361,13 @@ impl Session {
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
         }
         let pack = dir.join("render.pack");
-        run(self
-            .tool("shadermaker.exe")
-            .env("VODKA_NATIVE_ADAPTER", adapter)
-            .arg("make")
-            .arg(&self.game)
-            .arg(&pack)
+        let mut make = self.tool("shadermaker.exe");
+        make.env("VODKA_NATIVE_ADAPTER", adapter).arg("make").arg(&self.game).arg(&pack);
+        if self.hosted {
+            // The player waits for it, so it may have more than the half it takes by itself. (It gives way to all else that runs.)
+            make.arg("--threads").arg(threads(std::thread::available_parallelism().map_or(1, |n| n.get())).to_string());
+        }
+        run(make
             .arg("--cache")
             .arg(self.root.join("cache")))?;
         // created.bin includes speculative pipelines with no usable plain shader.

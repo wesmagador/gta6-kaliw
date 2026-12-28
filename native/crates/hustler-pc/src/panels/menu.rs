@@ -15,8 +15,12 @@ pub(super) enum Is {
     One { of: Vec<String>, at: usize },
     /// A key, or a button of the mouse.
     Key(String),
+    /// Buttons of a pad held together.
+    Combo(String),
     /// It does something when it is told to.
     Does,
+    /// The same, and this is what there is to say of it.
+    Press(String),
     /// An environment variable says it.
     Fixed { value: String, by: &'static str },
 }
@@ -58,7 +62,9 @@ pub(super) enum Act {
     Set { key: &'static str, to: usize },
     /// A control gets a key; none: it has none any more.
     Bind { key: &'static str, to: Option<u8> },
-    /// An [`Is::Does`] was told to.
+    /// A control gets these buttons of a pad together; none: it has none any more.
+    Combine { key: &'static str, bits: u32 },
+    /// An [`Is::Does`] or [`Is::Press`] was told to.
     Told(&'static str),
     /// The next key is for a control, whatever it is; or not any more.
     Listen(bool),
@@ -88,11 +94,20 @@ impl Menu {
 
     /// The settings as they are by now. The player stays where they are.
     pub(super) fn renew(&mut self, leaves: Vec<Leaf>) {
+        // (A list that comes from elsewhere has them in another order now and then.)
+        let keys: Vec<_> = self.leaves.iter().zip(&self.places).map(|(leaf, place)| leaf.items.get(place.0).map(|item| item.key)).collect();
         self.places.resize(leaves.len(), (0, 0));
         self.leaves = leaves;
+        for ((leaf, place), key) in self.leaves.iter().zip(&mut self.places).zip(keys) {
+            if let Some(at) = leaf.items.iter().position(|item| Some(item.key) == key) {
+                place.0 = at;
+                place.1 = place.1.clamp((at + 1).saturating_sub(LINES), at);
+            }
+        }
         self.leaf = self.leaf.min(self.leaves.len().saturating_sub(1));
         for (leaf, place) in self.leaves.iter().zip(&mut self.places) {
             place.0 = place.0.min(leaf.items.len().saturating_sub(1));
+            place.1 = place.1.min(place.0);
         }
         self.changed = None;
     }
@@ -112,6 +127,26 @@ impl Menu {
     /// Something is wrong that the player should know of.
     pub(super) fn tells(&mut self, wrong: String) {
         self.said = Some((wrong, true));
+    }
+
+    /// There is something to say.
+    pub(super) fn notes(&mut self, text: String, wrong: bool) {
+        self.said = Some((text, wrong));
+    }
+
+    /// The page the player is at.
+    pub(super) fn shows(&self) -> &'static str {
+        self.leaves.get(self.leaf).map_or("", |leaf| leaf.name)
+    }
+
+    /// The player is in the middle of a change.
+    pub(super) fn busy(&self) -> bool {
+        self.listening || self.changed.is_some()
+    }
+
+    /// The next buttons of a pad are for a control.
+    pub(super) fn listens_to_pads(&mut self) -> bool {
+        self.listening && matches!(self.item().map(|item| &item.is), Some(Is::Combo(_)))
     }
 
     /// The next key is for a control.
@@ -177,18 +212,29 @@ impl Menu {
                 self.listening = true;
                 Some(Act::Listen(true))
             }
-            Is::Does if what == Do::Enter => Some(Act::Told(key)),
+            Is::Combo(_) if what == Do::Enter => {
+                self.listening = true;
+                None
+            }
+            Is::Does | Is::Press(_) if what == Do::Enter => Some(Act::Told(key)),
             Is::Fixed { by, .. } => {
                 let said = format!("{by} in the environment says it; it is not changed here.");
                 self.said = Some((said, true));
                 None
             }
-            Is::Key(_) | Is::Does => None,
+            Is::Key(_) | Is::Combo(_) | Is::Does | Is::Press(_) => None,
         }
     }
 
     /// The key that was waited for: a key's or a mouse button's number.
     pub(super) fn heard(&mut self, vk: u8) -> Vec<Act> {
+        if self.listens_to_pads() {
+            return match vk {
+                ESCAPE | DELETE => self.combined((vk == DELETE).then_some(0)),
+                // (It waits for a pad.)
+                _ => Vec::new(),
+            };
+        }
         self.listening = false;
         let mut acts = vec![Act::Listen(false)];
         match (self.item().map(|item| item.key), vk) {
@@ -200,8 +246,20 @@ impl Menu {
         acts
     }
 
+    /// The buttons that were waited for; none: it stays as it was.
+    pub(super) fn combined(&mut self, bits: Option<u32>) -> Vec<Act> {
+        self.listening = false;
+        match (self.item().map(|item| item.key), bits) {
+            (Some(key), Some(bits)) => vec![Act::Combine { key, bits }],
+            _ => {
+                self.said = Some(("It stays as it was.".into(), false));
+                Vec::new()
+            }
+        }
+    }
+
     pub(super) fn page(&self) -> Page {
-        const WIDTH: f32 = 46.0;
+        const WIDTH: f32 = 52.0;
         const MARGIN: f32 = 1.2;
         const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
         const HIGH: f32 = 1.75;
@@ -236,10 +294,12 @@ impl Menu {
             let label = How::of(if this { TEXT } else { QUIET });
             p.words([MARGIN, y], [24.0, HIGH], item.label, if this { label.bold() } else { label });
             let (value, colour) = match &item.is {
+                Is::Combo(_) if this && self.listening => ("hold the buttons, then let go".into(), WARN),
                 _ if this && self.listening => ("press a key or a mouse button".into(), WARN),
                 // (What nobody chose stands back.)
                 Is::One { of, at } => (of.get(*at).cloned().unwrap_or_default(), if *at == 0 { QUIET } else { VALUE }),
-                Is::Key(key) => (key.clone(), VALUE),
+                Is::Key(key) | Is::Combo(key) => (key.clone(), VALUE),
+                Is::Press(says) => (says.clone(), VALUE),
                 Is::Does => ("Enter".into(), QUIET),
                 Is::Fixed { value, .. } => (value.clone(), QUIET),
             };
@@ -274,8 +334,9 @@ impl Menu {
         p.fill([0.0, y], [WIDTH, 2.0], HEAD);
         let keys = match item.map(|i| &i.is) {
             _ if self.listening => "Esc  as it was      Delete  no key",
+            Some(Is::Combo(_)) => "Up/Down  move      Enter  other buttons      Tab  next page      Esc  close",
             Some(Is::Key(_)) => "Up/Down  move      Enter  another key      Tab  next page      Esc  close",
-            Some(Is::Does) => "Up/Down  move      Enter  do it      Tab  next page      Esc  close",
+            Some(Is::Does | Is::Press(_)) => "Up/Down  move      Enter  do it      Tab  next page      Esc  close",
             _ => "Up/Down  move      Left/Right  change      Tab  next page      Esc  close",
         };
         p.words([MARGIN, y], [INSIDE, 2.0], keys, How::of(QUIET).em(0.9));
@@ -382,6 +443,38 @@ mod tests {
         assert_eq!(m.act(Do::Left, t), []);
         m.act(Do::LeafAfter, t);
         assert_eq!(m.item().unwrap().key, "a");
+    }
+
+    #[test]
+    fn a_control_gets_buttons_of_a_pad() {
+        let t = Instant::now();
+        let mut m = Menu::new(vec![Leaf { name: "Mods", items: vec![item("pad", Is::Combo("LB + A".into())), item("go", Is::Press("3 of 8".into()))] }]);
+        assert!(m.page().text().contains(&"LB + A") && m.page().text().contains(&"3 of 8"));
+        assert_eq!(m.act(Do::Enter, t), []);
+        assert!(m.listens_to_pads() && m.busy());
+        assert_eq!(m.heard(b'A'), [], "no key is a button");
+        assert!(m.listens());
+        assert_eq!(m.combined(Some(0x404)), [Act::Combine { key: "pad", bits: 0x404 }]);
+        assert!(!m.listens());
+        m.act(Do::Enter, t);
+        assert_eq!(m.heard(DELETE), [Act::Combine { key: "pad", bits: 0 }]);
+        m.act(Do::Enter, t);
+        assert_eq!((m.heard(ESCAPE), m.listens()), (Vec::new(), false));
+        m.act(Do::Down, t);
+        assert_eq!(m.act(Do::Enter, t), [Act::Told("go")]);
+    }
+
+    #[test]
+    fn the_player_stays_at_what_they_are_at_in_a_list_that_changes() {
+        let t = Instant::now();
+        let list = |keys: &[&'static str]| vec![Leaf { name: "Online", items: keys.iter().map(|k| item(k, Is::Does)).collect() }];
+        let mut m = Menu::new(list(&["a", "b", "c"]));
+        m.act(Do::Down, t);
+        m.renew(list(&["c", "a", "x", "b"]));
+        assert_eq!(m.item().unwrap().key, "b");
+        m.renew(list(&["c"]));
+        assert_eq!(m.item().unwrap().key, "c");
+        assert_eq!(m.shows(), "Online");
     }
 
     #[test]

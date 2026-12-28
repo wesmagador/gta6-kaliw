@@ -200,7 +200,7 @@ fn read(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Puts `text` in the place of the file, which still has to say `before` (nothing: there is none). Either all of it is there afterwards or nothing
 /// has changed.
-fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
+pub(crate) fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let new = path.with_extension(format!("ini.{}.{}.new", std::process::id(), NEXT.fetch_add(1, Relaxed)));
     let mut file = std::fs::File::create_new(&new)?;

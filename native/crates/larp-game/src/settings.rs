@@ -498,7 +498,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "native_renderer",
         page: Page::Picture,
         label: "Native PC renderer",
-        about: "Off: the next start uses Kaliw's normal renderer, with its own menu, the Mods and Online tabs, HDR, FSR and XeSS.",
+        about: "Off: the next start uses Kaliw's normal renderer, with its own menu, XeSS and FSR frame generation.",
         target: Target::NativeRenderer,
         choices: SWITCH,
         when: When::Start("another program draws"),

@@ -8,10 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use larp_overlay::settings::Status;
-
 use super::servers::{self, Server};
-use super::value;
+use super::{Status, host, value};
 
 /// `vimp.exe` asks every server itself. It is given up on after this.
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
@@ -136,14 +134,14 @@ impl Link {
             self.0.update(|inner| inner.error = Some("O vimp.exe não foi encontrado.".into()));
             return;
         };
-        let Ok(layer) = std::env::current_exe() else {
+        let Some(layer) = host::layer() else {
             self.0.update(|inner| inner.error = Some("O executável do jogo não foi encontrado.".into()));
             return;
         };
         let name = std::env::var("VIMP_NAME").ok().or_else(|| value(ini, "name").map(str::to_owned));
-        let game = crate::runtime::main_image().and_then(crate::runtime::image_path);
-        let mods = std::env::var_os("LARP_MODS_DIR").is_none_or(|v| v.is_empty()).then(|| mods_above(&layer)).flatten();
-        let args = play_args(addr, &layer, name.as_deref(), game.as_deref(), mods.as_deref(), std::process::id());
+        let game = host::game();
+        let mods = host::var("LARP_MODS_DIR").is_none().then(|| mods_above(&layer)).flatten();
+        let args = play_args(addr, &layer, name.as_deref(), game.as_deref(), mods.as_deref(), host::pid());
         self.0.update(|inner| {
             inner.error = None;
             inner.joining = true;
@@ -164,7 +162,7 @@ impl Link {
             match result {
                 Ok(true) => {
                     tracing::info!("online: switching servers");
-                    crate::modules::lifecycle::end_title("switching servers", Box::new(|| {}));
+                    host::end();
                 }
                 Ok(false) => shared.update(|inner| inner.joining = false),
                 Err(why) => {
@@ -227,12 +225,12 @@ fn program(ini: &str) -> Option<PathBuf> {
 
 /// The loaded client, else the first one a mod folder has.
 pub(super) fn installed() -> Option<PathBuf> {
-    loaded().or_else(|| super::super::mods::native_roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
+    loaded().or_else(|| host::roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
 }
 
 /// The folders looked in, for the player to read.
 pub(super) fn folders() -> Vec<String> {
-    super::super::mods::native_roots().iter().map(|dir| dir.display().to_string()).collect()
+    host::roots().iter().map(|dir| dir.display().to_string()).collect()
 }
 
 #[cfg(windows)]
@@ -268,6 +266,7 @@ pub(super) fn has_hud_switches(asi: &Path) -> bool {
 fn command(program: &Path, args: &[impl AsRef<OsStr>], flags: u32) -> Command {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null());
+    host::prepare(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

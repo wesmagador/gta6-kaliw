@@ -6,6 +6,7 @@
 
 - The advanced menu has a tab **INÍCIO** with hardware ray tracing, async compute, ultrawide, VSync, tearing, weather fix, road loading, skip intro and the stream budget. The default follows the launcher, a choice wins over it, and all count from the next start.
 - Add the experimental native PC renderer of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued/src/commit/599c8d522b3e6c1ac5bab5a761d90dee6c2c8bda/native), made from [Hustler by CoinTosser and contributors](https://git.gtahub.st/skodar/CoinTosser) (GPL-3.0-or-later). Kaliw builds it beside `gtakaliw.exe`, shows its preparation, copies the saves first and goes on with the normal renderer when it cannot run. Unlike upstream it loads the player's mods. See `native/KALIW.md`.
+- In the native renderer: HDR10 output, FSR as a second upscaler, ultrawide and any resolution ([VI-Ultrawide by outcome](https://github.com/outcome/VI-Ultrawide)), files of `vicerpf_mods`, and the Mods, Online and VI:MP pages on its F10. Preparing its shaders uses more of the processor. It is no longer refused before Windows 11 24H2. None of this has been tried in the game yet.
 - Ultrawide and 16:10 patches read the resolution from the settings file in use when a launcher moves the data folder.
 
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution

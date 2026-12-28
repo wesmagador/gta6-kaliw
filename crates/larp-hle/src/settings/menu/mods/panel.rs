@@ -213,7 +213,7 @@ mod tests {
         std::fs::write(&ini, "menu_key = F1\r\nkeep = yes\r\n").unwrap();
         std::fs::write(root.join("example.dll"), "fixture").unwrap();
         let mut panel = Panel::default();
-        super::super::folder(&root, Kind::Native, "Kaliw", &mut panel.entries);
+        super::super::list::folder(&root, Kind::Native, "Kaliw", &mut panel.entries);
         panel.action(Action::Tab(1)).unwrap();
         panel.action(Action::Press).unwrap();
         assert!(panel.listening);
@@ -248,7 +248,7 @@ mod tests {
         let Ok(path) = std::env::var("KALIW_MODS_TEST_ROOT") else { return };
         let mut entries = Vec::new();
         for (dir, kind) in [("plugins", Kind::Plugin), ("scripts", Kind::Script), ("mods", Kind::Native)] {
-            super::super::folder(&std::path::Path::new(&path).join(dir), kind, "Vodka", &mut entries);
+            super::super::list::folder(&std::path::Path::new(&path).join(dir), kind, "Vodka", &mut entries);
         }
         let available: Vec<_> = entries.iter().filter(|e| e.key.is_some()).map(|e| e.name.as_str()).collect();
         println!("Detected {} mods. Editable: {available:?}", entries.len());

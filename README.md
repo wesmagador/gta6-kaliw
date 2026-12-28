@@ -97,11 +97,13 @@ Todas passam a valer ao reiniciar o jogo. No padrão, vale o que o launcher mand
 
 Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hustler, de CoinTosser e contribuidores; veja [`native/NOTICE.md`](native/NOTICE.md) e [`native/KALIW.md`](native/KALIW.md)).
 
-- Precisa do Windows 11 24H2 ou mais novo. Em placas Radeon fica desligado (`LARP_NATIVE_RADEON=1` libera para teste).
+- Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e o renderizador normal assume se faltar algo. Em placas Radeon fica desligado (`LARP_NATIVE_RADEON=1` libera para teste).
 - Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
 - Carrega os mesmos mods, das mesmas pastas, na mesma ordem. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
 - Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
-- Ainda não tem HDR, Ray Reconstruction, FSR, XeSS, ultrawide nem as abas Mods, Online e Configurações Avançadas do Kaliw. Para voltar, desligue **Native PC renderer** no F10 dele ou ponha `native_renderer = off` no `settings.ini`.
+- Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o F10 dele traz as páginas **Mods**, **Online** e **VI:MP**. Sem o VI:MP na pasta mods, a página Online fica bloqueada.
+- O `vicerpf_mods` não é carregado como DLL nele: o próprio leitor de arquivos abre os arquivos da pasta do mod.
+- Ainda não tem Ray Reconstruction, XeSS nem a geração de quadros da AMD. Para voltar, desligue **Native PC renderer** no F10 dele ou ponha `native_renderer = off` no `settings.ini`.
 
 ## Preset padrão (6 GB VRAM / 8 GB RAM)
 

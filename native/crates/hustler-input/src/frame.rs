@@ -185,7 +185,8 @@ pub(crate) fn next() -> Keys {
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
-    let pad = reader.game_pad(out, all);
+    let mut pad = reader.game_pad(out, all);
+    crate::shortcuts(&mut pad, focused);
 
     let down = if focused { keys::down() } else { Keys::default() };
     // (Fingers only: the script's presses are not in `used`, and those a scene makes come as messages of the window's.)

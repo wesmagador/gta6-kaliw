@@ -33,6 +33,11 @@ impl Drop for Folder {
 }
 
 #[test]
+fn a_part_of_the_processor_stays_free() {
+    assert_eq!([1, 2, 4, 12, 16, 1024].map(threads), [1, 2, 3, 9, 12, 256]);
+}
+
+#[test]
 fn a_resolution_is_auto_or_a_size() {
     assert!(["auto", "1280x720", "3440x1440", "5120x1440"].iter().all(|text| is_size(text)));
     assert!(!["", "x", "wide", "3440", "3440x", "99999x1440", "3440x1440x2", "--nvidia"].iter().any(|text| is_size(text)));

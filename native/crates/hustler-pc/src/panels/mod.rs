@@ -6,10 +6,14 @@ mod controls;
 mod figures;
 mod load;
 mod menu;
+pub(crate) mod mods;
+mod online;
 mod page;
 mod paint;
 pub(crate) mod waiting;
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -65,6 +69,9 @@ fn tell(event: Event) {
 
 /// Begins the thread that has the panels. Without it there are none, and the game runs as well.
 pub fn install() {
+    if kaliw().is_some() {
+        mods::begin();
+    }
     let (say, heard) = channel();
     match std::thread::Builder::new().name("pc-panels".into()).spawn(move || Panels::default().run(&heard)) {
         Ok(_) => _ = THREAD.set(say),
@@ -239,12 +246,79 @@ impl Pads {
     }
 }
 
+/// The name of something that is only known now, for as long as the game runs: what the menu shows has names that stay. (There are as many as the
+/// player has mods and has seen servers.)
+fn kept(name: &str) -> &'static str {
+    static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut all = lock(&ALL);
+    if let Some(name) = all.get(name) {
+        return name;
+    }
+    let name: &'static str = Box::leak(name.into());
+    all.insert(name);
+    name
+}
+
+/// Kaliw's program, if it is what started the game.
+fn kaliw() -> Option<PathBuf> {
+    std::env::var_os("KALIW_EXE").filter(|exe| !exe.is_empty()).map(PathBuf::from)
+}
+
+/// What Kaliw's menu has besides the settings, as long as the menu is open.
+struct Kaliw {
+    mods: mods::Mods,
+    online: online::Online,
+}
+
+impl Kaliw {
+    /// (Not where Kaliw did not start the game: there are no mods then.)
+    fn open() -> Option<Kaliw> {
+        kaliw()?;
+        Some(Kaliw { mods: mods::Mods::open(), online: online::Online::open() })
+    }
+
+    /// Does what is one of these: how it went, and what there is to say.
+    fn does(&mut self, act: &Act, now: Instant) -> Option<Result<String, String>> {
+        match *act {
+            Act::Set { key, to } => self.mods.set(key, to).or_else(|| self.online.set(key, to)),
+            Act::Bind { key, to } => self.mods.bind(key, to),
+            Act::Combine { key, bits } => self.mods.combine(key, bits),
+            Act::Told(key) => self.mods.told(key).or_else(|| self.online.told(key, now)),
+            Act::Listen(_) | Act::Close => None,
+        }
+    }
+}
+
+/// The buttons of a pad for a control: all that are held together until they are let go.
+#[derive(Default)]
+struct Chord {
+    /// Nothing was held since it began: what opened it does not count.
+    began: bool,
+    held: u32,
+}
+
+impl Chord {
+    fn read(&mut self, buttons: u32) -> Option<u32> {
+        if !self.began {
+            self.began = buttons == 0;
+            return None;
+        }
+        self.held |= buttons;
+        (buttons == 0 && self.held != 0).then_some(self.held)
+    }
+}
+
 /// All settings as the menu shows them.
-fn leaves() -> Vec<Leaf> {
+fn leaves(kaliw: Option<&Kaliw>) -> Vec<Leaf> {
     use larp_game::settings::Page;
     let all = settings::shown();
     let leaf = |name, page| Leaf { name, items: all.iter().filter(|o| o.def.page == page).map(item).collect() };
-    vec![leaf("Picture", Page::Picture), leaf("The engine's own", Page::Untested), controls::leaf()]
+    let mut leaves = vec![leaf("Picture", Page::Picture), leaf("The engine's own", Page::Untested), controls::leaf()];
+    if let Some(kaliw) = kaliw {
+        leaves.push(kaliw.mods.leaf());
+        leaves.extend(kaliw.online.leaves());
+    }
+    leaves
 }
 
 fn item(o: &settings::Shown) -> Item {
@@ -269,7 +343,9 @@ fn item(o: &settings::Shown) -> Item {
 #[derive(Default)]
 struct Panels {
     menu: Option<Menu>,
+    kaliw: Option<Kaliw>,
     pads: Pads,
+    chord: Option<Chord>,
     /// The figures: how much of them is painted, and when they are painted anew.
     figures: u8,
     load: Option<Load>,
@@ -312,7 +388,8 @@ impl Panels {
         let figures = FIGURES.load(Relaxed);
         let mut menu_changed = another;
         if open() && self.menu.is_none() {
-            let mut menu = Menu::new(leaves());
+            self.kaliw = Kaliw::open();
+            let mut menu = Menu::new(leaves(self.kaliw.as_ref()));
             if let Some(first) = settings::trouble().or_else(|| mnk::trouble().into_iter().next()) {
                 menu.tells(first);
             }
@@ -344,7 +421,13 @@ impl Panels {
             if menu.listens() {
                 acts.extend(mnk::take_rebind_mouse_vk().map(|vk| menu.heard(vk)).unwrap_or_default());
             }
-            if let Some(what) = self.pads.read(Pads::buttons(&hustler_input::pads_now()), now) {
+            let pad = hustler_input::pads_now();
+            let what = self.pads.read(Pads::buttons(&pad), now);
+            if menu.listens_to_pads() {
+                if let Some(bits) = self.chord.get_or_insert_default().read(mods::buttons(&pad)) {
+                    acts.extend(menu.combined(Some(bits)));
+                }
+            } else if let Some(what) = what.filter(|_| self.chord.take().is_none()) {
                 // (No button of a pad can be a key.)
                 let what = if menu.listens() { menu.heard(0x1b) } else { menu.act(what, now) };
                 acts.extend(what);
@@ -354,12 +437,24 @@ impl Panels {
             menu_changed |= !acts.is_empty();
             let closes = acts.contains(&Act::Close);
             for act in acts {
-                done(menu, act);
+                done(menu, &mut self.kaliw, act, now);
+            }
+            if let Some(kaliw) = &mut self.kaliw {
+                if menu.shows() == "Online" {
+                    kaliw.online.seen();
+                }
+                if !menu.busy() && kaliw.online.changed(now) {
+                    menu.renew(leaves(Some(kaliw)));
+                    if let Some((text, wrong)) = kaliw.online.says() {
+                        menu.notes(text, wrong);
+                    }
+                    menu_changed = true;
+                }
             }
             if closes {
                 mnk::set_capturing_rebind(false);
                 OPEN.store(false, Relaxed);
-                self.menu = None;
+                (self.menu, self.kaliw, self.chord) = (None, None, None);
             }
         }
         let figures_due = figures > 0 && (another || figures != self.figures || self.next.is_none_or(|next| now >= next));
@@ -427,19 +522,32 @@ enum Place {
 }
 
 /// Does what the player wanted, and lets the menu say how it went.
-fn done(menu: &mut Menu, act: Act) {
+fn done(menu: &mut Menu, kaliw: &mut Option<Kaliw>, act: Act, now: Instant) {
+    if let Some(went) = kaliw.as_mut().and_then(|kaliw| kaliw.does(&act, now)) {
+        if let Err(why) = &went {
+            tracing::warn!("panels: {act:?}: {why}");
+        }
+        menu.renew(leaves(kaliw.as_ref()));
+        let wrong = went.is_err();
+        let (Ok(said) | Err(said)) = went;
+        if !said.is_empty() {
+            menu.notes(said, wrong);
+        }
+        return;
+    }
     let (key, went) = match act {
         Act::Close => return,
         Act::Listen(on) => return mnk::set_capturing_rebind(on),
         Act::Set { key, to } if controls::has(key) => (key, controls::set(key, to)),
         Act::Set { key, to } => (key, settings::choose(key, to.checked_sub(1))),
         Act::Bind { key, to } => (key, controls::bind(key, to)),
+        Act::Combine { key, .. } => (key, Err("there are no buttons for it".into())),
         Act::Told(key) => (key, controls::told(key)),
     };
     if let Err(why) = &went {
         tracing::warn!("panels: {key}: {why}");
     }
-    menu.renew(leaves());
+    menu.renew(leaves(kaliw.as_ref()));
     menu.went(key, went);
 }
 
@@ -466,6 +574,15 @@ mod tests {
         assert_eq!([(WM_KEYDOWN, 0x57), (WM_KEYUP, 0x57), (WM_SYSKEYDOWN, 0x73)].map(|(m, vk)| meant(m, vk, 0, false)), [For::Windows; 3]);
         // Without the thread nobody would close it again.
         assert!(!message(WM_KEYDOWN, 0x79, 0) && !open());
+    }
+
+    #[test]
+    fn buttons_held_together_count_once_they_are_let_go() {
+        let mut chord = Chord::default();
+        assert_eq!(chord.read(pad::A), None, "what opened it");
+        assert_eq!([0, pad::LEFT_SHOULDER, pad::LEFT_SHOULDER | pad::X, pad::X].map(|held| chord.read(held)), [None; 4]);
+        assert_eq!(chord.read(0), Some(pad::LEFT_SHOULDER | pad::X));
+        assert!(std::ptr::eq(kept("a name"), kept(&"a name".to_owned())));
     }
 
     #[test]

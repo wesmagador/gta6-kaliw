@@ -498,6 +498,10 @@ fn native_renderer() {
     let source = repo.join("native");
     let folder = bin.join("native");
     println!("cargo:rerun-if-changed={}", source.display());
+    // It has these from the workspace around it.
+    for shared in ["crates/larp-ultrawide/src", "crates/larp-hle/src/settings/menu/mods", "crates/larp-hle/src/settings/menu/online"] {
+        println!("cargo:rerun-if-changed={}", repo.join(shared).display());
+    }
     // One that is missing makes the next build try again.
     println!("cargo:rerun-if-changed={}", folder.join(NATIVE_PROGRAMS[0]).display());
     // Its own target folder: this build holds the lock of the other one.

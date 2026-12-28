@@ -239,7 +239,7 @@ options! {
     }
     RENDERER("RENDERIZADOR") {
         "native_renderer" => row("Renderizador nativo de PC",
-            "Experimental. Desenha com um renderizador próprio para PC. Sem HDR, FSR, XeSS nem ultrawide. A primeira vez prepara shaders por vários minutos."),
+            "Experimental. Desenha com um renderizador próprio para PC. Tem DLSS, FSR, HDR, ultrawide e as abas Mods e Online. A primeira vez prepara shaders por alguns minutos."),
         "ray_tracing" => row("Ray tracing por hardware",
             "Desligado alivia bastante a GPU, mas remove sombras, reflexos e luz feitos com ray tracing."),
         "async_compute" => row("Fila de compute assíncrona",
