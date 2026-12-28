@@ -142,12 +142,18 @@ fn limit(live: &Live, c: Choice) -> Report {
     if c.rate <= most {
         return Report::default();
     }
+    // The unlocker loads at the next start, which then gives the rate chosen.
+    if matches!((backend, live.dlss_stack), (Backend::Dlss, DlssStack::Native)) && most == 2 {
+        return Report {
+            tag: Some("Reinício necessário".into()),
+            notice: Some(format!("{}× entra ao fechar e abrir o jogo. Até lá, roda em 2×.", c.rate)),
+            applies: Some("Passa a valer ao reiniciar o jogo."),
+            ..Report::default()
+        };
+    }
     let why = match (backend, live.dlss_stack) {
         (Backend::Fsr, _) => format!("FSR suporta até {most}×."),
         (Backend::Xess, _) => format!("XeSS suporta até {most}× nesta GPU."),
-        (Backend::Dlss, DlssStack::Native) if most == 2 => {
-            "Em RTX 40, 3× a 6× usam o desbloqueio da geração de quadros, que carrega na abertura: deixe salvo e reinicie o jogo.".into()
-        }
         (Backend::Dlss, DlssStack::Int8) => format!("DLSS INT8 suporta até {most}× nesta GPU."),
         (Backend::Dlss, _) => format!("DLSS suporta até {most}× nesta GPU e driver."),
     };
@@ -298,7 +304,6 @@ mod tests {
         }
         for (live, stack, backend, part) in [
             (&unlocked, DlssStack::Unlocker, Backend::Fsr, "FSR suporta até 2×"),
-            (&native, DlssStack::Native, Backend::Dlss, "desbloqueio da geração de quadros"),
             (&native, DlssStack::Int8, Backend::Dlss, "DLSS INT8 suporta até 2×"),
             (&native, DlssStack::Unlocker, Backend::Dlss, "GPU e driver"),
         ] {
@@ -314,6 +319,12 @@ mod tests {
                     assert_eq!(generator(&live, pick(rate, Some(backend))), report);
                 }
             }
+        }
+        for rate in 3..=6 {
+            let report = multiplier(&native, pick(rate, None));
+            assert_eq!(report.tag.as_deref(), Some("Reinício necessário"));
+            assert_eq!((report.blocked, report.applies), (false, Some("Passa a valer ao reiniciar o jogo.")));
+            assert!(report.notice.unwrap().starts_with(&format!("{rate}× entra")));
         }
         let early = session(Ok(Cap { most: 2, known: false }), Ok(TWO), Err(Blocked::Startup));
         assert_eq!(multiplier(&early, pick(4, None)), Report::default());
