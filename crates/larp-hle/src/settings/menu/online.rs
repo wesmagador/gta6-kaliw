@@ -193,7 +193,7 @@ impl Panel {
             let (title, about) = if self.link.loading() {
                 ("BUSCANDO SERVIDORES", "Consultando os servidores salvos e a lista pública do VI:MP.")
             } else if self.link.launcher_missing() {
-                ("VI:MP NÃO ENCONTRADO", "Instale o VI:MP pelo launcher para jogar online. Depois, reabra esta tela.")
+                ("VI:MP NÃO ENCONTRADO", "Instale o VI:MP para jogar online. Depois, reabra esta tela.")
             } else {
                 ("NENHUM SERVIDOR", "Nenhum servidor respondeu. Verifique sua conexão e atualize a lista.")
             };
@@ -243,7 +243,7 @@ impl Panel {
     fn field_content(&self) -> (Vec<Row>, Info) {
         let Some(current) = self.fields().get(self.selected()) else {
             let title = "VI:MP NÃO ENCONTRADO";
-            let about = "Estas opções ficam no arquivo de configuração do VI:MP. Instale o VI:MP pelo launcher e reabra esta tela.";
+            let about = "Estas opções ficam no arquivo de configuração do VI:MP. Instale o VI:MP e reabra esta tela.";
             return (vec![heading(title)], Info { title: title.into(), about: about.into(), ..Default::default() });
         };
         let missing = |f: &Field| f.own_hud && !self.hud;

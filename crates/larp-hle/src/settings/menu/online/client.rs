@@ -216,12 +216,13 @@ fn mods_above(layer: &Path) -> Option<PathBuf> {
 }
 
 /// VI:MP writes its own place in `vimp.ini` when it installs the client or
-/// starts a game. A game opened before that finds the launcher's copy.
+/// starts a game. A game opened before that finds the copy a launcher keeps,
+/// or the one VI:MP's own installer puts on the PC.
 fn program(ini: &str) -> Option<PathBuf> {
     let told = std::env::var("VIMP_NUI_HOST").ok().or_else(|| value(ini, "nui_host").map(str::to_owned));
-    let launcher = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
-        .map(|dir| PathBuf::from(dir).join("AmericasLauncher").join("VI-MP").join("vimp.exe"));
-    told.filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().chain(launcher).find(|p| p.is_file())
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let usual = local.iter().flat_map(|dir| ["AmericasLauncher", "Programs"].map(|sub| dir.join(sub).join("VI-MP").join("vimp.exe")));
+    told.filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().chain(usual).find(|p| p.is_file())
 }
 
 /// The loaded client, else the first one a mod folder has.
