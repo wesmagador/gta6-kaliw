@@ -24,6 +24,8 @@ fn page() -> SettingsView {
     });
     rows.extend(vec![setting("Sombras do sol", Control::Switch(true)); 12]);
     SettingsView {
+        from_pause: false,
+        mods: false,
         version: "0.8.1".into(),
         tabs: [
             "TELA", "CONTROLES", "ATALHOS", "HUD E ESTATÍSTICAS",
@@ -245,5 +247,16 @@ fn playstation_footer_badges_draw_distinct_vector_symbols() {
         for j in i + 1..crops.len() {
             assert_ne!(crops[i], crops[j], "footer badges {i} and {j} must differ");
         }
+    }
+}
+
+#[test]
+fn native_pause_background_is_hidden_in_both_panels() {
+    let mut view = page();
+    view.from_pause = true;
+    for mods in [false, true] {
+        view.mods = mods;
+        let pic = view.draw_with_opacity(&Theme::KALIW, 1.0, 40);
+        assert!(pic.alpha.iter().all(|a| *a == 255));
     }
 }

@@ -75,6 +75,8 @@ const SETTINGS_WIDGET: u32 = 0xFAD7_56AB;
 const HASH_ADV_SETTINGS: u32 = 0x4B41_4C57;
 const ADV_SETTINGS_WIDGET: u32 = 0x4B41_4C58;
 
+const HASH_MODS: u32 = 0x4B41_4C59;
+const MODS_WIDGET: u32 = 0x4B41_4C5A;
 const LABEL_UTF8: &std::ffi::CStr = c"Configurações Avançadas";
 
 /// Owned pointer fields freed by widget/container/text destructors on 1.0.2.1.
@@ -128,6 +130,10 @@ static ADV_TEXT_OBJ: TextObject = TextObject {
     vtable: AtomicUsize::new(0),
     text: AtomicUsize::new(0),
 };
+static MODS_TEXT_OBJ: TextObject = TextObject {
+    vtable: AtomicUsize::new(0),
+    text: AtomicUsize::new(0),
+};
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -137,6 +143,7 @@ static FIRST_APPLIED: OnceLock<Instant> = OnceLock::new();
 
 static ORIG_PAGE_HOST_ENTER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SELECTABLE: AtomicUsize = AtomicUsize::new(0);
+static MODS_ACCEPT: AtomicUsize = AtomicUsize::new(0);
 static KALIW_ACCEPT: AtomicUsize = AtomicUsize::new(0);
 
 const CHAIN_DELAY: Duration = Duration::from_secs(6);
@@ -189,6 +196,8 @@ pub fn install_for(hash: &str, base: usize) {
 
     ADV_TEXT_OBJ.vtable.store(base + VT_TEXT_OBJ, Ordering::Release);
     ADV_TEXT_OBJ.text.store(LABEL_UTF8.as_ptr() as usize, Ordering::Release);
+    MODS_TEXT_OBJ.vtable.store(base + VT_TEXT_OBJ, Ordering::Release);
+    MODS_TEXT_OBJ.text.store(c"Mods".as_ptr() as usize, Ordering::Release);
     IMAGE_BASE.store(base, Ordering::Release);
 
     // SAFETY: verified 5-byte direct `call 0x004F_FE10` inside `0x0375_8400`,
@@ -294,6 +303,9 @@ unsafe fn chain_vtable_slots(base: usize) {
 }
 
 unsafe extern "system" fn dict_lookup_call(dict: u32, hash: u32) -> *mut c_void {
+    if hash == HASH_MODS && MODS_TEXT_OBJ.vtable.load(Ordering::Acquire) != 0 {
+        return (&raw const MODS_TEXT_OBJ).cast_mut().cast();
+    }
     if hash == HASH_ADV_SETTINGS && ADV_TEXT_OBJ.vtable.load(Ordering::Acquire) != 0 {
         return (&raw const ADV_TEXT_OBJ).cast_mut().cast();
     }
@@ -330,6 +342,7 @@ unsafe extern "system" fn hook_page_enter(
     if page != PAUSE_LANDING_PAGE_KEY {
         return ret;
     }
+    MODS_ACCEPT.store(0, Ordering::Release);
     KALIW_ACCEPT.store(0, Ordering::Release);
     if unsafe { *((host as usize + 0x181) as *const u8) } != 0 {
         unsafe { bind_sidebar(base) };
@@ -343,17 +356,27 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
     if orig_addr == 0 {
         return 0;
     }
-    // SAFETY: chains to the previous occupant of `SLOT_SELECTABLE` (stock or earlier mod).
-    let orig: Orig = unsafe { std::mem::transmute(orig_addr) };
-    let res = unsafe { orig(action, message) };
-    if res != 0 && !action.is_null() && action as usize == KALIW_ACCEPT.load(Ordering::Acquire) {
-        let base = IMAGE_BASE.load(Ordering::Acquire);
-        if base != 0 && unsafe { is_accept_message(base, message) } {
-            tracing::info!("pause sidebar: opening \"Configurações Avançadas\"");
-            crate::settings::open_from_pause();
+    // Consume the confirmation before any stock/provider handler can launch
+    // Settings. The overlay owns subsequent sidebar selections until release.
+    let base = IMAGE_BASE.load(Ordering::Acquire);
+    let id = action as usize;
+    let mods = id != 0 && id == MODS_ACCEPT.load(Ordering::Acquire);
+    let advanced = id != 0 && id == KALIW_ACCEPT.load(Ordering::Acquire);
+    if base != 0 && (mods || advanced || crate::modules::gameinput::f10_open())
+        && unsafe { is_accept_message(base, message) }
+    {
+        if !crate::modules::gameinput::f10_open() {
+            if mods {
+                crate::settings::open_mods_from_pause();
+            } else {
+                crate::settings::open_from_pause();
+            }
         }
+        return 1;
     }
-    res
+    // SAFETY: preserve normal focus, release and unrelated native events.
+    let orig: Orig = unsafe { std::mem::transmute(orig_addr) };
+    unsafe { orig(action, message) }
 }
 
 /// Exact three branches inside `0x0232_C680` that reach `+0x072` (Accept).
@@ -739,7 +762,7 @@ fn distinct_key(stock: u64, custom: u64) -> bool {
     custom != 0 && stock != custom && custom as u32 == stock as u32
 }
 
-unsafe fn assign_distinct_identity(base: usize, stock: *mut c_void, custom: *mut c_void) {
+unsafe fn assign_distinct_identity(base: usize, stock: *mut c_void, custom: *mut c_void, widget: u32) {
     if !unsafe { navigation_supported(base) } {
         return;
     }
@@ -748,13 +771,13 @@ unsafe fn assign_distinct_identity(base: usize, stock: *mut c_void, custom: *mut
     let old_name = unsafe { *name(custom) };
     let stock_key = key(stock);
     let old_key = key(custom);
-    if old_name == ADV_SETTINGS_WIDGET || old_name != SETTINGS_WIDGET {
+    if old_name != SETTINGS_WIDGET {
         return;
     }
     type Rekey = unsafe extern "system" fn(*mut c_void);
     let refresh: Rekey = unsafe { std::mem::transmute(base + RVA_REKEY) };
     unsafe {
-        *name(custom) = ADV_SETTINGS_WIDGET;
+        *name(custom) = widget;
         refresh(custom);
     }
     if !distinct_key(stock_key, key(custom)) {
@@ -771,6 +794,8 @@ unsafe fn clone_settings_button(
     settings_btn: *mut c_void,
     settings_text: *mut c_void,
     dst_idx: u32,
+    label: u32,
+    widget: u32,
 ) -> *mut c_void {
     type GetCloneDesc = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
     type DeepCloneFn =
@@ -840,7 +865,7 @@ unsafe fn clone_settings_button(
     }
 
     unsafe {
-        *((cloned_text as usize + 0x198) as *mut u32) = HASH_ADV_SETTINGS;
+        *((cloned_text as usize + 0x198) as *mut u32) = label;
     }
     let Some((count_now, _)) = (unsafe { container_children(base, stack_panel) }) else {
         unsafe { destroy_widget(cloned) };
@@ -861,7 +886,7 @@ unsafe fn clone_settings_button(
             unsafe { std::mem::transmute(base + RVA_FOCUSABLE_SET_FOCUSED) };
         let _ = unsafe { set_focused(focus as *mut c_void, 0) };
     }
-    unsafe { assign_distinct_identity(base, settings_btn, cloned) };
+    unsafe { assign_distinct_identity(base, settings_btn, cloned, widget) };
     cloned
 }
 
@@ -878,7 +903,7 @@ unsafe fn bind_sidebar(base: usize) -> bool {
         return false;
     };
     let mut settings: Option<(u32, *mut c_void, *mut c_void)> = None;
-    let mut button: *mut c_void = std::ptr::null_mut();
+    let mut buttons = [std::ptr::null_mut(); 2];
     let mut last_provider: Option<u32> = None;
     for i in 0..count as usize {
         let child = unsafe { *children.add(i) };
@@ -898,38 +923,52 @@ unsafe fn bind_sidebar(base: usize) -> bool {
             last_provider = Some(i as u32);
             continue;
         }
-        if label == HASH_ADV_SETTINGS {
-            button = child;
+        match label {
+            HASH_ADV_SETTINGS => buttons[0] = child,
+            HASH_MODS => buttons[1] = child,
+            _ => {}
         }
     }
     let Some((settings_idx, settings_btn, settings_text)) = settings else {
         return false;
     };
-    if button.is_null() && !INJECT_DISABLED.load(Ordering::Acquire) {
-        let dst = after_providers(settings_idx, last_provider);
-        button = unsafe {
-            clone_settings_button(base, stack_panel, settings_btn, settings_text, dst)
-        };
-    }
-    if button.is_null() {
+    let (stock, _) = unsafe { button_behaviours(base, settings_btn) };
+    if stock == 0 {
         return false;
     }
-    let (stock_action, _) = unsafe { button_behaviours(base, settings_btn) };
-    let (kaliw_action, _) = unsafe { button_behaviours(base, button) };
-    if stock_action == 0 || kaliw_action == 0 || stock_action == kaliw_action {
-        tracing::warn!("pause sidebar: cloned button shares action behaviour with Settings");
-        return false;
+    let mut previous = 0;
+    let mut bound = false;
+    let first = after_providers(settings_idx, last_provider);
+    let entries = [
+        (HASH_ADV_SETTINGS, ADV_SETTINGS_WIDGET, &KALIW_ACCEPT),
+        (HASH_MODS, MODS_WIDGET, &MODS_ACCEPT),
+    ];
+    for (idx, (label, widget, accept)) in entries.into_iter().enumerate() {
+        let mut button = buttons[idx];
+        if button.is_null() && !INJECT_DISABLED.load(Ordering::Acquire) {
+            button = unsafe {
+                clone_settings_button(base, stack_panel, settings_btn, settings_text, first + u32::from(bound), label, widget)
+            };
+        }
+        if button.is_null() {
+            continue;
+        }
+        let (action, _) = unsafe { button_behaviours(base, button) };
+        if action == 0 || action == stock || action == previous {
+            tracing::warn!("pause sidebar: shared action, skipping custom row");
+            continue;
+        }
+        // Keep both stock launch paths disabled even when another provider
+        // handles a message outside our Accept path.
+        unsafe {
+            *((action + 0xA0) as *mut u32) = 0;
+            *((action + 0xAC) as *mut u8) |= 0x02;
+        }
+        accept.store(action, Ordering::Release);
+        previous = action;
+        bound = true;
     }
-    // Zero +0xA0 and set bit 0x02 at +0xAC on our cloned button's action behaviour
-    // so EXP_SELECTABLE (0x0232_C680) skips both Launch.Run (+0x074) and the
-    // UiEvent 0x1E01 fallback (+0x137: `test byte [rsi+0xAC], 2; jz +0x151`).
-    unsafe {
-        *((kaliw_action + 0xA0) as *mut u32) = 0;
-        *((kaliw_action + 0xAC) as *mut u8) |= 0x02;
-    }
-    KALIW_ACCEPT.store(kaliw_action, Ordering::Release);
-    tracing::debug!("pause sidebar: \"Configurações Avançadas\" row bound");
-    true
+    bound
 }
 
 #[cfg(test)]
@@ -977,5 +1016,17 @@ mod tests {
         assert!(vise_pause_label(0x4C41_5350));
         assert!(!vise_pause_label(HASH_ADV_SETTINGS));
         assert!(!vise_pause_label(HASH_SETTINGS_LABEL));
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn custom_widgets_keep_separate_label_and_action_ids() {
+    let ids = [HASH_ADV_SETTINGS, HASH_MODS, ADV_SETTINGS_WIDGET, MODS_WIDGET];
+    for (i, id) in ids.iter().enumerate() {
+        assert!(!ids[..i].contains(id));
+        assert!(!vise_pause_label(*id));
+        assert!(![SETTINGS_WIDGET, HASH_SETTINGS_LABEL, HASH_RADIO].contains(id));
     }
 }

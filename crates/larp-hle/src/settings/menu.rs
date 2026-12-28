@@ -7,6 +7,7 @@ mod controls;
 mod framegen;
 mod input;
 mod mouse;
+pub(crate) mod mods;
 pub(crate) mod pointer;
 mod view;
 
@@ -22,7 +23,7 @@ use super::{Opt, State};
 use catalog::{Item, Tab};
 use controls::Id;
 pub use input::{input, input_with_keys};
-pub(crate) use input::{input_with_pad_ids, suspend};
+pub(crate) use input::{input_with_buttons, suspend};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -92,6 +93,8 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    from_pause: bool,
+    pub(super) mods: Option<mods::Panel>,
     pub(super) page: usize,
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
@@ -117,6 +120,14 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    fn tab_index(&self) -> usize {
+        self.mods.as_ref().map_or(self.page, |p| p.page)
+    }
+
+    fn tab_count(&self) -> usize {
+        if self.mods.is_some() { mods::TABS.len() } else { Tab::ALL.len() }
+    }
+
     fn selected(&self) -> Option<Item> {
         self.positions[self.page].item
     }
@@ -141,6 +152,7 @@ impl Menu {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
+    ModRow(usize),
     Select(Item),
     Tab(usize),
     Step(i32),
@@ -156,8 +168,17 @@ enum Action {
     Close(u32),
 }
 
+pub(super) fn open_mods(s: &mut State) {
+    s.menu.mods = Some(mods::Panel::open());
+    open_from_pause(s);
+}
+
 pub(super) fn open_from_pause(s: &mut State) {
+    s.menu.leave();
+    s.menu.hover = None;
+    s.menu.reveal = true;
     s.menu.open = true;
+    s.menu.from_pause = true;
     s.menu.swallow = None;
     s.menu.ask_reset = false;
     // Prevent the activating Enter/A press from editing the first row.
@@ -169,7 +190,21 @@ pub(super) fn open_from_pause(s: &mut State) {
 }
 
 fn act(s: &mut State, action: Action, now: Instant) -> bool {
+    if let Some(panel) = &mut s.menu.mods && !matches!(action, Action::Close(_) | Action::Release) {
+        if matches!(action, Action::Tab(_)) {
+            s.menu.hover = None;
+            s.menu.reveal = true;
+        }
+        let result = panel.action(action);
+        s.menu.status = match result {
+            Ok(Some(msg)) => Some(Status { text: msg.into(), problem: false }),
+            Ok(None) => None,
+            Err(text) => Some(Status { text, problem: true }),
+        };
+        return true;
+    }
     match action {
+        Action::ModRow(_) => return false,
         Action::Close(sources) => {
             change::flush(s);
             input::close(s, sources, now);
@@ -247,4 +282,40 @@ fn option<'a>(s: &'a State, key: &str) -> Option<&'a Opt> {
 pub(crate) fn first_binding_row() -> usize {
     catalog::groups(Tab::KeyBindings).iter().flat_map(|g| g.items)
         .position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use super::super::file;
+
+    #[test]
+    fn mods_eat_the_opener_and_navigate_without_touching_settings_tabs() {
+        let mut s = State {
+            path: Default::default(), file: file::File::parse(""), opts: vec![],
+            menu: Menu { open: true, from_pause: true, mods: Some(mods::Panel::sample()), held: !0, ..Default::default() },
+            manager: None, live: false, applied: false,
+        };
+        let now = Instant::now();
+        let first = view::build(&mut s);
+        assert!(first.mods && first.from_pause);
+        assert_eq!(first.tabs, ["INSTALADOS", "TECLADO", "CONTROLE"]);
+        s.menu.shown = Some(first);
+        assert!(input::poll_at(&mut s, CONFIRM, true, &[13], now));
+        assert!(s.menu.status.is_none());
+        assert!(input::poll_at(&mut s, 0, false, &[], now));
+        assert_eq!(input::navigation(&s.menu, DOWN), Some(Action::ModRow(1)));
+        assert_eq!(input::navigation(&s.menu, UP), Some(Action::ModRow(2)));
+        assert!(act(&mut s, Action::ModRow(1), now));
+        assert!(act(&mut s, Action::Tab(2), now));
+        let view = view::build(&mut s);
+        assert_eq!((view.tab, view.selected), (2, 1));
+        assert_eq!(input::navigation(&s.menu, NEXT_PAGE), Some(Action::Tab(0)));
+        assert_eq!(s.menu.page, 0);
+        assert!(input::navigation(&s.menu, RESET_TAB).is_none());
+        assert!(input::poll_at(&mut s, BACK, true, &[27], now));
+        assert!(s.menu.mods.is_none() && !s.menu.open);
+        assert!(input::poll_at(&mut s, BACK, true, &[27], now));
+        assert!(!input::poll_at(&mut s, 0, false, &[], now));
+    }
 }

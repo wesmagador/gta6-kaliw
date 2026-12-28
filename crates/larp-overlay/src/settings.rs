@@ -35,6 +35,9 @@ pub struct ResetPrompt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
+    /// The paused game already has a menu drawn underneath this layer.
+    pub from_pause: bool,
+    pub mods: bool,
     pub version: String,
     pub tabs: Vec<String>,
     pub tab: usize,

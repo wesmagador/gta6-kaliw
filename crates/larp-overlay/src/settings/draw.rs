@@ -7,7 +7,7 @@ use crate::widgets;
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
 pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32) -> Picture {
-    let mut c = Canvas::plum_backdrop(SIZE, scale, opacity, PLUM_TL, PLUM_BL, PLUM_TR, PLUM_BR);
+    let mut c = Canvas::plum_backdrop(SIZE, scale, if view.from_pause { 100 } else { opacity }, PLUM_TL, PLUM_BL, PLUM_TR, PLUM_BR);
     if let Some(prompt) = &view.ask_reset {
         reset_modal(&mut c, view, prompt, opacity);
         return c.finish(0.0);
@@ -28,8 +28,8 @@ fn text_mid(c: &mut Canvas, x: f32, mid: f32, s: &str, style: TextStyle, colour:
 }
 
 fn header(c: &mut Canvas, view: &SettingsView) {
-    text_mid(c, HEADER_X, HEADER_Y, "CONFIGURAÇÕES AVANÇADAS", TITLE_STYLE, WHITE);
-    let _ = view;
+    let title = if view.mods { "MODS" } else { "CONFIGURAÇÕES AVANÇADAS" };
+    text_mid(c, HEADER_X, HEADER_Y, title, TITLE_STYLE, WHITE);
 }
 
 fn badge(c: &mut Canvas, rect: Rect, label: &str, round: bool, hover: bool) {
@@ -321,6 +321,17 @@ fn info_panel(c: &mut Canvas, theme: &Theme, view: &SettingsView) {
         ay += HELP_STEP;
     }
 
+    if view.mods {
+        let mut y = ay + 18.0;
+        for (label, value) in &view.info.facts {
+            let value = fit(value, HELP_BOLD, INFO_W * 0.65);
+            let right = INFO_X0 + INFO_W - measure(&value, HELP_BOLD);
+            text_mid(c, INFO_X0, y, label, HELP_STYLE, WHITE);
+            text_mid(c, right, y, &value, HELP_BOLD, IVORY);
+            c.tint_rect(Rect::new(INFO_X0, y + 22.0, INFO_W, 1.0), 0.0, WHITE, 0.18);
+            y += 45.0;
+        }
+    }
     if let Some(hy) = layout.options_header_y {
         text_mid(c, INFO_X0, hy, "Opções", HELP_BOLD, WHITE);
         if let Some(dy) = layout.default_y && let Some(def) = &view.info.default_label {

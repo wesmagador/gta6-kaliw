@@ -46,7 +46,7 @@ pub(crate) use mnk::aim_settings;
 
 /// The settings menu has the input.
 pub(crate) fn f10_open() -> bool {
-    mnk::MENU_OPEN.load(Ordering::Relaxed)
+    mnk::menu_open()
 }
 
 /// Immediately marks the settings menu as owning input (called when opening
@@ -132,6 +132,19 @@ struct PadState {
 }
 
 impl PadState {
+    fn shortcut_buttons(self) -> u32 {
+        self.buttons | (u32::from(self.left_trigger >= 0.55) << 14)
+            | (u32::from(self.right_trigger >= 0.55) << 15)
+    }
+
+    fn apply_shortcuts(&mut self, focused: bool) {
+        let mut buttons = self.shortcut_buttons();
+        crate::settings::poll_shortcuts(&mut buttons, focused, mnk::menu_open());
+        self.buttons &= buttons;
+        if self.left_trigger >= 0.55 && buttons & (1 << 14) == 0 { self.left_trigger = 0.0; }
+        if self.right_trigger >= 0.55 && buttons & (1 << 15) == 0 { self.right_trigger = 0.0; }
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
         self.buttons != 0
@@ -590,6 +603,8 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
     }
     held |= TAB.get().unwrap_or_default();
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    // Start is Back inside the overlay. Never let it toggle native pause.
+    if pad.buttons & MENU != 0 && mnk::menu_open() { held |= menu::BACK; }
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -749,10 +764,9 @@ fn menu_input(
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let pause_key = pad.buttons & MENU != 0 || raw_vks.iter().any(|&vk| matches!(vk, 0x1B | 0x50));
     crate::pause_sidebar::maybe_chain(pause_key);
-    let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
+    let (taken, closing) = crate::settings::input_with_buttons(held, anything, &raw_vks, back.ids, pad.shortcut_buttons());
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
-    mnk::set_menu_open(taken);
     if !taken {
         mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     }
@@ -1937,7 +1951,8 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let mut host_pad = joined_input(mode, &pads, hid_ps_pad);
+        host_pad.apply_shortcuts(focused);
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {
@@ -1960,7 +1975,13 @@ impl Hub {
             larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
             pad
         });
-        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
+        // The sidebar opens on another thread between sampling and dispatch.
+        // Drop a poll already in flight before it becomes a native UI event.
+        let events = if mnk::menu_open() {
+            self.state().poll(&self.devices, None, false, Vec::new())
+        } else {
+            self.state().poll(&self.devices, pad, pad_pressed, keys)
+        };
         if was_open != mnk::menu_open() {
             // The look has now released or reclaimed the mouse, even if it hasn't moved.
             mnk::refresh_cursor();
@@ -2670,12 +2691,14 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
     }
 }
 extern "system" fn key_count(this: *const Reading) -> u32 {
+    if f10_open() { return 0; }
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         Value::Pad(_) => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+    if f10_open() { return 0; }
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -2691,7 +2714,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(if f10_open() { PadState::default() } else { *state }) };
             true
         }
         _ => false,

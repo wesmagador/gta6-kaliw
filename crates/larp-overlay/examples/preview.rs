@@ -129,6 +129,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (tab, name) in [(0, "tela"), (5, "upscaling"), (6, "quadros"), (7, "qualidade")] {
         save(&format!("f10-{name}"), settings(tab).draw(&theme, scale))?;
     }
+    let mut mods = settings(0);
+    mods.mods = true;
+    mods.from_pause = true;
+    mods.tabs = ["INSTALADOS", "TECLADO", "CONTROLE"].map(String::from).into();
+    mods.rows = ["Protagonist Swap", "Hot CofVIe", "Custom Radio", "VicePeds", "Emote Wheel", "Variable Weather"]
+        .into_iter().enumerate().map(|(i, label)| Row::Setting(Setting {
+            label: label.into(),
+            control: Control::Switch(i != 2),
+            changed: false,
+            tag: Some(Tag::from(["Kaliw", "VISE", "VISE", "VISE", "Luau", "Vodka"][i])),
+        })).collect();
+    mods.info = Info {
+        title: "Hot CofVIe.asi".into(),
+        about: "Ative ou desative este mod para a próxima inicialização. As opções salvas do mod são preservadas.".into(),
+        facts: vec![("Origem".into(), "VISE · Plugin".into()), ("Teclado".into(), "F12".into()), ("Controle".into(), "LB + ↑".into()), ("Ativos".into(), "5 de 6".into())],
+        apply_note: Some("Aplicado ao reiniciar o jogo.".into()),
+        ..Default::default()
+    };
+    mods.status = None;
+    mods.limiter = None;
+    mods.vram = None;
+    save("mods", mods.draw(&theme, scale))?;
     let mut ps = settings(1);
     ps.prompt = InputPrompt::PlayStation;
     save("f10-controles-ps", ps.draw(&theme, scale))?;
@@ -346,6 +368,8 @@ fn settings(tab: usize) -> SettingsView {
         reset: true,
     };
     SettingsView {
+        from_pause: false,
+        mods: false,
         version: VERSION.into(),
         tabs: TABS.map(String::from).into(),
         tab,

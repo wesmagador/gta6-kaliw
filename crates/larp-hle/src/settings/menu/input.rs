@@ -35,17 +35,23 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
-    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+    input_with_buttons(held, anything, raw_vks, [0; BACK_PADS], 0).0
 }
 
 /// Return full capture and the individual closing presses still hidden
 /// from gameplay together, using the same poll and connection identities.
-pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
+pub(crate) fn input_with_buttons(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS], buttons: u32) -> (bool, u32) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return (false, 0);
     };
+    if let Some(panel) = &mut s.menu.mods {
+        panel.buttons = buttons;
+    }
     let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
+    // Serialize ownership with sidebar activation. A delayed, pre-open poll
+    // must never clear the capture flag after the UI thread has set it.
+    mnk::set_menu_open(taken);
     (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
 
@@ -60,6 +66,9 @@ pub(crate) fn suspend() -> bool {
 
 pub(super) fn suspend_at(s: &mut State, now: Instant) {
     // What is still down on return is not a new press.
+    if let Some(panel) = &mut s.menu.mods {
+        panel.listening = false;
+    }
     s.menu.held = !0;
     s.menu.repeat = None;
     pointer::cancel();
@@ -116,6 +125,20 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return true;
     }
 
+    if let Some(panel) = &mut s.menu.mods && panel.listening {
+        let mouse_down = pointer::take().is_some_and(|p| p.down);
+        let result = panel.capture(raw_vks, pressed & BACK != 0, mouse_down);
+        let dirty = result.is_some();
+        if let Some(status) = result {
+            s.menu.status = Some(status);
+            if !panel.listening {
+                s.menu.held = !0;
+                s.menu.repeat = None;
+            }
+        }
+        view::refresh(s, now, dirty);
+        return true;
+    }
     if s.menu.rebind.is_some() {
         let down = pointer::take().is_some_and(|p| p.down);
         let changed = capture(s, escape_pressed, held & CONFIRM != 0 || down, raw_vks);
@@ -123,7 +146,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return true;
     }
 
-    let first_person = pressed & FIRST_PERSON != 0;
+    let first_person = s.menu.mods.is_none() && pressed & FIRST_PERSON != 0;
     if first_person {
         change::flush(s);
         change::first_person(s);
@@ -148,7 +171,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
     {
         dirty |= s.menu.hover.take().is_some();
-        s.menu.reveal = matches!(action, Action::Select(_) | Action::Step(_) | Action::Press | Action::Reset);
+        s.menu.reveal = matches!(action, Action::Select(_) | Action::ModRow(_) | Action::Step(_) | Action::Press | Action::Reset);
         dirty |= act(s, action, now);
         if !dirty && s.menu.reveal {
             dirty = s.menu.shown.as_ref().is_some_and(|v| v.scroll != v.scroll_to(v.selected));
@@ -184,7 +207,7 @@ fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
     act
 }
 
-fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
+pub(super) fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if menu.ask_reset {
         if keys & BACK != 0 {
             return Some(Action::CancelResetTab);
@@ -194,15 +217,21 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if keys & BACK != 0 {
         return Some(Action::Close(BACK_SOURCES));
     }
-    if keys & RESET_TAB != 0 {
+    if keys & RESET_TAB != 0 && menu.mods.is_none() {
         return Some(Action::AskResetTab);
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
-        let count = Tab::ALL.len();
+        let count = menu.tab_count();
         let step = if keys & PREV_PAGE != 0 { count - 1 } else { 1 };
-        return Some(Action::Tab((menu.page + step) % count));
+        return Some(Action::Tab((menu.tab_index() + step) % count));
     }
     if keys & (UP | DOWN) != 0 {
+        if let Some(panel) = &menu.mods {
+            let n = panel.count();
+            if n == 0 { return None }
+            let step = if keys & UP != 0 { n - 1 } else { 1 };
+            return Some(Action::ModRow((panel.selected + step) % n));
+        }
         let rows = &menu.items;
         let at = menu.shown.as_ref()?.selected;
         let count = rows.len();
@@ -253,6 +282,8 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     pointer::set_open(false);
     let menu = &mut s.menu;
     menu.open = false;
+    menu.from_pause = false;
+    menu.mods = None;
     menu.armed = false;
     menu.ask_reset = false;
     menu.drag = None;

@@ -86,7 +86,11 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
         | Target::Press(i) | Target::Slider(i, _) => Some(i),
         _ => None,
     };
-    if let Some(i) = row && let Some(item) = s.menu.items[i] {
+    if let Some(i) = row && let Some(panel) = &s.menu.mods {
+        if panel.selected != i {
+            dirty |= act(s, Action::ModRow(i), now);
+        }
+    } else if let Some(i) = row && let Some(item) = s.menu.items[i] {
         dirty |= act(s, Action::Select(item), now);
         if s.menu.selected() != Some(item) {
             return dirty; // The last change was not saved. Its message stays up.
@@ -98,10 +102,10 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
     let action = match target {
         Target::Tab(page) => Action::Tab(page),
         Target::PrevTab => {
-            let count = Tab::ALL.len();
-            Action::Tab((s.menu.page + count - 1) % count)
+            let count = s.menu.tab_count();
+            Action::Tab((s.menu.tab_index() + count - 1) % count)
         }
-        Target::NextTab => Action::Tab((s.menu.page + 1) % Tab::ALL.len()),
+        Target::NextTab => Action::Tab((s.menu.tab_index() + 1) % s.menu.tab_count()),
         Target::Close => Action::Close(0),
         Target::Previous(_) => Action::Step(-1),
         Target::Next(_) => Action::Step(1),

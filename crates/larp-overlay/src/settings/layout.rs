@@ -350,6 +350,9 @@ impl InfoLayout {
             y += about.len() as f32 * HELP_STEP + 18.0;
         }
 
+        if view.mods {
+            y += info.facts.len() as f32 * 45.0 + 24.0;
+        }
         let mut options_header_y = None;
         let mut default_y = None;
         let mut option_rects = Vec::new();
@@ -466,6 +469,17 @@ pub(super) fn footer_items(view: &SettingsView) -> Vec<FooterItem> {
             (Target::ConfirmSelection, "SIM", FooterKey::Select),
             (Target::CancelReset, "NÃO", FooterKey::Back),
         ]
+    } else if view.mods {
+        let mut actions = Vec::new();
+        if view.tab == 2 {
+            actions.push((Target::Reset, "LIMPAR ATALHO", FooterKey::Reset));
+        }
+        actions.extend([
+            (Target::NextTab, "TROCAR ABA", FooterKey::Tab),
+            (Target::ConfirmSelection, if view.tab == 0 { "ATIVAR / DESATIVAR" } else { "ATRIBUIR" }, FooterKey::Select),
+            (Target::Close, "VOLTAR", FooterKey::Back),
+        ]);
+        actions
     } else {
         vec![
             (Target::ResetTab, "REDEFINIR ABA", FooterKey::ResetTab),

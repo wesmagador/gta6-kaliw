@@ -350,7 +350,7 @@ fn held_buttons() -> u32 {
 }
 
 /// The menu owns the mouse through the poll that consumes its closing press.
-pub(super) fn set_menu_open(open: bool) {
+pub(crate) fn set_menu_open(open: bool) {
     if open && menu_open() {
         // A plugin can start or re-pin the cursor after opening, especially
         // on an Alt mode switch. Avoid posting at the GameInput poll rate.
@@ -3205,6 +3205,9 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
                 post_menu_cursor(hwnd);
             }
         }
+        // GameInput polls keys independently. Do not also dispatch navigation
+        // to the native window while our pause panel has keyboard focus.
+        wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_CHAR | wm::WM_DEADCHAR => return Some(0),
         wm::WM_SYSCOMMAND if wparam & 0xfff0 == wm::SC_KEYMENU as usize => {}
         wm::WM_MENUCHAR => return Some((wm::MNC_CLOSE as isize) << 16),
         wm::WM_INPUT => {

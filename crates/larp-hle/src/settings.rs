@@ -40,7 +40,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend};
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_buttons, pointer, suspend};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET_TAB, RIGHT, TOGGLE, UP,
     input, input_with_keys,
@@ -180,11 +180,25 @@ pub(crate) fn has_applied() -> bool {
     APPLIED.load(Ordering::Acquire)
 }
 
+/// Search paths selected by the runner's mod loader.
+pub fn configure_mods(native: Vec<PathBuf>, vise: Option<PathBuf>) {
+    menu::mods::configure(native, vise);
+}
+
+pub(crate) use menu::mods::poll_shortcuts;
+
+pub(crate) fn open_mods_from_pause() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    menu::open_mods(s);
+}
+
 /// Opens the settings overlay directly from GTA VI's native Pause Menu sidebar.
 /// Sets `held = !0` so the activating Enter/A press never edits the first row.
 pub fn open_from_pause() {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    s.menu.mods = None;
     menu::open_from_pause(s);
 }
 

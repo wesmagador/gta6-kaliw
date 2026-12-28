@@ -164,10 +164,10 @@ fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// Starts VISE if it is installed. Loading a proxy Windows already loaded
 /// from the same path only counts it once more.
-fn load_vise() {
+fn load_vise() -> Option<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     let dirs: Vec<PathBuf> = own.into_iter().chain(vodka_dir()).collect();
-    let Some(proxy) = vise_proxy(&dirs) else { return };
+    let proxy = vise_proxy(&dirs)?;
     match load_library(&proxy) {
         Ok(()) => {
             tracing::info!(path = %proxy.display(), "VISE loaded");
@@ -178,6 +178,7 @@ fn load_vise() {
             eprintln!("VISE did not load (Windows error {code}): running without it.");
         }
     }
+    proxy.parent().map(Path::to_path_buf)
 }
 
 /// Pending resolution patches. The title can still report a listed size
@@ -282,8 +283,10 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    load_vise();
-    let folders: Vec<Vec<PathBuf>> = mod_dirs()
+    let vise = load_vise();
+    let roots = mod_dirs();
+    larp_hle::settings::configure_mods(roots.clone(), vise);
+    let folders: Vec<Vec<PathBuf>> = roots
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {

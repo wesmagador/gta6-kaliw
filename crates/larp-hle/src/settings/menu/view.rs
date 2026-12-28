@@ -52,6 +52,35 @@ fn visible(s: &State, item: Item) -> bool {
 }
 
 pub(super) fn build(s: &mut State) -> SettingsView {
+    if let Some(panel) = &mut s.menu.mods {
+        let prompt = input_prompt();
+        let (rows, info) = panel.content(prompt == InputPrompt::PlayStation);
+        let mut view = SettingsView {
+            from_pause: true,
+            mods: true,
+            version: overlay::version().into(),
+            tabs: mods::TABS.map(String::from).into(),
+            tab: panel.page,
+            limiter: None,
+            fps: s.menu.stats.0,
+            vram: None,
+            rows,
+            selected: panel.selected,
+            scroll: panel.scroll,
+            info,
+            status: s.menu.status.clone(),
+            hints: hints(panel.listening),
+            hover: s.menu.hover,
+            prompt,
+            ask_reset: None,
+        };
+        view.scroll = view.scroll.min(view.scroll_most());
+        if std::mem::take(&mut s.menu.reveal) && panel.count() != 0 {
+            view.scroll = view.scroll_to(view.selected);
+        }
+        panel.scroll = view.scroll;
+        return view;
+    }
     let page = s.menu.page;
     let mut rows = Vec::new();
     let mut items = Vec::new();
@@ -92,6 +121,8 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     });
 
     let mut view = SettingsView {
+        from_pause: s.menu.from_pause,
+        mods: false,
         version: overlay::version().into(),
         tabs: Tab::ALL.map(|t| t.name().into()).into(),
         tab: page,
