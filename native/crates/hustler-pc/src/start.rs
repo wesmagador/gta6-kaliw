@@ -117,6 +117,7 @@ fn game(at: &Folders) -> Result<Game, String> {
         storage_bytes: title::STORAGE_BYTES,
         model: if small { "Xbox Series S" } else { "Xbox Series X" },
         owned: owned.split(',').map(|id| id.trim().to_owned()).filter(|id| !id.is_empty()).collect(),
+        replaced: mods::replaced_files(),
         copies: at.made("images")?,
         answers: hustler_input::imports().into_iter().chain(hustler_sound::imports()).collect(),
         messages: |window, message, wparam, lparam| hustler_input::window_message(window as isize, message, wparam, lparam),

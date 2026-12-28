@@ -18,6 +18,31 @@ use std::path::{Path, PathBuf};
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// The mod that has whole files in the place of the game's. It stands between
+/// a program and Windows, which this program does not need: the game's files
+/// are opened by us, so its `rpf` folder is read instead
+/// (`system::replaced`) and the library itself stays out.
+const FILES_MOD: &str = "vicerpf_mods.dll";
+
+fn is_files_mod(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(FILES_MOD))
+}
+
+fn off() -> bool {
+    std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The `rpf` folder beside [`FILES_MOD`], of the first folder that has it.
+pub fn replaced_files() -> Option<PathBuf> {
+    if off() { None } else { files_beside(&mod_dirs()) }
+}
+
+fn files_beside(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let dir = dirs.iter().find(|dir| dir.join(FILES_MOD).is_file())?;
+    let rpf = dir.join("rpf");
+    rpf.is_dir().then_some(rpf)
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -142,7 +167,7 @@ pub fn load_mods() {
     if std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
         tracing::warn!("mods: pictures wider than 16:9 (LARP_ULTRAWIDE=1) are not there yet in this program");
     }
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
@@ -160,9 +185,13 @@ pub fn load_mods() {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| !is_files_mod(p))
                 .collect()
         })
         .collect();
+    if let Some(folder) = replaced_files() {
+        tracing::info!(mod_name = "vicerpf_mods", folder = %folder.display(), "mod's files are used by the program itself");
+    }
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
@@ -206,6 +235,21 @@ mod tests {
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    #[test]
+    fn the_files_mod_counts_once_and_only_when_it_is_active() {
+        let root = std::env::temp_dir().join(format!("kaliw-files-mod-{}", std::process::id()));
+        let dirs: Vec<PathBuf> = ["a", "b"].iter().map(|name| root.join(name)).collect();
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.join("rpf")).unwrap();
+        }
+        std::fs::write(dirs[0].join("vicerpf_mods.dll.disabled"), "").unwrap();
+        assert_eq!(super::files_beside(&dirs), None);
+        std::fs::write(dirs[1].join("vicerpf_mods.dll"), "").unwrap();
+        assert_eq!(super::files_beside(&dirs), Some(dirs[1].join("rpf")));
+        assert!(super::is_files_mod(&dirs[1].join("ViceRPF_Mods.dll")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The only test here that touches the environment.

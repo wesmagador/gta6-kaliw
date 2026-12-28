@@ -14,6 +14,7 @@ mod network;
 pub(crate) mod pieces;
 pub mod program;
 mod reads;
+mod replaced;
 mod saves;
 mod services;
 mod store;
@@ -59,6 +60,8 @@ pub struct Game {
     pub model: &'static str,
     /// The add-ons the player owns, by the store's names.
     pub owned: Vec<String>,
+    /// A folder of a mod's with files in the place of the game's (`vicerpf_mods`).
+    pub replaced: Option<PathBuf>,
     /// Where copies of the libraries go that come with the game.
     pub copies: PathBuf,
     /// What else the program asks others for and gets from us: of gamepads and of sound.
@@ -98,6 +101,7 @@ fn game() -> &'static Game {
             storage_bytes: 1000,
             model: "A PC",
             owned: vec!["9ABC".into()],
+            replaced: None,
             copies: folder.join("copies"),
             answers: Vec::new(),
             messages: |_, _, _, _| None,
@@ -156,7 +160,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
         window::watched(base);
-        files::install(base, &game.folder, &game.temporary, &game.storage)?;
+        files::install(base, &game.folder, &game.temporary, &game.storage, game.replaced.as_deref())?;
         streams::install(base)?;
         services::install(base, game)?;
         memory::install(base)?;

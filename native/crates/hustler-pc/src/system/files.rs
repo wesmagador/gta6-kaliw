@@ -30,6 +30,8 @@ use super::reads::{self, Packing, Read, Source};
 pub(super) struct Drive {
     letter: u8,
     folder: Vec<u16>,
+    /// What a mod has in the place of files on it.
+    instead: super::replaced::Files,
 }
 
 impl Drive {
@@ -38,7 +40,12 @@ impl Drive {
         while folder.last().is_some_and(|&end| end == u16::from(b'\\') || end == u16::from(b'/')) {
             folder.pop();
         }
-        Drive { letter, folder }
+        Drive { letter, folder, instead: Default::default() }
+    }
+
+    /// ... with these in the place of the files of the same name.
+    fn with(self, instead: super::replaced::Files) -> Drive {
+        Drive { instead, ..self }
     }
 
     /// A folder of this machine that the engine is told by its real path, so that it stands in no drive's place.
@@ -78,6 +85,9 @@ fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
     match drive {
         Some(drive) if !drives.iter().any(|drive| drive.holds(bare)) => {
             let rest = bare[2..].trim_start_matches('\\');
+            if !drive.instead.is_empty() && let Some(other) = drive.instead.get(&super::replaced::key(rest)) {
+                return other.clone();
+            }
             drive.folder.iter().copied().chain("\\".encode_utf16()).chain(rest.encode_utf16()).collect()
         }
         _ => spelled.encode_utf16().collect(),
@@ -610,10 +620,20 @@ const DEVICE_FUNCTIONS: usize = 0x62F_C550;
 /// (The files stay open until the program is gone.)
 extern "system" fn end() {}
 
+/// `replaced` is the folder of a mod's with files in the place of the game's.
+///
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, storage: &Path) -> Result<(), String> {
-    if DRIVES.set([Drive::new(b'g', folder), Drive::new(b't', temporary), Drive::only(storage)]).is_err() {
+pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, storage: &Path, replaced: Option<&Path>) -> Result<(), String> {
+    let instead = replaced.map(|folder| super::replaced::find(folder, ROOM)).unwrap_or_default();
+    if let Some(folder) = replaced {
+        tracing::info!("files: {} of the game's come from {}", instead.len(), folder.display());
+    }
+    if !instead.is_empty() {
+        // SAFETY: by the contract.
+        unsafe { super::replaced::unsigned(base) }?;
+    }
+    if DRIVES.set([Drive::new(b'g', folder).with(instead), Drive::new(b't', temporary), Drive::only(storage)]).is_err() {
         return Err("the game's files are installed already".into());
     }
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {

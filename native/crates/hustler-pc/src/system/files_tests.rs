@@ -117,6 +117,19 @@ fn a_path_goes_to_its_drive() {
     assert_eq!(real(""), "");
 }
 
+#[test]
+fn a_file_of_a_mods_is_in_the_place_of_the_games() {
+    let instead = [("data\\ui\\a.ttpf".to_owned(), "M:\\rpf\\a.ttpf".encode_utf16().collect())].into();
+    let drives = [Drive::new(b'g', Path::new(r"C:\a game")).with(instead), Drive::new(b't', Path::new(r"D:\while"))];
+    let real = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    assert_eq!(real("g:/Data/UI/a.ttpf"), r"M:\rpf\a.ttpf");
+    assert_eq!(real(r"xg:\\data\ui\a.ttpf"), r"M:\rpf\a.ttpf");
+    assert_eq!(real("g:/data/ui/b.ttpf"), r"C:\a game\data\ui\b.ttpf");
+    assert_eq!(real("t:/data/ui/a.ttpf"), r"D:\while\data\ui\a.ttpf");
+    // By its real path it is the game's own.
+    assert_eq!(real(r"C:\a game\data\ui\a.ttpf"), r"C:\a game\data\ui\a.ttpf");
+}
+
 /// This machine may have a drive G: or T: of its own. A path that begins with one of the real folders is real already.
 #[test]
 fn a_real_path_stays() {
