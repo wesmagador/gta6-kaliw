@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
+use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, XESS_MOST_GENERATED, most_now};
 use crate::streamline::{self, Cause};
 
 /// The generators F10 offers. XeSS is not a [`Generator`]: its swap chain
@@ -182,7 +182,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         )
     };
     let xess = match xess {
-        Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
+        Xess::Presents(most) => Ok(Cap { most: most.min(XESS_MOST_GENERATED + 1), known: true }),
         Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
@@ -291,7 +291,9 @@ mod tests {
         for (most, settled, cap) in [
             (1, false, Cap { most: 2, known: false }), // RTX 50 before its first generated frame
             (1, true, Cap { most: 2, known: true }),   // RTX 40 without the unlocker
-            (3, false, Cap { most: 4, known: true }),
+            (3, false, Cap { most: 4, known: false }),
+            (3, true, Cap { most: 4, known: true }),
+            (5, false, Cap { most: 6, known: true }), // RTX 50, or RTX 40 with the unlocker
         ] {
             assert_eq!(assess(Ok((most, settled)), Ok(1), IDLE).of(Backend::Dlss), Ok(cap));
         }

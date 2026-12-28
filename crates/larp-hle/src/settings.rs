@@ -331,12 +331,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
         Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame, 3 two, up to 6 five.
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).

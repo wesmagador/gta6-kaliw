@@ -146,7 +146,7 @@ fn limit(live: &Live, c: Choice) -> Report {
         (Backend::Fsr, _) => format!("FSR suporta até {most}×."),
         (Backend::Xess, _) => format!("XeSS suporta até {most}× nesta GPU."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
-            "Em RTX 40, 3× e 4× exigem desbloqueio da geração de quadros no launcher e reinício.".into()
+            "Em RTX 40, 3× a 6× usam o desbloqueio da geração de quadros, que carrega na abertura: deixe salvo e reinicie o jogo.".into()
         }
         (Backend::Dlss, DlssStack::Int8) => format!("DLSS INT8 suporta até {most}× nesta GPU."),
         (Backend::Dlss, _) => format!("DLSS suporta até {most}× nesta GPU e driver."),

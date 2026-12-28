@@ -925,7 +925,7 @@ fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
 }
 
 /// The reported RTX 3070 session: frame generation off at launch, DLSS not
-/// loaded, then DLSS and 2x to 4x picked while the game runs.
+/// loaded, then DLSS and 2x to 6x picked while the game runs.
 #[test]
 fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     use larp_gpu::dlssfg::{Blocked, Cap, Live};
@@ -1000,16 +1000,16 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     s.menu.frame_gen.running = Some((larp_gpu::dlssfg::Backend::Fsr, 2));
     select(&mut s, Tab::Frames, rate);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "Máx. 2×", "Passa a valer imediatamente."));
+    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("6x", "Máx. 2×", "Passa a valer imediatamente."));
     assert_eq!(notice.unwrap(), "Ativo em 2×. FSR suporta até 2×.");
     let saved = std::fs::read_to_string(&s.path).unwrap();
-    assert!(saved.contains("frame_generation = 4x") && saved.contains("frame_generator = fsr"), "{saved}");
+    assert!(saved.contains("frame_generation = 6x") && saved.contains("frame_generator = fsr"), "{saved}");
 
     select(&mut s, Tab::Frames, kind);
     assert!(act(&mut s, Action::Reset, now));
-    s.menu.frame_gen.generators[0] = Ok(Cap { most: 4, known: true });
+    s.menu.frame_gen.generators[0] = Ok(Cap { most: 6, known: true });
     s.menu.frame_gen.auto = Some(larp_gpu::dlssfg::Backend::Dlss);
-    for (item, name) in [(kind, "Automático (DLSS)"), (rate, "4x")] {
+    for (item, name) in [(kind, "Automático (DLSS)"), (rate, "6x")] {
         select(&mut s, Tab::Frames, item);
         let (value, tag, notice, applies, ready, _) = shown(&s);
         assert_eq!(

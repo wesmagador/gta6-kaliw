@@ -2,7 +2,7 @@
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
 //! generator offers ([`offered`]: DLSS up to three, FSR one); off until
@@ -98,8 +98,11 @@ pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
 pub(crate) use live::OBSERVED;
 use live::Refusal;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
+
+/// XeSS stays at 4x: what Intel's library was tried with here.
+const XESS_MOST_GENERATED: u32 = 3;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -245,7 +248,7 @@ pub fn default_generator() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -283,16 +286,16 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// (`3`) and `frame_generation` is non-zero (generated frames), else `0`; what is over 4x runs at 4x.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    if generated > 0 { generated.min(XESS_MOST_GENERATED) + 1 } else { 0 }
 }
 
-/// Whether `frame_generation` asked for 3x or 4x (`ASKED >= 2`).
+/// Whether `frame_generation` asked for 3x or more (`ASKED >= 2`).
 pub(crate) fn asked_multi_frame() -> bool {
     ASKED.load(Relaxed) >= 2
 }
@@ -506,7 +509,7 @@ fn available_dlss() -> Result<u32, Refusal> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
-    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
+    // The MFG Unlocker generates up to 6x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
         return Ok(MOST_GENERATED);
     }

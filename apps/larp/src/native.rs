@@ -8,16 +8,43 @@
 //! that goes wrong before that ends in the normal renderer. The integration
 //! follows VODKA Continued's launcher (`process/native.rs`, GPL-3.0-or-later).
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_hle::settings::startup;
 
 mod window;
+
+/// What the last start of it said, beside its programs. The launcher's log is
+/// written anew by the next start, with the normal renderer too.
+const LOG: &str = "ultima-abertura.log";
+const LOG_MOST: usize = 8 << 20;
+
+struct Log {
+    file: std::fs::File,
+    since: Instant,
+    left: usize,
+}
+
+static KEPT: Mutex<Option<Log>> = Mutex::new(None);
+
+fn begin_log(starter: &Path) {
+    let file = std::fs::File::create(starter.with_file_name(LOG)).ok();
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = file.map(|file| Log { file, since: Instant::now(), left: LOG_MOST });
+}
+
+fn note(line: &str) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(log) = kept.as_mut() else { return };
+    let text = format!("{:9.3} {line}\n", log.since.elapsed().as_secs_f64());
+    let Some(left) = log.left.checked_sub(text.len()) else { return };
+    log.left = left;
+    let _ = log.file.write_all(text.as_bytes());
+}
 
 const STARTER: &str = "vodka-native.exe";
 
@@ -209,6 +236,9 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
         // to be started so again on another server.
         child.env("KALIW_EXE", exe).env("KALIW_PID", std::process::id().to_string()).env("KALIW_ENV", began_with());
     }
+    if nvidia && let Some(unlocker) = unlocker(run.settings) {
+        child.env("KALIW_FG_HELPER", unlocker);
+    }
     let (folders, vise) = crate::mods::for_native();
     child.env("KALIW_MODS_DIRS", folders);
     if let Some(proxy) = vise {
@@ -216,6 +246,26 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
     }
     child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     child
+}
+
+/// The MFG Unlocker, for a start with DLSS frame generation of 3x or more: an RTX 40 has 2x without it.
+/// `LARP_MFG_UNLOCKER` names another one, or `0` for none, as in the normal renderer.
+fn unlocker(settings: &Path) -> Option<PathBuf> {
+    let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let Some(named) = var("LARP_MFG_UNLOCKER") {
+        let none = ["0", "off", "false", "none"].iter().any(|no| named.eq_ignore_ascii_case(no));
+        return (!none).then(|| std::path::absolute(named).ok()).flatten();
+    }
+    let rate = var("LARP_FRAME_GENERATION").or_else(|| startup::written(settings, "frame_generation"))?;
+    if !over_twice(&rate) {
+        return None;
+    }
+    let file = std::env::current_exe().ok()?.with_file_name("mfg").join("MFGUnlocker.dll");
+    file.is_file().then_some(file)
+}
+
+fn over_twice(rate: &str) -> bool {
+    rate.trim_end_matches(['x', 'X']).parse().is_ok_and(|n: u32| (3..=6).contains(&n))
 }
 
 /// Our own variables, one a line, as `native/crates/hustler-pc/src/panels/online.rs` reads them.
@@ -260,6 +310,7 @@ fn follow(mut command: Command) -> std::io::Result<End> {
     loop {
         match said.recv_timeout(Duration::from_millis(200)) {
             Ok(Said::Out(line)) => {
+                note(&line);
                 match stage(&line) {
                     Some(Stage::Preparing) => {
                         println!("{line}");
@@ -279,6 +330,7 @@ fn follow(mut command: Command) -> std::io::Result<End> {
                 }
             }
             Ok(Said::Error(line)) => {
+                note(&line);
                 eprintln!("{line}");
                 if !started {
                     errors.push(line);
@@ -371,6 +423,7 @@ fn switch_off(settings: &Path) -> bool {
 
 /// Tells why the normal renderer draws, and lets go of the option.
 fn give_up(settings: &Path, why: &str) {
+    note(&format!("não usado: {why}"));
     tracing::warn!(why, "native renderer: not used, the normal one draws");
     eprintln!("Renderizador nativo não usado: {why}");
     let then = if switch_off(settings) {
@@ -378,7 +431,7 @@ fn give_up(settings: &Path, why: &str) {
     } else {
         "O jogo vai abrir com o renderizador normal."
     };
-    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}"));
+    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}\n\nO registro fica em native\\{LOG}, ao lado do gtakaliw.exe."));
 }
 
 /// Runs the title with the native renderer. False: it did not come to that,
@@ -391,9 +444,11 @@ pub fn play(run: &Run) -> bool {
         give_up(run.settings, "Os arquivos dele não estão na pasta native, ao lado do gtakaliw.exe. Compile o Kaliw de novo.");
         return false;
     };
+    begin_log(&starter);
     let vendor = card_vendor();
     let any_radeon = std::env::var(ANY_RADEON).is_ok_and(|v| v.trim() == "1");
     let build = windows_build();
+    note(&format!("Kaliw {}, Windows {build}, placa {vendor:x?}", env!("CARGO_PKG_VERSION")));
     if (FIRST_WINDOWS..TESTED_WINDOWS).contains(&build) {
         tracing::warn!(build, "native renderer: older than the Windows it is tested with");
         eprintln!("Renderizador nativo: testado só no Windows 11 24H2 ou mais novo. Se algo faltar, o renderizador normal assume.");
@@ -416,6 +471,7 @@ pub fn play(run: &Run) -> bool {
     let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
     tracing::info!(?command, "native renderer: starting");
     let end = follow(command).unwrap_or_else(|e| End::Failed(e.to_string()));
+    note(&format!("fim: {end:?}"));
     tracing::info!(?end, "native renderer: ended");
     match end {
         End::Played(true) => true,
@@ -457,6 +513,13 @@ mod tests {
         assert!(refused(26200, Some(AMD), false).unwrap().contains("Radeon"));
         assert_eq!(refused(26200, Some(AMD), true), None);
         assert!(windows_build() >= 10240);
+    }
+
+    #[test]
+    fn the_unlocker_is_for_more_than_twice() {
+        for (rate, wants) in [("off", false), ("0", false), ("2x", false), ("3x", true), ("6x", true), ("6", true), ("60", false), ("default", false)] {
+            assert_eq!(over_twice(rate), wants, "{rate}");
+        }
     }
 
     #[test]

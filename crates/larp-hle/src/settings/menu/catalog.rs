@@ -223,7 +223,7 @@ options! {
     }
     SMOOTHNESS("GERAÇÃO DE QUADROS") {
         "frame_generation" => row("Geração de quadros",
-            "Quadros gerados entre os quadros do jogo (2× a 4×; o FSR cria um). Requer upscaling DLSS, FSR ou XeSS.") ,
+            "Quadros gerados entre os quadros do jogo (2× a 6× em RTX 40 e 50; o FSR cria um). De 3× em diante, a RTX 40 precisa reiniciar o jogo uma vez. Multiplicadores altos usam mais VRAM. Requer upscaling DLSS, FSR ou XeSS.") ,
         "frame_generator" => row("Gerador de quadros",
             "DLSS funciona em RTX 40 e 50 (RTX 20/30 requer desbloqueio ou INT8 no launcher). XeSS aplica ao reiniciar.")
             .when(|v| v("frame_generation") > 0.0),

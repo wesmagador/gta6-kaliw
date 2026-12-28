@@ -31,6 +31,9 @@ const VIEWPORT: u32 = 0;
 /// The state the copies of depth and motion are in at the present: read by any shader but a pixel's.
 pub(crate) const INPUT_STATE: u32 = 0x40;
 
+/// The most the option has: 6x.
+const MOST_ASKED: u32 = 5;
+
 /// What the player chose last: see [`count`] and [`low_latency`].
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static MODE: AtomicU32 = AtomicU32::new(1);
@@ -42,7 +45,7 @@ pub(crate) fn count() -> u32 {
 
 /// The option `frame_generation`; from the next frame on.
 pub(crate) fn generate(count: Option<f64>) {
-    COUNT.store(count.map_or(0, |n| n.clamp(0.0, 3.0) as u32), Relaxed);
+    COUNT.store(count.map_or(0, |n| n.clamp(0.0, f64::from(MOST_ASKED)) as u32), Relaxed);
 }
 
 /// Reflex's mode: 0 off, 1 on, 2 with boost. While frames are generated it is never off: NVIDIA's frame generation does not run without.
@@ -130,6 +133,19 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// The most frames the card generates to each of the title's, as the driver
 /// last said (1 until it says).
 static MOST: AtomicU32 = AtomicU32::new(1);
+/// [`helper`]'s library is loaded.
+static HELPED: AtomicBool = AtomicBool::new(false);
+/// The most that was not refused so far.
+static TAKEN: AtomicU32 = AtomicU32::new(MOST_ASKED);
+
+/// The most to ask for, where the driver says `said`. With the helper it still says the card's own most, 1 on an RTX 40.
+fn most(said: u32, helped: bool, taken: u32) -> u32 {
+    if helped { MOST_ASKED } else { said.max(1) }.min(taken)
+}
+
+fn most_now(said: u32) -> u32 {
+    most(said, HELPED.load(Relaxed), TAKEN.load(Relaxed))
+}
 
 /// What the options last given say: on, and frames generated to each of the
 /// title's (0 off). One caller at a time.
@@ -176,14 +192,16 @@ pub(crate) fn init(card: LUID) {
 }
 
 /// A library of the player's own that has to be there before Streamline (`LARP_PC_FG_HELPER`: its whole path), such as one that lets a card
-/// generate more than one frame.
+/// generate more than one frame. Kaliw names its MFG Unlocker in `KALIW_FG_HELPER` when 3x or more was chosen before the start.
 fn helper() {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-    let Some(path) = std::env::var_os("LARP_PC_FG_HELPER").filter(|p| !p.is_empty()) else { return };
+    let named = |name| std::env::var_os(name).filter(|p| !p.is_empty());
+    let Some(path) = named("LARP_PC_FG_HELPER").or_else(|| named("KALIW_FG_HELPER")) else { return };
     let file = wide(Path::new(&path));
     // SAFETY: a path that ends; it stays for good.
     let there = Path::new(&path).is_file() && !unsafe { LoadLibraryW(file.as_ptr()) }.is_null();
     if there {
+        HELPED.store(true, Relaxed);
         tracing::info!("frame generation: {} is loaded", path.display());
     } else {
         tracing::warn!("frame generation: {} was not loaded ({})", path.display(), std::io::Error::last_os_error());
@@ -885,12 +903,21 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
+            let most = most_now(if code == abi::RESULT_OK { state.num_frames_to_generate_max } else { 1 });
             MOST.store(most, Relaxed);
             options.num_frames_to_generate = count.min(most);
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
-        let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        let mut code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        while on && options.num_frames_to_generate > 1 && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+            options.num_frames_to_generate -= 1;
+            // SAFETY: as above.
+            code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                TAKEN.store(options.num_frames_to_generate, Relaxed);
+                MOST.store(options.num_frames_to_generate, Relaxed);
+            }
+        }
         tracing::info!(
             on,
             generated_each = if on { options.num_frames_to_generate } else { 0 },
@@ -935,7 +962,7 @@ pub(crate) fn presented() {
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
     SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     if state.num_frames_to_generate_max > 0 {
-        MOST.store(state.num_frames_to_generate_max, Relaxed);
+        MOST.store(most_now(state.num_frames_to_generate_max), Relaxed);
     }
     let before = STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1080,6 +1107,15 @@ pub(crate) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unlocker_counts_where_the_driver_says_the_cards_own_most() {
+        assert_eq!(most(1, false, MOST_ASKED), 1); // RTX 40
+        assert_eq!(most(0, false, MOST_ASKED), 1);
+        assert_eq!(most(5, false, MOST_ASKED), 5); // RTX 50
+        assert_eq!(most(1, true, MOST_ASKED), 5);
+        assert_eq!(most(1, true, 3), 3); // 6x and 5x were refused
+    }
 
     #[test]
     fn reflex_stays_on_while_frames_are_generated() {

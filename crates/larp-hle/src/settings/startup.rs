@@ -251,6 +251,12 @@ pub(super) fn default_value(key: &str) -> Option<f64> {
     LAUNCHED.get_or_init(|| launched(variable, &Arguments::default())).get(key).copied()
 }
 
+/// What the settings file at `path` says of `key`, as written.
+pub fn written(path: &Path, key: &str) -> Option<String> {
+    let text = read_settings(path).ok()??;
+    file::File::parse(&text).entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned())
+}
+
 /// Writes one of these options into the settings file, for a run that ends
 /// before the menu is there.
 pub fn choose(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
