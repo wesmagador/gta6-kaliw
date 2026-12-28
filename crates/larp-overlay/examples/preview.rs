@@ -129,6 +129,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (tab, name) in [(0, "tela"), (5, "upscaling"), (6, "quadros"), (7, "qualidade")] {
         save(&format!("f10-{name}"), settings(tab).draw(&theme, scale))?;
     }
+    let mut ps = settings(1);
+    ps.prompt = InputPrompt::PlayStation;
+    save("f10-controles-ps", ps.draw(&theme, scale))?;
     let mut modal = settings(6);
     modal.ask_reset = Some(ResetPrompt {
         title: "REDEFINIR ABA?".into(),
@@ -259,6 +262,7 @@ fn settings(tab: usize) -> SettingsView {
         "TELA" => (
             vec![
                 group("SAÍDA DE VÍDEO"),
+                step("Painel de FPS", "Simples", 1, 3),
                 step("Modo de tela", "Sem bordas", 1, 2),
                 setting("Resolução", Fixed("1920×1080".into())),
                 step("Limite de FPS", "60", 3, 5),
@@ -268,10 +272,10 @@ fn settings(tab: usize) -> SettingsView {
                 group("CÂMERA"),
                 setting("Primeira pessoa", Switch(false)),
             ],
-            "Modo de tela",
-            "Alt+Enter alterna entre janela e sem bordas enquanto você joga.",
-            "Padrão (Camada): Sem bordas",
-            vec![("Janela".into(), false), ("Sem bordas".into(), true)],
+            "Painel de FPS",
+            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM).",
+            "Padrão (Camada): desativado",
+            vec![("desativado".into(), false), ("Simples".into(), true), ("Completo".into(), false)],
             "Passa a valer imediatamente.",
         ),
         "UPSCALING" => (

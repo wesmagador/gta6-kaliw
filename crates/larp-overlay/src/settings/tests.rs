@@ -220,3 +220,30 @@ fn translucent_plum_backdrop_respects_opacity_and_solid_ink() {
         assert!(p.pixels.iter().zip(&p.alpha).any(|(&rgb, &a)| a == 255 && rgb == PINK.0));
     }
 }
+
+#[test]
+fn playstation_footer_badges_draw_distinct_vector_symbols() {
+    let mut view = page();
+    view.prompt = InputPrompt::PlayStation;
+    let pic = view.draw(&Theme::KALIW, 1.0);
+    let items = footer_items(&view);
+    let mut crops = Vec::new();
+    for item in items.iter().filter(|it| !matches!(it.key, FooterKey::Tab)) {
+        let x0 = (item.glyph_cx - 12.0).round() as usize;
+        let y0 = (FOOT_Y - 12.0).round() as usize;
+        let mut pixels = Vec::with_capacity(24 * 24);
+        for y in y0..y0 + 24 {
+            for x in x0..x0 + 24 {
+                pixels.push(pic.pixels[y * pic.width as usize + x]);
+            }
+        }
+        assert!(pixels.iter().any(|&p| p == INK.0), "symbol missing for {}", item.label);
+        crops.push(pixels);
+    }
+    assert_eq!(crops.len(), 4);
+    for i in 0..crops.len() {
+        for j in i + 1..crops.len() {
+            assert_ne!(crops[i], crops[j], "footer badges {i} and {j} must differ");
+        }
+    }
+}

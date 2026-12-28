@@ -164,6 +164,7 @@ pub(super) fn open_from_pause(s: &mut State) {
     s.menu.held = !0;
     s.menu.repeat = None;
     pointer::set_open(true);
+    crate::modules::gameinput::notify_menu_open();
     view::refresh(s, Instant::now(), true);
 }
 

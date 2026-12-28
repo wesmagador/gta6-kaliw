@@ -26,10 +26,20 @@ impl Size {
     }
 }
 
-/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
+/// Presses/changes so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
+
+/// Parses `LARP_PERF_OVERLAY` strictly (`None` for unrecognized values).
+pub fn parse_env(raw: &str) -> Option<Size> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(Size::Off),
+        "1" | "simple" | "mini" | "small" => Some(Size::Simple),
+        "2" | "full" | "on" | "true" | "yes" => Some(Size::Full),
+        _ => None,
+    }
+}
 
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
@@ -37,18 +47,55 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
+    let raw = std::env::var("LARP_PERF_OVERLAY").unwrap_or_default();
+    let trimmed = raw.trim();
+    let start = if trimmed.is_empty() {
+        Size::Off
+    } else {
+        parse_env(trimmed).unwrap_or(Size::Full)
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// The current performance overlay mode.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
 /// Whether the panel shows (simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
+}
+
+/// Sets the performance overlay mode explicitly from the settings menu.
+pub fn set_size(wanted: Size) {
+    toggles();
+    // Under the sampler's lock, so that a panel being made as it is hidden
+    // is not shown after.
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    if Size::of(cur) == wanted {
+        return;
+    }
+    let step = (3 + wanted as u32 - (cur % 3)) % 3;
+    let mut next = cur.wrapping_add(step);
+    if next >= UNREAD - 3 {
+        next = wanted as u32;
+    }
+    TOGGLES.store(next, Ordering::Release);
+    match wanted {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::hide_corner();
+        }
+        Size::Simple | Size::Full => {
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
+    }
 }
 
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
@@ -976,6 +1023,26 @@ mod sampler {
             }
             let disabled = OverlayStats { state: WarpState::BlockedByFg, with_fg: false, ..stats };
             assert!(matches!(frame_warp(disabled), FrameWarp::Note { problem: false, .. }));
+        }
+
+        #[test]
+        fn perf_overlay_env_and_explicit_set_size() {
+            for s in ["0", "off", "OFF", "false", "no"] {
+                assert_eq!(super::super::parse_env(s), Some(Size::Off), "{s}");
+            }
+            for s in ["1", "simple", "mini", "small", " Simple "] {
+                assert_eq!(super::super::parse_env(s), Some(Size::Simple), "{s}");
+            }
+            for s in ["2", "full", "on", "true", "YES"] {
+                assert_eq!(super::super::parse_env(s), Some(Size::Full), "{s}");
+            }
+            for s in ["", "invalid", "3"] {
+                assert_eq!(super::super::parse_env(s), None, "{s}");
+            }
+            for wanted in [Size::Off, Size::Simple, Size::Full, Size::Simple, Size::Off] {
+                super::super::set_size(wanted);
+                assert_eq!(super::super::size(), wanted);
+            }
         }
     }
 }

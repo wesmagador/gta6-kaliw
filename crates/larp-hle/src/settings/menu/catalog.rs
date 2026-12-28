@@ -265,6 +265,8 @@ options! {
             "Restaura a chuva ausente no modo livre. Missões e cutscenes mantêm a chuva original."),
     }
     SCREEN("SAÍDA DE VÍDEO") {
+        "perf_overlay" => row("Painel de FPS",
+            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM)."),
         "display_mode" => row("Modo de tela", "Alt+Enter alterna entre janela e sem bordas durante o jogo."),
         "resolution" => row("Resolução",
             "Resolução de saída (padrão 1920×1080). Passa a valer ao reiniciar; LARP_RESOLUTION tem prioridade."),
@@ -293,14 +295,14 @@ options! {
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("HUD E MENU") {
-        "panel_scale" => row("Tamanho do overlay F9",
-            "Tamanho do painel de desempenho F9. Reduz automaticamente para caber na tela.").slider(),
-        "panel_position" => row("Posição do overlay F9",
-            "Escolhe em qual canto da tela o painel F9 aparece."),
+        "panel_scale" => row("Tamanho do painel de FPS",
+            "Tamanho do painel de FPS na tela. Reduz automaticamente para caber.").slider(),
+        "panel_position" => row("Posição do painel de FPS",
+            "Escolhe em qual canto da tela o painel de FPS aparece."),
         "menu_scale" => row("Tamanho do menu",
-            "Escala do menu Configurações Avançadas / F10 e dos seus textos.").slider(),
+            "Escala do menu Configurações Avançadas e dos seus textos.").slider(),
         "overlay_opacity" => row("Opacidade das sobreposições",
-            "Valores menores mostram mais do jogo atrás dos menus e do F9. Os textos seguem sólidos.").slider(),
+            "Valores menores mostram mais do jogo atrás do menu e do painel de FPS. Os textos seguem sólidos.").slider(),
         "perf_alerts" => row("Alertas de desempenho",
             "Automático avisa quando VRAM, memória ou shaders limitam o FPS. Sempre mostra no topo."),
     }
@@ -464,6 +466,8 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
+        ("perf_overlay", "simple") => "Simples",
+        ("perf_overlay", "full") => "Completo",
         ("panel_position", "top-left") => "Superior esquerdo",
         ("panel_position", "top-right") => "Superior direito",
         ("panel_position", "bottom-left") => "Inferior esquerdo",
@@ -604,6 +608,7 @@ mod tests {
             let def = definitions().find(|s| s.key == key).unwrap();
             order(def).into_iter().map(|i| choice(key, def.choices[i].text)).collect::<Vec<_>>()
         };
+        assert_eq!(steps("perf_overlay"), ["desativado", "Simples", "Completo"]);
         assert_eq!(steps("texture_detail"), ["Um quarto", "Metade", "Completa"]);
         assert_eq!(steps("upscaler_mode"), [
             "Ultra desempenho", "Desempenho", "Equilibrado", "Qualidade", "Ultra qualidade", "Nativo",

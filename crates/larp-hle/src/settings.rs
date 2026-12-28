@@ -75,6 +75,7 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 
 fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
+        "perf_overlay" => Some("off"),
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
         _ => def.target.layer_default(),
@@ -352,6 +353,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => match s.key {
+            "perf_overlay" => larp_gpu::overlay::perf::parse_env(&text).map(|sz| sz as u32 as f64),
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
             "menu_scale" => parse_panel_scale_env(&text, 75, 115),
             "overlay_opacity" => parse_panel_scale_env(&text, 40, 100),

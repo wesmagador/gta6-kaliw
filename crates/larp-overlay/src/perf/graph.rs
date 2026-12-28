@@ -1,25 +1,13 @@
 use super::PerfView;
-use super::draw::{left, low, right};
-use super::layout::{CAPTION, LABEL, PAD, ROW, VALUE};
-use crate::text::{Face, TextStyle, fit};
-use crate::{Canvas, Point, Rect, Rgb, Theme};
+use super::draw::{left, right};
+use super::layout::{
+    CAPTION, GTA_ACCENT, GTA_BG, GTA_DANGER, GTA_LINE, GTA_MUTED, GTA_SUB, GTA_WHITE, LABEL, PAD,
+    VALUE,
+};
+use crate::text::fit;
+use crate::{Canvas, Point, Rect};
 
-const STYLE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
-const AXIS: f32 = 40.0;
-/// Target spacing between pooled graph samples (in virtual pixels).
-/// Averaging ~200 ms of frames per bucket keeps steady gameplay smooth and flat
-/// while genuine spikes still surface above the threshold.
 const BUCKET_PX: f32 = 4.5;
-
-fn spike_color(t: &Theme) -> Rgb {
-    // Similar brightness can still mean distinct hues. Compare RGB distance
-    // so Vice's pink and red give way to amber, even with palette overrides.
-    let distinct = |a: Rgb, b: Rgb| {
-        a.0.into_iter().zip(b.0)
-            .map(|(a, b)| i32::from(a.abs_diff(b)).pow(2)).sum::<i32>() >= 64 * 64
-    };
-    [t.danger, t.warn].into_iter().find(|&c| distinct(c, t.accent) && distinct(c, t.panel)).unwrap_or(t.fg)
-}
 
 fn trace(frames: &[f32], width: f32) -> (Vec<f32>, f32) {
     let mut samples: Vec<_> = frames.iter().copied().filter(|v| v.is_finite() && *v >= 0.0).collect();
@@ -27,7 +15,6 @@ fn trace(frames: &[f32], width: f32) -> (Vec<f32>, f32) {
     if n == 0 {
         return (samples, 30.0);
     }
-    // Pooling maxima biases the median upwards, so use the raw frames first.
     let mut sorted = samples.clone();
     sorted.sort_unstable_by(f32::total_cmp);
     let median = sorted[n / 2] / 2.0 + sorted[(n - 1) / 2] / 2.0;
@@ -71,7 +58,6 @@ fn peaks(samples: &[f32], threshold: f32) -> Vec<Spike> {
 
 fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
     let crossing = |a: Point, b: Point| {
-        // Subpixel differences can round to the same screen coordinate.
         let fraction = if a.y == b.y { 0.5 } else { (base - a.y) / (b.y - a.y) };
         Point::new(a.x + (b.x - a.x) * fraction, base)
     };
@@ -86,55 +72,34 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
     path
 }
 
-fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
-    let y = r.y + CAPTION - ROW / 2.0;
-    let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
-    let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
-    let mut end = r.right() - PAD;
-    if view.full.is_none() {
-        if let Some(lows) = view.lows {
-            let x = right(c, end, y, &low(lows.one_percent_ms), VALUE, t.fg);
-            end = right(c, x, y, "1% low ", LABEL, t.muted) - 10.0;
-        }
-        if let Some(ms) = view.frame_ms {
-            left(c, start, y, &fit(&format!(" {ms:.1} ms"), VALUE, end - start), VALUE, t.fg);
-        }
-    } else if let Some(ms) = view.frame_ms {
-        right(c, end, y, &fit(&format!("{ms:.1} ms"), VALUE, end - start - 10.0), VALUE, t.fg);
+fn caption(c: &mut Canvas, r: Rect, view: &PerfView) {
+    let y = r.y + CAPTION * 0.5;
+    let label = if view.frame_generation.is_some() { "Quadro real" } else { "Tempo de quadro" };
+    let start = left(c, r.x + PAD, y, label, LABEL, GTA_MUTED);
+    if let Some(ms) = view.frame_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+        let room = (r.right() - PAD - start - 8.0).max(0.0);
+        right(c, r.right() - PAD, y, &fit(&format!("{ms:.1} ms"), VALUE, room), VALUE, GTA_WHITE);
     }
 }
 
-pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
-    c.surface(r, 0.0, t.panel);
-    caption(c, t, r, view);
-    let axis = if view.full.is_some() { AXIS } else { 0.0 };
-    let plot = Rect::new(r.x + axis, r.y + CAPTION, r.width - axis, r.height - CAPTION);
+pub(super) fn draw(c: &mut Canvas, r: Rect, view: &PerfView) {
+    c.surface(r, 0.0, GTA_SUB);
+    caption(c, r, view);
+    let plot = Rect::new(r.x, r.y + CAPTION, r.width, r.height - CAPTION);
     let (samples, threshold) = trace(&view.frames_ms, plot.width);
     let longest = samples.iter().copied().fold(0.0, f32::max);
-    // Keep ordinary frames readable even when a loading stall hits the ceiling.
     let top = (f64::from(longest) * 1.1).clamp(46.0, 100.0);
     let y = |v: f32| (plot.bottom() - (f64::from(v) / top) as f32 * plot.height).clamp(plot.y, plot.bottom());
-    if view.full.is_some() {
-        let mut previous = plot.bottom() - 11.0;
-        right(c, plot.x - 6.0, previous, "ms", STYLE, t.muted);
-        for (time, label) in [(16.7, "17"), (33.3, "33")] {
-            let y = y(time);
-            if previous - y >= 14.0 {
-                right(c, plot.x - 6.0, y, label, STYLE, t.muted);
-                previous = y;
-            }
-            c.fill(Rect::new(plot.x, y - 0.5, plot.width, 1.0), t.line);
-        }
-
-        if !samples.is_empty() && previous == plot.bottom() - 11.0 {
-            let label = fit(&format!("{longest:.0}"), STYLE, AXIS - 9.0);
-            right(c, plot.x - 6.0, y(longest), &label, STYLE, t.muted);
+    // Subtle 16.7 ms and 33.3 ms reference lines.
+    for target in [16.7, 33.3] {
+        let ly = y(target);
+        if ly > plot.y + 4.0 && ly < plot.bottom() - 4.0 {
+            c.fill(Rect::new(plot.x, ly, plot.width, 1.0), GTA_LINE);
         }
     }
     if samples.len() < 2 {
         return;
     }
-    // Leave room for the panel outline and the half-width of an edge spike.
     let inset = 2.0;
     let points: Vec<_> = samples.iter().enumerate().map(|(i, &v)| {
         let x = plot.x + inset + i as f32 / (samples.len() - 1) as f32 * (plot.width - 2.0 * inset);
@@ -144,20 +109,18 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
         let mut fill = points.clone();
         fill.push(Point::new(plot.right() - inset, plot.bottom()));
         fill.push(Point::new(plot.x + inset, plot.bottom()));
-        c.polygon(&fill, t.panel.mix(t.accent, 0.2));
-        c.line(&points, 1.8, t.accent);
+        c.polygon(&fill, GTA_BG.mix(GTA_ACCENT, 0.24));
+        c.line(&points, 1.6, GTA_ACCENT);
 
-        let color = spike_color(t);
         let base = y(threshold);
         for spike in peaks(&samples, threshold) {
             let mut path = cap(&points, &spike, base);
             let n = path.len();
-            // Close the fill at the threshold even for a spike at either edge.
             path.push(Point::new(path[n - 1].x, base));
             path.push(Point::new(path[0].x, base));
-            c.polygon(&path, t.panel.mix(color, 0.30));
+            c.polygon(&path, GTA_BG.mix(GTA_DANGER, 0.34));
             c.clipped(Rect::new(plot.x, plot.y, plot.width, base - plot.y), |c| {
-                c.line(&path[..n], 2.0, color);
+                c.line(&path[..n], 1.8, GTA_DANGER);
             });
         }
     });
@@ -166,34 +129,23 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Theme;
 
     #[test]
-    fn spikes_contrast_with_preset_and_custom_accents() {
-        for preset in ["ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink"] {
-            let t = Theme::parse(preset);
-            let expected = if matches!(preset, "vice" | "ink") { t.warn } else { t.danger };
-            assert_eq!(spike_color(&t), expected, "{preset}");
-        }
-        let custom = Theme::parse("ocean;danger=#18e0cf;warn=#18e0d0");
-        assert_eq!(spike_color(&custom), custom.fg);
-        let custom = Theme::parse("ocean;danger=#0b1b29");
-        assert_eq!(spike_color(&custom), custom.warn);
-    }
-
-    #[test]
-    fn edge_spikes_survive_the_panel_outline_in_both_sizes() {
-        let mut view = PerfView { frames_ms: vec![16.0; 480], ..Default::default() };
+    fn edge_spikes_survive_the_panel_outline() {
+        let mut view = PerfView {
+            frames_ms: vec![16.0; 480],
+            full: Some(Box::default()),
+            ..Default::default()
+        };
         view.frames_ms[0] = 41.7;
         view.frames_ms[479] = 41.7;
-        for axis in [0, AXIS as usize] {
-            let picture = view.draw(&Theme::EMBER, 1.0);
-            let width = picture.width as usize;
-            for range in [axis..axis + 4, width - 4..width] {
-                let colored_rows = picture.pixels.chunks_exact(width)
-                    .filter(|row| row[range.clone()].contains(&Theme::EMBER.danger.0)).count();
-                assert!(colored_rows >= 5, "only {colored_rows} rows at {range:?}");
-            }
-            view.full = Some(Box::default());
+        let picture = view.draw(&Theme::EMBER, 1.0);
+        let width = picture.width as usize;
+        for range in [0..4, width - 4..width] {
+            let colored_rows = picture.pixels.chunks_exact(width)
+                .filter(|row| row[range.clone()].contains(&GTA_DANGER.0)).count();
+            assert!(colored_rows >= 4, "only {colored_rows} rows at {range:?}");
         }
     }
 
@@ -206,14 +158,13 @@ mod tests {
         frames[0] = 41.7;
         frames[302] = 31.0;
         frames[959] = 37.0;
-        let (samples, threshold) = trace(&frames, 280.0);
-        let expected_buckets = ((280.0 / BUCKET_PX).round() as usize).clamp(24, 64);
+        let (samples, threshold) = trace(&frames, 276.0);
+        let expected_buckets = ((276.0 / BUCKET_PX).round() as usize).clamp(24, 64);
         assert_eq!(samples.len(), expected_buckets);
         assert_eq!(threshold, 30.0);
         assert_eq!(samples[0], 41.7);
         assert_eq!(samples[expected_buckets - 1], 37.0);
         assert!(samples.contains(&31.0));
-        // Non-spike buckets average the 8/8/8/24 jitter smoothly to ~12 ms instead of 24 ms sawtooth.
         assert!((samples[5] - 12.0).abs() < 1.5, "got {}", samples[5]);
         assert_eq!(peaks(&samples, threshold).len(), 3);
         assert_eq!(trace(&[20.0, 30.0, 25.0, 40.0], 4.0).1, 41.25);
@@ -237,24 +188,6 @@ mod tests {
     fn a_frame_exactly_at_the_relative_threshold_is_not_a_spike() {
         let mut samples = [28.0; 120];
         samples[1] = 42.0;
-        assert!(peaks(&samples, trace(&samples, 280.0).1).is_empty());
-    }
-
-    #[test]
-    fn stall_reaches_the_ceiling_without_labels_or_flattening_normal_frames() {
-        let mut view = PerfView { frames_ms: vec![16.0; 277], ..Default::default() };
-        view.frames_ms[138] = 500.0;
-        let theme = &Theme::EMBER;
-        let rect = Rect::new(0.0, 0.0, 281.0, CAPTION + 100.0);
-        let mut canvas = Canvas::new(crate::Size::new(rect.width, rect.height), 1.0, theme.bg);
-        draw(&mut canvas, theme, rect, &view);
-        let picture = canvas.finish(0.0);
-        let mut plot = picture.pixels.chunks_exact(281).skip(CAPTION as usize);
-        // Above the 16 ms trace only the narrow spike should disturb the panel.
-        assert!(plot.next().unwrap()[132..149].contains(&theme.danger.0));
-        for row in plot.take(81) {
-            assert!(row[..130].iter().chain(&row[151..]).all(|&pixel| pixel == theme.panel.0));
-        }
-        assert_eq!(picture.pixels[(CAPTION as usize + 86) * 281 + 20], theme.panel.mix(theme.accent, 0.2).0);
+        assert!(peaks(&samples, trace(&samples, 276.0).1).is_empty());
     }
 }

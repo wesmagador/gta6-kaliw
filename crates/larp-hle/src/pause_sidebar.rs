@@ -13,9 +13,10 @@
 //!   the first two slots after boot (never touching `SLOT_LAUNCH_NODE_EXEC`).
 //! - Inserts the cloned button after `Settings` and after any VISE / Custom Radio rows
 //!   so ordinal focus rebinding is never shifted.
-//! - Clears `+0xA0` on the clone's own `VT_BUTTON_ACTION_BEH` so native hover/focus/
-//!   press feedback runs without launching GTA VI's stock Settings screen, and opens
-//!   Kaliw's settings overlay on `Accept`.
+//! - Clears `+0xA0` and sets bit `0x02` at `+0xAC` on the clone's own
+//!   `VT_BUTTON_ACTION_BEH` so native hover/focus/press feedback runs without
+//!   launching GTA VI's stock Settings screen (`Launch.Run` or `UiEvent 0x1E01`),
+//!   and opens Kaliw's settings overlay on `Accept`.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -919,9 +920,13 @@ unsafe fn bind_sidebar(base: usize) -> bool {
         tracing::warn!("pause sidebar: cloned button shares action behaviour with Settings");
         return false;
     }
-    // Zero +0xA0 on our cloned button's action behaviour so EXP_SELECTABLE skips
-    // the flow-graph Launch.Run command (verified at 0x0232_C680 + 0x074).
-    unsafe { *((kaliw_action + 0xA0) as *mut u32) = 0 };
+    // Zero +0xA0 and set bit 0x02 at +0xAC on our cloned button's action behaviour
+    // so EXP_SELECTABLE (0x0232_C680) skips both Launch.Run (+0x074) and the
+    // UiEvent 0x1E01 fallback (+0x137: `test byte [rsi+0xAC], 2; jz +0x151`).
+    unsafe {
+        *((kaliw_action + 0xA0) as *mut u32) = 0;
+        *((kaliw_action + 0xAC) as *mut u8) |= 0x02;
+    }
     KALIW_ACCEPT.store(kaliw_action, Ordering::Release);
     tracing::debug!("pause sidebar: \"Configurações Avançadas\" row bound");
     true

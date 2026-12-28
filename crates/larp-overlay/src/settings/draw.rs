@@ -384,6 +384,35 @@ fn vram_bar(c: &mut Canvas, theme: &Theme, mem: &Vram, y: f32) {
     widgets::vram_bar(c, &vram_theme, bar, mem);
 }
 
+fn draw_ps_symbol(c: &mut Canvas, center: Point, key: FooterKey) {
+    let (cx, cy) = (center.x, center.y);
+    match key {
+        FooterKey::ResetTab => {
+            c.line(
+                &[
+                    Point::new(cx, cy - 6.0),
+                    Point::new(cx + 6.2, cy + 5.0),
+                    Point::new(cx - 6.2, cy + 5.0),
+                    Point::new(cx, cy - 6.0),
+                ],
+                2.1,
+                INK,
+            );
+        }
+        FooterKey::Reset => {
+            c.outline(Rect::new(cx - 5.5, cy - 5.5, 11.0, 11.0), 1.0, 2.1, INK);
+        }
+        FooterKey::Select => {
+            c.line(&[Point::new(cx - 5.2, cy - 5.2), Point::new(cx + 5.2, cy + 5.2)], 2.2, INK);
+            c.line(&[Point::new(cx + 5.2, cy - 5.2), Point::new(cx - 5.2, cy + 5.2)], 2.2, INK);
+        }
+        FooterKey::Back => {
+            c.outline(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), 6.0, 2.1, INK);
+        }
+        FooterKey::Tab => {}
+    }
+}
+
 fn draw_footer_items(c: &mut Canvas, view: &SettingsView) {
     for item in footer_items(view) {
         let hovered = view.hover == Some(item.target);
@@ -394,7 +423,17 @@ fn draw_footer_items(c: &mut Canvas, view: &SettingsView) {
         let is_round = view.prompt != InputPrompt::KeyboardMouse && !matches!(item.key, FooterKey::Tab);
         let h = if is_round { 30.0 } else { 26.0 };
         let b = Rect::new(item.glyph_cx - item.glyph_w / 2.0, FOOT_Y - h / 2.0, item.glyph_w, h);
-        badge(c, b, footer_badge_text(item.key, view.prompt), is_round, hovered);
+        if view.prompt == InputPrompt::PlayStation && is_round {
+            let r = b.height.min(b.width) / 2.0;
+            let center = b.center();
+            if hovered {
+                c.circle(center, r + 1.5, PINK);
+            }
+            c.circle(center, r, WHITE);
+            draw_ps_symbol(c, center, item.key);
+        } else {
+            badge(c, b, footer_badge_text(item.key, view.prompt), is_round, hovered);
+        }
     }
 }
 

@@ -108,6 +108,7 @@ mod tests {
     fn check_size(view: &PerfView, scale: f32) {
         let size = view.size();
         let picture = view.draw(&Theme::EMBER, scale);
+        assert_eq!(picture.corner, 0);
         assert_eq!(picture.width, (size.width * scale).round() as u32);
         assert_eq!(picture.height, (size.height * scale).round() as u32);
         assert_eq!(picture.pixels.len(), (picture.width * picture.height) as usize);
@@ -116,35 +117,36 @@ mod tests {
     #[test]
     fn optional_blocks_take_space_only_when_present() {
         let mut v = PerfView {
-            version: "0.7.8-beta.4".into(),
+            version: "0.8.1".into(),
             fps: Some(61.0),
             frame_ms: Some(16.5),
             render: Some(([1280, 720], [1920, 1080])),
             lows: Some(Lows { one_percent_ms: 19.6, tenth_percent_ms: 26.3, longest_ms: 41.7 }),
             ..PerfView::default()
         };
-        assert_eq!(v.size(), Size::new(280.0, 119.0));
+        let simple_size = v.size();
+        assert_eq!(simple_size.width, layout::SIMPLE_WIDTH);
+        assert_eq!(simple_size.height, layout::HEADER_H + layout::SIMPLE_RATE_H + 2.0 * (1.0 + layout::ROW_H + 2.0) + 2.0);
         check_size(&v, 1.23);
         v.frame_generation = Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 124.0 });
-        assert_eq!(v.size(), Size::new(280.0, 119.0));
+        assert_eq!(v.size(), simple_size);
         v.limiter = Some(Limiter {
             headline: "VRAM nearly full".into(), figure: None, tip: Some("Lower texture quality".into()), urgent: true,
         });
-        assert!(v.size().height > 119.0);
+        assert!(v.size().height > simple_size.height);
         check_size(&v, 0.82);
         v.full = Some(Box::default());
         let sparse = Layout::new(&v);
-        assert_eq!(sparse.size.width, 316.0);
-        assert!(!sparse.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_) | Block::Memory(_))));
-        assert!(sparse.blocks.iter().any(|(_, b)| matches!(b, Block::Lows(_))));
+        assert_eq!(sparse.size.width, layout::FULL_WIDTH);
+        assert!(!sparse.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_))));
         let before = sparse.size.height;
         let full = v.full.as_mut().unwrap();
+        full.gpu_percent = Some(82.0);
         full.cpu = Some(Cpu { own: 46.0, pc: 92.0, busiest_thread: Some(90.0) });
-        full.vram = Some(Vram { target: Some(7 << 30), budget: 8 << 30, ..Vram::default() });
+        full.vram = Some(Vram { used: 8 << 30, target: Some(7 << 30), budget: 8 << 30, pools: vec![] });
         let layout = Layout::new(&v);
         assert!(layout.size.height > before);
-        assert_eq!(layout.blocks.iter().filter(|(_, b)| matches!(b, Block::Meter { warn: true, .. })).count(), 2);
-        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label: "Windows budget", .. })));
+        assert_eq!(layout.blocks.iter().filter(|(_, b)| matches!(b, Block::Meter { warn: true, .. })).count(), 1);
         for n in [0, 1, 5, 120] {
             v.frames_ms = vec![5.0; n];
             check_size(&v, 1.17);
@@ -152,57 +154,39 @@ mod tests {
     }
 
     #[test]
-    fn compact_graph_ends_at_the_corners_and_joins_the_warning() {
+    fn simple_mode_stays_compact_and_hides_graph() {
         let mut v = PerfView {
-            fps: Some(62.0), frame_ms: Some(16.1), render: Some(([1280, 720], [1920, 1080])),
+            fps: Some(62.0), frame_ms: Some(16.1),
+            frames_ms: vec![16.1; 120],
+            render: Some(([1920, 1080], [1920, 1080])),
             ..Default::default()
         };
-        for n in [1, 120] {
-            v.frames_ms = vec![16.1; n];
-            for ratio in [1.0, 2.0, 3.0, 4.0] {
-                v.frame_generation = (ratio > 1.0).then(|| FrameGeneration {
-                    backend: "DLSS".into(), ratio, fps: 62.0 * ratio,
-                });
-                let layout = Layout::new(&v);
-                assert_eq!(layout.size, Size::new(280.0, 180.0));
-                let (r, Block::Graph(_)) = layout.blocks.last().unwrap() else { panic!() };
-                assert_eq!((r.x, r.y, r.width, r.height), (0.0, 117.0, 280.0, 63.0));
-                let picture = v.draw(&Theme::EMBER, 1.0);
-                assert!(!picture.span(picture.height - 1).contains(&0));
-            }
-        }
+        let layout = Layout::new(&v);
+        assert_eq!(layout.size, Size::new(layout::SIMPLE_WIDTH, layout::HEADER_H + layout::SIMPLE_RATE_H));
+        assert!(!layout.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_))));
         v.limiter = Some(Limiter {
             headline: "VRAM nearly full".into(), figure: None, tip: None, urgent: true,
         });
         let layout = Layout::new(&v);
-        let [.., (strip, Block::Limiter { .. }), (graph, Block::Graph(_))] = layout.blocks.as_slice() else { panic!() };
-        assert_eq!(strip.bottom(), graph.y);
-        assert_eq!(graph.bottom(), layout.size.height);
-        let without_graph = strip.bottom() + 12.0;
-        v.frames_ms.clear();
-        assert_eq!(v.size().height, without_graph);
+        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Limiter { .. })));
+        assert!(!layout.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_))));
+        check_size(&v, 1.0);
     }
 
     #[test]
-    fn generation_without_render_size_keeps_the_badge_and_real_rate() {
-        let mut v = PerfView {
-            fps: Some(312.0), frame_ms: Some(3.2), frames_ms: vec![3.2; 120],
-            frame_generation: Some(FrameGeneration { backend: String::new(), ratio: 4.0, fps: 1248.0 }),
+    fn full_mode_shows_header_rate_meters_and_graph() {
+        let v = PerfView {
+            fps: Some(60.0), frame_ms: Some(16.7), frames_ms: vec![16.7; 120],
+            frame_generation: Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 120.0 }),
+            full: Some(Box::default()),
             ..Default::default()
         };
         let layout = Layout::new(&v);
-        assert!(matches!(layout.blocks.as_slice(), [
-            (_, Block::Header(_)), (_, Block::Rate { displayed: 1248.0, real: Some(312.0) }),
-            (_, Block::Resolution(None, Some(_))), (_, Block::Graph(_)),
-        ]));
+        assert!(matches!(layout.blocks.first(), Some((_, Block::Header { badge: Some(b) })) if b == "DLSS 2X"));
+        assert!(matches!(layout.blocks.get(1), Some((_, Block::Rate { displayed: 120.0, real: Some(60.0), .. }))));
+        assert!(matches!(layout.blocks.last(), Some((_, Block::Graph(_)))));
+        assert!(layout.size.height >= 160.0);
         check_size(&v, 11.0 / 13.5);
-        v.frame_generation = None;
-        assert!(matches!(Layout::new(&v).blocks.as_slice(), [
-            (_, Block::Header(_)), (_, Block::Rate { displayed: 312.0, real: None }), (_, Block::Graph(_)),
-        ]));
-        v.full = Some(Box::default());
-        let full = Layout::new(&v);
-        assert!(matches!(&full.blocks[2], (r, Block::Graph(_)) if r.height == 105.0 && r.y == 89.0));
     }
 
     #[test]

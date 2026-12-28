@@ -13,10 +13,24 @@ macro_rules! percentages {
 
 pub(super) const EXTRA: &[Setting] = &[
     Setting {
+        key: "perf_overlay",
+        page: Page::Picture,
+        label: "FPS overlay",
+        about: "Show the FPS overlay on screen: off, simple, or full.",
+        target: Target::PanelScale,
+        choices: &[
+            Choice { text: "off", value: overlay::perf::Size::Off as u32 as f64 },
+            Choice { text: "simple", value: overlay::perf::Size::Simple as u32 as f64 },
+            Choice { text: "full", value: overlay::perf::Size::Full as u32 as f64 },
+        ],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
         key: "panel_position",
         page: Page::Picture,
-        label: "Performance overlay position",
-        about: "Choose which corner of the screen shows F9.",
+        label: "FPS overlay position",
+        about: "Choose which corner of the screen shows the FPS overlay.",
         target: Target::PanelScale,
         choices: &[
             Choice { text: "top-left", value: PanelPosition::TopLeft as u32 as f64 },
@@ -31,7 +45,7 @@ pub(super) const EXTRA: &[Setting] = &[
         key: "menu_scale",
         page: Page::Picture,
         label: "Settings menu size",
-        about: "Resize the F10 menu and its text. The menu stays centered.",
+        about: "Resize the advanced settings menu and its text. The menu stays centered.",
         target: Target::PanelScale,
         choices: percentages!(75, 80, 85, 90, 95, 100, 105, 110, 115),
         when: When::Now,
@@ -41,7 +55,7 @@ pub(super) const EXTRA: &[Setting] = &[
         key: "overlay_opacity",
         page: Page::Picture,
         label: "Overlay opacity",
-        about: "Lower values show more of the game behind F9, F10 and notices. Text stays solid.",
+        about: "Lower values show more of the game behind the FPS overlay, menu and notices. Text stays solid.",
         target: Target::PanelScale,
         choices: percentages!(40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100),
         when: When::Now,
@@ -55,6 +69,7 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
     });
     let percent = (value * 100.0).round() as u32;
     match def.key {
+        "perf_overlay" => overlay::perf::set_size(overlay::perf::Size::of(value.round() as u32)),
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),
@@ -76,6 +91,13 @@ mod tests {
             assert!(def.choices.iter().any(|c| Some(c.text) == layer_default(def)));
             for (i, choice) in def.choices.iter().enumerate() {
                 assert_eq!(parse(def, choice.text), Some(Some(i)));
+            }
+            if def.key == "perf_overlay" {
+                assert_eq!(parse(def, "off"), Some(Some(0)));
+                assert_eq!(parse(def, "simple"), Some(Some(1)));
+                assert_eq!(parse(def, "full"), Some(Some(2)));
+                assert_eq!(parse(def, "mini"), None);
+                continue;
             }
             if def.key == "panel_position" {
                 assert_eq!(parse(def, "middle"), None);
