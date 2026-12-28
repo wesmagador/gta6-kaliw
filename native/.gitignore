@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.dxil
+*.pack
+*.pipelines
+*.making/
+*.new
+*.bin
+*.ini
+*.log

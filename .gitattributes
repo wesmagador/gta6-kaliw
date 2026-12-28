@@ -1,2 +1,6 @@
 # The sidecars are shipped byte for byte, and checked by SHA-256.
 shaders/replace/** text eol=lf
+
+# The native renderer is vendored byte for byte (native/KALIW.md): rewritten line
+# endings would change its shader cache keys and break its patches.
+native/** -text
