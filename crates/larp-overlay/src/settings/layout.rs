@@ -6,17 +6,17 @@ use crate::text::{fit, measure, wrap, Face, TextStyle};
 use crate::{Point, Rect};
 
 // Palette matching GTA VI's native Pause Menu / Settings screen.
-pub(super) const PLUM_TL: crate::Rgb = crate::Rgb([0x5A, 0x2E, 0x63]);
-pub(super) const PLUM_BL: crate::Rgb = crate::Rgb([0x45, 0x24, 0x56]);
-pub(super) const PLUM_TR: crate::Rgb = crate::Rgb([0x92, 0x4D, 0x8A]);
-pub(super) const PLUM_BR: crate::Rgb = crate::Rgb([0x5B, 0x25, 0x65]);
+pub(crate) const PLUM_TL: crate::Rgb = crate::Rgb([0x5A, 0x2E, 0x63]);
+pub(crate) const PLUM_BL: crate::Rgb = crate::Rgb([0x45, 0x24, 0x56]);
+pub(crate) const PLUM_TR: crate::Rgb = crate::Rgb([0x92, 0x4D, 0x8A]);
+pub(crate) const PLUM_BR: crate::Rgb = crate::Rgb([0x5B, 0x25, 0x65]);
 pub(super) const MODAL_BG: crate::Rgb = crate::Rgb([0x72, 0x3A, 0x60]);
-pub(super) const WHITE: crate::Rgb = crate::Rgb([0xFF, 0xFF, 0xFF]);
-pub(super) const IVORY: crate::Rgb = crate::Rgb([0xFB, 0xF3, 0xED]);
+pub(crate) const WHITE: crate::Rgb = crate::Rgb([0xFF, 0xFF, 0xFF]);
+pub(crate) const IVORY: crate::Rgb = crate::Rgb([0xFB, 0xF3, 0xED]);
 pub(super) const LILAC: crate::Rgb = crate::Rgb([0xD5, 0xA2, 0xD4]);
-pub(super) const INK: crate::Rgb = crate::Rgb([0x24, 0x00, 0x38]);
-pub(super) const PINK: crate::Rgb = crate::Rgb([0xFD, 0x74, 0xAF]);
-pub(super) const DIM: crate::Rgb = crate::Rgb([0xB8, 0x9C, 0xC0]);
+pub(crate) const INK: crate::Rgb = crate::Rgb([0x24, 0x00, 0x38]);
+pub(crate) const PINK: crate::Rgb = crate::Rgb([0xFD, 0x74, 0xAF]);
+pub(crate) const DIM: crate::Rgb = crate::Rgb([0xB8, 0x9C, 0xC0]);
 
 // Typography matching condensed uppercase display headings + clean body text.
 pub(super) const TITLE_STYLE: TextStyle = TextStyle::condensed(Face::Heading, 32.0, 74);

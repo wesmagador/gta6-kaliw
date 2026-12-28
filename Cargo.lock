@@ -251,6 +251,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-overlay",
  "larp-pe",
  "larp-shader",
  "larp-tracy",

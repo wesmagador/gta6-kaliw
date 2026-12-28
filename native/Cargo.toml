@@ -54,6 +54,8 @@ fast-bcpack = "=0.2.0"
 larp-opus = { path = "crates/larp-opus" }
 # VI-Ultrawide by outcome, as the other renderer has it: of the workspace around this one.
 larp-ultrawide = { path = "../crates/larp-ultrawide" }
+# The look of its menu, for the screens of the start.
+larp-overlay = { path = "../crates/larp-overlay" }
 
 # External crates
 anyhow = "1.0.104"

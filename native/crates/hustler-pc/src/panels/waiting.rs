@@ -1,26 +1,25 @@
 //! What the player sees while something takes minutes before the game's own window is there (docs/PC_RENDER.md, "Pipelines before play"): what is being
 //! done, how far it is, how long that takes, and a button to go on without waiting.
 //!
-//! It is a small window of its own, painted like a panel and with a thread of its own, so that it answers while the rest works. It stays until the
-//! game's window is in front. If it went before that, Windows would hand the foreground to another program, and the game would begin behind that one.
+//! It is a window of its own over the whole screen, in the look of Kaliw's menu (`larp_overlay::loading`) and with a thread of its own, so that it
+//! answers while the rest works. It stays until the game's window is in front. If it went before that, Windows would hand the foreground to another program, and the game would begin behind that one.
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::{Acquire, Release};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64};
 use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use larp_overlay::loading::{Loading, Spot, how_long};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::page::{ACCENT, CHOSEN, EDGE, How, LINE, Page, QUIET, Side, TEXT};
-use super::paint::{Canvas, paint};
+use super::paint::Canvas;
 
 /// What the player wants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,21 +44,14 @@ struct Now {
     first: bool,
 }
 
-/// What the pointer can be over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Spot {
-    None,
-    Button,
-    Close,
-}
-
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WISH: AtomicU8 = AtomicU8::new(Wish::Wait as u8);
 /// What stands there, and since when it says how long it takes.
 static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false, first: false }, None));
 static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
+/// How large the screen is, in pixels: its width above its height.
+static SCREEN: AtomicU64 = AtomicU64::new(0);
 /// It is to be painted anew, and has been told so.
 static STALE: AtomicBool = AtomicBool::new(false);
 
@@ -156,97 +148,45 @@ fn anew() {
 
 // ---- What stands in it -------------------------------------------------------------------------------------------------------------------
 
-/// Its size, in the height of its text; how far everything is from its edges; and where one can press.
-const SIZE_OF: [f32; 2] = [36.0, 16.4];
-const MARGIN: f32 = 2.2;
-const BUTTON: [[f32; 2]; 2] = [[MARGIN, 12.2], [8.6, 2.5]];
-const CLOSE: [[f32; 2]; 2] = [[SIZE_OF[0] - 3.4, 0.6], [2.8, 2.2]];
-
-/// The height of its text on a screen that shows everything as large as it is.
-const EM: f32 = 16.0;
-
-fn page(now: &Now, over: Spot) -> Page {
-    const ROOM: f32 = SIZE_OF[0] - 2.0 * MARGIN;
-    let mut page = Page::wide(SIZE_OF[0]);
-    page.more(SIZE_OF[1]);
-    // (A window of its own, over whatever there is.)
-    page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO VI", How::of(ACCENT).em(0.8).bold());
-    let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
-    page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
-    if now.first && !now.begins {
-        first(&mut page, over);
-        return page;
-    }
-    page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
-    let why = "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.";
-    page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
-    let part = if now.begins { 1.0 } else { now.part };
-    page.fill([MARGIN, 8.8], [ROOM, 0.5], LINE);
-    if part > 0.0 {
-        page.fill([MARGIN, 8.8], [ROOM * part, 0.5], ACCENT);
-    }
+fn view(now: &Now, over: Spot) -> Loading {
     if now.begins {
-        page.words([MARGIN, 9.7], [ROOM, 1.5], "The game is starting\u{2026}", How::of(TEXT).bold());
-        return page;
+        return Loading {
+            heading: "ABRINDO O JOGO".into(),
+            detail: "Tudo pronto. O jogo j\u{e1} vai aparecer.".into(),
+            part: Some(1.0),
+            ..Loading::default()
+        };
     }
-    page.words([MARGIN, 9.7], [ROOM / 2.0, 1.5], format!("{} %", (part * 100.0) as u32), How::of(TEXT).bold());
-    page.words([MARGIN + ROOM / 2.0, 9.7], [ROOM / 2.0, 1.5], how_long(now.left), How::of(QUIET).at(Side::Right));
-    button(&mut page, over, "Play now", "The game may stutter where it is new to you. The rest is prepared at the next start.");
-    page
-}
-
-/// The button, and beside it what comes of pressing it.
-fn button(page: &mut Page, over: Spot, says: &str, then: &str) {
-    const ROOM: f32 = SIZE_OF[0] - 2.0 * MARGIN;
-    page.fill(BUTTON[0], BUTTON[1], if over == Spot::Button { ACCENT } else { EDGE });
-    let [[x, y], [w, h]] = BUTTON;
-    if over != Spot::Button {
-        page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
+    let close = "Fechar o jogo".to_owned();
+    if now.first {
+        return Loading {
+            heading: "ANTES DE JOGAR PELA PRIMEIRA VEZ".into(),
+            detail: "O jogo abre uma vez para descobrir quais shaders ele usa. Passe pelo menu e comece a hist\u{f3}ria. Quando o mundo come\u{e7}ar a \
+                     carregar, o jogo fecha sozinho: isso \u{e9} esperado. Depois tudo \u{e9} preparado e ele abre de novo para jogar."
+                .into(),
+            button: Some(("ABRIR O JOGO".into(), "O que voc\u{ea} escolher no menu fica salvo. Isso acontece s\u{f3} uma vez.".into())),
+            close,
+            over,
+            ..Loading::default()
+        };
     }
-    page.words([x, y], [w, h], says, How::of(TEXT).bold().at(Side::Middle));
-    page.words([x + w + 1.2, y - 0.1], [ROOM - w - 1.2, h + 0.3], then, How::of(QUIET).em(0.88).wrap());
-}
-
-fn first(page: &mut Page, over: Spot) {
-    const ROOM: f32 = SIZE_OF[0] - 2.0 * MARGIN;
-    page.words([MARGIN, 2.7], [ROOM, 2.4], "Before you play for the first time", How::of(TEXT).em(1.6).bold());
-    let how = "The game opens once to find out which graphics programs it needs. Go through its menu and start the story. When the world begins to load, the \
-               game closes by itself. That is meant to happen.";
-    page.words([MARGIN, 5.3], [ROOM, 4.2], how, How::of(TEXT).wrap());
-    let then = "Then everything is prepared, and the game opens again to play.";
-    page.words([MARGIN, 9.7], [ROOM, 1.5], then, How::of(QUIET).wrap());
-    button(page, over, "Open the game", "What you choose in the menu is kept. This happens once.");
-}
-
-fn how_long(left: Option<Duration>) -> String {
-    match left.map(|l| l.as_secs()) {
-        None => "working out how long it takes".into(),
-        Some(0..60) => "less than a minute left".into(),
-        Some(seconds) => {
-            let minutes = seconds.div_ceil(60);
-            format!("about {minutes} minute{} left", if minutes == 1 { "" } else { "s" })
-        }
-    }
-}
-
-/// What of it a place in the window belongs to.
-fn spot(at: [f32; 2], em: f32, begins: bool) -> Spot {
-    let on = |[[x, y], [w, h]]: [[f32; 2]; 2]| at[0] >= x * em && at[0] < (x + w) * em && at[1] >= y * em && at[1] < (y + h) * em;
-    if on(CLOSE) {
-        Spot::Close
-    } else if on(BUTTON) && !begins {
-        Spot::Button
-    } else {
-        Spot::None
+    Loading {
+        heading: "PREPARANDO OS GR\u{c1}FICOS".into(),
+        detail: "Isso acontece na primeira vez e depois de trocar o driver da placa. Evita travadas enquanto voc\u{ea} joga.".into(),
+        part: Some(now.part),
+        status: format!("{}%", (now.part * 100.0) as u32),
+        right: how_long(now.left.map(|l| l.as_secs())),
+        button: Some(("JOGAR AGORA".into(), "O jogo pode travar um pouco em lugares novos. O resto \u{e9} preparado na pr\u{f3}xima vez.".into())),
+        close,
+        over,
     }
 }
 
 // ---- The window --------------------------------------------------------------------------------------------------------------------------
 
-fn em(window: HWND) -> f32 {
-    // SAFETY: a plain question.
-    EM * unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0
+fn screen() -> [u32; 2] {
+    let of = SCREEN.load(Acquire);
+    [(of >> 32) as u32, of as u32]
 }
 
 fn make() -> Option<HWND> {
@@ -269,16 +209,13 @@ fn make() -> Option<HWND> {
         let mut screen: MONITORINFO = std::mem::zeroed();
         screen.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(monitor, &mut screen);
-        let r = screen.rcWork;
+        let r = screen.rcMonitor;
         let (more, style) = (WS_EX_LAYERED | WS_EX_APPWINDOW, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
-        // (How large everything is shown is the screen's: the window is there first, and then as large as that makes it.)
-        let window = CreateWindowExW(more, class.as_ptr(), name.as_ptr(), style, r.left, r.top, 1, 1, null_mut(), null_mut(), module, null());
+        let window = CreateWindowExW(more, class.as_ptr(), name.as_ptr(), style, r.left, r.top, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), module, null());
         if window.is_null() {
             return None;
         }
-        let size = SIZE_OF.map(|n| (n * em(window)).ceil() as i32);
-        let at = [(r.left + r.right - size[0]) / 2, (r.top + r.bottom - size[1]) / 2];
-        SetWindowPos(window, null_mut(), at[0], at[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SCREEN.store(((r.right - r.left) as u64) << 32 | (r.bottom - r.top) as u64, Release);
         WINDOW.store(window as isize, Release);
         show(window);
         ShowWindow(window, SW_SHOW);
@@ -292,13 +229,13 @@ fn show(window: HWND) {
     STALE.store(false, Release);
     let is = now().0;
     let over = [Spot::None, Spot::Button, Spot::Close][usize::from(OVER.load(Acquire).min(2))];
-    let painted = paint(&page(&is, over), em(window));
-    let there = painted.and_then(|(size, texels)| {
-        let mut canvas = Canvas::new(size.map(|n| n as usize))?;
-        canvas.texels().copy_from_slice(&texels);
-        Ok((size, canvas))
-    });
-    let Ok((size, canvas)) = there else { return };
+    let picture = view(&is, over).draw(screen());
+    let size = [picture.width, picture.height];
+    let Ok(mut canvas) = Canvas::new(size.map(|n| n as usize)) else { return };
+    // (Nothing of it can be seen through.)
+    for (texel, &[r, g, b]) in canvas.texels().iter_mut().zip(&picture.pixels) {
+        *texel = u32::from_be_bytes([255, r, g, b]);
+    }
     let size = SIZE { cx: size[0] as i32, cy: size[1] as i32 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     // SAFETY: a window of this thread and a picture as large as is said.
@@ -319,7 +256,7 @@ fn wants(what: Wish) {
 extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const STILL_DOWN: isize = 1 << 30;
     let place = |lparam: LPARAM| POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
-    let on = |at: POINT| spot([at.x as f32, at.y as f32], em(window), now().0.begins);
+    let on = |at: POINT| view(&now().0, Spot::None).spot(screen(), [at.x as f32, at.y as f32]);
     match message {
         NEW => show(window),
         // SAFETY: this thread's window.
@@ -334,13 +271,6 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
             // (What is begun comes to its end first; nobody has to look at that.)
             // SAFETY: this thread's window.
             unsafe { ShowWindow(window, SW_HIDE) };
-        }
-        // Everywhere but where one can press it is held like by its title.
-        WM_NCHITTEST => {
-            let mut at = place(lparam);
-            // SAFETY: a plain conversion.
-            unsafe { ScreenToClient(window, &mut at) };
-            return if on(at) == Spot::None { HTCAPTION } else { HTCLIENT } as LRESULT;
         }
         WM_MOUSEMOVE => {
             let mut leaves = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
@@ -360,13 +290,6 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
             }
         }
         WM_KEYDOWN if lparam & STILL_DOWN == 0 && [VK_RETURN, VK_SPACE].contains(&(wparam as u16)) && !now().0.begins => wants(Wish::GoOn),
-        WM_DPICHANGED if lparam != 0 => {
-            // SAFETY: Windows sends the place it proposes along.
-            let r = unsafe { *(lparam as *const RECT) };
-            // SAFETY: this thread's window.
-            unsafe { SetWindowPos(window, null_mut(), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
-            show(window);
-        }
         // SAFETY: as Windows gave them.
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -380,53 +303,39 @@ mod tests {
     #[test]
     fn it_says_how_far_it_is_and_how_long_it_takes() {
         let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, first: false };
-        let text = page(&is, Spot::None).text().join("|");
-        for part in ["43 %", "about 6 minutes left", "Play now"] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-        let long = |s| how_long(Some(Duration::from_secs(s)));
-        assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
+        let says = view(&is, Spot::None);
+        assert_eq!((says.status.as_str(), says.right.as_str()), ("43%", "Faltam cerca de 6 minutos"));
+        assert!(says.button.is_some() && !says.close.is_empty());
         // Nothing to press when the game starts, and everything is done.
-        let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
-        assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
-        assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
-        let text = page(&Now { first: true, ..Now::default() }, Spot::None).text().join("|");
-        assert!(text.contains("closes by itself") && text.contains("Open the game") && !text.contains('%'), "{text}");
-        assert!(page(&Now { first: true, ..is }, Spot::None).text().len() > 3);
+        for first in [false, true] {
+            let says = view(&Now { begins: true, first, ..is }, Spot::None);
+            assert!(says.button.is_none() && says.close.is_empty() && says.part == Some(1.0));
+        }
+        assert_eq!(view(&Now::default(), Spot::None).status, "0%");
+        let says = view(&Now { first: true, ..is }, Spot::None);
+        assert!(says.detail.contains("fecha sozinho") && says.button.is_some() && says.status.is_empty());
     }
 
-    #[test]
-    fn one_can_press_the_button_and_the_cross() {
-        let at = |x: f32, y: f32| spot([x * 20.0, y * 20.0], 20.0, false);
-        assert_eq!((at(5.0, 13.0), at(5.0, 11.0), at(34.0, 1.5), at(20.0, 3.0)), (Spot::Button, Spot::None, Spot::Close, Spot::None));
-        assert_eq!(spot([100.0, 260.0], 20.0, true), Spot::None);
-    }
-
-    /// The window itself, as Windows has it: what is pressed on it is heard, and it goes when it is told to. (With `HUSTLER_TEST_PICTURE` it is
-    /// written into that file, to be looked at.)
+    /// The window itself, as Windows has it: what is pressed on it is heard, and it goes when it is told to.
     #[test]
     fn the_window_hears_what_is_pressed_and_goes_when_it_is_told_to() {
         assert!(open());
         let window = WINDOW.load(Acquire) as HWND;
         assert!(!window.is_null() && wish() == Wish::Wait);
         at(0.43, Some(Duration::from_secs(341)));
-        let em = em(window);
-        let middle = |[[x, y], [w, h]]: [[f32; 2]; 2]| (((y + h / 2.0) * em) as isize) << 16 | ((x + w / 2.0) * em) as isize;
+        // Where the button is, found as a player would.
+        let [w, h] = screen();
+        let button = (0..h).step_by(8).flat_map(|y| (0..w).step_by(8).map(move |x| [x, y]));
+        let button = button.into_iter().find(|&[x, y]| view(&now().0, Spot::None).spot([w, h], [x as f32, y as f32]) == Spot::Button).unwrap();
+        let button = (button[1] as isize) << 16 | button[0] as isize;
         // SAFETY: messages for a window of this process; they are answered before this goes on.
         let send = |message, wparam, lparam| unsafe { SendMessageW(window, message, wparam, lparam) };
-        if let Ok(path) = std::env::var("HUSTLER_TEST_PICTURE") {
-            for (file, is) in [(path.clone(), now().0), (format!("{path}.first"), Now { first: true, ..Now::default() })] {
-                let ([w, h], texels) = paint(&page(&is, Spot::Button), em).unwrap();
-                let rgb: Vec<u8> = texels.iter().flat_map(|t| [(t >> 16) as u8, (t >> 8) as u8, *t as u8]).collect();
-                std::fs::write(file, [format!("P6 {w} {h} 255\n").as_bytes(), &rgb].concat()).unwrap();
-            }
-        }
         // Pressed beside the button and let go on it: that is nothing.
         send(WM_LBUTTONDOWN, 0, 0);
-        send(WM_LBUTTONUP, 0, middle(BUTTON));
+        send(WM_LBUTTONUP, 0, button);
         assert_eq!(wish(), Wish::Wait);
-        send(WM_LBUTTONDOWN, 0, middle(BUTTON));
-        send(WM_LBUTTONUP, 0, middle(BUTTON));
+        send(WM_LBUTTONDOWN, 0, button);
+        send(WM_LBUTTONUP, 0, button);
         assert_eq!(wish(), Wish::GoOn);
         wants(Wish::Wait);
         // A key that was down before the window came is not for it.

@@ -16,6 +16,7 @@ larp-deflate.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
 larp-loader.workspace = true
+larp-overlay.workspace = true
 larp-pe.workspace = true
 larp-ultrawide.workspace = true
 memchr.workspace = true

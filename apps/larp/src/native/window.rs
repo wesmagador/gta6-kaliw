@@ -1,14 +1,19 @@
-//! What the player sees while the native renderer is prepared: a small window
-//! with a bar. The preparation takes minutes, before any window of the title.
+//! What the player sees until the native renderer's own window is there: the
+//! whole screen in the look of the menu (`larp_overlay::loading`), with how far
+//! the preparation is. That takes minutes the first time.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{
-    ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+use larp_overlay::loading::{Loading, Spot, how_long};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetMonitorInfoW, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SetDIBitsToDevice,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TITLE: &str = "GTAKaliw";
@@ -32,24 +37,62 @@ pub fn ask(text: &str) -> bool {
     message(text, MB_YESNO | MB_ICONQUESTION) == IDYES
 }
 
+/// What it is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Phase {
+    /// Looking whether everything is there from the last time.
+    #[default]
+    Looks,
+    Prepares { done: u32, total: u32 },
+    /// The game's window is all that is missing.
+    Begins,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Now {
+    phase: Phase,
+    /// The first progress it was told, for how long the rest takes.
+    first: Option<(Instant, u32)>,
+}
+
 // There is one such window in a process.
-static DONE: AtomicU32 = AtomicU32::new(0);
-static TOTAL: AtomicU32 = AtomicU32::new(0);
+static NOW: Mutex<Now> = Mutex::new(Now { phase: Phase::Looks, first: None });
 static LEAVE: AtomicBool = AtomicBool::new(false);
 static CLOSED: AtomicBool = AtomicBool::new(false);
+static OVER: AtomicU8 = AtomicU8::new(0);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+fn now() -> MutexGuard<'static, Now> {
+    NOW.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub struct Window(Option<std::thread::JoinHandle<()>>);
 
 impl Window {
     pub fn open() -> Window {
+        *now() = Now::default();
         LEAVE.store(false, Relaxed);
         CLOSED.store(false, Relaxed);
+        OVER.store(0, Relaxed);
         Window(std::thread::Builder::new().name("native preparation".into()).spawn(show).ok())
     }
 
+    /// Something is missing and is made now.
+    pub fn prepares(&self) {
+        now().phase = Phase::Prepares { done: 0, total: 0 };
+    }
+
     pub fn progress(&self, done: u32, total: u32) {
-        DONE.store(done, Relaxed);
-        TOTAL.store(total, Relaxed);
+        let mut now = now();
+        now.phase = Phase::Prepares { done, total };
+        now.first.get_or_insert((Instant::now(), done));
+    }
+
+    /// The game starts, and its window may come to the front over this one.
+    pub fn begins(&self) {
+        now().phase = Phase::Begins;
+        // SAFETY: a plain call. Windows says no where this process is not in front.
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     }
 
     /// The player closed it.
@@ -67,98 +110,188 @@ impl Drop for Window {
     }
 }
 
-fn words(done: u32, total: u32) -> String {
-    let how_far = if total == 0 {
-        "Lendo os arquivos do jogo...".to_owned()
-    } else if done >= total {
-        "Conferindo o que foi preparado...".to_owned()
-    } else {
-        format!("{done} de {total} shaders ({}%)", u64::from(done) * 100 / u64::from(total))
-    };
-    format!(
-        "Preparando o renderizador nativo. Isso acontece na primeira vez e depois de atualizações, e pode levar vários minutos.\r\n\r\n{how_far}\r\n\r\nFeche esta janela para cancelar e jogar com o renderizador normal."
-    )
+/// `25905` as `25.905`.
+fn number(n: u32) -> String {
+    larp_overlay::count(n.into()).replace(',', ".")
 }
 
-const TEXT_ID: i32 = 1;
-const BAR_ID: i32 = 2;
+fn left(first: Option<(Instant, u32)>, done: u32, total: u32) -> Option<u64> {
+    let (since, from) = first?;
+    let made = done.checked_sub(from).filter(|&n| n >= 128)?;
+    Some((since.elapsed().as_secs_f64() / f64::from(made) * f64::from(total.saturating_sub(done))) as u64)
+}
 
-unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: our own window and its two children, on their thread.
-    unsafe {
-        match message {
-            WM_TIMER => {
-                if LEAVE.load(Relaxed) {
-                    DestroyWindow(window);
-                    return 0;
-                }
-                let (done, total) = (DONE.load(Relaxed), TOTAL.load(Relaxed));
-                let text = wide(&words(done, total));
-                SetWindowTextW(GetDlgItem(window, TEXT_ID), text.as_ptr());
-                let bar = GetDlgItem(window, BAR_ID);
-                SendMessageW(bar, PBM_SETRANGE32, 0, total.max(1) as LPARAM);
-                SendMessageW(bar, PBM_SETPOS, done as WPARAM, 0);
-                0
+fn view(now: &Now, over: Spot) -> Loading {
+    let close = "Cancelar e jogar com o renderizador normal".to_owned();
+    match now.phase {
+        Phase::Looks => Loading {
+            heading: "ABRINDO O JOGO".into(),
+            detail: "Conferindo os arquivos do renderizador nativo.".into(),
+            close,
+            over,
+            ..Loading::default()
+        },
+        Phase::Begins => Loading {
+            heading: "ABRINDO O JOGO".into(),
+            detail: "Tudo pronto. O jogo já vai aparecer.".into(),
+            part: Some(1.0),
+            ..Loading::default()
+        },
+        Phase::Prepares { done, total } => {
+            let (part, status, right) = if total == 0 {
+                (None, "Lendo os arquivos do jogo".into(), String::new())
+            } else if done >= total {
+                (Some(1.0), "Conferindo o que foi preparado".into(), String::new())
+            } else {
+                let percent = u64::from(done) * 100 / u64::from(total);
+                let status = format!("{} de {} shaders ({percent}%)", number(done), number(total));
+                (Some(done as f32 / total as f32), status, how_long(left(now.first, done, total)))
+            };
+            Loading {
+                heading: "PREPARANDO O JOGO".into(),
+                detail: "Isso acontece na primeira vez e depois de atualizações, e pode levar vários minutos. O jogo abre sozinho quando terminar.".into(),
+                part,
+                status,
+                right,
+                close,
+                over,
+                ..Loading::default()
             }
-            WM_CLOSE => {
-                CLOSED.store(true, Relaxed);
-                DestroyWindow(window);
-                0
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(window, message, w, l),
         }
     }
 }
 
+struct Drawn {
+    view: Loading,
+    size: [u32; 2],
+    texels: Vec<u32>,
+}
+
+thread_local! {
+    static DRAWN: std::cell::RefCell<Option<Drawn>> = const { std::cell::RefCell::new(None) };
+}
+
+fn client(window: HWND) -> [u32; 2] {
+    // SAFETY: a plain question about our own window.
+    unsafe {
+        let mut r = std::mem::zeroed();
+        GetClientRect(window, &mut r);
+        [r.right.max(1) as u32, r.bottom.max(1) as u32]
+    }
+}
+
+/// Draws it anew where something is new.
+fn refresh(window: HWND) {
+    let is = view(&now(), if OVER.load(Relaxed) == Spot::Close as u8 { Spot::Close } else { Spot::None });
+    let size = client(window);
+    DRAWN.with_borrow_mut(|drawn| {
+        if drawn.as_ref().is_some_and(|d| d.view == is && d.size == size) {
+            return;
+        }
+        let picture = is.draw(size);
+        let texels = picture.pixels.iter().map(|&[r, g, b]| u32::from_be_bytes([0, r, g, b])).collect();
+        *drawn = Some(Drawn { view: is, size: [picture.width, picture.height], texels });
+        // SAFETY: our own window; WM_PAINT follows.
+        unsafe { InvalidateRect(window, std::ptr::null(), 0) };
+    });
+}
+
+fn paint(window: HWND) {
+    // SAFETY: a picture as large as is said, between the two calls Windows asks for.
+    unsafe {
+        let mut at: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(window, &mut at);
+        DRAWN.with_borrow(|drawn| {
+            let Some(Drawn { size: [w, h], texels, .. }) = drawn else { return };
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: *w as i32,
+                // From the top down.
+                biHeight: -(*h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            SetDIBitsToDevice(dc, 0, 0, *w, *h, 0, 0, 0, *h, texels.as_ptr().cast(), &info, DIB_RGB_COLORS);
+        });
+        EndPaint(window, &at);
+    }
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let pointed = || {
+        let at = [f32::from(l as i16), f32::from((l >> 16) as i16)];
+        view(&now(), Spot::None).spot(client(window), at)
+    };
+    // SAFETY: our own window, on its thread.
+    unsafe {
+        match message {
+            WM_TIMER if LEAVE.load(Relaxed) => {
+                DestroyWindow(window);
+            }
+            WM_TIMER => refresh(window),
+            WM_PAINT => paint(window),
+            WM_ERASEBKGND => return 1,
+            WM_MOUSEMOVE => {
+                let spot = pointed() as u8;
+                if OVER.swap(spot, Relaxed) != spot {
+                    refresh(window);
+                }
+            }
+            WM_LBUTTONUP if pointed() == Spot::Close => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            // Once the game starts there is nothing to cancel here.
+            WM_CLOSE if now().phase == Phase::Begins => {}
+            WM_CLOSE => {
+                CLOSED.store(true, Relaxed);
+                DestroyWindow(window);
+            }
+            WM_DESTROY => {
+                WINDOW.store(0, Relaxed);
+                PostQuitMessage(0);
+            }
+            _ => return DefWindowProcW(window, message, w, l),
+        }
+    }
+    0
+}
+
 fn show() {
     let class = wide("KaliwNativePreparation");
-    let title = wide("GTAKaliw: renderizador nativo");
+    let title = wide("GTAKaliw");
     // SAFETY: a class and a window of our own with texts that outlive the
     // calls, and the message loop of this thread.
     unsafe {
+        // Every pixel of the screen, however large Windows shows things on it.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let module = GetModuleHandleW(std::ptr::null());
-        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_PROGRESS_CLASS,
-        });
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(procedure),
             hInstance: module,
             hIcon: LoadIconW(module, 1 as _),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as usize as _,
             lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         });
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut room = RECT { left: 0, top: 0, right: 460, bottom: 170 };
-        AdjustWindowRect(&mut room, style, 0);
-        let (width, height) = (room.right - room.left, room.bottom - room.top);
-        let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
+        let mut screen: MONITORINFO = std::mem::zeroed();
+        screen.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut screen);
+        let r = screen.rcMonitor;
         let none = std::ptr::null_mut();
-        let window =
-            CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, x, y, width, height, none, none, module, std::ptr::null());
+        let window = CreateWindowExW(
+            WS_EX_APPWINDOW, class.as_ptr(), title.as_ptr(), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, r.left, r.top,
+            r.right - r.left, r.bottom - r.top, none, none, module, std::ptr::null(),
+        );
         if window.is_null() {
             return;
         }
-        let child = |class: *const u16, id: i32, y: i32, height: i32| {
-            CreateWindowExW(
-                0, class, std::ptr::null(), WS_CHILD | WS_VISIBLE, 16, y, 428, height, window, id as usize as _, module,
-                std::ptr::null(),
-            )
-        };
-        let text_class = wide("STATIC");
-        let text = child(text_class.as_ptr(), TEXT_ID, 14, 108);
-        child(PROGRESS_CLASSW, BAR_ID, 132, 20);
-        SendMessageW(text, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as WPARAM, 1);
+        WINDOW.store(window as isize, Relaxed);
+        refresh(window);
         SetTimer(window, 1, 200, None);
-        SendMessageW(window, WM_TIMER, 1, 0);
         ShowWindow(window, SW_SHOWNORMAL);
         SetForegroundWindow(window);
         let mut message = std::mem::zeroed();
@@ -167,6 +300,7 @@ fn show() {
             DispatchMessageW(&message);
         }
     }
+    DRAWN.take();
 }
 
 #[cfg(test)]
@@ -174,14 +308,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_says_how_far_it_is_and_leaves_when_told() {
-        assert!(words(0, 0).contains("Lendo"));
-        assert!(words(64, 25905).contains("64 de 25905 shaders (0%)"));
-        assert!(words(25905, 25905).contains("Conferindo"));
+    fn it_says_how_far_it_is() {
+        let at = |phase| view(&Now { phase, first: None }, Spot::None);
+        assert!(at(Phase::Prepares { done: 0, total: 0 }).status.contains("Lendo"));
+        assert_eq!(at(Phase::Prepares { done: 1295, total: 25905 }).status, "1.295 de 25.905 shaders (4%)");
+        assert!(at(Phase::Prepares { done: 25905, total: 25905 }).status.contains("Conferindo"));
+        assert!(!at(Phase::Looks).close.is_empty() && at(Phase::Begins).close.is_empty());
+        let first = Instant::now().checked_sub(std::time::Duration::from_secs(10)).map(|t| (t, 1000));
+        assert_eq!(left(first, 1100, 9000), None);
+        assert!((38..=41).contains(&left(first, 2000, 6000).unwrap()));
+    }
+
+    /// The one test that opens it: there is one in a process.
+    #[test]
+    fn it_leaves_when_told_and_hears_that_it_is_closed() {
+        let there = || {
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            while WINDOW.load(Relaxed) == 0 && Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            WINDOW.load(Relaxed) as HWND
+        };
         let window = Window::open();
+        assert!(!there().is_null());
+        window.prepares();
         window.progress(1, 2);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!window.closed());
+        // SAFETY: messages for a window of this process.
+        unsafe { SendMessageW(there(), WM_CLOSE, 0, 0) };
+        assert!(window.closed());
+        drop(window);
+        let window = Window::open();
+        assert!(!there().is_null());
+        window.begins();
+        // SAFETY: as above.
+        unsafe { SendMessageW(there(), WM_CLOSE, 0, 0) };
         assert!(!window.closed());
         drop(window);
+        assert_eq!(WINDOW.load(Relaxed), 0);
     }
 }

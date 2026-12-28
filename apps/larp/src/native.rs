@@ -202,6 +202,41 @@ impl Job {
         if taken == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
 
+    /// A program in it shows a window.
+    fn shows(&self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible};
+        struct Look {
+            job: *mut std::ffi::c_void,
+            found: bool,
+        }
+        unsafe extern "system" fn each(window: HWND, look: LPARAM) -> i32 {
+            // SAFETY: `look` is the caller's, for the call; the rest are plain questions.
+            unsafe {
+                let look = &mut *(look as *mut Look);
+                let mut r = std::mem::zeroed();
+                if IsWindowVisible(window) == 0 || GetWindowRect(window, &mut r) == 0 || r.right - r.left < 320 || r.bottom - r.top < 200 {
+                    return 1;
+                }
+                let mut id = 0;
+                GetWindowThreadProcessId(window, &mut id);
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+                if !process.is_null() {
+                    let mut inside = 0;
+                    look.found = IsProcessInJob(process, look.job, &mut inside) != 0 && inside != 0;
+                    CloseHandle(process);
+                }
+                i32::from(!look.found)
+            }
+        }
+        let mut look = Look { job: self.0.as_raw_handle(), found: false };
+        // SAFETY: the function above with what it expects.
+        unsafe { EnumWindows(Some(each), (&raw mut look) as LPARAM) };
+        look.found
+    }
+
     fn stop(&self) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         // SAFETY: a live handle of ours.
@@ -295,7 +330,11 @@ fn read(from: impl Read + Send + 'static, to: mpsc::Sender<Said>, wrap: fn(Strin
     });
 }
 
-fn follow(mut command: Command) -> std::io::Result<End> {
+/// The game's window should be there by then.
+const COVERED: Duration = Duration::from_secs(90);
+
+/// `covers`: with the window of the start.
+fn follow(mut command: Command, covers: bool) -> std::io::Result<End> {
     let job = Job::new()?;
     let mut child = command.spawn()?;
     if let Err(e) = job.take(&child) {
@@ -306,7 +345,9 @@ fn follow(mut command: Command) -> std::io::Result<End> {
     read(child.stderr.take().expect("piped"), to, Said::Error);
     let mut started = false;
     let mut errors = Vec::new();
-    let mut window = None;
+    // Over the whole start, so that no desktop shows between the launcher and the game.
+    let mut window = covers.then(window::Window::open);
+    let mut covered = None;
     loop {
         match said.recv_timeout(Duration::from_millis(200)) {
             Ok(Said::Out(line)) => {
@@ -314,7 +355,9 @@ fn follow(mut command: Command) -> std::io::Result<End> {
                 match stage(&line) {
                     Some(Stage::Preparing) => {
                         println!("{line}");
-                        window = Some(window::Window::open());
+                        if let Some(window) = &window {
+                            window.prepares();
+                        }
                     }
                     Some(Stage::Progress(done, total)) => {
                         if let Some(window) = &window {
@@ -324,7 +367,10 @@ fn follow(mut command: Command) -> std::io::Result<End> {
                     Some(Stage::Started) => {
                         println!("{line}");
                         started = true;
-                        window = None;
+                        covered = Some(Instant::now());
+                        if let Some(window) = &window {
+                            window.begins();
+                        }
                     }
                     None => println!("{line}"),
                 }
@@ -339,7 +385,10 @@ fn follow(mut command: Command) -> std::io::Result<End> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if window.as_ref().is_some_and(window::Window::closed) {
+        if window.is_some() && covered.is_some_and(|since| since.elapsed() >= COVERED || job.shows()) {
+            window = None;
+        }
+        if !started && window.as_ref().is_some_and(window::Window::closed) {
             job.stop();
             child.wait()?;
             return Ok(End::Cancelled);
@@ -470,7 +519,7 @@ pub fn play(run: &Run) -> bool {
     }
     let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
     tracing::info!(?command, "native renderer: starting");
-    let end = follow(command).unwrap_or_else(|e| End::Failed(e.to_string()));
+    let end = follow(command, true).unwrap_or_else(|e| End::Failed(e.to_string()));
     note(&format!("fim: {end:?}"));
     tracing::info!(?end, "native renderer: ended");
     match end {
@@ -552,7 +601,7 @@ mod tests {
         let say = |script: &str| {
             let mut cmd = Command::new("cmd");
             cmd.args(["/d", "/c", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            follow(cmd).unwrap()
+            follow(cmd, false).unwrap()
         };
         assert_eq!(say("echo Starting the game."), End::Played(true));
         assert_eq!(say("echo Starting the game.&exit 3"), End::Played(false));

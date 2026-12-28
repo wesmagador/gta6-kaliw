@@ -14,6 +14,7 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `hustler-pc/src/wide.rs`: resolutions the title does not have, with [VI-Ultrawide v0.1.9 by outcome](https://github.com/outcome/VI-Ultrawide) (`crates/larp-ultrawide` of the workspace around this one).
 * `hustler-pc/src/panels/mods.rs` and `online.rs`: the pages Mods, Online and VI:MP. They compile Kaliw's own files (`crates/larp-hle/src/settings/menu/mods` and `online`). `KALIW_EXE`, `KALIW_PID` and `KALIW_ENV` tell this program who started it and how. The job objects let VI:MP out, which starts the game again on another server.
 * `frame_generation` goes to 6x (`hustler-pc/src/render/streamline.rs`). `KALIW_FG_HELPER` names the MFG Unlocker beside `gtakaliw.exe`, loaded before Streamline when 3x or more was chosen before the start. A refused count steps down.
+* `hustler-pc/src/panels/waiting.rs`: the window before the game's own covers the screen, in Portuguese and in the look of Kaliw's menu (`crates/larp-overlay/src/loading.rs` of the workspace around this one).
 * `apps/launcher`: more threads while the player waits for the first preparation.
 
 ## How it is built and started

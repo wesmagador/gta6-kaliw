@@ -2,6 +2,7 @@
 //! Run `cargo run -p larp-overlay --example preview -- ember 1.25 output`.
 //! A theme may also be a full launcher theme string. The same scale applies to every view.
 
+use larp_overlay::loading::{self, Loading};
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
 use larp_overlay::settings::{Control, Info, InputPrompt, ResetPrompt, Row, Screen, Setting, Status, Tag};
 use larp_overlay::{KeyHint, Limiter, Notice, PerfView, Picture, Pool, SettingsView, Theme, Vram};
@@ -60,6 +61,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         warning: Some("Low on virtual memory, up to 2 workers".into()),
     };
     save("progress-warning", compiling.draw(&theme, scale, 1280.0))?;
+
+    let mut loading = Loading {
+        heading: "PREPARANDO O RENDERIZADOR NATIVO".into(),
+        detail: "Isso acontece na primeira vez e depois de atualizações, e pode levar vários minutos. O jogo abre sozinho quando terminar.".into(),
+        part: Some(0.37),
+        status: "9.614 de 25.905 shaders (37%)".into(),
+        right: loading::how_long(Some(341)),
+        close: "Cancelar e jogar com o renderizador normal".into(),
+        ..Loading::default()
+    };
+    save("loading", loading.draw([1920, 1080]))?;
+    save("loading-wide", loading.draw([2560, 1080]))?;
+    loading.button = Some(("JOGAR AGORA".into(), "O jogo pode travar um pouco em lugares novos. O resto é preparado na próxima vez.".into()));
+    save("loading-button", loading.draw([1280, 720]))?;
 
     let mut perf = PerfView {
         version: "0.7.8".into(),

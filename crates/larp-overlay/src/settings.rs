@@ -9,6 +9,10 @@ use crate::{KeyHint, Limiter, Vram};
 
 mod draw;
 mod layout;
+/// The menu's colours, for [`crate::loading`].
+pub(crate) mod look {
+    pub(crate) use super::layout::{DIM, INK, IVORY, PINK, PLUM_BL, PLUM_BR, PLUM_TL, PLUM_TR, WHITE};
+}
 #[cfg(test)]
 mod tests;
 

@@ -5,6 +5,8 @@
 **Keep your shader cache.** No shader changes.
 
 - `frame_generation` has `5x` and `6x` for NVIDIA RTX 50 and, with [MFG-Unlocker by dashdogy](https://github.com/dashdogy/MFG-Unlocker) 1.7.3, RTX 40. On an RTX 40, 3x and more count from the next start, which loads the unlocker. A count the card or driver refuses steps down. XeSS stays at 4x and FSR at 2x. The native renderer has the same values and now loads the unlocker too. Not tried on a card yet. Higher rates take more card memory and add no real frames.
+- The start of the native renderer covers the screen in the look of the advanced settings, from the launcher to the game's own window, instead of small windows. It shows the progress and the time left, and can be cancelled.
+- The menu says that 3x and more wait for a restart on an RTX 40.
 - The native renderer keeps what its last start said in `native\ultima-abertura.log`, also when the normal renderer goes on after it.
 - When an 8 GB card is full, Windows moves memory to the PC and may pick what every frame needs. A measured run went from about 27 to 7 real FPS with a similar number of draws, with card memory at 97% of its budget. Targets, geometry, ray tracing and the fed graphics heap now ask to be moved last, as the alias pool's heaps already did (LarpCity #4650). `LARP_RESIDENCY_HOT=0` turns this off.
 - 8 GB cards thin far streamed textures from about 92% of the budget instead of 96%. The nearest textures keep their detail until the budget itself is passed. The gain is not measured in the game yet.
