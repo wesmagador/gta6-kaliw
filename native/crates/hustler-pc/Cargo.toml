@@ -17,6 +17,7 @@ larp-formats.workspace = true
 larp-game.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true
+larp-ultrawide.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true

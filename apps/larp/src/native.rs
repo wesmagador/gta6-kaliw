@@ -196,6 +196,10 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
         let size = crate::mods::settings_ini_resolution(run.settings);
         child.env("LARP_RESOLUTION", size.as_deref().unwrap_or("1920x1080"));
     }
+    // The options of the built-in VI-Ultrawide, for `LARP_ULTRAWIDE=1`.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("ultrawide"))) {
+        child.env("LARP_ULTRAWIDE_DIR", dir);
+    }
     let (folders, vise) = crate::mods::for_native();
     child.env("KALIW_MODS_DIRS", folders);
     if let Some(proxy) = vise {

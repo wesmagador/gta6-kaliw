@@ -164,9 +164,6 @@ fn mod_dirs() -> Vec<PathBuf> {
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
-    if std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
-        tracing::warn!("mods: pictures wider than 16:9 (LARP_ULTRAWIDE=1) are not there yet in this program");
-    }
     if off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;

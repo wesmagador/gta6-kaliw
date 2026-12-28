@@ -66,7 +66,6 @@ pub(super) const LATER: &[&str] = &[
     "overlay_opacity",
     "ray_tracing",
     "async_compute",
-    "ultrawide",
     "fix_road_loading",
 ];
 
@@ -83,6 +82,8 @@ pub(super) const GONE: &[&str] = &[
     "allow_tearing",
     "weather_fix",
     "stream_budget",
+    // (A variable as well: `crate::wide` has it.)
+    "ultrawide",
     "skip_intro",
 ];
 

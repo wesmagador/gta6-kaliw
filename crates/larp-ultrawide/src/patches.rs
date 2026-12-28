@@ -215,6 +215,12 @@ pub fn host_covers(o: &Options) -> bool {
     }
 }
 
+/// Whether the native renderer's memory covers this run: its heap for render targets has 3840 MB and its page pool 2 GB
+/// on either console (`hustler-pc`, `system::memory`), whatever the scale the title renders at.
+pub fn host_has_room(o: &Options) -> bool {
+    pool_px(o).is_none_or(|px| px <= 14_400_000)
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
@@ -1030,6 +1036,7 @@ pub fn restore_exe() {
 #[repr(C)] struct Mbi { base: usize, alloc: usize, ap: u32, _p1: u32, size: usize, state: u32, protect: u32, ty: u32, _p2: u32 }
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
+    fn FlushInstructionCache(p: *mut c_void, a: *const c_void, n: usize) -> i32;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
@@ -1188,6 +1195,43 @@ pub fn memory_patcher(o: Options) {
     }
 }
 
+/// Puts every patch into the title mapped at `base` at once: the native renderer's way, which has the image before any
+/// of its code runs. All of them are compared first, and none is made if one differs. (The lighting's patches past 4096
+/// render pixels are left out: they go through the console's device.)
+///
+/// # Safety
+/// `base` is the title's image, mapped for good, and none of its code runs.
+pub unsafe fn install(base: usize, o: &Options) -> Result<usize, String> {
+    let read = |rva: usize, n: usize| peek(base.wrapping_add(rva), n);
+    let id = image_id(&read).ok_or("the title's image cannot be read")?;
+    if !version_ok(o, id) {
+        return Err("another version of the title".into());
+    }
+    let hud_at = match hud_k(o) {
+        Some(_) => Some(alloc_near(base, &read, HUD_MEM).ok_or("no memory near the title for the interface's scale")?.wrapping_sub(base)),
+        None => None,
+    };
+    let mut list = patch_list(o, &read).map_err(|at| format!("the title's code differs at {}", offsets(&at)))?;
+    let extra = memory_only(o, hud_at, None);
+    let bad = differing(&extra, &read);
+    if !bad.is_empty() {
+        return Err(format!("the title's code differs at {}", offsets(&bad)));
+    }
+    list.extend(extra);
+    for (at, _, new) in &list {
+        let (to, mut old) = (base.wrapping_add(*at) as *mut c_void, 0u32);
+        // SAFETY: the bytes were read there just now; nothing runs them yet.
+        unsafe {
+            if VirtualProtect(to, new.len(), 0x40, &mut old) == 0 {
+                return Err(format!("the title's code at {at:#x} cannot be changed: {}", std::io::Error::last_os_error()));
+            }
+            std::ptr::copy_nonoverlapping(new.as_ptr(), to.cast::<u8>(), new.len());
+            VirtualProtect(to, new.len(), old, &mut old);
+            FlushInstructionCache(-1isize as *mut c_void, to, new.len());
+        }
+    }
+    Ok(list.len())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1309,6 +1353,27 @@ mod tests {
         assert_eq!(super::hud_k(&o((5120, 2160), Some(0.8), false)), Some(1.25));
         assert_eq!(super::hud_k(&o((3840, 2160), None, false)), None);
         assert_eq!(super::hud_k(&o((1440, 1080), None, false)), Some(3840.0 / 1440.0), "4:3: 3840 wide, not 2160 high");
+    }
+
+    #[test]
+    fn the_native_renderer_has_room_for_every_size_offered() {
+        let o = |res, disable_upscaling| crate::options::Options { res: Some(res), disable_upscaling, ..Default::default() };
+        use crate::options::DisableUpscaling::{Full, Off};
+        for res in [(2560, 1080), (3440, 1440), (3840, 1080), (3840, 1600), (5120, 1440), (5120, 2160), (3840, 2400)] {
+            assert!(super::host_has_room(&o(res, Off)), "{res:?}");
+        }
+        assert!(super::host_has_room(&o((3440, 1440), Full)));
+        assert!(!super::host_has_room(&o((7680, 4320), Off)));
+        assert!(!super::host_has_room(&o((5120, 2160), Full)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_image_that_is_not_the_title_is_left_as_it_is() {
+        let o = crate::options::Options { res: Some((3440, 1440)), hosted: true, ..Default::default() };
+        // SAFETY: the test's own program, which is only read.
+        let base = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
+        assert!(unsafe { super::install(base, &o) }.is_err());
     }
 
     #[test]

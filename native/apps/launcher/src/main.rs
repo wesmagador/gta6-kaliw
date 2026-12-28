@@ -15,7 +15,7 @@ mod family;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROGRAM: &str = "game_scarlett_master.exe";
-const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia] [--resolution auto|1280x720|1664x936|1920x1080|2560x1440|3840x2160] [--fetch] [--allow-nvidia-profile] [--warmup-learned]\nVODKA's launcher adds --hosted: its variables stay, and Direct3D and NVIDIA files come from its installation.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.";
+const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia] [--resolution auto|<width>x<height>] [--fetch] [--allow-nvidia-profile] [--warmup-learned]\nVODKA's launcher adds --hosted: its variables stay, and Direct3D and NVIDIA files come from its installation.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.";
 const TOOLS: [&str; 4] = [
     "hustler.exe",
     "hustler_game.dll",
@@ -66,6 +66,12 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
         }
     }
     cmd
+}
+
+/// "auto", or a size: the game says what it makes of one it does not have.
+fn is_size(text: &str) -> bool {
+    let number = |n: &str, least: u32, most: u32| n.parse().is_ok_and(|n: u32| (least..=most).contains(&n));
+    text == "auto" || text.split_once('x').is_some_and(|(w, h)| number(w, 640, 7680) && number(h, 360, 4320))
 }
 
 /// Kaliw names the folders of its mods here. They are loaded then, in the game and not in the check of what was prepared.
@@ -192,10 +198,7 @@ impl Session {
                 "--hosted" if !hosted => hosted = true,
                 "--allow-nvidia-profile" if !profile && action != Action::Prepare => profile = true,
                 "--resolution" if resolution.is_none() => match args.next() {
-                    Some(
-                        value @ ("auto" | "1280x720" | "1664x936" | "1920x1080" | "2560x1440"
-                        | "3840x2160"),
-                    ) => resolution = Some(value),
+                    Some(value) if is_size(value) => resolution = Some(value),
                     _ => return Err(USAGE.into()),
                 },
                 _ => return Err(USAGE.into()),

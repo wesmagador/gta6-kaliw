@@ -100,6 +100,16 @@ fn part(text: &str, from: f64, to: f64) -> Option<f64> {
     (from..=to).contains(&part).then_some(part)
 }
 
+/// The size for a screen of this one: its own if that is offered, else the largest of the engine's that fits.
+fn of_screen(of: &Setting, w: u32, h: u32) -> f64 {
+    let own = size(w, h);
+    if of.choices.iter().any(|c| c.value == own) {
+        return own;
+    }
+    let (w, h) = listed(w, h);
+    size(w, h)
+}
+
 /// What the text of an option's environment variable means.
 fn meant(of: &Setting, text: &str) -> Option<f64> {
     let text = text.trim();
@@ -109,7 +119,13 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         // (Any rate, not only those of the menus.)
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
-        Target::OutputSize { .. } if word == "auto" => crate::system::window::first_screen().map(|(w, h)| listed(w, h)).map(|(w, h)| size(w, h)),
+        Target::OutputSize { .. } if word == "auto" => crate::system::window::first_screen().map(|(w, h)| of_screen(of, w, h)),
+        // (Any size that can be made, not only those of the menus: `crate::wide`.)
+        Target::OutputSize { .. } => {
+            let (w, h) = word.split_once('x')?;
+            let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+            crate::wide::can_be(w, h).then(|| size(w, h))
+        }
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         Target::DisplayMode => match word.as_str() {
@@ -325,12 +341,28 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)).map_or(effect.by_default(), |v| v != 0.0)
 }
 
-/// The size of the picture if it is given: the engine has a list of them, and of another size the largest of those in it is taken.
-pub fn output() -> Option<(u32, u32)> {
+/// The size of the picture as it is given.
+pub(crate) fn size_given() -> Option<(u32, u32)> {
     let guard = state();
-    let given = guard.as_ref()?.opts.iter().find(|o| o.def.at_launch())?.value()?;
-    let (w, h) = size_of(given);
-    Some(listed(w, h))
+    guard.as_ref()?.opts.iter().find(|o| o.def.at_launch())?.value().map(size_of)
+}
+
+/// The size of the picture if it is known: the engine has a list of them, and of another size the largest of those in it is taken, unless it was made
+/// to draw one that is not in it.
+pub fn output() -> Option<(u32, u32)> {
+    MADE_FOR.get().map(|made| made.0).or_else(|| size_given().map(|(w, h)| listed(w, h)))
+}
+
+/// The size the engine was made to draw ([`crate::wide`]), and that of its interface.
+static MADE_FOR: OnceLock<((u32, u32), (u32, u32))> = OnceLock::new();
+
+/// The engine draws pictures of this size, whatever its list says, with its interface laid out at the other.
+pub(crate) fn draws(size: (u32, u32), interface: (u32, u32)) {
+    let _ = MADE_FOR.set((size, interface));
+}
+
+fn laid_out() -> Option<(u32, u32)> {
+    MADE_FOR.get().map(|made| made.1)
 }
 
 fn listed(w: u32, h: u32) -> (u32, u32) {
@@ -550,7 +582,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
             let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
-            let (w, h) = *s.output.get_or_insert(if title_lists(w, h) { (w, h) } else { listed(w, h) });
+            let made_for = MADE_FOR.get().map(|made| made.0);
+            let (w, h) = *s.output.get_or_insert(made_for.unwrap_or(if title_lists(w, h) { (w, h) } else { listed(w, h) }));
             block.takes(o.def.target, size(w, h));
             interface(block, (w, h));
             ours.push(format!("the picture is {w}x{h}"));
@@ -596,7 +629,7 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
         // (A size it kept itself is not known before.)
         if let (Some((w, h)), Some(&base)) = (output, BASE.get()) {
             // SAFETY: the program of this build, which makes its pictures after this.
-            if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
+            if let Err(why) = unsafe { engine::budget::fit(base, w, h, laid_out()) } {
                 tracing::error!("{why}");
             }
         }
@@ -716,7 +749,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe {
         if let Some((w, h)) = output() {
-            engine::budget::fit(base, w, h)?;
+            engine::budget::fit(base, w, h, laid_out())?;
         }
         let ours = [(f, apply as *const () as usize, &ORIGINAL), (&manager.needs_update, asked as *const () as usize, &ASKED)];
         for (f, ours, original) in ours {
@@ -911,6 +944,11 @@ mod tests {
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
         }
         assert_eq!([(2560, 1600), (3440, 1440), (1680, 1050), (800, 600)].map(|(w, h)| listed(w, h)), [(2560, 1440), (2560, 1440), (1664, 936), (1280, 720)]);
+        assert_eq!(meant(setting("resolution"), " 5120X1440 "), Some(size(5120, 1440)));
+        assert_eq!([meant(setting("resolution"), "320x200"), meant(setting("resolution"), "wide")], [None, None]);
+        // A screen gets its own size if that is offered.
+        let of = setting("resolution");
+        assert_eq!([(3440, 1440), (1920, 1080), (1366, 768)].map(|(w, h)| size_of(of_screen(of, w, h))), [(3440, 1440), (1920, 1080), (1280, 720)]);
     }
 
     #[test]

@@ -26,3 +26,4 @@ pub mod settings;
 pub mod start;
 pub mod system;
 pub mod title;
+pub mod wide;

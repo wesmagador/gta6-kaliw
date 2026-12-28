@@ -11,22 +11,26 @@ const SQUARE_BYTES: u64 = 64 << 10;
 /// What is left must be less than this.
 const STEP: u64 = 2 << 20;
 
-fn bytes(width: u32, height: u32) -> Option<u32> {
+fn bytes(width: u32, height: u32, laid_out: Option<(u32, u32)>) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == (3840, 2160) { 0 } else { picture(ui_plane(width, height)) };
+    let interface = match laid_out {
+        Some(size) => picture(size),
+        None if (width, height) == (3840, 2160) => 0,
+        None => picture(ui_plane(width, height)),
+    };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
-/// Makes the block fit an output of this size.
+/// Makes the block fit an output of this size. `laid_out`: the size the interface has where [`crate::wide`] gave it one.
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
-pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
+pub unsafe fn fit(base: usize, width: u32, height: u32, laid_out: Option<(u32, u32)>) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
-    let bytes = bytes(width, height).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes(width, height, laid_out).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     for (rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
@@ -42,7 +46,11 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::bytes;
+    use super::bytes as with;
+
+    fn bytes(w: u32, h: u32) -> Option<u32> {
+        with(w, h, None)
+    }
 
     #[test]
     fn the_block_fits_each_output() {
@@ -51,6 +59,8 @@ mod tests {
         assert_eq!([(2560, 1440), (1664, 936), (1280, 720)].map(|(w, h)| bytes(w, h)), [Some(0x05E0_0000), Some(0x04E0_0000), Some(0x0480_0000)]);
         // Outputs of another shape have a larger plane for the interface.
         assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| bytes(w, h)), [Some(0x0680_0000), Some(0x05A0_0000), Some(0x0920_0000)]);
+        assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| bytes(w, h)), [Some(0x0800_0000), Some(0x0BC0_0000)]);
+        assert_eq!(with(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }

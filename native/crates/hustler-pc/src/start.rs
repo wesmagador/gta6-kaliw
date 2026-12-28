@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{engine, mods, panels, render, scale, scene, session, settings, title};
+use crate::{engine, mods, panels, render, scale, scene, session, settings, title, wide};
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -189,6 +189,7 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe {
         engine::threads::recording_threads(base);
         render::card()?;
+        wide::install(base, &at.program);
         scale::install(base)?;
         hustler_sound::install(base, hustler_sound::Host::from_env())?;
         engine::install(base)?;

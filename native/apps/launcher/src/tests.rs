@@ -33,6 +33,12 @@ impl Drop for Folder {
 }
 
 #[test]
+fn a_resolution_is_auto_or_a_size() {
+    assert!(["auto", "1280x720", "3440x1440", "5120x1440"].iter().all(|text| is_size(text)));
+    assert!(!["", "x", "wide", "3440", "3440x", "99999x1440", "3440x1440x2", "--nvidia"].iter().any(|text| is_size(text)));
+}
+
+#[test]
 fn no_implicit_download_or_launch() {
     let dir = Folder::new("flags");
     assert!(dir.session("default", &[]).is_err());

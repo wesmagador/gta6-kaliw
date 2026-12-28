@@ -52,6 +52,8 @@ larp-deflate = { path = "crates/larp-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
 larp-opus = { path = "crates/larp-opus" }
+# VI-Ultrawide by outcome, as the other renderer has it: of the workspace around this one.
+larp-ultrawide = { path = "../crates/larp-ultrawide" }
 
 # External crates
 anyhow = "1.0.104"

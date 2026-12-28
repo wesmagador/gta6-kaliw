@@ -102,6 +102,47 @@ pub fn settle() -> bool {
     patches::GATE.settle()
 }
 
+/// What [`install`] put into the title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The output it was patched for, when one is set.
+    pub res: Option<(u32, u32)>,
+    /// The size the UI is laid out at for that output.
+    pub ui: Option<(u32, u32)>,
+    /// How many places were changed.
+    pub patches: usize,
+}
+
+/// [`start_at`] for a host that has the title mapped already and runs none of
+/// its code yet (the native renderer): every patch goes in before this
+/// returns, or none does. With a `custom` size the options file in `dir` is
+/// neither read nor made. The heaps, the page pool and the back buffers'
+/// block stay the host's, which has room up to a limit that is checked. `None`: the options ask for nothing.
+///
+/// # Safety
+/// `base` is the title's image, mapped for good, and none of its code runs.
+pub unsafe fn install(base: usize, dir: &std::path::Path, custom: Option<(u32, u32)>) -> Result<Option<Installed>, String> {
+    let _ = sys::DIR.set(dir.to_path_buf());
+    let o = resolve_options(custom, || {
+        let _ = std::fs::create_dir_all(dir);
+        options::options()
+    });
+    let mut o = options::Options { hosted: true, ..o };
+    if !patches::host_has_room(&o) && o.disable_upscaling != options::DisableUpscaling::Off {
+        eprintln!("uw: disable_upscaling needs more memory at this size than there is; ignored");
+        o.disable_upscaling = options::DisableUpscaling::Off;
+    }
+    if !patches::wanted(&o) {
+        return Ok(None);
+    }
+    if !patches::host_has_room(&o) {
+        return Err(format!("{:?} needs more memory for its pictures than there is", o.res.unwrap_or_default()));
+    }
+    // SAFETY: the caller's.
+    let patches = unsafe { patches::install(base, &o) }?;
+    Ok(Some(Installed { res: o.res, ui: patches::ui_size(&o), patches }))
+}
+
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale`, including the pause map adjustment, which the Series S
 /// UI plane's target is sized to:
