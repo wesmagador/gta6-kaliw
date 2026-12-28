@@ -343,77 +343,6 @@ fn stage_setup_tool() {
     }
 }
 
-/// The native renderer's programs (`native/README.md`), and what goes along
-/// with them.
-const NATIVE_PROGRAMS: [&str; 5] =
-    ["vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
-const NATIVE_NOTICES: [&str; 6] =
-    ["LICENSE", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt", "README.md", "KALIW.md"];
-
-/// Builds the native renderer, a workspace of its own, and puts it into
-/// `native\` beside `gtakaliw.exe` on release builds. Kaliw is whole without
-/// it (the option then says what is missing), so a failure is a warning.
-fn native_renderer() {
-    const TARGET: &str = "x86_64-pc-windows-msvc";
-    println!("cargo:rerun-if-env-changed=GTAKALIW_SKIP_NATIVE");
-    if !cfg!(windows)
-        || std::env::var("TARGET").as_deref() != Ok(TARGET)
-        || std::env::var("PROFILE").as_deref() != Ok("release")
-        || std::env::var("GTAKALIW_SKIP_NATIVE").as_deref() == Ok("1")
-    {
-        return;
-    }
-    let Some(bin) = profile_dir() else {
-        return;
-    };
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-    let source = repo.join("native");
-    let folder = bin.join("native");
-    println!("cargo:rerun-if-changed={}", source.display());
-    // One that is missing makes the next build try again.
-    println!("cargo:rerun-if-changed={}", folder.join(NATIVE_PROGRAMS[0]).display());
-    // Its own target folder: this build holds the lock of the other one.
-    let target = repo.join("target").join("native");
-    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cargo
-        .current_dir(&source)
-        .args(["build", "--release", "--locked", "--target", TARGET, "--target-dir"])
-        .arg(&target)
-        .args(["-p", "hustler-game", "-p", "hustler-shadermaker", "-p", "hustler-packtool", "-p", "vodka-native"])
-        .env("DXC", dxc());
-    // What the build around this one says about itself is not for this one.
-    for (name, _) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        if ["CARGO_ENCODED_", "CARGO_FEATURE_", "CARGO_CFG_", "CARGO_PKG_", "CARGO_BUILD_", "CARGO_PROFILE_"].iter().any(|p| text.starts_with(p)) {
-            cargo.env_remove(&name);
-        }
-    }
-    let built = cargo.output().map_err(|e| format!("cargo did not start: {e}")).and_then(|out| {
-        if out.status.success() {
-            return Ok(());
-        }
-        let said = String::from_utf8_lossy(&out.stderr);
-        let errors: Vec<&str> = said.lines().filter(|l| l.trim_start().starts_with("error")).take(4).collect();
-        Err(errors.join(" | "))
-    });
-    let staged = built.and_then(|()| {
-        let programs = target.join(TARGET).join("release");
-        let files = NATIVE_PROGRAMS.map(|name| programs.join(name)).into_iter().chain(NATIVE_NOTICES.map(|name| source.join(name)));
-        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        for from in files {
-            let to = folder.join(from.file_name().unwrap());
-            std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-        }
-        Ok(())
-    });
-    if let Err(why) = staged {
-        println!(
-            "cargo:warning=GTAKaliw: the native renderer was not built ({why}). Everything else works. To see it all, run `cargo build --release --locked --target {TARGET}` in {}",
-            source.display()
-        );
-    }
-}
-
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
@@ -540,4 +469,75 @@ fn replacements() {
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     stage_replacements(&out, &built);
+}
+
+/// The native renderer's programs (`native/README.md`), and what goes along
+/// with them.
+const NATIVE_PROGRAMS: [&str; 5] =
+    ["vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
+const NATIVE_NOTICES: [&str; 6] =
+    ["LICENSE", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt", "README.md", "KALIW.md"];
+
+/// Builds the native renderer, a workspace of its own, and puts it into
+/// `native\` beside `gtakaliw.exe` on release builds. Kaliw is whole without
+/// it (the option then says what is missing), so a failure is a warning.
+fn native_renderer() {
+    const TARGET: &str = "x86_64-pc-windows-msvc";
+    println!("cargo:rerun-if-env-changed=GTAKALIW_SKIP_NATIVE");
+    if !cfg!(windows)
+        || std::env::var("TARGET").as_deref() != Ok(TARGET)
+        || std::env::var("PROFILE").as_deref() != Ok("release")
+        || std::env::var("GTAKALIW_SKIP_NATIVE").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let Some(bin) = profile_dir() else {
+        return;
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let source = repo.join("native");
+    let folder = bin.join("native");
+    println!("cargo:rerun-if-changed={}", source.display());
+    // One that is missing makes the next build try again.
+    println!("cargo:rerun-if-changed={}", folder.join(NATIVE_PROGRAMS[0]).display());
+    // Its own target folder: this build holds the lock of the other one.
+    let target = repo.join("target").join("native");
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .current_dir(&source)
+        .args(["build", "--release", "--locked", "--target", TARGET, "--target-dir"])
+        .arg(&target)
+        .args(["-p", "hustler-game", "-p", "hustler-shadermaker", "-p", "hustler-packtool", "-p", "vodka-native"])
+        .env("DXC", dxc());
+    // What the build around this one says about itself is not for this one.
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if ["CARGO_ENCODED_", "CARGO_FEATURE_", "CARGO_CFG_", "CARGO_PKG_", "CARGO_BUILD_", "CARGO_PROFILE_"].iter().any(|p| text.starts_with(p)) {
+            cargo.env_remove(&name);
+        }
+    }
+    let built = cargo.output().map_err(|e| format!("cargo did not start: {e}")).and_then(|out| {
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        let errors: Vec<&str> = said.lines().filter(|l| l.trim_start().starts_with("error")).take(4).collect();
+        Err(errors.join(" | "))
+    });
+    let staged = built.and_then(|()| {
+        let programs = target.join(TARGET).join("release");
+        let files = NATIVE_PROGRAMS.map(|name| programs.join(name)).into_iter().chain(NATIVE_NOTICES.map(|name| source.join(name)));
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for from in files {
+            let to = folder.join(from.file_name().unwrap());
+            std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+        Ok(())
+    });
+    if let Err(why) = staged {
+        println!(
+            "cargo:warning=GTAKaliw: the native renderer was not built ({why}). Everything else works. To see it all, run `cargo build --release --locked --target {TARGET}` in {}",
+            source.display()
+        );
+    }
 }
