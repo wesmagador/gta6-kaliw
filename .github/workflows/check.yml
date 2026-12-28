@@ -1,24 +1,24 @@
 name: Windows checks
 
+# Measurement only, never merged: build time and hot-path speed per profile.
 on:
-  pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/assets/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: windows-checks-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  check:
+  bench:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: fat-1, lto: fat, cgu: 1 }
+          - { name: thin-1, lto: thin, cgu: 1 }
+          - { name: thin-16, lto: thin, cgu: 16 }
+    name: ${{ matrix.name }}
     defaults:
       run:
         shell: powershell
@@ -26,70 +26,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check packaging with temporary release files
-        run: .\scripts\tests\build-release.ps1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Check issue attachment handling offline
-        run: node --test scripts/tests/issue-logs.test.mjs
-      - name: Install pnpm
-        run: npm install --global pnpm@11.21.0
-      - name: Check runtime and launcher
-        env:
-          # The runner's own TEMP is an 8.3 short path, which path checks refuse.
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: .\scripts\check.ps1
-
-  # The native renderer is a workspace of its own (native/KALIW.md). Its tests
-  # that need a Direct3D 12 card are not among these.
-  native:
-    runs-on: windows-2025
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: powershell
-        working-directory: native
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Find the shader compiler
+      - name: Profile
         run: |
-          $dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | Sort-Object FullName | Select-Object -Last 1
-          if (-not $dxc) { throw 'No dxc.exe in the Windows Kits.' }
-          "DXC=$($dxc.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - run: cargo test --locked -p vodka-native -p hustler-packtool -p larp-game
-      - run: 'cargo test --locked -p hustler-pc --lib -- mods:: settings:: render::pack::tests system::files system::replaced render::hdr render::fsr render::streamline panels:: wide:: engine::budget'
-      - run: cargo test --locked -p larp-ultrawide
-        working-directory: .
-      - run: cargo test --locked -p larp-gpu --features packmaker --lib packmake::tests
-
-  # What a player's `cargo build --release` leaves beside the executable.
-  release:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-2025
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: powershell
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: cargo build --release --locked -p larp
-      - name: Check the programs beside the executable
+          Add-Content .cargo\config.toml "`n[profile.release]`nlto = `"${{ matrix.lto }}`"`ncodegen-units = ${{ matrix.cgu }}`n"
+          Get-Content .cargo\config.toml
+          cargo --version
+          cargo fetch --locked
+      - name: First build
         run: |
-          $release = Join-Path $PWD 'target\release'
-          $wanted = @('gtakaliw.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll') +
-              @('vodka-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
-          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
-          if ($missing) { throw "Missing: $($missing -join ', ')" }
-          & "$release\gtakaliw.exe" --version
-          if ($LASTEXITCODE) { throw 'gtakaliw.exe does not start.' }
-          # The very runtime files the native renderer asks for.
-          foreach ($package in 'direct3d', 'nvidia') {
-              & "$release\native\shadermaker.exe" has $release $package
-              if ($LASTEXITCODE) { throw "The native renderer does not take the $package files." }
-          }
+          $t = Measure-Command { cargo build --release --locked -p larp 2>&1 | Out-Default }
+          "RESULT ${{ matrix.name }} first $([int]$t.TotalSeconds) s"
+          if (-not (Test-Path target\release\native\hustler_game.dll)) { throw 'no native renderer' }
+      - name: Build after an update like the last one
+        run: |
+          foreach ($f in 'crates\larp-gpu\src\dlssfg.rs','crates\larp-hle\src\settings.rs','crates\larp-game\src\settings.rs','native\crates\larp-gpu\src\dlssfg.rs','native\crates\larp-game\src\settings.rs','native\crates\hustler-pc\src\render\streamline.rs') { Add-Content $f "`n// bench" }
+          $t = Measure-Command { cargo build --release --locked -p larp 2>&1 | Out-Default }
+          "RESULT ${{ matrix.name }} update $([int]$t.TotalSeconds) s"
+          Add-Content 'crates\larp-hle\src\settings.rs' "`n// bench 2"
+          $t = Measure-Command { cargo build --release --locked -p larp 2>&1 | Out-Default }
+          "RESULT ${{ matrix.name }} hle-only $([int]$t.TotalSeconds) s"
+          "RESULT ${{ matrix.name }} exe $((Get-Item target\release\gtakaliw.exe).Length)"
+          & target\release\gtakaliw.exe --version
+      - name: Hot paths
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --release --locked -p larp-gpu --lib --no-run 2>&1 | Out-Default
+          1..5 | ForEach-Object { cargo test --release --locked -p larp-gpu --lib -- --ignored --nocapture time_a_frame_reset_of_views 2>&1 | Select-String 'views of' | ForEach-Object { "RESULT ${{ matrix.name }} $_" } }
+          cargo test --release --locked -p larp-hle --lib --no-run 2>&1 | Out-Default
+          1..3 | ForEach-Object { cargo test --release --locked -p larp-hle --lib modules::dsp -- --ignored --nocapture --test-threads=1 2>&1 | Out-Default }
