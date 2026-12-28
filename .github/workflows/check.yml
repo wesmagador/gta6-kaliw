@@ -1,53 +1,69 @@
 name: Windows checks
 
-# Measurement only, never merged: build time and hot-path speed per profile.
+# Measurement only, never merged: both profiles on the same machine, because
+# the runners' processors differ.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  bench:
+  build:
     runs-on: windows-2025
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: fat-1, lto: fat, cgu: 1 }
-          - { name: thin-1, lto: thin, cgu: 1 }
-          - { name: thin-16, lto: thin, cgu: 16 }
-    name: ${{ matrix.name }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      N: ${{ matrix.name }}
+        order: ["fat-1 thin-16", "thin-16 fat-1"]
+    name: build ${{ matrix.order }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Profile
-        run: |
-          printf '\n[profile.release]\nlto = "${{ matrix.lto }}"\ncodegen-units = ${{ matrix.cgu }}\n' >> .cargo/config.toml
-          cat .cargo/config.toml
-          cargo fetch --locked
-      - name: First build
-        run: |
-          SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $N first $SECONDS s"
-          test -f target/release/native/hustler_game.dll
-      - name: Build after an update like the last one
-        run: |
-          for f in crates/larp-gpu/src/dlssfg.rs crates/larp-hle/src/settings.rs crates/larp-game/src/settings.rs native/crates/larp-gpu/src/dlssfg.rs native/crates/larp-game/src/settings.rs native/crates/hustler-pc/src/render/streamline.rs; do printf '\n// bench\n' >> $f; done
-          SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $N update $SECONDS s"
-          printf '\n// bench 2\n' >> crates/larp-hle/src/settings.rs
-          SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $N hle-only $SECONDS s"
-          echo "RESULT $N exe $(stat -c %s target/release/gtakaliw.exe)"
-          target/release/gtakaliw.exe --version
-      - name: Hot paths
-        run: |
-          cargo test --release --locked -p larp-gpu --lib --no-run
-          for i in 1 2 3 4 5; do cargo test --release --locked -p larp-gpu --lib -- --ignored --nocapture time_a_frame_reset_of_views 2>&1 | grep 'views of' | sed "s/^/RESULT $N /"; done
-          cargo test --release --locked -p larp-hle --lib --no-run
-          for i in 1 2 3; do cargo test --release --locked -p larp-hle --lib reverb_benchmark -- --ignored --nocapture 2>&1 | grep partitions | sed "s/^/RESULT $N /"; done
+      - run: |
+          echo "RESULT cpu $PROCESSOR_IDENTIFIER, $NUMBER_OF_PROCESSORS threads"
+          cargo fetch --locked; cp .cargo/config.toml /tmp/config.toml
+          for p in ${{ matrix.order }}; do
+            rm -rf target; git checkout -q -- crates native; cp /tmp/config.toml .cargo/config.toml
+            printf '\n[profile.release]\nlto = "%s"\ncodegen-units = %s\n' ${p%-*} ${p#*-} >> .cargo/config.toml
+            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p first $SECONDS s"
+            test -f target/release/native/hustler_game.dll
+            for f in crates/larp-gpu/src/dlssfg.rs crates/larp-hle/src/settings.rs crates/larp-game/src/settings.rs native/crates/larp-gpu/src/dlssfg.rs native/crates/larp-game/src/settings.rs native/crates/hustler-pc/src/render/streamline.rs; do printf '\n// bench\n' >> $f; done
+            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p update $SECONDS s"
+            printf '\n// bench 2\n' >> crates/larp-hle/src/settings.rs
+            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p hle-only $SECONDS s"
+          done
+
+  speed:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          echo "RESULT cpu $PROCESSOR_IDENTIFIER, $NUMBER_OF_PROCESSORS threads"
+          cp .cargo/config.toml /tmp/config.toml; mkdir -p /tmp/bin
+          for p in fat-1 thin-16 fat-1b; do
+            q=${p%b}; cp /tmp/config.toml .cargo/config.toml
+            printf '\n[profile.release]\nlto = "%s"\ncodegen-units = %s\n' ${q%-*} ${q#*-} >> .cargo/config.toml
+            for c in larp-gpu larp-hle; do
+              cargo test --release --locked -p $c --lib --no-run --target-dir target/$q
+              exe=$(ls -t target/$q/release/deps/${c//-/_}-*.exe target/$q/release/build/$c/*/out/*.exe 2>/dev/null | head -1)
+              cp "$exe" /tmp/bin/$c-$p.exe
+            done
+          done
+          ls -l /tmp/bin
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do for p in fat-1 thin-16 fat-1b; do
+            (cd crates/larp-gpu; /tmp/bin/larp-gpu-$p.exe --ignored --nocapture time_a_frame_reset_of_views 2>&1 | grep 'views of' | sed "s/^/RESULT $p /")
+            (cd crates/larp-hle; /tmp/bin/larp-hle-$p.exe --ignored --nocapture reverb_benchmark 2>&1 | grep partitions | sed "s/^/RESULT $p /")
+          done; done
