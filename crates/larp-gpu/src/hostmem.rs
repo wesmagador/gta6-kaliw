@@ -192,6 +192,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
+    if place_of(heap) == Place::Card && needed(pool, desc.Flags) {
+        keep(resource);
+    }
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -199,7 +202,58 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    let place = place_of(&desc.Properties);
+    tag(heap, pool, place, desc.SizeInBytes);
+    if place == Place::Card && needed(pool, D3D12_RESOURCE_FLAG_NONE) {
+        keep(heap);
+    }
+}
+
+/// Whether every frame reads or writes memory of `pool` all over, so that
+/// one heap of it in the PC's memory slows the whole frame: the targets
+/// (texture objects drawn or written to, by `flags`), the fed graphics heap,
+/// ray tracing's structures and geometry. Not the streamed textures and the
+/// copies of title memory: some of those must be able to go, and a texture
+/// far away read over PCIe costs little. (The alias pool sees to its own,
+/// `crate::poolheap`.)
+fn needed(pool: Pool, flags: D3D12_RESOURCE_FLAGS) -> bool {
+    const TARGET: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    match pool {
+        Pool::FedHeap | Pool::RayTracing | Pool::Geometry | Pool::FrameGen => true,
+        Pool::Textures => flags.0 & TARGET != 0,
+        _ => false,
+    }
+}
+
+/// Asks the system to move other memory to the PC before `object`'s when the
+/// card is full (`LARP_RESIDENCY_HOT`: unset or anything but `0` is on), on
+/// cards under 10 GiB. At one priority for all, Windows picks what it moves:
+/// a full 8 GB card went from 27 to 7 fps in the same scene, as the alias
+/// pool's heaps once did by themselves (`crate::poolheap`, larpcity #4650).
+/// Committed resources and whole heaps only: D3D12 refuses a placed one.
+pub(crate) fn keep(object: &impl Interface) {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_HOT").is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "card memory: targets, geometry, ray tracing and the fed heap move out last (LARP_RESIDENCY_HOT)");
+        on
+    });
+    if !crate::cardmem::tight_budget() || !*ON {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    if let Ok(device) = host.device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = object.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+        // SAFETY: one live committed resource or heap, and one priority for it.
+        if let Err(error) = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(%error, "card memory: a residency priority was refused (said once)"));
+        }
+    }
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;

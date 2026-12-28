@@ -1,5 +1,12 @@
 # Changelog
 
+## GTAKaliw - Full card memory on 8 GB cards
+
+**Keep your shader cache.** No shader changes.
+
+- When an 8 GB card is full, Windows moves memory to the PC and may pick what every frame needs. A measured run went from about 27 to 7 real FPS with a similar number of draws, with card memory at 97% of its budget. Targets, geometry, ray tracing and the fed graphics heap now ask to be moved last, as the alias pool's heaps already did (LarpCity #4650). `LARP_RESIDENCY_HOT=0` turns this off.
+- 8 GB cards thin far streamed textures from about 92% of the budget instead of 96%. The nearest textures keep their detail until the budget itself is passed. The gain is not measured in the game yet.
+
 ## GTAKaliw - Start options and the native PC renderer
 
 **Keep your shader cache.** No shader changes. Changing hardware ray tracing checks the prepared pipelines again once, as setting `LARP_RT` always did.

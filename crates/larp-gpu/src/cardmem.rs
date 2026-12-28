@@ -147,10 +147,22 @@ impl Figures {
         if self.over_budget() {
             MOST_PRESSURE
         } else if self.budget != 0 && self.used > self.target() {
+            if self.budget <= VRAM_8GB_BUDGET_LIMIT { CARD_OVER_TIGHT } else { CARD_OVER_MOST }
+        } else if self.budget != 0 && self.used > self.early() {
             CARD_OVER_MOST
         } else {
             0
         }
+    }
+
+    /// Where the far textures begin to be thinned: on 8 GB class cards, one
+    /// margin before [`Figures::target`]. Windows moves memory off the card
+    /// before the budget is reached, so waiting for the target is too late:
+    /// at 97% of its budget such a card already ran at a quarter of its
+    /// speed. Larger cards begin at the target.
+    fn early(&self) -> u64 {
+        let target = self.target();
+        if self.budget <= VRAM_8GB_BUDGET_LIMIT { target.saturating_sub(self.budget - target) } else { target }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -421,6 +433,9 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// thins far bands (0 and 1), keeping mid-near and near road textures (bands 2
 /// and 3) at full Ultra detail.
 const CARD_OVER_MOST: u32 = 1;
+/// The same on 8 GB class cards past their target, which begin at level 1
+/// before it ([`Figures::early`]): level 2 still leaves the nearest band whole.
+const CARD_OVER_TIGHT: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
@@ -1344,14 +1359,14 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_pool_recovers_every_150_calm_frames_at_or_below_target() {
+    fn a_busy_pool_recovers_every_150_calm_frames_below_the_early_margin() {
         let card = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         let sample = |used| Sample {
             pool_milli: 920,
             card_floor: Some(Figures { used, ..card }.pressure_floor()),
             ..CALM
         };
-        for used in [card.target(), card.target() - 1] {
+        for used in [card.early(), card.early() - 1] {
             let mut p = Pressure::default();
             assert_eq!(run(&mut p, sample(card.budget + 1), RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
             assert_eq!(adaptive_drop(p.level, 3), 2);
@@ -1395,17 +1410,32 @@ mod tests {
     fn only_usage_past_a_valid_budget_can_thin_near_bands_without_refusals() {
         for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
             let f = Figures { budget, system: budget, used: 0 };
+            let over = if budget <= VRAM_8GB_BUDGET_LIMIT { CARD_OVER_TIGHT } else { CARD_OVER_MOST };
             for (used, floor) in [
                 (0, 0),
-                (f.target(), 0),
-                (f.target() + 1, CARD_OVER_MOST),
-                (budget, CARD_OVER_MOST),
+                (f.early(), 0),
+                (f.target() + 1, over),
+                (budget, over),
                 (budget + 1, 4),
             ] {
                 assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
             }
         }
         assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor(), 0);
+    }
+
+    #[test]
+    fn an_eight_gb_card_thins_far_bands_before_its_target() {
+        let f = |budget: u64, used: u64| Figures { budget: budget << 20, system: budget << 20, used: used << 20 };
+        // Two runs of one scene on an 8 GB card, as the summary lines gave
+        // them: at full speed, and at a quarter of it.
+        assert_eq!(f(6466, 5784).pressure_floor(), 0);
+        assert_eq!(f(6360, 6052).pressure_floor(), CARD_OVER_MOST);
+        assert_eq!(f(6441, 6258).pressure_floor(), CARD_OVER_TIGHT);
+        assert_eq!(adaptive_drop(CARD_OVER_TIGHT, 3), 0);
+        // A larger card waits for its target.
+        let large = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
+        assert_eq!(large.early(), large.target());
     }
 
     #[test]
@@ -1421,8 +1451,8 @@ mod tests {
             }
             assert!(run(&mut p, over, 10_000).is_empty());
             let margin = Sample { card_floor: Some(Figures { used: f.budget, ..f }.pressure_floor()), ..CALM };
-            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2, 1]);
-            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [0]);
+            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
+            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
         }
     }
 
