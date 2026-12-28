@@ -148,17 +148,18 @@ fn adapter_id(luid: LUID) -> String {
 }
 
 /// Only the launcher-pinned GPU can be identified before D3D12 capability checks.
-fn pinned_amd<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option<(T, DXGI_ADAPTER_DESC1)> {
-    cards.into_iter().find(|(_, desc)| desc.VendorId == AMD && adapter_id(desc.AdapterLuid) == requested)
+fn pinned<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option<(T, DXGI_ADAPTER_DESC1)> {
+    cards.into_iter().find(|(_, desc)| adapter_id(desc.AdapterLuid) == requested)
 }
 
-pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID)> {
+/// What names the card and its driver, the card, and whether it is AMD's.
+pub(super) fn before_device() -> Option<(Vec<u8>, LUID, bool)> {
     let requested = std::env::var("VODKA_NATIVE_ADAPTER").ok()?;
-    let (card, said) = pinned_amd(cards().ok()?, &requested)?;
+    let (card, said) = pinned(cards().ok()?, &requested)?;
     // SAFETY: a DXGI query on the selected adapter. No device has been created.
     let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
     let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
-    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid))
+    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid, said.VendorId == AMD))
 }
 
 /// What is to watch over the device has to be there before it: the debug layer (`LARP_D3D12_DEBUG`) and the record of what the card was at when
@@ -306,16 +307,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preparation_uses_only_the_pinned_amd_adapter() {
+    fn preparation_uses_only_the_pinned_adapter() {
         let desc = |vendor, low| DXGI_ADAPTER_DESC1 {
             VendorId: vendor,
             AdapterLuid: LUID { HighPart: -2, LowPart: low },
             ..Default::default()
         };
-        let pick = |id| pinned_amd(vec![(1, desc(AMD, 1)), (2, desc(0x10de, 2)), (3, desc(AMD, 3))], id).map(|(n, _)| n);
+        let pick = |id| pinned(vec![(1, desc(AMD, 1)), (2, desc(0x10de, 2)), (3, desc(AMD, 3))], id).map(|(n, _)| n);
         assert_eq!(pick("fffffffe00000003"), Some(3));
         assert_eq!(pick("fffffffe00000001"), Some(1));
-        for id in ["fffffffe00000002", "fffffffe00000004", "0000000000000003", "3", ""] {
+        assert_eq!(pick("fffffffe00000002"), Some(2));
+        for id in ["fffffffe00000004", "0000000000000003", "3", ""] {
             assert_eq!(pick(id), None);
         }
     }

@@ -16,6 +16,9 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `frame_generation` goes to 6x (`hustler-pc/src/render/streamline.rs`). `KALIW_FG_HELPER` names the MFG Unlocker beside `gtakaliw.exe`, loaded before Streamline when 3x or more was chosen before the start. A refused count steps down.
 * `hustler-pc/src/panels/waiting.rs`: the window before the game's own covers the screen, in Portuguese and in the look of Kaliw's menu (`crates/larp-overlay/src/loading.rs` of the workspace around this one).
 * `apps/launcher`: more threads while the player waits for the first preparation.
+* `apps/launcher`: a new generation takes the folder of the last one, so what Windows and the driver compiled for that path stays.
+* `hustler-pc/src/system/icon.rs` and `program.rs`: the program and its windows have Kaliw's icon. Before mods load, the headers and Windows' list of modules say the original's size, by which some mods look for the game.
+* `hustler-pc/src/render/prepare.rs`: pipelines are prepared before mods load on every card, as upstream does for AMD's.
 
 ## How it is built and started
 

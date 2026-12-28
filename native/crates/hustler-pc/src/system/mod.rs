@@ -6,6 +6,7 @@ mod ending;
 mod files;
 mod heap_check;
 mod heap_watch;
+pub(crate) mod icon;
 mod imports;
 mod layouts;
 mod memory;

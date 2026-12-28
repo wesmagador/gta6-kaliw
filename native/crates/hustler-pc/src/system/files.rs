@@ -86,6 +86,7 @@ fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
         Some(drive) if !drives.iter().any(|drive| drive.holds(bare)) => {
             let rest = bare[2..].trim_start_matches('\\');
             if !drive.instead.is_empty() && let Some(other) = drive.instead.get(&super::replaced::key(rest)) {
+                super::replaced::used(rest);
                 return other.clone();
             }
             drive.folder.iter().copied().chain("\\".encode_utf16()).chain(rest.encode_utf16()).collect()

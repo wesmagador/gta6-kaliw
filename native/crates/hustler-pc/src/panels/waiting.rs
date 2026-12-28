@@ -200,6 +200,8 @@ fn make() -> Option<HWND> {
             lpfnWndProc: Some(procedure),
             hInstance: module,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: crate::system::icon::own(false) as _,
+            hIconSm: crate::system::icon::own(true) as _,
             lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         };

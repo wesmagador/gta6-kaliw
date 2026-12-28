@@ -22,6 +22,8 @@ const D3D12_FOLDER: &str = ".\\D3D12\\";
 
 const DATA: &[u8; 8] = b".pcdata\0";
 const CODE: &[u8; 8] = b".pctext\0";
+/// Which of the headers' directories names the resources.
+const RESOURCE: usize = 2;
 const MAGIC: [u8; 8] = *b"HUSTLER2";
 /// Bytes of one entry of the section table, and of the relocation block for one address.
 const SECTION: usize = 40;
@@ -145,8 +147,8 @@ pub struct Made {
 
 /// The PC program made of `original` (the game's exe; `hash`: BLAKE3 of the file as it was dumped, which names the build). `has` tells what this
 /// Windows has ([`windows_has`]). `name`: what this version is called (nothing: it has no name). What is new in a version is in our library, but
-/// launchers tell programs apart by their files, so the name is in this one.
-pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &ImportSymbol) -> bool) -> Result<Made, String> {
+/// launchers tell programs apart by their files, so the name is in this one. `icon`: an `.ico` file, for a program that has no icon.
+pub fn make(original: &[u8], hash: [u8; 32], name: &str, icon: &[u8], has: &dyn Fn(&str, &ImportSymbol) -> bool) -> Result<Made, String> {
     let info = ImageInfo::parse(original).map_err(|e| e.to_string())?;
     if info.is_dll() || info.entry_rva == 0 || !info.delay_imports.is_empty() {
         return Err("not a program of the kind expected (a library, no beginning, or libraries asked for late)".to_owned());
@@ -236,6 +238,13 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
         data.set(shown + at, &value.to_le_bytes());
     }
 
+    // What Windows shows it with.
+    let resources = {
+        let at = data.put(8, &[]);
+        let (_, old, len) = directory(RESOURCE)?;
+        super::icon::resources(original, &info, [old, len], icon, at).map(|table| (data.put(8, &table), table.len() as u32))
+    };
+
     // Where it begins: `jmp [our start]`.
     let mut code = Block { rva: data.at().next_multiple_of(section_align), bytes: Vec::new() };
     code.put(1, &[0xFF, 0x25]);
@@ -289,6 +298,11 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
         set(&mut out, entry, &at.to_le_bytes());
         set(&mut out, entry + 4, &len.to_le_bytes());
     }
+    if let Some((at, len)) = resources {
+        let entry = directory(RESOURCE)?.0;
+        set(&mut out, entry, &at.to_le_bytes());
+        set(&mut out, entry + 4, &len.to_le_bytes());
+    }
     set(&mut out, relocations + 4, &(bytes + RELOCATION).to_le_bytes());
 
     // Read back as any reader of such files would.
@@ -329,7 +343,6 @@ unsafe fn read(base: usize) -> Option<Own> {
     let word = |at| read_u32(head, at);
     let long = |at| Some(u64::from(word(at)?) | u64::from(word(at + 4)?) << 32);
     let table = opt + usize::from(half(file + 16)?);
-    let image = Mapped { base, size: word(opt + 56)? };
     let sections: Option<Vec<SectionInfo>> = (0..usize::from(half(file + 2)?))
         .map(|i| {
             let row = table + i * SECTION;
@@ -345,6 +358,8 @@ unsafe fn read(base: usize) -> Option<Own> {
         })
         .collect();
     let mut sections = sections?;
+    // (By the sections: what the headers say may be the original's by now, [`as_the_original`].)
+    let image = Mapped { base, size: sections.iter().map(|s| s.rva + s.virtual_size).max()? };
     let data = sections.iter().find(|s| s.name.as_bytes() == &DATA[..7])?;
     let kept: Kept = image.word(data.rva)?;
     if kept.magic != MAGIC || kept.sections as usize + 2 != sections.len() {
@@ -374,6 +389,61 @@ unsafe fn read(base: usize) -> Option<Own> {
         codeview: None,
     };
     Some(Own { info, hash: kept.hash, name: image.text(kept.name)? })
+}
+
+/// Kaliw, 2026-12-28. Mods look for the game among what is in memory, some by the build's size: as the program is longer by our two sections, those
+/// did not find it and stayed off. So from here on the headers and Windows' own list of modules say the original's size, `bytes`.
+///
+/// What is lost by it is only that an address in our two sections belongs to no module: nobody asks for those.
+///
+/// # Safety
+/// The process's program is one of [`make`]'s, and `bytes` the size its original had.
+pub(crate) unsafe fn as_the_original(bytes: u32) -> Result<(), String> {
+    // SAFETY: the handle of the process's program; no reference is taken.
+    let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+    // SAFETY: by the contract.
+    unsafe { says(base, bytes) }.map(|_| ())
+}
+
+/// Has the headers of the module at `base`, and Windows, say that it is `bytes` long; what they said before.
+///
+/// # Safety
+/// `base` is a module Windows has mapped, of `bytes` or more.
+unsafe fn says(base: usize, bytes: u32) -> Result<u32, String> {
+    // SAFETY: the first page of an image holds its headers.
+    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let at = layout::optional_header_offset(head).ok_or("the program's headers cannot be read")? + 56;
+    let had = read_u32(head, at).ok_or("the program's headers cannot be read")?;
+    // SAFETY: Windows keeps this list for every process; its entries stay as long as their modules.
+    let entry = unsafe { module(base) }.filter(|&entry| unsafe { ((entry + SIZE) as *const u32).read() } == had);
+    let entry = entry.ok_or("Windows' list of modules is not as it is known")?;
+    // SAFETY: four bytes of the headers, compared, which nobody runs.
+    unsafe { larp_loader::patch(base + at, &had.to_le_bytes(), &bytes.to_le_bytes()) }.map_err(|e| format!("the program's headers: {e}"))?;
+    // SAFETY: an entry of the list, by the size it had.
+    unsafe { ((entry + SIZE) as *mut u32).write_volatile(bytes) };
+    Ok(had)
+}
+
+/// In an entry of Windows' list of modules (`LDR_DATA_TABLE_ENTRY`): where the module is, and how long. (As in every 64-bit Windows so far.)
+const BASE: usize = 0x30;
+const SIZE: usize = 0x40;
+
+/// The entry of the module at `base`.
+///
+/// # Safety
+/// No library is loaded or let go meanwhile.
+unsafe fn module(base: usize) -> Option<usize> {
+    const LISTS: usize = 0x18;
+    const IN_ORDER: usize = 0x10;
+    let block: usize;
+    // SAFETY: the process's own block, whose place every 64-bit thread has at this offset.
+    unsafe { std::arch::asm!("mov {}, gs:[0x60]", out(reg) block, options(nostack, preserves_flags, readonly)) };
+    // SAFETY: the loader's lists, a ring that begins and ends in the block's own part.
+    unsafe {
+        let first = ((block + LISTS) as *const usize).read() + IN_ORDER;
+        let next = |entry: usize| (entry as *const usize).read();
+        std::iter::successors(Some(next(first)), |&entry| Some(next(entry))).take_while(|&entry| entry != first).find(|entry| ((entry + BASE) as *const usize).read() == base)
+    }
 }
 
 /// An image in memory, read by the places it names itself.
@@ -430,7 +500,7 @@ mod tests {
 
     /// A copy of `original` as [`make`] writes it, mapped by Windows (which runs none of it), shown to `look` with its base.
     fn mapped(original: &[u8], look: impl FnOnce(windows_sys::Win32::Foundation::HMODULE)) {
-        let made = make(original, [7; 32], "Seven (d7)", &windows_has).unwrap();
+        let made = make(original, [7; 32], "Seven (d7)", super::super::icon::KALIWS, &windows_has).unwrap();
         println!("from Windows {}, from us {}", made.from_windows, made.from_us);
         assert!(made.from_windows > 0);
         let path = std::env::temp_dir().join(format!("hustler-program-{}.exe", std::process::id()));
@@ -469,6 +539,26 @@ mod tests {
                 (rows.collect::<Vec<_>>(), i.sections.iter().map(|s| (s.name.clone(), s.rva, s.virtual_size.min(1))).collect::<Vec<_>>())
             };
             assert!(places(&own.info) == places(&info), "what it asks for, or its sections, read otherwise than in the file");
+            // An icon, which only a program without one gets.
+            let icon = unsafe { windows_sys::Win32::System::LibraryLoader::FindResourceW(module, std::ptr::without_provenance(1), std::ptr::without_provenance(14)) };
+            assert!(!icon.is_null() || cfg!(not(windows)), "Windows finds no icon: {}", std::io::Error::last_os_error());
+            // As long as the original, for whoever looks for it by that, and still read as one of ours.
+            // SAFETY: mapped above, and nobody else uses it.
+            unsafe {
+                use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+                let listed = || {
+                    let mut is: MODULEINFO = std::mem::zeroed();
+                    let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                    assert_ne!(K32GetModuleInformation(process, module, &mut is, size_of::<MODULEINFO>() as u32), 0);
+                    is.SizeOfImage
+                };
+                let had = says(base, info.size_of_image).unwrap();
+                assert!(had > info.size_of_image);
+                assert_eq!(listed(), info.size_of_image);
+                assert_eq!(read(base).expect("still one of ours").hash, [7; 32]);
+                says(base, had).unwrap();
+                assert_eq!(listed(), had);
+            }
             // What Direct3D reads: the version, and the folder through an address moved with the image.
             // SAFETY: names that end in a zero; the exports are data of the image.
             unsafe {
@@ -510,10 +600,10 @@ mod tests {
     fn windows_maps_the_program_made_and_everything_is_where_it_says() {
         // (Not every program has room for one more relocation; the game's exe has.)
         let small = ["csrss.exe", "wuapihost.exe", "xgamecontrol.exe", "tttracer.exe", "setupcl.exe"];
-        let fits = small.iter().filter_map(|name| std::fs::read(format!(r"C:\Windows\System32\{name}")).ok()).find(|exe| make(exe, [0; 32], "", &windows_has).is_ok());
+        let fits = small.iter().filter_map(|name| std::fs::read(format!(r"C:\Windows\System32\{name}")).ok()).find(|exe| make(exe, [0; 32], "", &[], &windows_has).is_ok());
         check(&fits.expect("a program of the system's with room"));
         // A program without the console's ways is left alone: this one is a library.
-        assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &windows_has).is_err());
+        assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &[], &windows_has).is_err());
         assert!(own().is_none(), "the test's own program is not one of ours");
     }
 

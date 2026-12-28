@@ -352,6 +352,11 @@ extern "system" fn create(
     if !window.is_null() {
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
+        // The engine's class has no icon, as a console shows none.
+        for (which, small) in [(GCLP_HICON, false), (GCLP_HICONSM, true)] {
+            // SAFETY: the class of a window of this thread's, and an icon that stays.
+            unsafe { SetClassLongPtrW(window, which, super::icon::own(small)) };
+        }
         // (Before anybody can ask for it.)
         look_at_screen(window, true);
         WINDOW.store(window as isize, Release);

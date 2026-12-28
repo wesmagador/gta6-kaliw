@@ -179,6 +179,44 @@ fn plain(path: PathBuf) -> PathBuf {
     usual.map(PathBuf::from).unwrap_or(path)
 }
 
+/// The generation the last preparation published, whatever it was made from.
+fn last(root: &Path) -> Option<String> {
+    let note = fs::read_to_string(root.join("current")).ok()?;
+    let id = note.lines().next()?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
+}
+
+/// Kaliw, 2026-12-28. Puts a finished generation where the last one was, and says under which name it is there.
+///
+/// Windows and the graphics driver keep what they have compiled for the program's path. With a new folder for each new version of Kaliw, all of the
+/// game's pipelines were compiled anew each time, twenty minutes on fourteen threads. In the same place only those that changed are.
+///
+/// When the last one cannot be moved away (somebody has a file of it open), the new one stays where it is, which only costs that time.
+fn settle(root: &Path, last: Option<String>, id: String) -> String {
+    let Some(last) = last.filter(|last| *last != id) else { return id };
+    let (old, new, aside) = (root.join(&last), root.join(&id), root.join(format!("{last}.old")));
+    if !old.is_dir() {
+        // (It was deleted: its name is as good as ever.)
+        return if fs::rename(&new, &old).is_ok() { last } else { id };
+    }
+    // (What a stop in the middle of this left.)
+    let _ = fs::remove_dir_all(&aside);
+    // The player's own keys, which the game writes beside its program.
+    let keys = "bindings.ini";
+    if old.join(keys).is_file() && !new.join(keys).exists() {
+        let _ = fs::copy(old.join(keys), new.join(keys));
+    }
+    if fs::rename(&old, &aside).is_err() {
+        return id;
+    }
+    if fs::rename(&new, &old).is_err() {
+        let _ = fs::rename(&aside, &old);
+        return id;
+    }
+    let _ = fs::remove_dir_all(&aside);
+    last
+}
+
 impl Session {
     fn parse(args: &[String], bin: PathBuf, root: PathBuf) -> Result<Self> {
         let [action, game, options @ ..] = args else {
@@ -380,7 +418,9 @@ impl Session {
         if key != new_key || adapter != new_adapter {
             return Err("Inputs changed during preparation. Retry prepare.".into());
         }
-        publish(&self.root, &id, key, &output_hash(&dir)?)
+        let output = output_hash(&dir)?;
+        let id = settle(&self.root, last(&self.root), id);
+        publish(&self.root, &id, key, &output)
     }
 
     fn execute(&mut self) -> Result<()> {

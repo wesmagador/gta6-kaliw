@@ -6,6 +6,9 @@ use std::process::ExitCode;
 use hustler_pc::system::program;
 use hustler_pc::title;
 
+/// Kaliw's, so that the game does not stand on the taskbar without one.
+const ICON: &[u8] = include_bytes!("../../../../assets/gtakaliw.ico");
+
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let (what, exe, out, name) = match &arguments[..] {
@@ -37,7 +40,7 @@ fn make(exe: &Path, out: &Path, name: &str) -> Result<(), String> {
     if hash.to_hex().as_str() != title::BUILD {
         return Err(format!("{} is not the build of the game this is for (its BLAKE3 is {hash}, not {})", exe.display(), title::BUILD));
     }
-    let made = program::make(&bytes, *hash.as_bytes(), name, &program::windows_has)?;
+    let made = program::make(&bytes, *hash.as_bytes(), name, ICON, &program::windows_has)?;
     println!("asks Windows for {} functions, us for {}", made.from_windows, made.from_us);
     if std::fs::read(out).is_ok_and(|there| there == made.bytes) {
         println!("{} is up to date", out.display());

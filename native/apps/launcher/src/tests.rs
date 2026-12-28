@@ -150,6 +150,36 @@ fn interrupted_update_and_stale_or_partial_generations() {
 }
 
 #[test]
+fn a_new_generation_takes_the_place_of_the_last_one() {
+    let dir = Folder::new("place");
+    let root = &dir.0;
+    let id = |n: u32| format!("{n:032x}");
+    let make = |n: u32| {
+        fs::create_dir(root.join(id(n))).unwrap();
+        fs::write(root.join(id(n)).join("larp.exe"), n.to_string()).unwrap();
+    };
+    let program = |name: &str| fs::read_to_string(root.join(name).join("larp.exe")).unwrap();
+    assert_eq!(last(root), None);
+    make(1);
+    assert_eq!(settle(root, last(root), id(1)), id(1), "the first one stays where it is");
+    publish(root, &id(1), "key", "output").unwrap();
+    assert_eq!(last(root), Some(id(1)));
+    fs::write(root.join(id(1)).join("bindings.ini"), "the player's").unwrap();
+    make(2);
+    assert_eq!(settle(root, last(root), id(2)), id(1));
+    assert_eq!(program(&id(1)), "2");
+    assert_eq!(fs::read_to_string(root.join(id(1)).join("bindings.ini")).unwrap(), "the player's");
+    assert!(!root.join(id(2)).exists() && !root.join(format!("{}.old", id(1))).exists());
+    // The folder is gone, its name is not.
+    fs::remove_dir_all(root.join(id(1))).unwrap();
+    make(3);
+    assert_eq!(settle(root, last(root), id(3)), id(1));
+    assert_eq!(program(&id(1)), "3");
+    fs::write(root.join("current"), "../elsewhere\nkey\noutput\n").unwrap();
+    assert_eq!(last(root), None);
+}
+
+#[test]
 fn second_writer_is_refused_until_release() {
     let dir = Folder::new("lock");
     let first = lock(&dir.0).unwrap();

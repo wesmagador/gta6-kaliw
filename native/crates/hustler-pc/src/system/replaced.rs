@@ -3,9 +3,12 @@
 //!
 //! `vicerpf_mods.dll` does that by standing between a program and Windows, and knows the programs of others by name. Here the engine's files are
 //! opened by us, so the mod's library has nothing to hook: its folder is read instead ([`super::files`]).
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Mutex;
+
+use super::tasks::lock;
 
 /// By the path behind the drive, in small letters: the file in its place.
 pub(super) type Files = HashMap<String, Vec<u16>>;
@@ -13,9 +16,19 @@ pub(super) type Files = HashMap<String, Vec<u16>>;
 /// How deep folders may lie in each other. (A link may lead back to where it is.)
 const DEEP: usize = 16;
 
-/// How a path behind the drive is looked up.
+/// How a path behind the drive is looked up. (The engine asks for some of its files as `G:\\.\\data\\...`: the dot is the folder it stands in.)
 pub(super) fn key(rest: &str) -> String {
-    rest.split(['\\', '/']).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\\").to_lowercase()
+    rest.split(['\\', '/']).filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("\\").to_lowercase()
+}
+
+/// Says once of each file that the game has asked for it and got the mod's.
+pub(super) fn used(rest: &str) {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let key = key(rest);
+    if !lock(&SAID).contains(&key) {
+        tracing::info!("files: the game has the mod's {key}");
+        lock(&SAID).insert(key);
+    }
 }
 
 /// All files in `folder`. What has a path that the engine has no room for (`room` words with the end) is left out and said.
@@ -86,6 +99,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(String::from_utf16_lossy(&found["common.rpf"]), folder.0.join("common.rpf").display().to_string());
         assert!(found.contains_key(&key("//data/TTDB\\ui/platform.ttpf")));
+        assert!(found.contains_key(&key(r".\data\ttdb\ui\platform.ttpf")), "as the engine asks for it");
         assert!(!found.contains_key(&key("data/ttdb/ui")), "a folder is none");
         assert!(find(&folder.0, 8).is_empty());
         assert!(find(&folder.0.join("no such"), 256).is_empty());

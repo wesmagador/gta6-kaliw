@@ -1,5 +1,16 @@
 # Changelog
 
+## GTAKaliw - Mods, icon and preparation of the native renderer
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- Mods that look for the game by its size (Protagonist Swap, x3GPS and VI:MP's stream mod) did not find it in the native renderer and stayed off. Its program now says the original's size.
+- `vicerpf_mods` files the game asks for with a dot in the path, such as the HUD's `platform.ttpf`, were not used by the native renderer. The log now names each file that is taken from the mod.
+- Mods load once the pipelines are prepared, on every card. Some give up looking for the game after five minutes, and the first preparation takes longer.
+- The native renderer's program and windows have Kaliw's icon.
+- A new version of Kaliw takes the place of the last one in the native renderer's folder. Windows keeps compiled pipelines by the program's path, so every update compiled all 94,000 of them again, about 19 minutes on 14 threads in a measured start. Now only what changed is compiled. The player's `bindings.ini` there stays, too.
+- None of this has been tried in the game yet.
+
 ## GTAKaliw - Frame generation up to 6x, full card memory on 8 GB cards
 
 **Keep your shader cache.** No shader changes.

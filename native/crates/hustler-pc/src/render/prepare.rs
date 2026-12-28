@@ -307,12 +307,15 @@ pub(super) fn looks() -> bool {
 
 /// AMD numbers cache files by concurrent process. Let the compiler open
 /// the primary cache before the game creates its own D3D12 device.
+///
+/// Kaliw, 2026-12-28: every pinned card, not AMD's alone. Mods are loaded behind this and look for the game for some minutes only, while the first
+/// preparation takes longer than that.
 pub(crate) fn before_the_card(places: &Places) {
     if !looks() || folder(places).is_none() {
         return;
     }
-    let Some((head, card)) = card::amd_before_device() else { return };
-    compiled_for(&head, places, true, true);
+    let Some((head, card, amd)) = card::before_device() else { return };
+    compiled_for(&head, places, amd, true);
     let _ = PREPARED.set(card);
 }
 

@@ -176,8 +176,14 @@ fn set_up() -> Result<Option<usize>, String> {
         render::check_drawn(&places, None)?;
         render::before_the_card(&places);
     }
-    // (Others' changes go into the program as it is, before ours.)
-    mods::load_mods();
+    // (Others' changes go into the program as it is, before ours. The process that is there for the list is not played.)
+    if !render::only_collects() {
+        // SAFETY: the process's program, read by `own` above; nobody has asked for its size yet.
+        if let Err(why) = unsafe { system::program::as_the_original(own.info.size_of_image) } {
+            tracing::warn!("mods that look for the game by its size may not find it: {why}");
+        }
+        mods::load_mods();
+    }
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));
