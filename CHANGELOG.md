@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - DLSS model K by default
+
+**Keep your shader cache.** No shader changes.
+
+- DLSS upscaling uses preset K, the transformer model NVIDIA recommends for Quality and Balanced, instead of the deprecated preset E, against smearing around moving vehicles. It costs more card time than E. `LARP_DLSS_PRESET=E` in `kaliw.env` brings the old model back.
+
 ## GTAKaliw - Frame generation up to 6x, full card memory on 8 GB cards
 
 **Keep your shader cache.** No shader changes.
