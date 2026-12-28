@@ -483,12 +483,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: fast CNN model default for
-/// 8 GB-class RTX GPUs (~38% faster upscale than Transformer Preset K on RTX 4060).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: the older, faster CNN model, which
+/// NVIDIA has deprecated (`LARP_DLSS_PRESET=E` asks for it).
+#[cfg(test)]
 const PRESET_E: u32 = 5;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
-#[cfg(test)]
+/// for DLAA, Quality and Balanced, and ours.
 const PRESET_K: u32 = 11;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -803,15 +803,15 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E (fast CNN).
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K (transformer).
 fn parse_preset(value: Option<&str>) -> u32 {
-    let Some(v) = value else { return PRESET_E };
+    let Some(v) = value else { return PRESET_K };
     let v = v.trim();
     match v.parse::<u32>() {
         Ok(n) => n,
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
             [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-            _ => PRESET_E,
+            _ => PRESET_K,
         },
     }
 }
@@ -2823,11 +2823,11 @@ mod tests {
     }
 
     #[test]
-    fn preset_defaults_to_cnn_e_and_honors_explicit_overrides() {
+    fn preset_defaults_to_transformer_k_and_honors_explicit_overrides() {
         use super::{PRESET_E, PRESET_K, parse_preset};
-        assert_eq!(parse_preset(None), PRESET_E);
-        assert_eq!(parse_preset(Some("")), PRESET_E);
-        assert_eq!(parse_preset(Some("invalid")), PRESET_E);
+        assert_eq!(parse_preset(None), PRESET_K);
+        assert_eq!(parse_preset(Some("")), PRESET_K);
+        assert_eq!(parse_preset(Some("invalid")), PRESET_K);
         assert_eq!(parse_preset(Some("e")), PRESET_E);
         assert_eq!(parse_preset(Some(" E ")), PRESET_E);
         assert_eq!(parse_preset(Some("K")), PRESET_K);

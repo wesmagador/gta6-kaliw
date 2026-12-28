@@ -11,6 +11,12 @@
 - A new version of Kaliw takes the place of the last one in the native renderer's folder. Windows keeps compiled pipelines by the program's path, so every update compiled all 94,000 of them again, about 19 minutes on 14 threads in a measured start. Now only what changed is compiled. The player's `bindings.ini` there stays, too.
 - None of this has been tried in the game yet.
 
+## GTAKaliw - DLSS model K by default
+
+**Keep your shader cache.** No shader changes.
+
+- DLSS upscaling uses preset K, the transformer model NVIDIA recommends for Quality and Balanced, instead of the deprecated preset E, against smearing around moving vehicles. It costs more card time than E. `LARP_DLSS_PRESET=E` in `kaliw.env` brings the old model back.
+
 ## GTAKaliw - Frame generation up to 6x, full card memory on 8 GB cards
 
 **Keep your shader cache.** No shader changes.
