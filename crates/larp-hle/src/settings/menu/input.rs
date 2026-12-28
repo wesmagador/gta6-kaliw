@@ -281,6 +281,9 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     mnk::set_capturing_rebind(false);
     pointer::set_open(false);
     let menu = &mut s.menu;
+    // Pause already owns the game. Return its navigation on the next
+    // sample, filtering only the closing sources until they lift.
+    let deadline = if menu.from_pause { now } else { now + SWALLOW_MAX };
     menu.open = false;
     menu.from_pause = false;
     menu.mods = None;
@@ -296,7 +299,7 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     menu.status = menu.status.take().filter(|s| s.problem);
     menu.swallow = Some(CloseHold {
         sources: menu.held & sources,
-        deadline: now + SWALLOW_MAX,
+        deadline,
     });
     overlay::hide();
 }

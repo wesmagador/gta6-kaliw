@@ -44,7 +44,8 @@ pub(crate) const BACK_PADS: usize = 5;
 pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
 pub(crate) const RESET: u32 = SCRIPT_BACK << 1;
 pub const RESET_TAB: u32 = RESET << 1;
-const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+pub(crate) const MENU_BACK: u32 = RESET_TAB << 1;
+const BACK_SOURCES: u32 = BACK | MENU_BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BackPads {
@@ -290,6 +291,30 @@ mod pause_tests {
     use super::super::file;
 
     #[test]
+    fn closing_pause_panels_returns_navigation_even_with_back_or_stick_held() {
+        for mods in [false, true] {
+            for source in [PAD_BACK, PAD_BACK << 4, MENU_BACK, BACK] {
+                let mut s = State {
+                    path: Default::default(), file: file::File::parse(""), opts: vec![],
+                    menu: Menu {
+                        open: true, from_pause: true, mods: mods.then(mods::Panel::sample),
+                        ..Default::default()
+                    },
+                    manager: None, live: false, applied: false,
+                };
+                let now = Instant::now();
+                assert!(input::poll_at(&mut s, source, true, &[], now));
+                assert!(!s.menu.open);
+                assert!(!input::poll_at(&mut s, source | DOWN, true, &[], now));
+                assert_eq!(s.menu.swallow.as_ref().unwrap().sources, source);
+                assert!(!input::poll_at(&mut s, DOWN, true, &[], now));
+                assert!(s.menu.swallow.is_none());
+                assert!(!input::poll_at(&mut s, source, true, &[], now));
+            }
+        }
+    }
+
+    #[test]
     fn mods_eat_the_opener_and_navigate_without_touching_settings_tabs() {
         let mut s = State {
             path: Default::default(), file: file::File::parse(""), opts: vec![],
@@ -315,7 +340,8 @@ mod pause_tests {
         assert!(input::navigation(&s.menu, RESET_TAB).is_none());
         assert!(input::poll_at(&mut s, BACK, true, &[27], now));
         assert!(s.menu.mods.is_none() && !s.menu.open);
-        assert!(input::poll_at(&mut s, BACK, true, &[27], now));
+        assert!(!input::poll_at(&mut s, BACK, true, &[27], now));
+        assert_eq!(s.menu.swallow.as_ref().unwrap().sources, BACK);
         assert!(!input::poll_at(&mut s, 0, false, &[], now));
     }
 }

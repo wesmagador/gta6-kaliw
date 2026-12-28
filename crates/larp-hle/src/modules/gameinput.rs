@@ -603,8 +603,8 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
     }
     held |= TAB.get().unwrap_or_default();
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-    // Start is Back inside the overlay. Never let it toggle native pause.
-    if pad.buttons & MENU != 0 && mnk::menu_open() { held |= menu::BACK; }
+    // Track Start separately from Escape, including after capture ends.
+    if pad.buttons & MENU != 0 { held |= menu::MENU_BACK; }
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -747,6 +747,9 @@ fn menu_back_sources_remain_distinct() {
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
     keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    if closing & crate::settings::MENU_BACK != 0 {
+        pad.buttons &= !MENU;
+    }
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }
@@ -782,6 +785,13 @@ fn menu_input(
 #[test]
 fn closing_menu_filters_only_continuous_closing_inputs() {
     use crate::settings::{BACK, PAD_BACK, SCRIPT_BACK, TOGGLE};
+    let mut pad = PadState { buttons: MENU | DOWN | B, ..Default::default() };
+    let mut keys = vec![KeyState { virtual_key: 0x1b, ..Default::default() }];
+    let held = menu_held(&pad, &[], PAD_BACK);
+    assert_eq!(held, crate::settings::MENU_BACK | PAD_BACK | crate::settings::DOWN);
+    filter_menu_input(&mut pad, &mut keys, PAD_BACK, crate::settings::MENU_BACK);
+    assert_eq!(pad.buttons, DOWN | B);
+    assert_eq!(keys.len(), 1);
     let filter = |back, closing| {
         let mut keys = [0x79, 0x1b, b'W', 0x76].map(|virtual_key| KeyState {
             virtual_key, ..Default::default()

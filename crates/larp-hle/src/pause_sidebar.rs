@@ -420,14 +420,19 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
     if base != 0 && (mods || advanced || captured)
         && unsafe { is_accept_message(base, message) }
     {
-        if !captured && CONFIRM.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) {
+        if captured {
+            return 1;
+        }
+        // Focus and release can also satisfy is_accept_message. Let the
+        // native sidebar finish navigation when no fresh press was consumed.
+        if CONFIRM.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) {
             if mods {
                 crate::settings::open_mods_from_pause();
             } else {
                 crate::settings::open_from_pause();
             }
+            return 1;
         }
-        return 1;
     }
     // SAFETY: preserve normal focus, release and unrelated native events.
     let orig: Orig = unsafe { std::mem::transmute(orig_addr) };
