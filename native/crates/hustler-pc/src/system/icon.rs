@@ -174,6 +174,12 @@ pub(crate) fn own(small: bool) -> isize {
 #[cfg(test)]
 pub(super) const KALIWS: &[u8] = include_bytes!("../../../../../assets/gtakaliw.ico");
 
+/// Whether a table names a group of icons.
+#[cfg(test)]
+pub(super) fn has_one(table: &[u8]) -> bool {
+    matches!(read(table, 0, 4), Some(Node::Folder(kinds)) if kinds.iter().any(|(id, _)| *id == Id::Number(GROUP)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

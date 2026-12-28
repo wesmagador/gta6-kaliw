@@ -500,10 +500,11 @@ mod tests {
 
     /// A copy of `original` as [`make`] writes it, mapped by Windows (which runs none of it), shown to `look` with its base.
     fn mapped(original: &[u8], look: impl FnOnce(windows_sys::Win32::Foundation::HMODULE)) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let made = make(original, [7; 32], "Seven (d7)", super::super::icon::KALIWS, &windows_has).unwrap();
         println!("from Windows {}, from us {}", made.from_windows, made.from_us);
         assert!(made.from_windows > 0);
-        let path = std::env::temp_dir().join(format!("hustler-program-{}.exe", std::process::id()));
+        let path = std::env::temp_dir().join(format!("hustler-program-{}-{}.exe", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&path, &made.bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: the flag maps and relocates the image and runs nothing of it.
@@ -540,8 +541,14 @@ mod tests {
             };
             assert!(places(&own.info) == places(&info), "what it asks for, or its sections, read otherwise than in the file");
             // An icon, which only a program without one gets.
-            let icon = unsafe { windows_sys::Win32::System::LibraryLoader::FindResourceW(module, std::ptr::without_provenance(1), std::ptr::without_provenance(14)) };
-            assert!(!icon.is_null() || cfg!(not(windows)), "Windows finds no icon: {}", std::io::Error::last_os_error());
+            // (Read by ourselves: Windows looks for what a program of its own has in another file, by a list in it. The game's has no such list.)
+            // SAFETY: the table lies in one section, mapped above.
+            unsafe {
+                let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
+                let row = layout::data_directory_offset(head, RESOURCE).unwrap();
+                let table = std::slice::from_raw_parts((base + read_u32(head, row).unwrap() as usize) as *const u8, read_u32(head, row + 4).unwrap() as usize);
+                assert!(super::super::icon::has_one(table), "no icon");
+            }
             // As long as the original, for whoever looks for it by that, and still read as one of ours.
             // SAFETY: mapped above, and nobody else uses it.
             unsafe {
@@ -605,6 +612,28 @@ mod tests {
         // A program without the console's ways is left alone: this one is a library.
         assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &[], &windows_has).is_err());
         assert!(own().is_none(), "the test's own program is not one of ours");
+    }
+
+    #[test]
+    fn windows_shows_the_icon() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, IMAGE_ICON, LoadImageW};
+        let plain = |name: &&str| {
+            let mut exe = std::fs::read(format!(r"C:\Windows\System32\{name}")).ok()?;
+            let row = layout::data_directory_offset(&exe, RESOURCE)?;
+            exe[row..row + 8].fill(0);
+            make(&exe, [0; 32], "", &[], &windows_has).is_ok().then_some(exe)
+        };
+        let small = ["csrss.exe", "wuapihost.exe", "xgamecontrol.exe", "tttracer.exe", "setupcl.exe"];
+        mapped(&small.iter().find_map(plain).expect("a program of the system's with room"), |module| {
+            for size in [16, 32, 48] {
+                // SAFETY: a module that is mapped, and an icon nobody else has.
+                unsafe {
+                    let icon = LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, size, size, 0);
+                    assert!(!icon.is_null(), "{size}: {}", std::io::Error::last_os_error());
+                    DestroyIcon(icon);
+                }
+            }
+        });
     }
 
     #[test]
