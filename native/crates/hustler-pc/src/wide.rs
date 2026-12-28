@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use larp_game::settings::title_lists;
 
-/// The sizes `larp-ultrawide` takes.
+/// The sizes `larp-ultrawide` takes, of an even number of pixels each way: many of the title's targets are half as large.
 pub(crate) fn can_be(w: u32, h: u32) -> bool {
-    (640..=7680).contains(&w) && (360..=4320).contains(&h)
+    (640..=7680).contains(&w) && (360..=4320).contains(&h) && w % 2 == 0 && h % 2 == 0
 }
 
 /// The size it is asked for by name, if the title does not have it.
@@ -59,5 +59,6 @@ mod tests {
         assert_eq!(of_its_own(Some((3440, 1440))), Some((3440, 1440)));
         assert_eq!(of_its_own(Some((1920, 1200))), Some((1920, 1200)));
         assert_eq!(of_its_own(Some((320, 200))), None);
+        assert_eq!(of_its_own(Some((3440, 1441))), None);
     }
 }
