@@ -61,7 +61,7 @@ jobs:
           if (-not $dxc) { throw 'No dxc.exe in the Windows Kits.' }
           "DXC=$($dxc.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: cargo test --locked -p vodka-native -p hustler-packtool -p larp-game
-      - run: cargo test --locked -p hustler-pc --lib -- mods:: settings:: render::pack::tests
+      - run: 'cargo test --locked -p hustler-pc --lib -- mods:: settings:: render::pack::tests'
       - run: cargo test --locked -p larp-gpu --features packmaker --lib packmake::tests
 
   # What a player's `cargo build --release` leaves beside the executable.
