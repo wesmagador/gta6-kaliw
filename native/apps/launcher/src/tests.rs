@@ -196,6 +196,16 @@ fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
 }
 
 #[test]
+fn mods_are_only_kaliws_and_never_in_the_check() {
+    let folders = Some(OsStr::new("mods"));
+    assert!(with_mods(true, false, folders));
+    for (hosted, check, folders) in [(true, true, folders), (false, false, folders), (true, false, None), (true, false, Some(OsStr::new("")))] {
+        assert!(!with_mods(hosted, check, folders));
+    }
+    assert!(!isolated(MODS.as_ref()) && !isolated("KALIW_VISE".as_ref()));
+}
+
+#[test]
 fn the_full_record_of_the_card_is_kept_only_when_the_launcher_asks() {
     for (hosted, asked, kept) in [
         (true, Some("hw"), "hw"),

@@ -74,6 +74,35 @@ Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica aut
 .\scripts\get-runtimes.ps1 -Destination target\release
 ```
 
+O build também compila o **renderizador nativo de PC** e coloca os programas dele em `target\release\native\`. Isso aumenta bastante o tempo do primeiro build. Para pular, defina `GTAKALIW_SKIP_NATIVE=1`; se essa parte falhar, o resto do Kaliw compila normalmente e o cargo mostra um aviso.
+
+## Opções de início (aba INÍCIO das Configurações Avançadas)
+
+Todas passam a valer ao reiniciar o jogo. No padrão, vale o que o launcher mandar; o que você escolher no menu tem prioridade sobre o launcher.
+
+| Opção | `settings.ini` |
+| --- | --- |
+| Renderizador nativo de PC (experimental) | `native_renderer` |
+| Ray tracing por hardware | `ray_tracing` |
+| Fila de compute assíncrona | `async_compute` |
+| Ultrawide | `ultrawide` |
+| VSync | `vsync` |
+| Permitir tearing | `allow_tearing` |
+| Pular introdução | `skip_intro` |
+| Correção do clima | `weather_fix` |
+| Corrigir carregamento das ruas | `fix_road_loading` |
+| Orçamento de streaming (MB) | `stream_budget` |
+
+### Renderizador nativo
+
+Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hustler, de CoinTosser e contribuidores; veja [`native/NOTICE.md`](native/NOTICE.md) e [`native/KALIW.md`](native/KALIW.md)).
+
+- Precisa do Windows 11 24H2 ou mais novo. Em placas Radeon fica desligado (`LARP_NATIVE_RADEON=1` libera para teste).
+- Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
+- Carrega os mesmos mods, das mesmas pastas, na mesma ordem. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
+- Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
+- Ainda não tem HDR, Ray Reconstruction, FSR, XeSS, ultrawide nem as abas Mods, Online e Configurações Avançadas do Kaliw. Para voltar, desligue **Native PC renderer** no F10 dele ou ponha `native_renderer = off` no `settings.ini`.
+
 ## Preset padrão (6 GB VRAM / 8 GB RAM)
 
 Por padrão, o `settings.ini` gerado em novas instalações já vem pronto com o preset econômico (editável ao vivo no **F10** ou em `GTAKaliw-Setup.cmd`):

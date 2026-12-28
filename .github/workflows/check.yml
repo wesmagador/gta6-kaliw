@@ -41,3 +41,53 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: .\scripts\check.ps1
+
+  # The native renderer is a workspace of its own (native/KALIW.md). Its tests
+  # that need a Direct3D 12 card are not among these.
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Find the shader compiler
+        run: |
+          $dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | Sort-Object FullName | Select-Object -Last 1
+          if (-not $dxc) { throw 'No dxc.exe in the Windows Kits.' }
+          "DXC=$($dxc.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - run: cargo test --locked -p vodka-native -p hustler-packtool -p larp-game
+      - run: cargo test --locked -p hustler-pc --lib -- mods:: settings:: render::pack::tests
+      - run: cargo test --locked -p larp-gpu --features packmaker --lib packmake::tests
+
+  # What a player's `cargo build --release` leaves beside the executable.
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p larp
+      - name: Check the programs beside the executable
+        run: |
+          $release = Join-Path $PWD 'target\release'
+          $wanted = @('gtakaliw.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll') +
+              @('vodka-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
+          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
+          if ($missing) { throw "Missing: $($missing -join ', ')" }
+          & "$release\gtakaliw.exe" --version
+          if ($LASTEXITCODE) { throw 'gtakaliw.exe does not start.' }
+          # The very runtime files the native renderer asks for.
+          foreach ($package in 'direct3d', 'nvidia') {
+              & "$release\native\shadermaker.exe" has $release $package
+              if ($LASTEXITCODE) { throw "The native renderer does not take the $package files." }
+          }

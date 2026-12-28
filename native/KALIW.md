@@ -1,0 +1,20 @@
+# The native PC renderer in GTAKaliw
+
+This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued/src/commit/599c8d522b3e6c1ac5bab5a761d90dee6c2c8bda/native) at `599c8d522b3e`, GPL-3.0-or-later. It comes from [Hustler by CoinTosser and contributors](https://git.gtahub.st/skodar/CoinTosser). [NOTICE.md](NOTICE.md), [CREDITS.md](CREDITS.md) and [CHANGELOG.md](CHANGELOG.md) name everybody whose work is in it. It was committed unchanged first, so `git log -p native` shows every change made here.
+
+## Changes for GTAKaliw, 2026-12-28
+
+* `hustler-pc/src/render/framepace.rs` is VODKA Continued's `crates/larp-gpu/src/frame/framepace.rs` of the same commit, adapted there from @MiB119's VODKA PR #2566. It lived outside this folder.
+* Mods load. Upstream starts the title with `LARP_NO_MODS=1`. Kaliw names its mods folders in `KALIW_MODS_DIRS` and VISE's proxy in `KALIW_VISE`, and `hustler-pc/src/mods.rs` loads the same files in the same order as the normal renderer. The check after a preparation still runs without mods. Without `KALIW_MODS_DIRS` nothing changes.
+* The F10 menu has `native_renderer`, the way back to the normal renderer.
+* Keys only Kaliw has in `settings.ini` are known, so they bring no warnings.
+
+## How it is built and started
+
+`apps/larp/build.rs` builds this workspace on Windows release builds and puts its programs into `native\` beside `gtakaliw.exe`. `GTAKALIW_SKIP_NATIVE=1` leaves it out. `apps/larp/src/native.rs` starts it when `native_renderer = on`, and goes on with the normal renderer when it cannot run. It takes Direct3D, DLSS and Streamline from the folders beside `gtakaliw.exe`.
+
+What it prepares from the player's own game goes into `native` in the cache folder. The normal renderer's shader cache is not touched.
+
+## Taking a newer version
+
+Replace this folder with the newer one in a commit of its own, copy `framepace.rs` again, then apply the changes above. The files are kept byte for byte (`.gitattributes`): their bytes are part of the shader cache keys.

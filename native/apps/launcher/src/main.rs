@@ -68,6 +68,14 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
     cmd
 }
 
+/// Kaliw names the folders of its mods here. They are loaded then, in the game and not in the check of what was prepared.
+/// (VODKA's launcher does not, and the game runs without any there.)
+const MODS: &str = "KALIW_MODS_DIRS";
+
+fn with_mods(hosted: bool, check: bool, folders: Option<&OsStr>) -> bool {
+    hosted && !check && folders.is_some_and(|f| !f.is_empty())
+}
+
 /// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
 fn is_launchers(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
@@ -243,8 +251,11 @@ impl Session {
         let mut cmd = child(&dir.join("larp.exe"), &self.root, self.hosted);
         cmd.env("LARP_GAME_DIR", &self.game)
             .env("LARP_CACHE_DIR", self.root.join("cache"))
-            .env("LARP_NO_MODS", "1")
             .arg("-skipToIIS");
+        // (With them, a `LARP_NO_MODS` of the player's own stays.)
+        if !with_mods(self.hosted, check, env::var_os(MODS).as_deref()) {
+            cmd.env("LARP_NO_MODS", "1");
+        }
         // The launcher's choice where it made one.
         let ours = [
             ("LARP_DATA_DIR", self.root.join("data").into_os_string()),

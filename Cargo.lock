@@ -259,6 +259,8 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]

@@ -53,6 +53,25 @@ pub(super) const LATER: &[&str] = &[
     "dlss_nr_skin",
     "dlss_nr_model",
     "dlss_nr_automask",
+    // (Kaliw's.)
+    "hdr_peak_brightness",
+    "hdr_black_level",
+    "hdr_brightness",
+    "hdr_paper_white",
+    "frame_warp_reach",
+    "rain_fix",
+    "left_stick_sensitivity",
+    "left_stick_curve",
+    "right_stick_sensitivity",
+    "right_stick_curve",
+    "perf_overlay",
+    "panel_position",
+    "menu_scale",
+    "overlay_opacity",
+    "ray_tracing",
+    "async_compute",
+    "ultrawide",
+    "fix_road_loading",
 ];
 
 /// Nothing is missing without them.
@@ -62,6 +81,13 @@ pub(super) const GONE: &[&str] = &[
     // (What its menu did at once to many options, each of which stands in the file by itself.)
     "quality_preset",
     "rt_preset",
+    // (Its alerts are its own renderer's. The others Kaliw gives at the start, as variables; here the introduction is always left out.)
+    "perf_alerts",
+    "vsync",
+    "allow_tearing",
+    "weather_fix",
+    "stream_budget",
+    "skip_intro",
 ];
 
 /// What the player should know of a key that is no option here.

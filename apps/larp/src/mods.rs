@@ -162,12 +162,24 @@ fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
         .map(|dir| dir.join("xinput1_4.dll"))
 }
 
+/// The proxy of an installed VISE, ours before VODKA's.
+fn installed_vise() -> Option<PathBuf> {
+    let own = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    vise_proxy(&own.into_iter().chain(vodka_dir()).collect::<Vec<_>>())
+}
+
+/// The same mods for the native renderer (`crate::native`): the folders as one
+/// path list, and VISE's proxy.
+pub fn for_native() -> (std::ffi::OsString, Option<PathBuf>) {
+    // A folder whose name no list can hold is left out alone.
+    let folders = mod_dirs().into_iter().filter(|dir| std::env::join_paths([dir]).is_ok());
+    (std::env::join_paths(folders).unwrap_or_default(), installed_vise())
+}
+
 /// Starts VISE if it is installed. Loading a proxy Windows already loaded
 /// from the same path only counts it once more.
 fn load_vise() -> Option<PathBuf> {
-    let own = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let dirs: Vec<PathBuf> = own.into_iter().chain(vodka_dir()).collect();
-    let proxy = vise_proxy(&dirs)?;
+    let proxy = installed_vise()?;
     match load_library(&proxy) {
         Ok(()) => {
             tracing::info!(path = %proxy.display(), "VISE loaded");

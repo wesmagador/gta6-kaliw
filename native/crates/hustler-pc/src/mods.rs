@@ -4,6 +4,10 @@
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
+//! Kaliw names its own folders, in its order, in `KALIW_MODS_DIRS`, and the
+//! proxy of an installed VISE in `KALIW_VISE`, so the same mods load whichever
+//! of the two programs draws.
+//!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
@@ -113,11 +117,16 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `mods` beside the executable.
+/// Kaliw's (`KALIW_MODS_DIRS`), then `mods` beside the executable.
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(dir));
+    }
+    for dir in std::env::var_os("KALIW_MODS_DIRS").iter().flat_map(std::env::split_paths) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
         if !dirs.contains(&dir) {
@@ -136,6 +145,12 @@ pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
+    }
+    if let Some(proxy) = std::env::var_os("KALIW_VISE").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        match load_library(&proxy) {
+            Ok(()) => tracing::info!(path = %proxy.display(), "VISE loaded"),
+            Err(code) => tracing::warn!(path = %proxy.display(), error = code, "VISE failed to load"),
+        }
     }
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
@@ -191,6 +206,19 @@ mod tests {
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    /// The only test here that touches the environment.
+    #[test]
+    fn kaliws_folders_are_read_in_its_order() {
+        let dirs = [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("a")];
+        // SAFETY: nobody else in these tests reads or writes this name.
+        unsafe { std::env::set_var("KALIW_MODS_DIRS", std::env::join_paths(dirs).unwrap()) };
+        let found = super::mod_dirs();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("KALIW_MODS_DIRS") };
+        let own = std::env::current_exe().unwrap().with_file_name("mods");
+        assert_eq!(found[found.len() - 3..], [PathBuf::from("a"), PathBuf::from("b"), own]);
     }
 
     #[test]

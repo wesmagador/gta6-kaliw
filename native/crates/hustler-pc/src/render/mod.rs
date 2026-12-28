@@ -64,8 +64,7 @@ mod met;
 mod objects;
 mod on256;
 mod pace;
-// The normal renderer's, so that both show their pictures alike.
-#[path = "../../../../../crates/larp-gpu/src/frame/framepace.rs"]
+// (VODKA Continued's normal renderer has it, and Kaliw's does not: the copy here is of the same commit.)
 #[allow(dead_code)]
 mod framepace;
 pub mod pictures;

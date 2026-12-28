@@ -14,6 +14,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod native;
 mod pieces;
 mod rain;
 mod record_room;
@@ -445,6 +446,15 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            if execute && started.native_renderer {
+                let console = match console {
+                    Console::SeriesX => "series-x",
+                    Console::SeriesS => "series-s",
+                };
+                if native::play(&native::Run { exe: &exe, console, stream_budget, settings: &settings_ini(&exe) }) {
+                    return Ok(());
+                }
+            }
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
                 #[cfg(windows)]

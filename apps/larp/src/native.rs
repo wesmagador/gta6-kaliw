@@ -1,0 +1,518 @@
+//! The native PC renderer (`native/` in the repository, `native\` beside the
+//! executable): another program that draws the title itself. It reads the same
+//! settings file, saves and `LARP_*` variables. `native_renderer = on` hands a
+//! run over to it.
+//!
+//! Its starter, `vodka-native.exe play <folder> --hosted`, prepares what is
+//! missing (minutes, the first time) and then starts the title. Everything
+//! that goes wrong before that ends in the normal renderer. The integration
+//! follows VODKA Continued's launcher (`process/native.rs`, GPL-3.0-or-later).
+
+use std::io::{BufRead, BufReader, Read};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use larp_hle::settings::startup;
+
+mod window;
+
+const STARTER: &str = "vodka-native.exe";
+
+/// What the starter says (`native/apps/launcher/src/main.rs`).
+const PREPARING: &str = "Preparing now.";
+const STARTING: &str = "Starting the game.";
+const BUSY: &str = "Another native session may be running";
+
+/// Lets a tester start it on a Radeon card, as in VODKA Continued.
+const ANY_RADEON: &str = "LARP_NATIVE_RADEON";
+
+const FIRST_WINDOWS: u32 = 26100;
+const NVIDIA: u32 = 0x10de;
+const AMD: u32 = 0x1002;
+
+pub struct Run<'a> {
+    pub exe: &'a Path,
+    /// `LARP_CONSOLE`'s word.
+    pub console: &'static str,
+    pub stream_budget: Option<u64>,
+    pub settings: &'a Path,
+}
+
+/// Why this PC does not run it, in the player's words.
+fn refused(build: u32, vendor: Option<u32>, any_radeon: bool) -> Option<&'static str> {
+    if build < FIRST_WINDOWS {
+        return Some("Ele precisa do Windows 11 24H2 ou mais novo.");
+    }
+    (vendor == Some(AMD) && !any_radeon)
+        .then_some("Ele ainda não é confiável em placas Radeon: a placa pode parar de responder logo após o início.")
+}
+
+fn windows_build() -> u32 {
+    #[repr(C)]
+    struct Version {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version: *mut Version) -> i32;
+    }
+    let mut v = Version {
+        size: size_of::<Version>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: our own OSVERSIONINFOW with its size set.
+    unsafe { RtlGetVersion(&mut v) };
+    v.build
+}
+
+/// The maker of the card Windows names first for games.
+fn card_vendor() -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+    };
+    // SAFETY: plain DXGI queries; the interfaces are released on drop.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        Some(adapter.GetDesc1().ok()?.VendorId)
+    }
+}
+
+/// How far the starter is, by one line of its output.
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Preparing,
+    Progress(u32, u32),
+    Started,
+}
+
+fn stage(line: &str) -> Option<Stage> {
+    let line = line.trim();
+    if line.ends_with(PREPARING) {
+        return Some(Stage::Preparing);
+    }
+    if line == STARTING {
+        return Some(Stage::Started);
+    }
+    let (done, total) = line.strip_prefix("PROGRESS ")?.split_once('/')?;
+    Some(Stage::Progress(done.parse().ok()?, total.parse().ok()?))
+}
+
+/// How a run handed to the starter went.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// The title ran, and ended well or not.
+    Played(bool),
+    /// Another one runs already.
+    Busy,
+    /// The player closed the window of the preparation.
+    Cancelled,
+    /// It never came to the title; the last of what it said.
+    Failed(String),
+}
+
+fn end(started: bool, success: bool, errors: &[String]) -> End {
+    if started {
+        return End::Played(success);
+    }
+    if errors.iter().any(|line| line.contains(BUSY)) {
+        return End::Busy;
+    }
+    // Its last two lines say what stopped it and that VODKA is the way out.
+    let said: Vec<&str> = errors.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("Native launch stopped")).collect();
+    End::Failed(said[said.len().saturating_sub(3)..].join("\n"))
+}
+
+/// Everything in it ends with this process (the starter ends its own).
+struct Job(OwnedHandle);
+
+impl Job {
+    fn new() -> std::io::Result<Job> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: plain calls; the handle is ours, the structure as long as said.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = Job(OwnedHandle::from_raw_handle(job));
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            );
+            if set == 0 { Err(std::io::Error::last_os_error()) } else { Ok(job) }
+        }
+    }
+
+    fn take(&self, child: &std::process::Child) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: both handles are live.
+        let taken = unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) };
+        if taken == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    fn stop(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: a live handle of ours.
+        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+    }
+}
+
+fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> Command {
+    let mut child = Command::new(starter);
+    child.arg("play").arg(run.exe.parent().unwrap_or(Path::new("."))).arg("--hosted");
+    if nvidia {
+        child.arg("--nvidia");
+    }
+    child
+        .env("LARP_DATA_DIR", &cfg.data_dir)
+        .env("VODKA_NATIVE_ROOT", cfg.cache_dir.join("native"))
+        .env("LARP_CONSOLE", run.console);
+    if let Some(mb) = run.stream_budget {
+        child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
+    }
+    if std::env::var("LARP_RESOLUTION").map_or(true, |v| v.trim().is_empty()) {
+        // It takes the size from the variable alone, and else the screen's own.
+        let size = crate::mods::settings_ini_resolution(run.settings);
+        child.env("LARP_RESOLUTION", size.as_deref().unwrap_or("1920x1080"));
+    }
+    let (folders, vise) = crate::mods::for_native();
+    child.env("KALIW_MODS_DIRS", folders);
+    if let Some(proxy) = vise {
+        child.env("KALIW_VISE", proxy);
+    }
+    child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    child
+}
+
+enum Said {
+    Out(String),
+    Error(String),
+}
+
+fn read(from: impl Read + Send + 'static, to: mpsc::Sender<Said>, wrap: fn(String) -> Said) {
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let mut line = Vec::new();
+        while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            // A pipe left full would stop the title: read on whatever happens.
+            let _ = to.send(wrap(String::from_utf8_lossy(&line).trim_end().to_owned()));
+            line.clear();
+        }
+    });
+}
+
+fn follow(mut command: Command) -> std::io::Result<End> {
+    let job = Job::new()?;
+    let mut child = command.spawn()?;
+    if let Err(e) = job.take(&child) {
+        tracing::warn!(%e, "native renderer: it would outlive this process");
+    }
+    let (to, said) = mpsc::channel();
+    read(child.stdout.take().expect("piped"), to.clone(), Said::Out);
+    read(child.stderr.take().expect("piped"), to, Said::Error);
+    let mut started = false;
+    let mut errors = Vec::new();
+    let mut window = None;
+    loop {
+        match said.recv_timeout(Duration::from_millis(200)) {
+            Ok(Said::Out(line)) => {
+                match stage(&line) {
+                    Some(Stage::Preparing) => {
+                        println!("{line}");
+                        window = Some(window::Window::open());
+                    }
+                    Some(Stage::Progress(done, total)) => {
+                        if let Some(window) = &window {
+                            window.progress(done, total);
+                        }
+                    }
+                    Some(Stage::Started) => {
+                        println!("{line}");
+                        started = true;
+                        window = None;
+                    }
+                    None => println!("{line}"),
+                }
+            }
+            Ok(Said::Error(line)) => {
+                eprintln!("{line}");
+                if !started {
+                    errors.push(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if window.as_ref().is_some_and(window::Window::closed) {
+            job.stop();
+            child.wait()?;
+            return Ok(End::Cancelled);
+        }
+    }
+    drop(window);
+    Ok(end(started, child.wait()?.success(), &errors))
+}
+
+/// How many copies of the saves stay.
+const BACKUPS: usize = 5;
+
+/// Copies the saves aside before each start, unless the last copy is the same.
+fn back_up(title: &Path) -> std::io::Result<()> {
+    let saves = title.join("saves");
+    if !saves.is_dir() {
+        return Ok(());
+    }
+    let all = title.join("saves-before-native");
+    std::fs::create_dir_all(&all)?;
+    let mut old: Vec<(u128, PathBuf)> = std::fs::read_dir(&all)?
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
+        .collect();
+    old.sort();
+    if old.last().is_some_and(|(_, last)| same(&saves, last).unwrap_or(false)) {
+        return Ok(());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // Under its name only once it is whole.
+    let part = all.join("part");
+    if part.exists() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    copy(&saves, &part)?;
+    std::fs::rename(&part, all.join(now.to_string()))?;
+    for (_, path) in old.iter().take((old.len() + 1).saturating_sub(BACKUPS)) {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let names = |dir: &Path| -> std::io::Result<std::collections::BTreeMap<_, _>> {
+        std::fs::read_dir(dir)?.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?.is_dir())))).collect()
+    };
+    let all = names(a)?;
+    if all != names(b)? {
+        return Ok(false);
+    }
+    for (name, dir) in all {
+        let (a, b) = (a.join(&name), b.join(&name));
+        let equal = if dir { same(&a, &b)? } else { std::fs::read(&a)? == std::fs::read(&b)? };
+        if !equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `native_renderer = off`, so that the player is not asked or told again.
+fn switch_off(settings: &Path) -> bool {
+    startup::choose(settings, "native_renderer", "off")
+        .inspect_err(|e| tracing::warn!(%e, "native renderer: still on in the settings file"))
+        .is_ok()
+}
+
+/// Tells why the normal renderer draws, and lets go of the option.
+fn give_up(settings: &Path, why: &str) {
+    tracing::warn!(why, "native renderer: not used, the normal one draws");
+    eprintln!("Renderizador nativo não usado: {why}");
+    let then = if switch_off(settings) {
+        "O jogo vai abrir com o renderizador normal. A opção foi desligada; ligue de novo em Configurações Avançadas > INÍCIO para tentar outra vez."
+    } else {
+        "O jogo vai abrir com o renderizador normal."
+    };
+    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}"));
+}
+
+/// Runs the title with the native renderer. False: it did not come to that,
+/// and the normal one is to go on.
+pub fn play(run: &Run) -> bool {
+    // A title that relaunched itself: the old process must be gone first.
+    larp_hle::modules::lifecycle::wait_for_previous();
+    let starter = std::env::current_exe().ok().map(|exe| exe.with_file_name("native").join(STARTER));
+    let Some(starter) = starter.filter(|path| path.is_file()) else {
+        give_up(run.settings, "Os arquivos dele não estão na pasta native, ao lado do gtakaliw.exe. Compile o Kaliw de novo.");
+        return false;
+    };
+    let vendor = card_vendor();
+    let any_radeon = std::env::var(ANY_RADEON).is_ok_and(|v| v.trim() == "1");
+    if let Some(why) = refused(windows_build(), vendor, any_radeon) {
+        give_up(run.settings, why);
+        return false;
+    }
+    let cfg = match larp_core::Config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            give_up(run.settings, &format!("{e:#}"));
+            return false;
+        }
+    };
+    if let Err(e) = run.settings.parent().map_or(Ok(()), back_up) {
+        give_up(run.settings, &format!("A cópia de segurança dos seus saves falhou: {e}"));
+        return false;
+    }
+    let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
+    tracing::info!(?command, "native renderer: starting");
+    let end = follow(command).unwrap_or_else(|e| End::Failed(e.to_string()));
+    tracing::info!(?end, "native renderer: ended");
+    match end {
+        End::Played(true) => true,
+        End::Played(false) => {
+            let back = window::ask(
+                "O jogo fechou com erro no renderizador nativo, que ainda é experimental.\n\nUsar o renderizador normal no próximo início?",
+            );
+            if back {
+                switch_off(run.settings);
+            }
+            true
+        }
+        End::Busy => {
+            window::tell("O jogo já está aberto ou sendo preparado com o renderizador nativo.");
+            true
+        }
+        End::Cancelled => {
+            eprintln!("Preparação do renderizador nativo cancelada: o renderizador normal abre desta vez.");
+            false
+        }
+        End::Failed(why) => {
+            give_up(run.settings, &why);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_is_refused_where_it_cannot_run() {
+        for vendor in [None, Some(NVIDIA), Some(0x8086)] {
+            assert_eq!(refused(26100, vendor, false), None);
+            assert!(refused(22631, vendor, true).unwrap().contains("24H2"));
+        }
+        assert!(refused(26200, Some(AMD), false).unwrap().contains("Radeon"));
+        assert_eq!(refused(26200, Some(AMD), true), None);
+        assert!(windows_build() >= 10240);
+    }
+
+    #[test]
+    fn the_starters_words_are_known() {
+        assert_eq!(stage("Run native prepare first Preparing now."), Some(Stage::Preparing));
+        assert_eq!(stage("PROGRESS 64/25905"), Some(Stage::Progress(64, 25905)));
+        assert_eq!(stage("Starting the game."), Some(Stage::Started));
+        assert_eq!(stage("PROGRESS x/y"), None);
+        let starter = include_str!("../../../native/apps/launcher/src/main.rs");
+        for text in [PREPARING, STARTING] {
+            assert!(starter.contains(&format!(": &str = \"{text}\";")), "{text}");
+        }
+        assert!(starter.contains(BUSY));
+        assert!(include_str!("../../../native/apps/shadermaker/src/main.rs").contains("println!(\"PROGRESS {n}/{total}\")"));
+    }
+
+    #[test]
+    fn only_a_run_that_never_began_goes_on_with_the_normal_renderer() {
+        let errors = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        assert_eq!(end(true, true, &[]), End::Played(true));
+        assert_eq!(end(true, false, &errors(&["crashed"])), End::Played(false));
+        assert_eq!(end(false, false, &errors(&["Another native session may be running (x)", "Native launch stopped. y"])), End::Busy);
+        let said = errors(&["one", "two", "", "three", "four", "Native launch stopped. Start VODKA normally to use the default renderer."]);
+        assert_eq!(end(false, false, &said), End::Failed("two\nthree\nfour".into()));
+        assert_eq!(end(false, false, &[]), End::Failed(String::new()));
+    }
+
+    #[test]
+    fn a_program_is_followed_to_its_end() {
+        let say = |script: &str| {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/d", "/c", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            follow(cmd).unwrap()
+        };
+        assert_eq!(say("echo Starting the game."), End::Played(true));
+        assert_eq!(say("echo Starting the game.&exit 3"), End::Played(false));
+        assert_eq!(say("echo no card 1>&2&exit 1"), End::Failed("no card".into()));
+    }
+
+    #[test]
+    fn the_starter_gets_kaliws_folders_and_the_players_choices() {
+        let dir = std::env::temp_dir().join(format!("kaliw-native-command-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "[picture]\nresolution = 2560x1440\n").unwrap();
+        let cfg = larp_core::Config { data_dir: dir.join("data"), cache_dir: dir.join("cache"), ..Default::default() };
+        let exe = dir.join("game").join("game.exe");
+        let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings };
+        let child = command(Path::new("starter"), &run, &cfg, true);
+        let args: Vec<_> = child.get_args().collect();
+        assert_eq!(args, ["play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);
+        let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
+        let has = |name: &str| envs[std::ffi::OsStr::new(name)].unwrap().to_owned();
+        assert_eq!(has("LARP_DATA_DIR"), dir.join("data"));
+        assert_eq!(has("VODKA_NATIVE_ROOT"), dir.join("cache").join("native"));
+        assert_eq!((has("LARP_CONSOLE"), has("LARP_STREAM_BUDGET_MB")), ("series-x".into(), "4096".into()));
+        if std::env::var_os("LARP_RESOLUTION").is_none() {
+            assert_eq!(has("LARP_RESOLUTION"), "2560x1440");
+        }
+        let own = std::env::current_exe().unwrap().with_file_name("mods");
+        assert!(std::env::split_paths(&has("KALIW_MODS_DIRS")).any(|d| d == own));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_are_copied_once_per_change_and_the_newest_copies_stay() {
+        let title = std::env::temp_dir().join(format!("kaliw-native-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&title);
+        back_up(&title).unwrap();
+        assert!(!title.exists());
+        let slot = title.join("saves").join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        let copies = || {
+            let mut all: Vec<_> = std::fs::read_dir(title.join("saves-before-native")).unwrap().map(|e| e.unwrap().path()).collect();
+            all.sort();
+            all
+        };
+        for n in 0..BACKUPS + 2 {
+            std::fs::write(slot.join("a"), [n as u8]).unwrap();
+            back_up(&title).unwrap();
+            back_up(&title).unwrap();
+            assert_eq!(copies().len(), (n + 1).min(BACKUPS));
+        }
+        let last = copies().pop().unwrap();
+        assert_eq!(std::fs::read(last.join("slot").join("a")).unwrap(), [BACKUPS as u8 + 1]);
+        std::fs::remove_dir_all(title).unwrap();
+    }
+}

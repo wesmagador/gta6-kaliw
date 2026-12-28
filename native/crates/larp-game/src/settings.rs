@@ -79,6 +79,8 @@ pub enum Target {
     VSync,
     /// Pictures in even steps where the title cannot keep its rate: 0 off, 1 on (default).
     FramePacing,
+    /// This renderer itself: 0 the next start is Kaliw's normal renderer's, 1 this one's.
+    NativeRenderer,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -119,7 +121,7 @@ impl Target {
             // (The blur of what is out of focus flickers with programs made from source: `ScreenEffect::by_default`.)
             Target::ScreenEffect(effect) => Some(if effect.by_default() { "on" } else { "off" }),
             Target::DisplayMode => Some("borderless"),
-            Target::FramePacing => Some("on"),
+            Target::FramePacing | Target::NativeRenderer => Some("on"),
             Target::VSync | Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
@@ -149,6 +151,7 @@ impl Target {
             | Target::DisplayMode
             | Target::VSync
             | Target::FramePacing
+            | Target::NativeRenderer
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -471,6 +474,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        // (Kaliw's menu has it under the same key, and is not there in this program.)
+        key: "native_renderer",
+        page: Page::Picture,
+        label: "Native PC renderer",
+        about: "Off: the next start uses Kaliw's normal renderer, with its own menu, the Mods and Online tabs, HDR, FSR and XeSS.",
+        target: Target::NativeRenderer,
+        choices: SWITCH,
+        when: When::Start("another program draws"),
+        env: None,
     },
     Setting {
         key: "display_mode",
