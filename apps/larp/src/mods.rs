@@ -203,10 +203,10 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// patches at that size, whatever the toggle says: the ini is not used
 /// then, and the back-buffer block, heaps and page pool stay this layer's
 /// (`hooks` capacities and `backbuffer_budget`, sized from that output).
-/// `game_dir` is the title's folder (its version check).
-pub fn start_ultrawide(game_dir: Option<&Path>) {
+/// `game_dir` is the title's folder (its version check), `settings` its settings file.
+pub fn start_ultrawide(game_dir: Option<&Path>, settings: &Path) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let custom = unlisted_resolution(settings);
     if !toggled && custom.is_none() {
         return;
     }
@@ -238,13 +238,7 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
 }
 
 /// Reads `resolution = ...` from `settings.ini` when `LARP_RESOLUTION` is unset.
-fn settings_ini_resolution() -> Option<String> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let path = std::path::PathBuf::from(local)
-        .join("larp")
-        .join("data")
-        .join("7952987A")
-        .join("settings.ini");
+pub fn settings_ini_resolution(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
@@ -267,11 +261,11 @@ fn settings_ini_resolution() -> Option<String> {
 /// the title's own mode list lacks it (3440x1440 or a 16:10 preset). These
 /// sizes need [`larp_ultrawide`]'s any-resolution patches, which this then
 /// starts with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
+fn unlisted_resolution(settings: &Path) -> Option<(u32, u32)> {
     let text = std::env::var("LARP_RESOLUTION")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(settings_ini_resolution)?;
+        .or_else(|| settings_ini_resolution(settings))?;
     let (w, h) = larp_game::settings::output_choice(&text)?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
@@ -347,6 +341,17 @@ mod tests {
         std::fs::write(dirs[0].join("vise_core.dll"), b"").unwrap();
         assert_eq!(vise_proxy(&dirs), Some(dirs[0].join("xinput1_4.dll")));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_resolution_is_read_from_the_settings_file_in_use() {
+        let path = std::env::temp_dir().join(format!("kaliw-size-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\n; resolution = 1280x720\nresolution = 3440x1440 ; mine\n").unwrap();
+        assert_eq!(super::settings_ini_resolution(&path).as_deref(), Some("3440x1440"));
+        std::fs::write(&path, "resolution = default\n").unwrap();
+        assert_eq!(super::settings_ini_resolution(&path), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(super::settings_ini_resolution(&path), None);
     }
 
     #[test]

@@ -19,10 +19,11 @@ pub(super) enum Tab {
     Upscaling,
     Frames,
     Quality,
+    Startup,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 8] = [
+    pub(super) const ALL: [Tab; 9] = [
         Self::Display,
         Self::Controls,
         Self::KeyBindings,
@@ -31,6 +32,7 @@ impl Tab {
         Self::Upscaling,
         Self::Frames,
         Self::Quality,
+        Self::Startup,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -43,6 +45,7 @@ impl Tab {
             Self::Upscaling => "UPSCALING",
             Self::Frames => "QUADROS",
             Self::Quality => "QUALIDADE",
+            Self::Startup => "INÍCIO",
         }
     }
 }
@@ -74,6 +77,7 @@ pub(super) fn groups(tab: Tab) -> &'static [Group] {
         Tab::Upscaling => &[IMAGE, EXPERIMENTAL],
         Tab::Frames => &[SMOOTHNESS, PACING],
         Tab::Quality => &[DETAIL, EFFECTS, RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
+        Tab::Startup => &[RENDERER, STARTUP_SCREEN, WORLD_FIXES],
     }
 }
 
@@ -232,6 +236,29 @@ options! {
         "frame_warp_reach" => row("Alcance do Frame Warp",
             "Ângulo máximo de rotação em um único quadro. Acima de 1,9° as bordas podem desfocar.")
             .when(|v| v("frame_warp") > 0.0),
+    }
+    RENDERER("RENDERIZADOR") {
+        "native_renderer" => row("Renderizador nativo de PC",
+            "Experimental. Desenha com um renderizador próprio para PC. Sem HDR, FSR, XeSS nem ultrawide. A primeira vez prepara shaders por vários minutos."),
+        "ray_tracing" => row("Ray tracing por hardware",
+            "Desligado alivia bastante a GPU, mas remove sombras, reflexos e luz feitos com ray tracing."),
+        "async_compute" => row("Fila de compute assíncrona",
+            "Executa cálculos junto com os gráficos na GPU. Desligue apenas se tiver travamentos."),
+    }
+    STARTUP_SCREEN("TELA E ABERTURA") {
+        "ultrawide" => row("Ultrawide",
+            "Ajusta a imagem e a interface para telas mais largas que 16:9."),
+        "vsync" => row("VSync", "Espera a tela antes de mostrar cada quadro. Evita cortes na imagem e aumenta a latência."),
+        "allow_tearing" => row("Permitir tearing",
+            "Mostra o quadro assim que fica pronto, com menos latência. Não tem efeito com VSync ligado."),
+        "skip_intro" => row("Pular introdução", "Pula os vídeos de abertura e vai direto para a tela inicial."),
+    }
+    WORLD_FIXES("MUNDO E STREAMING") {
+        "weather_fix" => row("Correção do clima", "Instala as correções das tabelas de clima do jogo."),
+        "fix_road_loading" => row("Corrigir carregamento das ruas",
+            "Usa seis leitores de disco para o mapa. Ajuda quando ruas e prédios demoram a aparecer."),
+        "stream_budget" => row("Orçamento de streaming",
+            "Memória que o jogo tenta usar com texturas e geometria. Automático segue a memória da sua placa."),
     }
     MEMORY("MEMÓRIA DE VÍDEO E STREAMING") {
         "texture_detail" => row("Qualidade de texturas",
@@ -485,6 +512,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
             _ => shift,
         },
         ("resolution", _) => return text.replace('x', "×").into(),
+        ("stream_budget", mb) if mb != "auto" => return format!("{mb} MB").into(),
         ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
         (_, "dlss") => "DLSS",

@@ -348,6 +348,12 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
+/// Whether the title started this process in place of its last one. True
+/// until [`wait_for_previous`].
+pub(crate) fn relaunched() -> bool {
+    std::env::var_os(RELAUNCHED_FROM).is_some()
+}
+
 /// In a relaunched `larp`: waits (30 s at most) for the process it
 /// replaces to be gone, so the two never share the title's files.
 pub fn wait_for_previous() {

@@ -20,6 +20,7 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
             let on = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             Some(if on { 1.0 } else { 0.0 })
         }
+        Target::Startup => crate::settings::startup::default_value(def.key),
         _ => crate::settings::layer_default(def)
             .and_then(|text| def.choices.iter().find(|c| c.text == text))
             .map(|c| c.value)

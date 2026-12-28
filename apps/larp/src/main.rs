@@ -291,6 +291,9 @@ enum Console {
 fn main() -> Result<()> {
     // SAFETY: nothing ran before this, so no thread of ours is there yet.
     let switches = unsafe { envfile::apply() };
+    let mut cli = Cli::try_parse();
+    // SAFETY: as above.
+    let started = unsafe { start_options(&mut cli) };
     #[cfg(windows)]
     tune_allocator();
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
@@ -329,7 +332,10 @@ fn main() -> Result<()> {
     }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    if !started.changed.is_empty() {
+        tracing::info!(changed = started.changed.join(", "), "start options from settings.ini");
+    }
+    let cli = cli.unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });
@@ -443,7 +449,7 @@ fn main() -> Result<()> {
             if execute {
                 #[cfg(windows)]
                 tune_process_priority();
-                mods::start_ultrawide(exe.parent());
+                mods::start_ultrawide(exe.parent(), &settings_ini(&exe));
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
@@ -454,6 +460,39 @@ fn main() -> Result<()> {
             larp_core::logging::flush();
             std::process::exit(status)
         }
+    }
+}
+
+/// The settings file of the title started from `exe`.
+fn settings_ini(exe: &std::path::Path) -> PathBuf {
+    let dir = exe.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    larp_core::Config::load().map(|cfg| translate::settings_path(&cfg, &[dir.to_path_buf()])).unwrap_or_default()
+}
+
+/// Puts the player's start options (`larp_hle::settings::startup`) into the
+/// environment and the command, for a run of the title and for the shader
+/// preparation, whose cache key has to be the one of the run.
+///
+/// # Safety
+/// As `startup::apply`.
+unsafe fn start_options(cli: &mut Result<Cli, clap::Error>) -> larp_hle::settings::startup::Started {
+    use larp_hle::settings::startup::{self, Arguments};
+    let Ok(cli) = cli else { return Default::default() };
+    match &mut cli.command {
+        Command::Run { exe, execute: true, stream_budget, title_args, .. } => {
+            let given = Arguments { stream_budget: *stream_budget, title: std::mem::take(title_args) };
+            // SAFETY: the caller's promise.
+            let started = unsafe { startup::apply(&settings_ini(exe), given) };
+            *stream_budget = started.arguments.stream_budget;
+            title_args.clone_from(&started.arguments.title);
+            started
+        }
+        Command::PrepareShaders { paths, .. } => {
+            let Ok(cfg) = larp_core::Config::load() else { return Default::default() };
+            // SAFETY: as above.
+            unsafe { startup::apply(&translate::settings_path(&cfg, paths), Arguments::default()) }
+        }
+        _ => Default::default(),
     }
 }
 

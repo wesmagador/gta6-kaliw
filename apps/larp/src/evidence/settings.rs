@@ -153,6 +153,7 @@ impl Settings {
                     | Target::PanelScale
                     | Target::PerfAlerts
                     | Target::RainFix
+                    | Target::Startup
             ) {
                 continue;
             }

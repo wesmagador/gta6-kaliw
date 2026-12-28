@@ -30,6 +30,7 @@ mod autodraw;
 mod file;
 mod menu;
 mod panels;
+pub mod startup;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,7 +71,7 @@ struct Opt {
 }
 
 fn definitions() -> impl Iterator<Item = &'static Setting> {
-    SETTINGS.iter().chain(panels::EXTRA)
+    SETTINGS.iter().chain(panels::EXTRA).chain(startup::EXTRA)
 }
 
 fn layer_default(def: &Setting) -> Option<&'static str> {
@@ -370,6 +371,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
+        | Target::Startup
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
@@ -460,6 +462,8 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        // `startup::apply` settled them before anything read them.
+        Target::Startup => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -508,6 +512,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::Startup
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -940,6 +945,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
+            | Target::Startup
             | Target::PerfAlerts => None,
         }
     }
@@ -986,6 +992,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
+            | Target::Startup
             | Target::PerfAlerts => {}
         }
     }

@@ -97,6 +97,9 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    /// Given at the start by a launcher's variable or argument
+    /// (`larp_hle::settings::startup`); the key says which. Default follows the launcher.
+    Startup,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
@@ -137,7 +140,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
-            Target::RainFix => Some("launcher"),
+            Target::RainFix | Target::Startup => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -177,6 +180,7 @@ impl Target {
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
+            | Target::Startup
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
         }
