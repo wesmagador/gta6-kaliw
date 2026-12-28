@@ -2065,7 +2065,13 @@ impl State {
         };
         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let merged = with_keys(pad, &typed);
+        // Use the same A signal as the title, including the menu mouse and
+        // remapped keyboard, before publishing this reading to its callbacks.
+        let confirm = merged.buttons & A != 0 || keys.iter().any(|k| k.virtual_key == 0x0D);
+        let back = merged.buttons & (B | MENU) != 0 || keys.iter().any(|k| k.virtual_key == 0x1B);
+        crate::pause_sidebar::sample_confirmation(confirm, holding || back);
+        self.update(devices, PAD, Some(Value::Pad(merged)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

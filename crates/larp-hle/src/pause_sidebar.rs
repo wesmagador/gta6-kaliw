@@ -350,6 +350,60 @@ unsafe extern "system" fn hook_page_enter(
     ret
 }
 
+// The native selectable also runs on focus changes and messages without
+// an input phase. Pair it with one confirmation actually sent to the game.
+#[derive(Default)]
+struct SidebarConfirm {
+    down: bool,
+    press: Option<Instant>,
+}
+
+impl SidebarConfirm {
+    fn sample(&mut self, down: bool, blocked: bool, now: Instant) {
+        if blocked {
+            self.press = None;
+        } else if down && !self.down {
+            self.press = Some(now);
+        }
+        // After capture the first forwarded sample must be neutral before
+        // a held button can start a second activation.
+        self.down = down || blocked;
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        self.press.take().is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(300))
+    }
+}
+
+static CONFIRM: std::sync::Mutex<SidebarConfirm> =
+    std::sync::Mutex::new(SidebarConfirm { down: false, press: None });
+
+pub(crate) fn sample_confirmation(down: bool, blocked: bool) {
+    CONFIRM.lock().unwrap_or_else(|e| e.into_inner()).sample(down, blocked, Instant::now());
+}
+
+#[test]
+fn sidebar_requires_a_fresh_press_after_hover_close_or_timeout() {
+    let mut gate = SidebarConfirm::default();
+    let now = Instant::now();
+    gate.sample(false, false, now);
+    assert!(!gate.take(now));
+    gate.sample(true, false, now);
+    gate.sample(false, false, now);
+    assert!(gate.take(now));
+    assert!(!gate.take(now));
+    gate.sample(true, false, now);
+    gate.sample(false, true, now);
+    gate.sample(true, false, now);
+    assert!(!gate.take(now));
+    gate.sample(false, false, now);
+    gate.sample(true, false, now);
+    assert!(!gate.take(now + Duration::from_secs(1)));
+    gate.sample(false, false, now);
+    gate.sample(true, false, now);
+    assert!(gate.take(now));
+}
+
 unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_void) -> u32 {
     type Orig = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
     let orig_addr = ORIG_SELECTABLE.load(Ordering::Acquire);
@@ -362,10 +416,11 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
     let id = action as usize;
     let mods = id != 0 && id == MODS_ACCEPT.load(Ordering::Acquire);
     let advanced = id != 0 && id == KALIW_ACCEPT.load(Ordering::Acquire);
-    if base != 0 && (mods || advanced || crate::modules::gameinput::f10_open())
+    let captured = crate::modules::gameinput::f10_open();
+    if base != 0 && (mods || advanced || captured)
         && unsafe { is_accept_message(base, message) }
     {
-        if !crate::modules::gameinput::f10_open() {
+        if !captured && CONFIRM.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) {
             if mods {
                 crate::settings::open_mods_from_pause();
             } else {
