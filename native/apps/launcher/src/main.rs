@@ -271,6 +271,11 @@ impl Session {
         if self.nvidia {
             cmd.env("LARP_PC_DLSS", "1").env("LARP_PC_STREAMLINE", "1");
         }
+        // (AMD's, for every card: Kaliw has it beside its program. The player's own folder wins.)
+        let fsr = self.sdk().join("fsr");
+        if env::var_os("LARP_FSR_PATH").is_none_or(|p| p.is_empty() || !self.hosted) && fsr.is_dir() {
+            cmd.env("LARP_FSR_PATH", fsr);
+        }
         if self.warmup && !check {
             cmd.env("VODKA_NATIVE_WARMUP_LEARNED", "1");
         }

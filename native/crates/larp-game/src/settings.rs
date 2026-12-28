@@ -106,7 +106,7 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("dlss"),
+            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
@@ -605,9 +605,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "DLSS: NVIDIA's upscaler; Upscaler mode says at which size the game draws. Off: the game's own upscaler, which draws at two thirds of the width and height.",
+        about: "DLSS: NVIDIA's upscaler. FSR: AMD's, on any card, and used where DLSS is not there. Off: the game's own upscaler, which draws at two thirds of the width and height.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -615,7 +615,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "The size the game draws at for DLSS. Native is DLAA, the full size. Quality is 1280x720 for 1920x1080, and 1712x960 for 2560x1440.",
+        about: "The size the game draws at for DLSS or FSR. Native is the full size (DLAA). Quality is 1280x720 for 1920x1080, and 1712x960 for 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -694,7 +694,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x). NVIDIA's: 2x needs an RTX 40, 3x and 4x an RTX 50. Needs DLSS as the upscaler, and makes the controls a little slower to answer.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x). NVIDIA's: 2x needs an RTX 40, 3x and 4x an RTX 50. Needs DLSS or FSR as the upscaler, and makes the controls a little slower to answer.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,

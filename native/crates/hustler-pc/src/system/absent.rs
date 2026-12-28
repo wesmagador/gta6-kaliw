@@ -30,7 +30,7 @@ const PAGES: [&str; 7] = [
 /// (It would open files and addresses by their names, past the engine's own files, and from anywhere.)
 const MEDIA: (&str, &str) = ("MFPlat.DLL", "MFCreateSourceResolver");
 
-/// The slots of AMD's upscaler, where DLSS answers in its place.
+/// The slots of AMD's upscaler, where DLSS or FSR answers in its place.
 pub(super) fn upscaler(info: &ImageInfo) -> Vec<(u32, usize)> {
     let ours = |(slot, symbol): (u32, _)| Some((slot, crate::render::dlss::instead(&format!("{symbol}"))?));
     imports::of_library(info, LIBRARIES[1]).filter_map(|(slot, symbol)| ours((slot, symbol.to_string()))).collect()

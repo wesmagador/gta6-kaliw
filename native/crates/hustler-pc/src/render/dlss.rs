@@ -5,6 +5,8 @@
 //! ([`mode`]), and those four are answered by DLSS. What the engine hands over (colour, depth, motion, the jitter) is what DLSS wants too.
 //!
 //! The work is recorded in a list by itself ([`super::recorder::Recorder::upscale`]), so nothing of the engine's state has to be set anew.
+//! AMD's own library for Windows is the other answer ([`super::fsr`]): the player chooses, and a card without DLSS gets it.
+//!
 //! NVIDIA's core is called by pointer from the driver's own library, as in larp-dilih 1.2.2 (GPL-3.0), whose code this is.
 #![allow(dead_code)]
 use std::ffi::c_void;
@@ -14,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList7, ID3D12Resource};
 use windows::core::Interface;
+
+use super::fsr;
 
 /// Both sides of the size the engine draws at are multiples of this: it makes targets of a sixteenth of them.
 const GRID: i32 = 16;
@@ -385,10 +389,12 @@ pub(crate) fn wanted() -> bool {
 
 /// It was made ready, and that did not work.
 static NOT_THERE: AtomicBool = AtomicBool::new(false);
+/// ... the same for FSR.
+static NO_FSR: AtomicBool = AtomicBool::new(false);
 
-/// Whether the options for it do something: it is asked for, and nothing has failed (so far).
+/// Whether the options for it do something: one of the two is asked for, and nothing has failed (so far).
 pub(crate) fn there() -> bool {
-    wanted() && !NOT_THERE.load(Relaxed)
+    wanted() && !NOT_THERE.load(Relaxed) || !NO_FSR.load(Relaxed) && fsr::wanted()
 }
 
 /// How much of the output's width and height the engine draws where no option says it (`LARP_PC_DLSS_SCALE`; two thirds, "Quality", unless asked
@@ -402,17 +408,35 @@ fn usual_scale() -> f32 {
 }
 const LEAST: std::ops::RangeInclusive<f32> = 0.33..=1.0;
 
-/// What the player wants: whether DLSS is used, and the part of the output's width and height that is drawn, as bits (0: the usual one).
-static OFF: AtomicBool = AtomicBool::new(false);
+/// Who makes the picture: the option's numbers. ([`NOBODY`]: the engine itself.)
+const NOBODY: u32 = 0;
+const DLSS: u32 = 1;
+const FSR: u32 = 2;
+
+fn name(who: u32) -> &'static str {
+    if who == FSR { "FSR" } else { "DLSS" }
+}
+
+/// What the player wants: who makes the picture, and the part of the output's width and height that is drawn, as bits (0: the usual one).
+static WHO: AtomicU32 = AtomicU32::new(DLSS);
 static SCALE: AtomicU32 = AtomicU32::new(0);
 /// What the engine goes by: [`choice`] as it was when the engine last made its pictures ([`resets`]). All its sizes come out of one such time, so
 /// between two of them it hears nothing of a change.
 static TAKEN: AtomicU64 = AtomicU64::new(NOTHING);
 const NOTHING: u64 = u64::MAX;
 
-/// The option `upscaler`: 0 off, else DLSS (also if nothing is chosen).
+/// The option `upscaler`: 0 off, 2 FSR, else DLSS (also if nothing is chosen).
 pub(crate) fn choose(upscaler: Option<f64>) {
-    OFF.store(upscaler == Some(0.0), Relaxed);
+    WHO.store(upscaler.map_or(DLSS, |v| if v == 0.0 { NOBODY } else if v == 2.0 { FSR } else { DLSS }), Relaxed);
+}
+
+/// Whom that comes to: of the two, one that is not there is replaced by the other.
+fn who(wanted: u32, dlss: bool, fsr: bool) -> u32 {
+    match (wanted, dlss, fsr) {
+        (DLSS, false, true) => FSR,
+        (FSR, true, false) => DLSS,
+        _ => wanted,
+    }
 }
 
 /// The option `upscaler_mode`: the part of the output's width and height.
@@ -421,7 +445,8 @@ pub(crate) fn choose_scale(scale: Option<f64>) {
 }
 
 fn choice() -> u64 {
-    if OFF.load(Relaxed) {
+    let who = who(WHO.load(Relaxed), NGX.get().is_some(), fsr::ready());
+    if who == NOBODY {
         // (The size is no matter then: a change of it is none.)
         return 0;
     }
@@ -429,7 +454,7 @@ fn choice() -> u64 {
         0 => usual_scale(),
         bits => f32::from_bits(bits),
     };
-    1 << 32 | u64::from(scale.to_bits())
+    u64::from(who) << 32 | u64::from(scale.to_bits())
 }
 
 /// What the engine is told: at its first question what is wanted, from then on what its last reset took.
@@ -438,7 +463,7 @@ fn taken() -> u64 {
     TAKEN.compare_exchange(NOTHING, wanted, Relaxed, Relaxed).map_or_else(|taken| taken, |_| wanted)
 }
 
-/// Whether DLSS is used, and at which part of the output.
+/// Whether one of the two is used, and at which part of the output.
 fn used(taken: u64) -> Option<f64> {
     // (Two thirds as a number of 32 bits is a little too much.)
     (taken >> 32 != 0).then(|| (f64::from(f32::from_bits(taken as u32)) * 1e6).round() / 1e6)
@@ -462,8 +487,8 @@ pub(crate) extern "system" fn resets() {
     let wanted = choice();
     if TAKEN.swap(wanted, Relaxed) != wanted {
         match used(wanted) {
-            Some(scale) => tracing::info!("DLSS: in use, at {scale:.4} of the output's width and height"),
-            None => tracing::info!("DLSS: not in use, the game has its own upscaler"),
+            Some(scale) => tracing::info!("{}: in use, at {scale:.4} of the output's width and height", name((wanted >> 32) as u32)),
+            None => tracing::info!("DLSS and FSR: not in use, the game has its own upscaler"),
         }
     }
     // SAFETY: the function whose place this took.
@@ -490,22 +515,30 @@ fn side(output: i32, scale: f64) -> i32 {
     lines.min(output / GRID).max(1) * GRID
 }
 
-/// Makes NVIDIA's core ready, before the engine runs. `false`: there is no DLSS, and the engine keeps its own upscaler.
+/// Makes NVIDIA's core and AMD's library ready, before the engine runs. `false`: there is neither, and the engine keeps its own upscaler.
 pub(crate) fn prepare() -> bool {
-    if !wanted() {
-        return false;
-    }
-    match super::card::get().ok_or_else(|| "there is no device".to_owned()).and_then(|card| ready(&card.device)) {
-        Ok(said) => {
-            tracing::info!("DLSS: {said}");
-            true
+    let one = |name: &str, wanted: bool, failed: &AtomicBool, ready: fn(&ID3D12Device) -> Result<String, String>| {
+        if !wanted {
+            return false;
         }
-        Err(why) => {
-            NOT_THERE.store(true, Relaxed);
-            tracing::warn!("DLSS is not there, and the game keeps its own upscaler: {why}");
-            false
+        match super::card::get().ok_or_else(|| "there is no device".to_owned()).and_then(|card| ready(&card.device)) {
+            Ok(said) => {
+                tracing::info!("{name}: {said}");
+                true
+            }
+            Err(why) => {
+                failed.store(true, Relaxed);
+                tracing::warn!("{name} is not there: {why}");
+                false
+            }
         }
+    };
+    let dlss = one("DLSS", wanted(), &NOT_THERE, ready);
+    let fsr = one("FSR", fsr::wanted(), &NO_FSR, fsr::prepare);
+    if !dlss && !fsr {
+        tracing::info!("the game keeps its own upscaler");
     }
+    dlss || fsr
 }
 
 pub(super) fn ready(device: &ID3D12Device) -> Result<String, String> {
@@ -613,7 +646,9 @@ pub(crate) extern "system" fn size(of: usize, width: *mut i32, height: *mut i32,
 
 /// AMD's four functions, as ours.
 pub(crate) fn instead(name: &str) -> Option<usize> {
-    NGX.get()?;
+    if NGX.get().is_none() && !fsr::ready() {
+        return None;
+    }
     Some(match name {
         "ffxCreateContext" => create_context as *const () as usize,
         "ffxDestroyContext" => destroy_context as *const () as usize,
@@ -648,11 +683,12 @@ impl Drop for Feature {
     }
 }
 
-/// Features nobody uses from now on. The card may still have lists with them, but not for this long.
-static OLD: Mutex<Vec<(Instant, Arc<Feature>)>> = Mutex::new(Vec::new());
+/// Features and AMD's upscalers that nobody uses from now on. The card may still have lists with them, but not for this long.
+static OLD: Mutex<Vec<(Instant, Old)>> = Mutex::new(Vec::new());
+type Old = Arc<dyn std::any::Any + Send + Sync>;
 const LONG: Duration = Duration::from_secs(5);
 
-fn retire(feature: Option<Arc<Feature>>) {
+fn retire(feature: Option<Old>) {
     let gone: Vec<_> = {
         let mut old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
         old.extend(feature.map(|f| (Instant::now(), f)));
@@ -665,9 +701,42 @@ fn retire(feature: Option<Arc<Feature>>) {
 struct Context {
     flags: u32,
     most: [u32; 2],
+    /// Of the library's interface, as the engine names it.
+    version: Option<u32>,
     feature: Mutex<Option<Arc<Feature>>>,
-    /// The sizes there could be none for: not tried again.
-    refused: Mutex<Option<[[u32; 2]; 2]>>,
+    fsr: Mutex<Option<Arc<fsr::Upscaler>>>,
+    /// Who could make none, and for which sizes: not tried again.
+    refused: Mutex<Option<(u32, [[u32; 2]; 2])>>,
+}
+
+impl Context {
+    /// The sizes one is made for.
+    fn sizes(&self, render: [u32; 2], output: [u32; 2]) -> [[u32; 2]; 2] {
+        [[self.most[0].max(render[0]), self.most[1].max(render[1])], output]
+    }
+
+    /// What there is, or else what is made now; the one before goes.
+    fn one<T: Send + Sync + 'static>(
+        &self,
+        who: u32,
+        there: &Mutex<Option<Arc<T>>>,
+        [render, output]: [[u32; 2]; 2],
+        fits: impl Fn(&T) -> bool,
+        make: impl FnOnce([[u32; 2]; 2]) -> Result<T, String>,
+    ) -> Result<Arc<T>, String> {
+        let mut there = there.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(one) = there.as_ref().filter(|one| fits(one)) {
+            return Ok(one.clone());
+        }
+        let sizes = self.sizes(render, output);
+        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        if *refused == Some((who, sizes)) {
+            return Err("there is none for this size".into());
+        }
+        retire(there.take().map(|old| old as Old));
+        let made = make(sizes).inspect_err(|_| *refused = Some((who, sizes)))?;
+        Ok(there.insert(Arc::new(made)).clone())
+    }
 }
 
 fn kind(desc: *const u8) -> u64 {
@@ -699,8 +768,16 @@ extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8, _:
     if kind(desc) != CREATE_UPSCALE {
         return unknown("create", kind(desc));
     }
-    let made = Context { flags: read(desc, 0x10), most: [read(desc, 0x14), read(desc, 0x18)], feature: Mutex::default(), refused: Mutex::default() };
-    tracing::info!("DLSS: the engine makes its upscaler: at most {}x{}, flags {:#x}", made.most[0], made.most[1], made.flags);
+    let made = Context {
+        flags: read(desc, 0x10),
+        most: [read(desc, 0x14), read(desc, 0x18)],
+        // SAFETY: the engine's description, of this kind.
+        version: unsafe { fsr::version(desc) },
+        feature: Mutex::default(),
+        fsr: Mutex::default(),
+        refused: Mutex::default(),
+    };
+    tracing::info!("the engine makes its upscaler: at most {}x{}, flags {:#x}", made.most[0], made.most[1], made.flags);
     // SAFETY: the engine's place for it.
     unsafe { context.write(Box::into_raw(Box::new(made)).cast()) };
     FFX_OK
@@ -716,7 +793,9 @@ extern "system" fn destroy_context(context: *mut *mut c_void, _: *const c_void) 
         if there.is_null() {
             return FFX_PARAMETER;
         }
-        retire(Box::from_raw(there).feature.into_inner().unwrap_or_else(PoisonError::into_inner));
+        let there = Box::from_raw(there);
+        retire(there.feature.into_inner().unwrap_or_else(PoisonError::into_inner).map(|f| f as Old));
+        retire(there.fsr.into_inner().unwrap_or_else(PoisonError::into_inner).map(|f| f as Old));
     }
     FFX_OK
 }
@@ -842,15 +921,18 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// What the log says of it now and then; nothing: it is not in use.
 pub(crate) fn line() -> Option<String> {
-    NGX.get()?;
-    Some(format!("DLSS: {} pictures made, {} not", MADE.load(Relaxed), FAILED.load(Relaxed)))
+    if NGX.get().is_none() && !fsr::ready() {
+        return None;
+    }
+    let who = (taken() >> 32) as u32;
+    Some(format!("{}: {} pictures made, {} not", if who == NOBODY { "no upscaler" } else { name(who) }, MADE.load(Relaxed), FAILED.load(Relaxed)))
 }
 
 fn failed(why: &str) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     FAILED.fetch_add(1, Relaxed);
     if SAID.fetch_add(1, Relaxed) < 8 {
-        tracing::warn!("DLSS: a picture is not made: {why}");
+        tracing::warn!("DLSS or FSR: a picture is not made: {why}");
     }
 }
 
@@ -872,7 +954,7 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     }
     // SAFETY: the engine's place, with what `create_context` wrote, which is there until the engine gives it back.
     let Some(ctx) = (unsafe { context.read().cast::<Context>().as_ref() }) else { return FFX_PARAMETER };
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let who = (taken() >> 32) as u32;
     let list: usize = read(desc, 0x10);
     let objects = [0x18, 0x48, 0x78, 0xA8, 0x138].map(|at| read::<usize>(desc, at));
     let jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
@@ -883,7 +965,7 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let reset = read::<u8>(desc, 0x198) != 0;
     static SAID: AtomicBool = AtomicBool::new(false);
     once(&SAID, || {
-        tracing::info!("DLSS: the first picture: {render:?} to {output:?}, jitter {jitter:?}, motion times {motion_scale:?}, exposure {before_exposure}, textures {objects:x?}")
+        tracing::info!("{}: the first picture: {render:?} to {output:?}, jitter {jitter:?}, motion times {motion_scale:?}, exposure {before_exposure}, textures {objects:x?}", name(who))
     });
     let has = |flag: u32| ctx.flags & flag != 0;
     let said = super::framegen::Said {
@@ -904,6 +986,12 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
             // SAFETY: an open list both are at home for, which keeps them.
             copies = unsafe { super::framegen::copies(list, given.depth, given.motion) }.inspect_err(|why| failed(why)).ok();
         }
+        if who == FSR {
+            // SAFETY: the engine's description, and a list that is being recorded with textures it keeps.
+            result = unsafe { by_fsr(ctx, desc, list, given, [render, output]) };
+            return;
+        }
+        let Some(ngx) = NGX.get() else { return };
         result = evaluate(ngx, ctx, list, given, [render, output], |map| {
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
@@ -933,30 +1021,25 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     }
 }
 
+/// A picture of FSR's.
+///
+/// # Safety
+/// `desc` is the engine's description of it; the list is open and keeps the textures.
+unsafe fn by_fsr(ctx: &Context, desc: *const u8, list: &ID3D12GraphicsCommandList7, given: &Given, [render, output]: [[u32; 2]; 2]) -> Result<(), String> {
+    let of = taken();
+    let fits = |f: &fsr::Upscaler| f.of == of && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1];
+    let upscaler = ctx.one(FSR, &ctx.fsr, [render, output], fits, |[render, output]| fsr::Upscaler::new(ctx.flags, ctx.version, render, output, of))?;
+    // SAFETY: the caller's; it is kept until long after the list ran ([`retire`]).
+    unsafe { upscaler.picture(desc, list, given) }
+}
+
 fn evaluate(ngx: &Ngx, ctx: &Context, list: &ID3D12GraphicsCommandList7, given: &Given, [render, output]: [[u32; 2]; 2], say: impl FnOnce(&Map)) -> Result<(), String> {
-    let feature = {
-        let mut there = ctx.feature.lock().unwrap_or_else(PoisonError::into_inner);
-        if !there.as_ref().is_some_and(|f| f.of == taken() && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1]) {
-            let sizes = [[ctx.most[0].max(render[0]), ctx.most[1].max(render[1])], output];
-            let mut refused = ctx.refused.lock().unwrap_or_else(PoisonError::into_inner);
-            if *refused == Some(sizes) {
-                return Err("there is no feature for this size".into());
-            }
-            retire(there.take());
-            let made = {
-                let _held = lock();
-                make(ngx, ctx.flags, list.as_raw(), sizes[0], sizes[1])
-            };
-            match made {
-                Ok(made) => *there = Some(Arc::new(made)),
-                Err(why) => {
-                    *refused = Some(sizes);
-                    return Err(why);
-                }
-            }
-        }
-        there.clone().expect("just there")
-    };
+    let of = taken();
+    let fits = |f: &Feature| f.of == of && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1];
+    let feature = ctx.one(DLSS, &ctx.feature, [render, output], fits, |[render, output]| {
+        let _held = lock();
+        make(ngx, ctx.flags, list.as_raw(), render, output)
+    })?;
     let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
     let _held = lock();
     map.set_resource(c"Color", given.color.as_raw());
@@ -1032,6 +1115,14 @@ pub(super) mod tests {
         assert_eq!([side(3840, scale()), side(2160, scale())], [2560, 1440]);
         choose_scale(None);
         request_at(0);
+    }
+
+    #[test]
+    fn who_is_not_there_is_replaced_by_the_other() {
+        assert_eq!([who(DLSS, true, true), who(FSR, true, true), who(NOBODY, true, true)], [DLSS, FSR, NOBODY]);
+        assert_eq!([who(DLSS, false, true), who(FSR, true, false), who(NOBODY, false, true)], [FSR, DLSS, NOBODY]);
+        // (Before either was made ready nobody knows.)
+        assert_eq!([who(DLSS, false, false), who(FSR, false, false)], [DLSS, FSR]);
     }
 
     #[test]
