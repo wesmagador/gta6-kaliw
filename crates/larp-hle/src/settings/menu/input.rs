@@ -146,7 +146,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return true;
     }
 
-    let first_person = s.menu.mods.is_none() && pressed & FIRST_PERSON != 0;
+    let first_person = s.menu.side_panel().is_none() && pressed & FIRST_PERSON != 0;
     if first_person {
         change::flush(s);
         change::first_person(s);
@@ -217,7 +217,7 @@ pub(super) fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if keys & BACK != 0 {
         return Some(Action::Close(BACK_SOURCES));
     }
-    if keys & RESET_TAB != 0 && menu.mods.is_none() {
+    if keys & RESET_TAB != 0 && menu.side_panel().is_none() {
         return Some(Action::AskResetTab);
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
@@ -226,11 +226,10 @@ pub(super) fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         return Some(Action::Tab((menu.tab_index() + step) % count));
     }
     if keys & (UP | DOWN) != 0 {
-        if let Some(panel) = &menu.mods {
-            let n = panel.count();
+        if let Some((n, selected)) = menu.side_panel() {
             if n == 0 { return None }
             let step = if keys & UP != 0 { n - 1 } else { 1 };
-            return Some(Action::ModRow((panel.selected + step) % n));
+            return Some(Action::ModRow((selected + step) % n));
         }
         let rows = &menu.items;
         let at = menu.shown.as_ref()?.selected;
@@ -287,6 +286,7 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     menu.open = false;
     menu.from_pause = false;
     menu.mods = None;
+    menu.online = None;
     menu.armed = false;
     menu.ask_reset = false;
     menu.drag = None;

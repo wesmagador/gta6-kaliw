@@ -86,8 +86,8 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
         | Target::Press(i) | Target::Slider(i, _) => Some(i),
         _ => None,
     };
-    if let Some(i) = row && let Some(panel) = &s.menu.mods {
-        if panel.selected != i {
+    if let Some(i) = row && let Some((_, selected)) = s.menu.side_panel() {
+        if selected != i {
             dirty |= act(s, Action::ModRow(i), now);
         }
     } else if let Some(i) = row && let Some(item) = s.menu.items[i] {

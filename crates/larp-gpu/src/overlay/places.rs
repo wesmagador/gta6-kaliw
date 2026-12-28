@@ -338,7 +338,7 @@ mod tests {
         use larp_overlay::settings::{Control, Setting};
         let mut view = SettingsView {
             from_pause: false,
-            mods: false,
+            screen: Default::default(),
             version: String::new(), tabs: vec!["Graphics".into(), "Display".into()], tab: 0,
             limiter: None, fps: None, vram: None, selected: 0, scroll: 0.0,
             rows: vec![Row::Setting(Setting {

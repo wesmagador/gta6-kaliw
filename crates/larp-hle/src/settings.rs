@@ -193,12 +193,19 @@ pub(crate) fn open_mods_from_pause() {
     menu::open_mods(s);
 }
 
+pub(crate) fn open_online_from_pause() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    menu::open_online(s);
+}
+
 /// Opens the settings overlay directly from GTA VI's native Pause Menu sidebar.
 /// Sets `held = !0` so the activating Enter/A press never edits the first row.
 pub fn open_from_pause() {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     s.menu.mods = None;
+    s.menu.online = None;
     menu::open_from_pause(s);
 }
 

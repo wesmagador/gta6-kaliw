@@ -1,7 +1,7 @@
 //! Draws the full-screen GTA VI Pause-Menu-styled settings screen.
 
 use super::layout::*;
-use super::{Control, InputPrompt, ResetPrompt, Row, Setting, SettingsView, Target, SIZE};
+use super::{Control, InputPrompt, ResetPrompt, Row, Screen, Setting, SettingsView, Target, SIZE};
 use crate::text::{baseline, fit, measure, wrap, TextStyle};
 use crate::widgets;
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
@@ -28,7 +28,11 @@ fn text_mid(c: &mut Canvas, x: f32, mid: f32, s: &str, style: TextStyle, colour:
 }
 
 fn header(c: &mut Canvas, view: &SettingsView) {
-    let title = if view.mods { "MODS" } else { "CONFIGURAÇÕES AVANÇADAS" };
+    let title = match view.screen {
+        Screen::Settings => "CONFIGURAÇÕES AVANÇADAS",
+        Screen::Mods => "MODS",
+        Screen::Online => "ONLINE",
+    };
     text_mid(c, HEADER_X, HEADER_Y, title, TITLE_STYLE, WHITE);
 }
 
@@ -321,7 +325,7 @@ fn info_panel(c: &mut Canvas, theme: &Theme, view: &SettingsView) {
         ay += HELP_STEP;
     }
 
-    if view.mods {
+    if view.screen != Screen::Settings {
         let mut y = ay + 18.0;
         for (label, value) in &view.info.facts {
             let value = fit(value, HELP_BOLD, INFO_W * 0.65);

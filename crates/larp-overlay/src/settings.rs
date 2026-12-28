@@ -33,11 +33,21 @@ pub struct ResetPrompt {
     pub no: String,
 }
 
+/// The full-screen panels that share this layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    #[default]
+    Settings,
+    Mods,
+    Online,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
     /// The paused game already has a menu drawn underneath this layer.
     pub from_pause: bool,
-    pub mods: bool,
+    /// Which of the pause-menu entries this screen belongs to.
+    pub screen: Screen,
     pub version: String,
     pub tabs: Vec<String>,
     pub tab: usize,

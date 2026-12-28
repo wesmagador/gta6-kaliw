@@ -6,6 +6,7 @@ mod panel;
 pub(in crate::settings) use panel::Panel;
 pub(in crate::settings::menu) use panel::TABS;
 pub(crate) use bindings::poll_shortcuts;
+pub(in crate::settings::menu) use bindings::{modify, value};
 
 #[derive(Default)]
 struct Roots {
@@ -18,6 +19,10 @@ static ROOTS: OnceLock<Roots> = OnceLock::new();
 pub(crate) fn configure(native: Vec<PathBuf>, vise: Option<PathBuf>) {
     let _ = ROOTS.set(Roots { native, vise });
     bindings::refresh_shortcuts(&inventory());
+}
+
+pub(in crate::settings::menu) fn native_roots() -> &'static [PathBuf] {
+    ROOTS.get().map_or(&[], |roots| &roots.native)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

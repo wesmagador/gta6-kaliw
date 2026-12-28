@@ -6,7 +6,7 @@ use change::{Steps, default_value, effective};
 use larp_game::settings::{Target as OptionTarget, When};
 use larp_overlay::{
     KeyHint,
-    settings::{Control, Info, InputPrompt, ResetPrompt, Row, Setting, Tag},
+    settings::{Control, Info, InputPrompt, ResetPrompt, Row, Screen, Setting, Tag},
 };
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
@@ -19,6 +19,9 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
         dirty |= frame_gen != s.menu.frame_gen;
         s.menu.frame_gen = frame_gen;
         s.menu.sampled = Some(now);
+    }
+    if let Some(panel) = &mut s.menu.online {
+        dirty |= panel.poll(now);
     }
     if !dirty && generation == s.menu.limiter_seen {
         return;
@@ -52,12 +55,40 @@ fn visible(s: &State, item: Item) -> bool {
 }
 
 pub(super) fn build(s: &mut State) -> SettingsView {
+    if let Some(panel) = &mut s.menu.online {
+        let (rows, info) = panel.content();
+        let mut view = SettingsView {
+            from_pause: true,
+            screen: Screen::Online,
+            version: overlay::version().into(),
+            tabs: online::TABS.map(String::from).into(),
+            tab: panel.page,
+            limiter: None,
+            fps: s.menu.stats.0,
+            vram: None,
+            rows,
+            selected: panel.selected(),
+            scroll: panel.scroll(),
+            info,
+            status: s.menu.status.clone().or_else(|| panel.status()),
+            hints: hints(false),
+            hover: s.menu.hover,
+            prompt: input_prompt(),
+            ask_reset: None,
+        };
+        view.scroll = view.scroll.min(view.scroll_most());
+        if std::mem::take(&mut s.menu.reveal) && panel.count() != 0 {
+            view.scroll = view.scroll_to(view.selected);
+        }
+        panel.set_scroll(view.scroll);
+        return view;
+    }
     if let Some(panel) = &mut s.menu.mods {
         let prompt = input_prompt();
         let (rows, info) = panel.content(prompt == InputPrompt::PlayStation);
         let mut view = SettingsView {
             from_pause: true,
-            mods: true,
+            screen: Screen::Mods,
             version: overlay::version().into(),
             tabs: mods::TABS.map(String::from).into(),
             tab: panel.page,
@@ -122,7 +153,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
 
     let mut view = SettingsView {
         from_pause: s.menu.from_pause,
-        mods: false,
+        screen: Screen::Settings,
         version: overlay::version().into(),
         tabs: Tab::ALL.map(|t| t.name().into()).into(),
         tab: page,

@@ -1,7 +1,7 @@
 //! Coordinates for the full-screen 1920 x 1080 GTA VI pause-menu layout.
 //! Drawing and pointer hit-testing share every rectangle and text metric.
 
-use super::{Control, InputPrompt, Row, Setting, SettingsView, Target, SIZE};
+use super::{Control, InputPrompt, Row, Screen, Setting, SettingsView, Target, SIZE};
 use crate::text::{fit, measure, wrap, Face, TextStyle};
 use crate::{Point, Rect};
 
@@ -350,7 +350,7 @@ impl InfoLayout {
             y += about.len() as f32 * HELP_STEP + 18.0;
         }
 
-        if view.mods {
+        if view.screen != Screen::Settings {
             y += info.facts.len() as f32 * 45.0 + 24.0;
         }
         let mut options_header_y = None;
@@ -469,7 +469,15 @@ pub(super) fn footer_items(view: &SettingsView) -> Vec<FooterItem> {
             (Target::ConfirmSelection, "SIM", FooterKey::Select),
             (Target::CancelReset, "NÃO", FooterKey::Back),
         ]
-    } else if view.mods {
+    } else if view.screen == Screen::Online {
+        let servers = view.tab == 0;
+        vec![
+            (Target::Reset, if servers { "ATUALIZAR" } else { "RESTAURAR PADRÃO" }, FooterKey::Reset),
+            (Target::NextTab, "TROCAR ABA", FooterKey::Tab),
+            (Target::ConfirmSelection, if servers { "ENTRAR" } else { "ALTERAR" }, FooterKey::Select),
+            (Target::Close, "VOLTAR", FooterKey::Back),
+        ]
+    } else if view.screen == Screen::Mods {
         let mut actions = Vec::new();
         if view.tab == 2 {
             actions.push((Target::Reset, "LIMPAR ATALHO", FooterKey::Reset));

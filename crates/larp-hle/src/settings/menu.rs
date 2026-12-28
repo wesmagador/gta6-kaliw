@@ -8,6 +8,7 @@ mod framegen;
 mod input;
 mod mouse;
 pub(crate) mod mods;
+mod online;
 pub(crate) mod pointer;
 mod view;
 
@@ -96,6 +97,7 @@ pub(super) struct Menu {
     open: bool,
     from_pause: bool,
     pub(super) mods: Option<mods::Panel>,
+    pub(super) online: Option<online::Panel>,
     pub(super) page: usize,
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
@@ -122,11 +124,29 @@ pub(super) struct Menu {
 
 impl Menu {
     fn tab_index(&self) -> usize {
-        self.mods.as_ref().map_or(self.page, |p| p.page)
+        match (&self.online, &self.mods) {
+            (Some(panel), _) => panel.page,
+            (_, Some(panel)) => panel.page,
+            _ => self.page,
+        }
     }
 
     fn tab_count(&self) -> usize {
-        if self.mods.is_some() { mods::TABS.len() } else { Tab::ALL.len() }
+        match (&self.online, &self.mods) {
+            (Some(_), _) => online::TABS.len(),
+            (_, Some(_)) => mods::TABS.len(),
+            _ => Tab::ALL.len(),
+        }
+    }
+
+    /// Mods or Online is shown in place of the settings: how many rows it
+    /// has, and the selected one.
+    fn side_panel(&self) -> Option<(usize, usize)> {
+        match (&self.online, &self.mods) {
+            (Some(panel), _) => Some((panel.count(), panel.selected())),
+            (_, Some(panel)) => Some((panel.count(), panel.selected)),
+            _ => None,
+        }
     }
 
     fn selected(&self) -> Option<Item> {
@@ -153,6 +173,7 @@ impl Menu {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
+    /// A row of the Mods or Online screen.
     ModRow(usize),
     Select(Item),
     Tab(usize),
@@ -170,7 +191,14 @@ enum Action {
 }
 
 pub(super) fn open_mods(s: &mut State) {
+    s.menu.online = None;
     s.menu.mods = Some(mods::Panel::open());
+    open_from_pause(s);
+}
+
+pub(super) fn open_online(s: &mut State) {
+    s.menu.mods = None;
+    s.menu.online = Some(online::Panel::open());
     open_from_pause(s);
 }
 
@@ -191,12 +219,16 @@ pub(super) fn open_from_pause(s: &mut State) {
 }
 
 fn act(s: &mut State, action: Action, now: Instant) -> bool {
-    if let Some(panel) = &mut s.menu.mods && !matches!(action, Action::Close(_) | Action::Release) {
+    if s.menu.side_panel().is_some() && !matches!(action, Action::Close(_) | Action::Release) {
         if matches!(action, Action::Tab(_)) {
             s.menu.hover = None;
             s.menu.reveal = true;
         }
-        let result = panel.action(action);
+        let result = match (&mut s.menu.online, &mut s.menu.mods) {
+            (Some(panel), _) => panel.action(action, now),
+            (_, Some(panel)) => panel.action(action),
+            _ => return false,
+        };
         s.menu.status = match result {
             Ok(Some(msg)) => Some(Status { text: msg.into(), problem: false }),
             Ok(None) => None,
@@ -289,6 +321,7 @@ pub(crate) fn first_binding_row() -> usize {
 mod pause_tests {
     use super::*;
     use super::super::file;
+    use larp_overlay::settings::Screen;
 
     #[test]
     fn closing_pause_panels_returns_navigation_even_with_back_or_stick_held() {
@@ -323,7 +356,7 @@ mod pause_tests {
         };
         let now = Instant::now();
         let first = view::build(&mut s);
-        assert!(first.mods && first.from_pause);
+        assert!(first.screen == Screen::Mods && first.from_pause);
         assert_eq!(first.tabs, ["INSTALADOS", "TECLADO", "CONTROLE"]);
         s.menu.shown = Some(first);
         assert!(input::poll_at(&mut s, CONFIRM, true, &[13], now));
@@ -343,5 +376,30 @@ mod pause_tests {
         assert!(!input::poll_at(&mut s, BACK, true, &[27], now));
         assert_eq!(s.menu.swallow.as_ref().unwrap().sources, BACK);
         assert!(!input::poll_at(&mut s, 0, false, &[], now));
+    }
+
+    #[test]
+    fn online_screen_moves_between_its_own_tabs_and_closes_like_the_others() {
+        let mut s = State {
+            path: Default::default(), file: file::File::parse(""), opts: vec![],
+            menu: Menu { open: true, from_pause: true, online: Some(online::Panel::sample()), ..Default::default() },
+            manager: None, live: false, applied: false,
+        };
+        let now = Instant::now();
+        let first = view::build(&mut s);
+        assert!(first.screen == Screen::Online && first.from_pause);
+        assert_eq!(first.tabs, online::TABS);
+        assert_eq!(first.rows.len(), 5);
+        assert_eq!(input::navigation(&s.menu, DOWN), Some(Action::ModRow(1)));
+        assert_eq!(input::navigation(&s.menu, PREV_PAGE), Some(Action::Tab(2)));
+        assert!(input::navigation(&s.menu, RESET_TAB).is_none());
+        assert!(act(&mut s, Action::ModRow(3), now));
+        assert!(act(&mut s, Action::Tab(1), now));
+        assert_eq!(view::build(&mut s).selected, 0);
+        assert!(act(&mut s, Action::Tab(0), now));
+        assert_eq!(view::build(&mut s).selected, 3);
+        assert_eq!(s.menu.page, 0);
+        assert!(input::poll_at(&mut s, BACK, true, &[27], now));
+        assert!(s.menu.online.is_none() && !s.menu.open);
     }
 }

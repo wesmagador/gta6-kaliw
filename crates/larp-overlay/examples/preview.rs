@@ -3,7 +3,7 @@
 //! A theme may also be a full launcher theme string. The same scale applies to every view.
 
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
-use larp_overlay::settings::{Control, Info, InputPrompt, ResetPrompt, Row, Setting, Status, Tag};
+use larp_overlay::settings::{Control, Info, InputPrompt, ResetPrompt, Row, Screen, Setting, Status, Tag};
 use larp_overlay::{KeyHint, Limiter, Notice, PerfView, Picture, Pool, SettingsView, Theme, Vram};
 use std::error::Error;
 use std::fs::{self, File};
@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         save(&format!("f10-{name}"), settings(tab).draw(&theme, scale))?;
     }
     let mut mods = settings(0);
-    mods.mods = true;
+    mods.screen = Screen::Mods;
     mods.from_pause = true;
     mods.tabs = ["INSTALADOS", "TECLADO", "CONTROLE"].map(String::from).into();
     mods.rows = ["Protagonist Swap", "Hot CofVIe", "Custom Radio", "VicePeds", "Emote Wheel", "Variable Weather"]
@@ -151,6 +151,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     mods.limiter = None;
     mods.vram = None;
     save("mods", mods.draw(&theme, scale))?;
+    for (tab, name) in [(0, "servidores"), (1, "hud"), (2, "configuracoes")] {
+        save(&format!("online-{name}"), online(tab).draw(&theme, scale))?;
+    }
     let mut ps = settings(1);
     ps.prompt = InputPrompt::PlayStation;
     save("f10-controles-ps", ps.draw(&theme, scale))?;
@@ -164,6 +167,80 @@ fn main() -> Result<(), Box<dyn Error>> {
     save("f10-reset-modal", modal.draw(&theme, scale))?;
     save("f10-graphics-blocked", blocked_frame_generation().draw(&theme, scale))?;
     Ok(())
+}
+
+/// The pause menu's "Online" screen, with made-up servers.
+fn online(tab: usize) -> SettingsView {
+    let row = |label: &str, control: Control, tag: Option<&str>| Row::Setting(Setting {
+        label: label.into(), control, changed: false, tag: tag.map(Tag::from),
+    });
+    let step = |value: &str, index: usize, count: usize| Control::Stepper { value: value.into(), index, count };
+    let facts = |list: &[(&str, &str)]| list.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+    let mut view = settings(0);
+    view.screen = Screen::Online;
+    view.from_pause = true;
+    view.tabs = ["SERVIDORES", "HUD", "CONFIGURAÇÕES"].map(String::from).into();
+    view.tab = tab;
+    view.selected = 0;
+    view.limiter = None;
+    view.vram = None;
+    match tab {
+        0 => {
+            view.rows = vec![
+                row("Servidor de exemplo 1", Control::Fixed("Conectado".into()), Some("3/32 · 41 ms")),
+                row("Servidor de exemplo 2", Control::Button("Entrar".into()), Some("18/64 · 87 ms")),
+                row("Servidor de exemplo 3", Control::Fixed("Com senha".into()), Some("7/16 · 120 ms")),
+                row("Servidor de exemplo 4", Control::Fixed("Offline".into()), None),
+            ];
+            view.info = Info {
+                title: "Servidor de exemplo 1".into(),
+                about: "Você está jogando neste servidor.".into(),
+                facts: facts(&[("Endereço", "203.0.113.10:7757"), ("Jogadores", "3 de 32"), ("Ping", "41 ms"), ("Versão", "Compatível"), ("Senha", "Não")]),
+                apply_note: Some("Entrar em outro servidor fecha e reabre o jogo.".into()),
+                ..Default::default()
+            };
+        }
+        1 => {
+            view.rows = vec![
+                row("HUD do servidor (inferior)", Control::Switch(true), None),
+                row("Lista de jogadores (superior)", Control::Switch(false), None),
+                row("Nomes sobre os jogadores", step("150 m", 3, 6), None),
+                row("Tamanho da interface", step("100%", 2, 6), None),
+                row("Linhas do chat", step("7", 2, 5), None),
+                row("Linhas do chat ao digitar", step("12", 1, 5), None),
+                row("Ocultar HUD no menu de pausa", Control::Switch(true), Some("Reiniciar")),
+            ];
+            view.info = Info {
+                title: "HUD do servidor (inferior)".into(),
+                about: "Mostra ou oculta o painel na parte de baixo da tela com o nome do servidor, os jogadores e o ping.".into(),
+                options: vec![("Desativado".into(), false), ("Ativado".into(), true)],
+                default_label: Some("Padrão: Ativado".into()),
+                apply_note: Some("Passa a valer em um segundo.".into()),
+                ..Default::default()
+            };
+        }
+        _ => {
+            view.rows = vec![
+                row("Chat de voz", Control::Switch(true), None),
+                row("Modo de voz", step("Apertar para falar", 0, 3), None),
+                row("Volume das vozes", step("100%", 4, 8), None),
+                row("Ganho do microfone", step("100%", 2, 6), None),
+                row("Tecla para falar", step("N", 0, 5), None),
+                row("Tecla do chat", step("Enter", 0, 4), None),
+                row("Tecla da lista de jogadores", step("F3", 0, 4), None),
+                row("Tecla do menu do VI:MP", step("F2", 0, 3), None),
+            ];
+            view.info = Info {
+                title: "Chat de voz".into(),
+                about: "Desativado, você não ouve nem é ouvido.".into(),
+                options: vec![("Desativado".into(), false), ("Ativado".into(), true)],
+                default_label: Some("Padrão: Ativado".into()),
+                apply_note: Some("Passa a valer em um segundo.".into()),
+                ..Default::default()
+            };
+        }
+    }
+    view
 }
 
 /// DLSS frame generation picked in a session that did not load it.
@@ -369,7 +446,7 @@ fn settings(tab: usize) -> SettingsView {
     };
     SettingsView {
         from_pause: false,
-        mods: false,
+        screen: Screen::Settings,
         version: VERSION.into(),
         tabs: TABS.map(String::from).into(),
         tab,

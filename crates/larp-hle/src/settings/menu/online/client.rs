@@ -1,0 +1,388 @@
+//! `vimp.exe` and the loaded client: where they are, the server list, and the
+//! switch to another server. Everything slow runs on a thread of its own.
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use larp_overlay::settings::Status;
+
+use super::servers::{self, Server};
+use super::value;
+
+/// `vimp.exe` asks every server itself. It is given up on after this.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Inner {
+    list: Option<Vec<Server>>,
+    loading: bool,
+    joining: bool,
+    missing: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    inner: Mutex<Inner>,
+    generation: AtomicU64,
+    /// The screen was closed: a switch still being checked must not go on.
+    closed: AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Inner)) {
+        change(&mut self.lock());
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The panel's side of the worker threads.
+#[derive(Default)]
+pub(super) struct Link(Arc<Shared>);
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+    }
+}
+
+impl Link {
+    pub(super) fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take(&self) -> Option<Vec<Server>> {
+        self.0.lock().list.take()
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.0.lock().loading
+    }
+
+    pub(super) fn joining(&self) -> bool {
+        self.0.lock().joining
+    }
+
+    pub(super) fn launcher_missing(&self) -> bool {
+        self.0.lock().missing
+    }
+
+    pub(super) fn clear_error(&self) {
+        self.0.lock().error = None;
+    }
+
+    pub(super) fn status(&self) -> Option<Status> {
+        let inner = self.0.lock();
+        let working = if inner.joining {
+            Some("Verificando o servidor. O jogo será fechado e reaberto.")
+        } else if inner.loading {
+            Some("Atualizando a lista de servidores…")
+        } else {
+            None
+        };
+        match working {
+            Some(text) => Some(Status { text: text.into(), problem: false }),
+            None => inner.error.clone().map(|text| Status { text, problem: true }),
+        }
+    }
+
+    /// Reads the list again, unless it is being read.
+    pub(super) fn refresh(&self, ini: &str) {
+        let program = program(ini);
+        {
+            let mut inner = self.0.lock();
+            if inner.loading || inner.joining {
+                return;
+            }
+            inner.error = None;
+            inner.missing = program.is_none();
+            inner.loading = program.is_some();
+        }
+        self.0.generation.fetch_add(1, Ordering::Release);
+        let Some(program) = program else { return };
+        let shared = self.0.clone();
+        worker(&self.0, move || {
+            let result = run(&program, ["servers", "--public", "--tsv"].map(OsString::from).into());
+            let list = result.and_then(|(ok, text)| {
+                let mut list = servers::parse(&text);
+                if list.is_empty() && !ok {
+                    return Err(complaint(&text).unwrap_or("O VI:MP não conseguiu ler a lista de servidores.").into());
+                }
+                mark_current(&mut list, std::env::var("VIMP_SERVER").ok().as_deref());
+                Ok(list)
+            });
+            shared.update(|inner| {
+                inner.loading = false;
+                match list {
+                    Ok(list) => inner.list = Some(list),
+                    Err(why) => inner.error = Some(why),
+                }
+            });
+        });
+    }
+
+    /// Has `vimp.exe` check that it can start the game on `addr`, starts it
+    /// for real, then closes this game. It waits for this process to end.
+    pub(super) fn join(&self, addr: &str, ini: &str) {
+        let Some(program) = program(ini) else {
+            self.0.update(|inner| inner.error = Some("O vimp.exe não foi encontrado.".into()));
+            return;
+        };
+        let Ok(layer) = std::env::current_exe() else {
+            self.0.update(|inner| inner.error = Some("O executável do jogo não foi encontrado.".into()));
+            return;
+        };
+        let name = std::env::var("VIMP_NAME").ok().or_else(|| value(ini, "name").map(str::to_owned));
+        let game = crate::runtime::main_image().and_then(crate::runtime::image_path);
+        let mods = std::env::var_os("LARP_MODS_DIR").is_none_or(|v| v.is_empty()).then(|| mods_above(&layer)).flatten();
+        let args = play_args(addr, &layer, name.as_deref(), game.as_deref(), mods.as_deref(), std::process::id());
+        self.0.update(|inner| {
+            inner.error = None;
+            inner.joining = true;
+        });
+        let shared = self.0.clone();
+        worker(&self.0, move || {
+            let mut check = args.clone();
+            check.push("--dry-run".into());
+            let result = run(&program, check).and_then(|(ok, text)| {
+                if ok { Ok(()) } else {
+                    Err(complaint(&text).unwrap_or("O VI:MP não conseguiu preparar o jogo para este servidor.").to_owned())
+                }
+            });
+            // Backing out of the screen while it checks keeps the player here.
+            let result = if shared.closed.load(Ordering::Acquire) { Ok(false) } else {
+                result.and_then(|()| start(&program, &args)).map(|()| true)
+            };
+            match result {
+                Ok(true) => {
+                    tracing::info!("online: switching servers");
+                    crate::modules::lifecycle::end_title("switching servers", Box::new(|| {}));
+                }
+                Ok(false) => shared.update(|inner| inner.joining = false),
+                Err(why) => {
+                    tracing::warn!(%why, "online: could not switch servers");
+                    shared.update(|inner| {
+                        inner.joining = false;
+                        inner.error = Some(why);
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn worker(shared: &Shared, work: impl FnOnce() + Send + 'static) {
+    if std::thread::Builder::new().name("larp: online".into()).spawn(work).is_err() {
+        shared.update(|inner| {
+            inner.loading = false;
+            inner.joining = false;
+            inner.error = Some("O Windows não permitiu iniciar a consulta.".into());
+        });
+    }
+}
+
+fn play_args(addr: &str, layer: &Path, name: Option<&str>, game: Option<&Path>, mods: Option<&Path>, pid: u32) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["play".into(), addr.into(), "--larp".into(), layer.into()];
+    if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+        args.extend(["--name".into(), name.into()]);
+    }
+    if let Some(game) = game {
+        args.extend(["--game".into(), game.into()]);
+    }
+    if let Some(mods) = mods {
+        let mut set = OsString::from("LARP_MODS_DIR=");
+        set.push(mods);
+        args.extend(["--set".into(), set]);
+    }
+    args.extend(["--after-pid".into(), pid.to_string().into()]);
+    args
+}
+
+/// Where VI:MP installs its client for a program in `target\release` or
+/// `bin`: the `mods` one folder up, which our own search does not include.
+fn mods_above(layer: &Path) -> Option<PathBuf> {
+    let dir = layer.parent()?;
+    let up = dir.parent()?;
+    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    (is(dir, "bin") || is(dir, "release") && is(up, "target")).then(|| up.join("mods"))
+}
+
+/// VI:MP writes its own place in `vimp.ini` when it installs the client or
+/// starts a game. A game opened before that finds the launcher's copy.
+fn program(ini: &str) -> Option<PathBuf> {
+    let told = std::env::var("VIMP_NUI_HOST").ok().or_else(|| value(ini, "nui_host").map(str::to_owned));
+    let launcher = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join("AmericasLauncher").join("VI-MP").join("vimp.exe"));
+    told.filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().chain(launcher).find(|p| p.is_file())
+}
+
+/// The loaded client, else the first one a mod folder has.
+pub(super) fn installed() -> Option<PathBuf> {
+    loaded().or_else(|| super::super::mods::native_roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
+}
+
+#[cfg(windows)]
+fn loaded() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let name: Vec<u16> = "vimp.asi\0".encode_utf16().collect();
+    let mut path = [0u16; 1024];
+    // SAFETY: a NUL-terminated name, and a buffer of the length given. Mods
+    // stay loaded until the process ends.
+    let n = unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize
+    };
+    (n > 0 && n < path.len()).then(|| OsString::from_wide(&path[..n]).into())
+}
+
+#[cfg(not(windows))]
+fn loaded() -> Option<PathBuf> {
+    None
+}
+
+/// Whether this client reads `hud_badge` and `hud_players`.
+pub(super) fn has_hud_switches(asi: &Path) -> bool {
+    let Ok(data) = std::fs::read(asi) else { return false };
+    let has = |key: &[u8]| data.windows(key.len()).any(|w| w == key);
+    has(b"hud_badge") && has(b"hud_players")
+}
+
+fn command(program: &Path, args: &[impl AsRef<OsStr>], flags: u32) -> Command {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW | flags);
+    }
+    #[cfg(not(windows))]
+    let _ = flags;
+    command
+}
+
+/// What the program printed (errors last), and whether it succeeded.
+fn run(program: &Path, args: Vec<OsString>) -> Result<(bool, String), String> {
+    let mut child = command(program, &args, 0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("O vimp.exe não iniciou: {e}"))?;
+    // Both pipes are drained while it runs: a full one would stop it.
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.take(1 << 20).read_to_end(&mut data);
+            }
+            data
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let until = Instant::now() + ANSWER_WITHIN;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("O VI:MP demorou demais para responder.".into());
+            }
+        }
+    };
+    let mut text = String::new();
+    for pipe in [out, err] {
+        text.push_str(&String::from_utf8_lossy(&pipe.join().unwrap_or_default()));
+        text.push('\n');
+    }
+    Ok((status.success(), text))
+}
+
+/// Starts the program apart from this process, which is about to end.
+fn start(program: &Path, args: &[OsString]) -> Result<(), String> {
+    const NEW_GROUP: u32 = 0x200;
+    const BREAKAWAY: u32 = 0x0100_0000;
+    let spawn = |flags| command(program, args, flags).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    // A launcher's job object may forbid leaving it.
+    let mut child = spawn(NEW_GROUP | BREAKAWAY).or_else(|_| spawn(NEW_GROUP))
+        .map_err(|e| format!("O vimp.exe não iniciou: {e}"))?;
+    // It has to be waiting for us by now. If it ended, this game stays open.
+    std::thread::sleep(Duration::from_millis(1500));
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        _ => Err("O VI:MP fechou antes de iniciar o jogo.".into()),
+    }
+}
+
+/// The last line that says what went wrong ("vimp: ...").
+fn complaint(text: &str) -> Option<&str> {
+    text.lines().rev().find_map(|line| line.trim().strip_prefix("vimp: ")).filter(|why| !why.is_empty())
+}
+
+/// Marks the server this game was started on. It may be listed by name and
+/// joined by address, or the other way round.
+fn mark_current(list: &mut [Server], current: Option<&str>) {
+    use std::net::ToSocketAddrs;
+    let Some(current) = current.map(str::trim).filter(|c| !c.is_empty()) else { return };
+    if let Some(same) = list.iter_mut().find(|s| s.addr.eq_ignore_ascii_case(current)) {
+        same.here = true;
+        return;
+    }
+    let port = |addr: &str| addr.rsplit_once(':').map(|(_, port)| port.to_owned());
+    let resolve = |addr: &str| addr.to_socket_addrs().map(|a| a.collect::<Vec<_>>()).unwrap_or_default();
+    let ours = resolve(current);
+    if ours.is_empty() {
+        return;
+    }
+    let wanted = port(current);
+    if let Some(same) = list.iter_mut().filter(|s| port(&s.addr) == wanted).find(|s| resolve(&s.addr).iter().any(|a| ours.contains(a))) {
+        same.here = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_passes_what_vimp_needs() {
+        let args = play_args("203.0.113.1:7757", Path::new("gtakaliw.exe"), Some(" Alex "), Some(Path::new("game.exe")), Some(Path::new("mods")), 42);
+        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, [
+            "play", "203.0.113.1:7757", "--larp", "gtakaliw.exe", "--name", "Alex", "--game", "game.exe",
+            "--set", "LARP_MODS_DIR=mods", "--after-pid", "42",
+        ]);
+        assert!(!play_args("a:1", Path::new("x"), Some(" "), None, None, 1).contains(&"--name".into()));
+    }
+
+    #[test]
+    fn mods_folder_is_the_one_vimp_installs_to() {
+        let root = Path::new("root");
+        assert_eq!(mods_above(&root.join("target").join("release").join("x.exe")), Some(root.join("target").join("mods")));
+        assert_eq!(mods_above(&root.join("bin").join("x.exe")), Some(root.join("mods")));
+        assert_eq!(mods_above(&root.join("x.exe")), None);
+    }
+
+    #[test]
+    fn current_server_is_found_by_text_or_address() {
+        let mut list = servers::parse("public\tA\tlocalhost:7757\t1\tA\npublic\tB\t127.0.0.1:7758\t1\tB\n");
+        mark_current(&mut list, Some("127.0.0.1:7758"));
+        assert!(list.iter().find(|s| s.title() == "B").unwrap().here);
+        assert_eq!(list.iter().filter(|s| s.here).count(), 1);
+        mark_current(&mut list, None);
+        assert_eq!(complaint("ok\nvimp: no game found\r\n"), Some("no game found"));
+    }
+}

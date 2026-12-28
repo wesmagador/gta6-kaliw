@@ -12,7 +12,7 @@ pub(super) struct Hotkey {
     pub original: u8,
 }
 
-pub(super) fn value<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+pub(in crate::settings::menu) fn value<'a>(text: &'a str, field: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (k, v) = line.split([';', '#']).next()?.split_once('=')?;
         k.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case(field).then_some(v.trim())
@@ -63,7 +63,7 @@ pub(super) fn discover(root: &Path, stem: &str, kind: Kind) -> Option<Hotkey> {
     Some(Hotkey { path, field: field.into(), decimal, vk, original: vk })
 }
 
-fn modify(path: &Path, field: &str, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+pub(in crate::settings::menu) fn modify(path: &Path, field: &str, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
     let old = match fs::read_to_string(path) {
         Ok(s) if plain(path, false) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_none() => None,
@@ -71,13 +71,13 @@ fn modify(path: &Path, field: &str, before: Option<&str>, after: Option<&str>) -
     };
     let source = old.as_deref().unwrap_or_default();
     if value(source, field) != before {
-        return Err("Configuração alterada externamente. Reabra Mods.".into());
+        return Err("Configuração alterada externamente. Reabra esta tela.".into());
     }
     let mut updated = String::new();
     let mut matched = false;
     for line in source.split_inclusive('\n') {
         if let Some(text) = value(line, field) {
-            if matched { return Err("A mesma tecla está definida duas vezes no arquivo.".into()) }
+            if matched { return Err("A mesma opção está definida duas vezes no arquivo.".into()) }
             matched = true;
             if let Some(new) = after {
                 let start = line.find('=').unwrap() + 1;
