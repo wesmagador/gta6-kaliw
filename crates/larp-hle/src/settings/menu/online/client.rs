@@ -230,6 +230,11 @@ pub(super) fn installed() -> Option<PathBuf> {
     loaded().or_else(|| super::super::mods::native_roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
 }
 
+/// The folders looked in, for the player to read.
+pub(super) fn folders() -> Vec<String> {
+    super::super::mods::native_roots().iter().map(|dir| dir.display().to_string()).collect()
+}
+
 #[cfg(windows)]
 fn loaded() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;

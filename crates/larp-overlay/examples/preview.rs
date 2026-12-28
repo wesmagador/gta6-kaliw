@@ -154,6 +154,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (tab, name) in [(0, "servidores"), (1, "hud"), (2, "configuracoes")] {
         save(&format!("online-{name}"), online(tab).draw(&theme, scale))?;
     }
+    let mut locked = online(0);
+    locked.rows = vec![Row::Heading { title: "VI:MP NÃO ENCONTRADO".into(), note: None, major: true }];
+    locked.info = Info {
+        title: "VI:MP NÃO ENCONTRADO".into(),
+        notice: Some("O modo online está bloqueado.".into()),
+        about: "O vimp.asi não está na pasta mods. Instale o VI:MP nela e atualize esta tela. Se o jogo já estava aberto, reinicie-o para carregar o mod.".into(),
+        footnote: Some("Pastas verificadas: mods".into()),
+        ..Default::default()
+    };
+    save("online-bloqueado", locked.draw(&theme, scale))?;
     let mut ps = settings(1);
     ps.prompt = InputPrompt::PlayStation;
     save("f10-controles-ps", ps.draw(&theme, scale))?;

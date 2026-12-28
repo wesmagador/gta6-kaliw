@@ -28,6 +28,8 @@ pub(in crate::settings) struct Panel {
     pub page: usize,
     selected: [usize; TABS.len()],
     scroll: [f32; TABS.len()],
+    /// A mods folder has VI:MP's client. Without it the whole screen is locked.
+    found: bool,
     ini: Option<PathBuf>,
     /// The text of `ini` at the last read, shown by the rows.
     text: String,
@@ -41,15 +43,23 @@ pub(in crate::settings) struct Panel {
 
 impl Panel {
     pub(in crate::settings::menu) fn open() -> Self {
-        let asi = client::installed();
-        let mut panel = Self {
-            hud: asi.as_deref().is_some_and(client::has_hud_switches),
-            ini: asi.map(|p| p.with_file_name("vimp.ini")).filter(|p| p.is_file()),
-            ..Default::default()
-        };
-        panel.reload();
-        panel.link.refresh(&panel.text);
+        let mut panel = Self::default();
+        panel.detect(client::installed());
         panel
+    }
+
+    /// Unlocks the screen for the client at `asi`, or locks it.
+    fn detect(&mut self, asi: Option<PathBuf>) {
+        self.found = asi.is_some();
+        self.hud = asi.as_deref().is_some_and(client::has_hud_switches);
+        self.ini = asi.map(|p| p.with_file_name("vimp.ini")).filter(|p| p.is_file());
+        self.armed = None;
+        self.reload();
+        if self.found {
+            self.link.refresh(&self.text);
+        } else {
+            self.servers.clear();
+        }
     }
 
     fn reload(&mut self) {
@@ -65,7 +75,13 @@ impl Panel {
     }
 
     pub(in crate::settings::menu) fn count(&self) -> usize {
-        if self.page == 0 { self.servers.len() } else { self.fields().len() }
+        if !self.found {
+            0
+        } else if self.page == 0 {
+            self.servers.len()
+        } else {
+            self.fields().len()
+        }
     }
 
     pub(in crate::settings::menu) fn selected(&self) -> usize {
@@ -91,7 +107,8 @@ impl Panel {
             return expired;
         }
         self.seen = generation;
-        if let Some(list) = self.link.take() {
+        // A list still being read when the client went away is not shown.
+        if let Some(list) = self.link.take().filter(|_| self.found) {
             // The list is sorted again on every read. Stay on the same server.
             let addr = self.servers.get(self.selected[0]).map(|s| s.addr.clone());
             self.servers = list;
@@ -118,6 +135,8 @@ impl Panel {
                 self.link.clear_error();
             }
             Action::Scroll(to) => self.set_scroll(to),
+            // Looks again: VI:MP may have been put there since.
+            Action::Reset if self.count() == 0 => self.detect(client::installed()),
             _ if self.page == 0 => return self.server_action(action, now),
             Action::Press | Action::Step(_) | Action::Reset | Action::PickChoice(_) => return self.field_action(action),
             _ => {}
@@ -185,6 +204,9 @@ impl Panel {
     }
 
     pub(in crate::settings::menu) fn content(&self) -> (Vec<Row>, Info) {
+        if !self.found {
+            return missing(client::folders());
+        }
         if self.page == 0 { self.server_content() } else { self.field_content() }
     }
 
@@ -193,7 +215,7 @@ impl Panel {
             let (title, about) = if self.link.loading() {
                 ("BUSCANDO SERVIDORES", "Consultando os servidores salvos e a lista pública do VI:MP.")
             } else if self.link.launcher_missing() {
-                ("VI:MP NÃO ENCONTRADO", "Instale o VI:MP para jogar online. Depois, reabra esta tela.")
+                ("VIMP.EXE NÃO ENCONTRADO", "O mod está na pasta mods, mas o programa que lista os servidores não. Instale o VI:MP e atualize esta tela.")
             } else {
                 ("NENHUM SERVIDOR", "Nenhum servidor respondeu. Verifique sua conexão e atualize a lista.")
             };
@@ -242,8 +264,8 @@ impl Panel {
 
     fn field_content(&self) -> (Vec<Row>, Info) {
         let Some(current) = self.fields().get(self.selected()) else {
-            let title = "VI:MP NÃO ENCONTRADO";
-            let about = "Estas opções ficam no arquivo de configuração do VI:MP. Instale o VI:MP e reabra esta tela.";
+            let title = "VIMP.INI NÃO ENCONTRADO";
+            let about = "Estas opções ficam no arquivo vimp.ini, ao lado do vimp.asi. Reinstale o VI:MP e atualize esta tela.";
             return (vec![heading(title)], Info { title: title.into(), about: about.into(), ..Default::default() });
         };
         let missing = |f: &Field| f.own_hud && !self.hud;
@@ -283,8 +305,21 @@ impl Panel {
 
     #[cfg(test)]
     pub(in crate::settings::menu) fn sample() -> Self {
-        Self { servers: servers::parse(servers::SAMPLE), ..Default::default() }
+        Self { found: true, servers: servers::parse(servers::SAMPLE), ..Default::default() }
     }
+}
+
+/// The locked screen: no mods folder has VI:MP.
+fn missing(folders: Vec<String>) -> (Vec<Row>, Info) {
+    let title = "VI:MP NÃO ENCONTRADO";
+    let info = Info {
+        title: title.into(),
+        notice: Some("O modo online está bloqueado.".into()),
+        about: "O vimp.asi não está na pasta mods. Instale o VI:MP nela e atualize esta tela. Se o jogo já estava aberto, reinicie-o para carregar o mod.".into(),
+        footnote: (!folders.is_empty()).then(|| format!("Pastas verificadas: {}", folders.join(" · "))),
+        ..Default::default()
+    };
+    (vec![heading(title)], info)
 }
 
 fn heading(title: &str) -> Row {
@@ -342,6 +377,28 @@ mod tests {
         let f1 = fields::SETTINGS[row].choices().iter().position(|c| c.0 == "F1").unwrap();
         assert!(panel.action(Action::PickChoice(f1), now).is_err());
         assert_eq!(value(&panel.text, "players_key"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn without_the_client_every_tab_is_locked_until_it_is_found() {
+        let mut panel = Panel::sample();
+        let now = Instant::now();
+        panel.detect(None);
+        for page in 0..TABS.len() {
+            panel.action(Action::Tab(page), now).unwrap();
+            assert_eq!(panel.count(), 0);
+            let (rows, info) = panel.content();
+            assert!(matches!(&rows[..], [Row::Heading { title, .. }] if title == "VI:MP NÃO ENCONTRADO"));
+            assert!(info.notice.is_some());
+            assert_eq!(panel.action(Action::Press, now), Ok(None));
+        }
+        assert!(!panel.link.loading() && !panel.link.joining());
+        let (dir, mut panel) = with_ini("found", "[vimp]\n");
+        std::fs::write(dir.join("vimp.asi"), "hud_badge hud_players").unwrap();
+        panel.detect(Some(dir.join("vimp.asi")));
+        panel.action(Action::Tab(1), now).unwrap();
+        assert!(panel.found && panel.hud && panel.count() > 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

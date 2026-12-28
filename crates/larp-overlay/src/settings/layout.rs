@@ -470,6 +470,14 @@ pub(super) fn footer_items(view: &SettingsView) -> Vec<FooterItem> {
             (Target::CancelReset, "NÃO", FooterKey::Back),
         ]
     } else if view.screen == Screen::Online {
+        // Nothing to pick: VI:MP is missing, or no server answered.
+        if !view.rows.iter().any(|row| matches!(row, Row::Setting(_))) {
+            return place_footer(view, vec![
+                (Target::Reset, "ATUALIZAR", FooterKey::Reset),
+                (Target::NextTab, "TROCAR ABA", FooterKey::Tab),
+                (Target::Close, "VOLTAR", FooterKey::Back),
+            ]);
+        }
         let servers = view.tab == 0;
         vec![
             (Target::Reset, if servers { "ATUALIZAR" } else { "RESTAURAR PADRÃO" }, FooterKey::Reset),
@@ -497,6 +505,10 @@ pub(super) fn footer_items(view: &SettingsView) -> Vec<FooterItem> {
             (Target::Close, "VOLTAR", FooterKey::Back),
         ]
     };
+    place_footer(view, entries)
+}
+
+fn place_footer(view: &SettingsView, entries: Vec<(Target, &'static str, FooterKey)>) -> Vec<FooterItem> {
     let mut out = Vec::with_capacity(entries.len());
     let mut right = FOOT_RIGHT;
     for (target, label, key) in entries.into_iter().rev() {
