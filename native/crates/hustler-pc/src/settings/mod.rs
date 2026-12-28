@@ -9,6 +9,7 @@
 //! wins over it.
 mod before;
 mod file;
+mod hdr_step;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -109,6 +110,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
         Target::OutputSize { .. } if word == "auto" => crate::system::window::first_screen().map(|(w, h)| listed(w, h)).map(|(w, h)| size(w, h)),
+        Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         Target::DisplayMode => match word.as_str() {
             "windowed" | "window" | "0" => Some(0.0),
@@ -289,6 +291,8 @@ fn tell(o: &Opt) {
         Target::Upscaler => dlss::choose(value),
         Target::UpscalerScale => dlss::choose_scale(value),
         Target::Reflex => streamline::hold_back(value),
+        Target::Hdr => crate::render::hdr::choose(value),
+        Target::HdrPaperWhite => crate::render::hdr::choose_white(value),
         _ => {}
     }
 }
@@ -378,7 +382,7 @@ fn idle(of: &Setting) -> bool {
     }
     let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
-    later.contains(&of.target) || matches!(of.target, FrameGenerator | Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
+    later.contains(&of.target) || matches!(of.target, FrameGenerator) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -551,6 +555,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             interface(block, (w, h));
             ours.push(format!("the picture is {w}x{h}"));
         }
+        hdr_step::applying(block);
     }
     first.then(|| ours.join(", "))
 }
@@ -633,48 +638,70 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
-    if CHANGED.load(Acquire)
-        && crate::render::pictures_given_up() < GIVEN_UP
+    if crate::render::pictures_given_up() < GIVEN_UP
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
         // SAFETY: the engine's keeper of its settings, on the thread that looks after them.
-        unsafe { hand_over(manager, m) };
+        unsafe {
+            if CHANGED.load(Acquire) {
+                hand_over(manager, m);
+            } else {
+                hdr_step::frame(manager, m);
+            }
+        }
     }
     // SAFETY: the engine's function, with its own argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(ASKED.load(Relaxed)) };
     original(manager)
 }
 
+/// A copy of what is current; nothing: the keeper is still at the change before. (With the next frame, then.)
+///
+/// # Safety
+/// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
+unsafe fn current(manager: usize, m: &SettingsManager) -> Option<Vec<u128>> {
+    // SAFETY: by contract.
+    let waits = [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0);
+    if waits {
+        return None;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    // SAFETY: as many bytes on both sides; the copy is ours alone.
+    unsafe { std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, copy.as_mut_ptr().cast::<u8>(), BLOCK_SIZE) };
+    Some(copy)
+}
+
+/// Gives the keeper other settings. Whether they are others.
+///
+/// # Safety
+/// As for [`current`]; `block` is as large as the engine's.
+unsafe fn give(manager: usize, m: &SettingsManager, block: Block) -> bool {
+    // SAFETY: the function in the keeper's own table; it copies the block.
+    unsafe {
+        let table = (manager as *const usize).read();
+        let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
+        take(manager, block.0) & 1 != 0
+    }
+}
+
 /// # Safety
 /// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
 unsafe fn hand_over(manager: usize, m: &SettingsManager) {
     // SAFETY: by contract.
-    let waits = [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0);
-    if waits {
-        // (It is still at the change before: with the next frame, then.)
-        return;
-    }
-    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
-    let block = copy.as_mut_ptr().cast::<u8>();
+    let Some(mut copy) = (unsafe { current(manager, m) }) else { return };
+    let block = Block(copy.as_mut_ptr().cast());
     let given = {
         let mut guard = state();
         let Some(s) = guard.as_mut() else { return };
         CHANGED.store(false, Relaxed);
-        // SAFETY: as many bytes on both sides; the copy is ours alone.
-        unsafe {
-            std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
-            changing(s, Block(block))
-        }
+        // SAFETY: the copy is ours alone.
+        unsafe { changing(s, block) }
     };
     if given.is_empty() {
         return;
     }
-    // SAFETY: the function in the keeper's own table; it copies the block.
-    let took = unsafe {
-        let table = (manager as *const usize).read();
-        let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
-        take(manager, block) & 1 != 0
-    };
+    // SAFETY: by contract.
+    let took = unsafe { give(manager, m, block) };
     tracing::info!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
 }
 
@@ -761,6 +788,9 @@ mod tests {
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
             ("hdr", "true", Some(1.0)),
+            ("hdr_paper_white", "203", Some(203.0)),
+            ("hdr_paper_white", "9000", Some(500.0)),
+            ("hdr_paper_white", "bright", None),
             ("live_vsync", "1", Some(1.0)),
             ("live_vsync", "true", Some(1.0)),
             ("live_vsync", "0", Some(0.0)),
@@ -779,7 +809,7 @@ mod tests {
     fn the_log_names_what_cannot_be_done_yet() {
         let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
-        let mut want = vec!["reflex", "hdr", "frame_generation", "frame_generator", "ray_reconstruction"];
+        let mut want = vec!["reflex", "frame_generation", "frame_generator", "ray_reconstruction"];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
     }
@@ -931,8 +961,8 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["reflex", "upscaler", "upscaler_mode", "ray_reconstruction", "neural_rendering", "frame_generation", "hdr", "sync_interval"];
-        assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
+        let nothing = ["reflex", "upscaler", "upscaler_mode", "ray_reconstruction", "neural_rendering", "frame_generation", "sync_interval"];
+        assert!(nothing.iter().all(|key| hidden.contains(key)) && ["dark_edges", "hdr", "hdr_paper_white"].iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
     }
 }

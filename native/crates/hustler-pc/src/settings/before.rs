@@ -54,10 +54,6 @@ pub(super) const LATER: &[&str] = &[
     "dlss_nr_model",
     "dlss_nr_automask",
     // (Kaliw's.)
-    "hdr_peak_brightness",
-    "hdr_black_level",
-    "hdr_brightness",
-    "hdr_paper_white",
     "frame_warp_reach",
     "rain_fix",
     "left_stick_sensitivity",

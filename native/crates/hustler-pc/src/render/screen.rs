@@ -23,7 +23,7 @@ use windows::core::{BOOL, Interface};
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{framegen, frames, pictures, reflex, streamline};
+use super::{framegen, frames, hdr, pictures, reflex, streamline};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -150,7 +150,7 @@ impl Screen {
     pub(crate) fn line(&self) -> String {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
-            let white = if c.white > 0.0 { format!(", in HDR with white at {} nits", c.white) } else { String::new() };
+            let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
         format!(
@@ -227,6 +227,7 @@ impl State {
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
         let (buffer, view) = &chain.targets[turn];
         let panes = (self.over)(size);
+        let white = chain.white();
         let number = reflex::present();
         let inputs = framegen::take();
         // (Without an interface the picture is as good as one without it.)
@@ -240,19 +241,19 @@ impl State {
             if let Some((bare, view)) = &bare {
                 framegen::Bare::begins(&list, bare);
                 let under = Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT };
-                self.pass.draw(&self.device, &list, n as u32, *view, size, format, &Laid { under, over: None, white: chain.white })?;
+                self.pass.draw(&self.device, &list, n as u32, *view, size, format, &Laid { under, over: None, white })?;
                 framegen::Bare::ends(&list, bare);
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white,
+                white,
             };
             self.pass.draw(&self.device, &list, n as u32, *view, size, format, &laid)?;
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
+                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, white));
                 // (The picture is shown without it, then.)
                 if let Err(why) = laid {
                     note(&mut self.whys, format!("a panel: {why}"));
@@ -276,7 +277,7 @@ impl State {
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle(&self.queue)?;
-            let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
+            let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white };
             self.shots.take(frame, shot);
         }
         framegen::present(number, inputs, bare.map(|(bare, _)| bare), size, BUFFERS);
@@ -583,11 +584,16 @@ struct Chain {
     tears: bool,
     views: ID3D12DescriptorHeap,
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
-    /// As [`Laid::white`].
-    white: f32,
+    /// It shows a picture for a screen in HDR.
+    bright: bool,
 }
 
 impl Chain {
+    /// As [`Laid::white`].
+    fn white(&self) -> f32 {
+        if self.bright { hdr::white() } else { 0.0 }
+    }
+
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         // SAFETY: plain creations for a window of this process.
@@ -626,8 +632,9 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), bright: false }
         };
+        chain.bright = hdr::tell(&chain.swap, format);
         chain.take(device)?;
         window::shows(window, size);
         tracing::info!(
@@ -666,6 +673,7 @@ impl Chain {
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
         self.format = format;
+        self.bright = hdr::tell(&self.swap, format);
         self.take(device)?;
         self.size = size;
         window::shows(self.window, size);

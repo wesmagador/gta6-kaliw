@@ -79,6 +79,8 @@ pub enum Target {
     VSync,
     /// Pictures in even steps where the title cannot keep its rate: 0 off, 1 on (default).
     FramePacing,
+    /// How bright the interface's white is on a screen in HDR, in nits.
+    HdrPaperWhite,
     /// This renderer itself: 0 the next start is Kaliw's normal renderer's, 1 this one's.
     NativeRenderer,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
@@ -123,6 +125,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::FramePacing | Target::NativeRenderer => Some("on"),
             Target::VSync | Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
         }
@@ -153,6 +156,7 @@ impl Target {
             | Target::FramePacing
             | Target::NativeRenderer
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
@@ -403,6 +407,20 @@ const PANEL_SCALES: &[Choice] = &[
     c("250%", 2.5),
 ];
 
+/// Nits for the title's HDR peak brightness.
+const HDR_PEAKS: &[Choice] = degrees![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = degrees![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = degrees![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
+/// Where the title's settings have their HDR black level (hdrBlackLevels), a u32 from 0 to 100.
+pub const HDR_BLACK_LEVEL: usize = 0x488;
+
 /// The F9 overlay's corner.
 const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
 
@@ -526,6 +544,48 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
+    },
+    // (The next four are Kaliw's, with the same keys: hdrPeakBrightness, hdrBlackLevels and hdrIntensity of the title's settings.xml, whose
+    // effect was measured there, and how bright the interface is.)
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.",
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        target: field(HDR_BLACK_LEVEL, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, the game's menus and the F9 and F10 panels in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "frame_rate",
