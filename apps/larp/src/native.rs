@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use larp_hle::settings::startup;
 
 mod window;
-pub use window::tell;
+pub use window::{ask, tell};
 
 /// What the last start of it said, beside its programs. The launcher's log is
 /// written anew by the next start, with the normal renderer too.
@@ -512,9 +512,11 @@ pub fn play(run: &Run) {
         give_up(&format!("A cópia de segurança dos seus saves falhou: {e}"));
         return;
     }
+    let playing = crate::steam::playing(run.settings, run.exe.parent().unwrap_or(Path::new(".")));
     let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
     tracing::info!(?command, "native renderer: starting");
     let end = follow(command, true).unwrap_or_else(|e| End::Failed(e.to_string()));
+    drop(playing);
     note(&format!("fim: {end:?}"));
     tracing::info!(?end, "native renderer: ended");
     match end {

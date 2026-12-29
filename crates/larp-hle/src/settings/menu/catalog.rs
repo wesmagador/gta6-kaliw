@@ -259,6 +259,8 @@ options! {
         "allow_tearing" => row("Permitir tearing",
             "Mostra o quadro assim que fica pronto, com menos latência. Não tem efeito com VSync ligado."),
         "skip_intro" => row("Pular introdução", "Pula os vídeos de abertura e vai direto para a tela inicial."),
+        "steam_status" => row("Status no Steam",
+            "O Steam mostra que você está jogando Grand Theft Auto VI. Vale a partir do próximo início."),
     }
     WORLD_FIXES("MUNDO E STREAMING") {
         "weather_fix" => row("Correção do clima", "Instala as correções das tabelas de clima do jogo."),

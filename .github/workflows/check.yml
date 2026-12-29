@@ -155,6 +155,13 @@ jobs:
           # It has saves of its own, which begin with the launcher's, and its own online settings.
           if (-not (Test-Path "$new\one") -or -not (Test-Path "$old\one")) { throw 'The saves were not copied.' }
           if ((Get-Content "$env:LOCALAPPDATA\gta6\online\vimp.ini") -ne 'mine') { throw 'The online settings were not copied.' }
+          # Started by Steam while a game runs, it waits for its end and no more.
+          $running = New-Object Threading.Mutex $true, 'Local\gta6-playing'
+          $waits = Start-Process "$home6\GTA6.exe" 'steam' -PassThru
+          if ($waits.WaitForExit(5000)) { throw 'What Steam started did not wait for the game.' }
+          $running.ReleaseMutex(); $running.Dispose()
+          if (-not $waits.WaitForExit(20000)) { $waits.Kill(); throw 'What Steam started did not end with the game.' }
+          if ((Get-Content "$home6\GTA6.log" -Raw) -ne $said) { throw 'It began a game of its own.' }
           # The title is no program, so both starts ended with an error.
           exit 0
       - name: Load the online client for a game on a server

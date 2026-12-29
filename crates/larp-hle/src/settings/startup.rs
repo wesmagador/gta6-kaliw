@@ -47,6 +47,7 @@ pub(super) const EXTRA: &[Setting] = &[
     option("weather_fix", "Weather fix", "Installs the fixes for the game's weather tables.", SWITCH),
     option("fix_road_loading", "Fix road loading", "Reads the world with six storage workers.", SWITCH),
     option("skip_intro", "Skip intro", "Goes past the opening videos to the start screen.", SWITCH),
+    option("steam_status", "Steam status", "Steam shows that you play Grand Theft Auto VI.", SWITCH),
     option("stream_budget", "Stream budget (MB)",
         "Target for streamed textures and geometry. auto goes by the card's memory.",
         megabytes!(1024, 1536, 2048, 2560, 3072, 3400, 4096, 5120, 6144, 8192)),
@@ -176,6 +177,7 @@ fn launched(var: impl Fn(&str) -> String, given: &Arguments) -> BTreeMap<&'stati
     let mut all: BTreeMap<_, _> =
         VARIABLES.iter().map(|v| (v.key, f64::from(u8::from((v.is_on)(&var(v.name)))))).collect();
     all.insert("skip_intro", f64::from(u8::from(given.title.iter().any(|arg| arg == SKIP_INTRO))));
+    all.insert("steam_status", 1.0);
     all.insert("stream_budget", given.stream_budget.unwrap_or(0) as f64);
     all
 }
@@ -252,6 +254,15 @@ pub fn written(path: &Path, key: &str) -> Option<String> {
     file::File::parse(&text).entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned())
 }
 
+/// Writes one of these options into the settings file, for a run whose menu
+/// is not there yet.
+pub fn choose(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let def = EXTRA.iter().find(|def| def.key == key && parse(def, value).is_some());
+    let def = def.ok_or_else(|| std::io::Error::other(format!("{key} = {value} is no option of the start")))?;
+    let mut file = file::File::parse(&read_settings(path)?.unwrap_or_else(file::default_text));
+    super::save_choice(path, &mut file, def, value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +279,7 @@ mod tests {
     fn every_option_has_one_way_to_the_program() {
         for def in EXTRA {
             let variables = VARIABLES.iter().filter(|v| v.key == def.key).count();
-            let elsewhere = ["skip_intro", "stream_budget"].contains(&def.key);
+            let elsewhere = ["skip_intro", "steam_status", "stream_budget"].contains(&def.key);
             assert_eq!(variables + usize::from(elsewhere), 1, "{}", def.key);
             assert_eq!((def.target, def.env), (Target::Startup, None));
             assert!(matches!(def.when, When::Start(_)));
@@ -373,10 +384,20 @@ mod tests {
         let env = |name: &str| if name == "LARP_VSYNC" { "1".to_owned() } else { String::new() };
         let all = launched(env, &Arguments { stream_budget: Some(3400), title: vec!["-skipToIIS".into()] });
         assert_eq!(all.len(), EXTRA.len());
-        let on = ["ray_tracing", "async_compute", "vsync", "allow_tearing", "skip_intro"];
+        let on = ["ray_tracing", "async_compute", "vsync", "allow_tearing", "skip_intro", "steam_status"];
         for def in EXTRA.iter().filter(|def| def.key != "stream_budget") {
             assert_eq!(all[def.key], f64::from(u8::from(on.contains(&def.key))), "{}", def.key);
         }
         assert_eq!(all["stream_budget"], 3400.0);
+    }
+
+    #[test]
+    fn one_option_is_written_without_the_menu() {
+        let path = std::env::temp_dir().join(format!("kaliw-startup-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nsteam_status = on\n; keep\nvsync = on\n").unwrap();
+        choose(&path, "steam_status", "off").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[picture]\nsteam_status = off\n; keep\nvsync = on\n");
+        assert!(choose(&path, "steam_status", "maybe").is_err() && choose(&path, "gamma", "1").is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

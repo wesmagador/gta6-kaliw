@@ -83,6 +83,8 @@ pub enum Target {
     HdrPaperWhite,
     /// The opening videos at the next start: 0 they play, 1 they are left out. Kaliw does it.
     SkipIntro,
+    /// Steam shows the game from the next start on: 0 no, 1 yes. Kaliw does it.
+    SteamStatus,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -125,7 +127,7 @@ impl Target {
             // (The blur of what is out of focus flickers with programs made from source: `ScreenEffect::by_default`.)
             Target::ScreenEffect(effect) => Some(if effect.by_default() { "on" } else { "off" }),
             Target::DisplayMode => Some("borderless"),
-            Target::FramePacing => Some("on"),
+            Target::FramePacing | Target::SteamStatus => Some("on"),
             Target::SkipIntro => Some("the launcher's"),
             Target::VSync | Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
@@ -159,6 +161,7 @@ impl Target {
             | Target::VSync
             | Target::FramePacing
             | Target::SkipIntro
+            | Target::SteamStatus
             | Target::Hdr
             | Target::HdrPaperWhite
             | Target::CrowdDensity
@@ -507,6 +510,17 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::SkipIntro,
         choices: SWITCH,
         when: When::Start("the videos play before anything else"),
+        env: None,
+    },
+    Setting {
+        // (Kaliw's too, as above.)
+        key: "steam_status",
+        page: Page::Picture,
+        label: "Steam status",
+        about: "Steam shows that you play Grand Theft Auto VI.",
+        target: Target::SteamStatus,
+        choices: SWITCH,
+        when: When::Start("Steam is told when the game starts"),
         env: None,
     },
     Setting {

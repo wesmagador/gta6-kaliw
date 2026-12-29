@@ -21,6 +21,7 @@ mod rain;
 mod record_room;
 mod run;
 mod shader;
+mod steam;
 mod subrender;
 mod shader_manifest;
 mod translate;
@@ -291,6 +292,9 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    if steam::waited() {
+        return Ok(());
+    }
     let began = game_folder::Began::now();
     // SAFETY: nothing ran before this, so no thread of ours is there yet.
     let switches = unsafe { envfile::apply() };

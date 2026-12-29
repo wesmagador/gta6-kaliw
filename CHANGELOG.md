@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - Steam shows the game
+
+**Keep your shader cache.** No shader changes.
+
+- While the game runs, Steam shows that the player plays Grand Theft Auto VI, as a game from outside its shop. Every start asks Steam to start the copy in `x64` with the argument `steam`, which only waits for the running game's end. The option is `steam_status` (**Status no Steam**), on by default.
+- The first start asks before it adds the game to the player's Steam library. Steam reads that list only when it starts, so it is closed and opened again once. The earlier list is kept beside it, and a list that is not understood is left alone. Steam's overlay is off for this entry.
+- Not tested with Steam yet.
+
 ## GTAKaliw - No GTA6.exe beside the title
 
 **Keep your shader cache.** No shader changes.

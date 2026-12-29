@@ -519,12 +519,12 @@ fn online(bundle: &Path, home: Option<&Path>, copy: bool, folders: &[PathBuf]) -
 }
 
 /// The whole command line of a start from the title's folder, without a launcher: this program in `x64` and with no
-/// arguments. Sets the switches of the launcher's last start that the environment does not.
+/// arguments, or the one Steam starts it with. Sets the switches of the launcher's last start that the environment does not.
 ///
 /// # Safety
 /// No other thread reads or writes the environment.
 pub unsafe fn alone() -> Option<Vec<OsString>> {
-    if std::env::args_os().len() > 1 {
+    if std::env::args_os().skip(1).any(|a| a != "steam") || std::env::args_os().len() > 2 {
         return None;
     }
     let (me, game) = (std::env::current_exe().ok()?, own_game()?);

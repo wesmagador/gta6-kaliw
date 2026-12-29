@@ -32,6 +32,10 @@ pub fn tell(text: &str) {
     message(text, MB_OK | MB_ICONINFORMATION);
 }
 
+pub fn ask(text: &str) -> bool {
+    message(text, MB_YESNO | MB_ICONQUESTION) == IDYES
+}
+
 /// What it is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
