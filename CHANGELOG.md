@@ -1,5 +1,12 @@
 # Changelog
 
+## GTAKaliw - 3x to 6x at once on an RTX 40
+
+**Keep your shader cache.** No shader changes.
+
+- On an RTX 40 every start loads the MFG Unlocker, so 3x to 6x chosen in the menu count at once. It was loaded only when 3x or more was chosen before the start: the menu took 3x, and 2x went on until the next one. `LARP_MFG_UNLOCKER=0` leaves it out.
+- Not tested on a card yet.
+
 ## GTAKaliw - Steam shows the game
 
 **Keep your shader cache.** No shader changes.

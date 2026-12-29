@@ -113,7 +113,8 @@ fn windows_build() -> u32 {
 }
 
 /// The maker of the card Windows names first for games.
-fn card_vendor() -> Option<u32> {
+/// The vendor's number and the card's own.
+fn card() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
     };
@@ -122,8 +123,14 @@ fn card_vendor() -> Option<u32> {
         let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
         let adapter: IDXGIAdapter1 =
             factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
-        Some(adapter.GetDesc1().ok()?.VendorId)
+        let about = adapter.GetDesc1().ok()?;
+        Some((about.VendorId, about.DeviceId))
     }
+}
+
+/// The chips of the RTX 40, AD102 to AD107.
+fn rtx_40(card: Option<(u32, u32)>) -> bool {
+    matches!(card, Some((NVIDIA, 0x2600..=0x28ff)))
 }
 
 /// How far the starter is, by one line of its output.
@@ -248,7 +255,8 @@ impl Job {
     }
 }
 
-fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> Command {
+fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, card: Option<(u32, u32)>) -> Command {
+    let nvidia = card.is_some_and(|(vendor, _)| vendor == NVIDIA);
     let mut child = Command::new(starter);
     child.arg("play").arg(run.exe.parent().unwrap_or(Path::new("."))).arg("--hosted");
     if nvidia {
@@ -277,7 +285,7 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
         // to be started so again on another server.
         child.env("KALIW_EXE", exe).env("KALIW_PID", std::process::id().to_string()).env("KALIW_ENV", began_with());
     }
-    if nvidia && let Some(unlocker) = unlocker(run.settings) {
+    if nvidia && let Some(unlocker) = unlocker(run.settings, rtx_40(card)) {
         child.env("KALIW_FG_HELPER", unlocker);
     }
     let (folders, vise) = crate::mods::for_native();
@@ -291,16 +299,17 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
     child
 }
 
-/// The MFG Unlocker, for a start with DLSS frame generation of 3x or more: an RTX 40 has 2x without it.
+/// The MFG Unlocker, without which an RTX 40 has 2x and no more. It has to be there before Streamline, so such a card has
+/// it from every start on, and 3x to 6x count at once in the menu. Another card has it when 3x or more was chosen before.
 /// `LARP_MFG_UNLOCKER` names another one, or `0` for none, as in the normal renderer.
-fn unlocker(settings: &Path) -> Option<PathBuf> {
+fn unlocker(settings: &Path, always: bool) -> Option<PathBuf> {
     let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     if let Some(named) = var("LARP_MFG_UNLOCKER") {
         let none = ["0", "off", "false", "none"].iter().any(|no| named.eq_ignore_ascii_case(no));
         return (!none).then(|| std::path::absolute(named).ok()).flatten();
     }
-    let rate = var("LARP_FRAME_GENERATION").or_else(|| startup::written(settings, "frame_generation"))?;
-    if !over_twice(&rate) {
+    let rate = || var("LARP_FRAME_GENERATION").or_else(|| startup::written(settings, "frame_generation"));
+    if !always && !rate().is_some_and(|rate| over_twice(&rate)) {
         return None;
     }
     let file = std::env::current_exe().ok()?.with_file_name("mfg").join("MFGUnlocker.dll");
@@ -489,7 +498,8 @@ pub fn play(run: &Run) {
         return;
     };
     begin_log(&starter);
-    let vendor = card_vendor();
+    let card = card();
+    let vendor = card.map(|(vendor, _)| vendor);
     let any_radeon = std::env::var(ANY_RADEON).is_ok_and(|v| v.trim() == "1");
     let build = windows_build();
     note(&format!("Kaliw {}, Windows {build}, placa {vendor:x?}", env!("CARGO_PKG_VERSION")));
@@ -513,7 +523,7 @@ pub fn play(run: &Run) {
         return;
     }
     let playing = crate::steam::playing(run.settings, run.exe.parent().unwrap_or(Path::new(".")));
-    let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
+    let command = command(&starter, run, &cfg, card);
     tracing::info!(?command, "native renderer: starting");
     let end = follow(command, true).unwrap_or_else(|e| End::Failed(e.to_string()));
     drop(playing);
@@ -549,6 +559,15 @@ mod tests {
         for (rate, wants) in [("off", false), ("0", false), ("2x", false), ("3x", true), ("6x", true), ("6", true), ("60", false), ("default", false)] {
             assert_eq!(over_twice(rate), wants, "{rate}");
         }
+    }
+
+    #[test]
+    fn an_rtx_40_is_known_by_its_chip() {
+        // 4060, 4090 and 4050 for laptops; 5090, 3090, and another vendor's.
+        for id in [0x2882, 0x2684, 0x28a1] {
+            assert!(rtx_40(Some((NVIDIA, id))), "{id:x}");
+        }
+        assert!(![Some((NVIDIA, 0x2b85)), Some((NVIDIA, 0x2204)), Some((AMD, 0x2882)), None].into_iter().any(rtx_40));
     }
 
     #[test]
@@ -597,7 +616,7 @@ mod tests {
         let cfg = larp_core::Config { data_dir: dir.join("data"), cache_dir: dir.join("cache"), ..Default::default() };
         let exe = dir.join("game").join("game.exe");
         let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings, skip_intro: false };
-        let child = command(Path::new("starter"), &run, &cfg, true);
+        let child = command(Path::new("starter"), &run, &cfg, Some((NVIDIA, 0x2b85)));
         let args: Vec<_> = child.get_args().collect();
         assert_eq!(args, ["play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);
         let envs: std::collections::HashMap<_, _> = child.get_envs().collect();

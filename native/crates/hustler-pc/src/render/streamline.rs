@@ -192,7 +192,7 @@ pub(crate) fn init(card: LUID) {
 }
 
 /// A library of the player's own that has to be there before Streamline (`LARP_PC_FG_HELPER`: its whole path), such as one that lets a card
-/// generate more than one frame. Kaliw names its MFG Unlocker in `KALIW_FG_HELPER` when 3x or more was chosen before the start.
+/// generate more than one frame. Kaliw names its MFG Unlocker in `KALIW_FG_HELPER` on an RTX 40.
 fn helper() {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let named = |name| std::env::var_os(name).filter(|p| !p.is_empty());
