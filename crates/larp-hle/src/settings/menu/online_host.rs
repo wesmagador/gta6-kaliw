@@ -24,6 +24,15 @@ pub(super) fn var(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
+/// Where the saves and the settings are, and what may be made again.
+pub(super) fn data() -> Option<PathBuf> {
+    larp_core::Config::load().ok().map(|cfg| cfg.data_dir)
+}
+
+pub(super) fn cache() -> Option<PathBuf> {
+    larp_core::Config::load().ok().map(|cfg| cfg.cache_dir)
+}
+
 pub(super) fn prepare(_: &mut std::process::Command) {}
 
 pub(super) fn end() {

@@ -14,7 +14,7 @@ use list::{Entry, Kind, inventory};
 mod host {
     use std::path::{Path, PathBuf};
 
-    /// Where `kaliw-mods.ini` and the `mods` folder are.
+    /// The program's own folder.
     pub(super) fn home() -> Option<PathBuf> {
         std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
     }

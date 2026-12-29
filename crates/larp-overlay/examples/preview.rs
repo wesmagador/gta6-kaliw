@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             label: label.into(),
             control: Control::Switch(i != 2),
             changed: false,
-            tag: Some(Tag::from(["Kaliw", "VISE", "VISE", "VISE", "Luau", "Vodka"][i])),
+            tag: Some(Tag::from(["GTA6", "VISE", "VISE", "VISE", "Luau", "GTA6"][i])),
         })).collect();
     mods.info = Info {
         title: "Hot CofVIe.asi".into(),

@@ -24,26 +24,26 @@
 
 ## Otimizações incluídas na edição Windows + NVIDIA
 
-- **Teto automático de 7 GB de VRAM (`LARP_VRAM_6GB_CAP`, ativo por padrão)**
-  - Placas da classe ≤ 8,5 GiB recebem teto de processo em **7.168 MiB (7 GiB)** com margem proativa de **4%** (alvo de 6.881 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override para placas físicas de 6 GB: `LARP_VRAM_CAP_MB=6144`; desligar: `LARP_VRAM_6GB_CAP=0`).
+- **Teto automático de 7 GB de VRAM (`GTA6_VRAM_6GB_CAP`, ativo por padrão)**
+  - Placas da classe ≤ 8,5 GiB recebem teto de processo em **7.168 MiB (7 GiB)** com margem proativa de **4%** (alvo de 6.881 MiB) para compactação e liberação de caches *antes* de o DXGI jogar dados na RAM do sistema (override para placas físicas de 6 GB: `GTA6_VRAM_CAP_MB=6144`; desligar: `GTA6_VRAM_6GB_CAP=0`).
   - Pool automático de streaming reduzido para **36% da VRAM disponível (máximo 2.304 MiB)** em placas ≤ 8,5 GiB, deixando ampla folga de VRAM e RAM para **DLSS**, **Frame Generation** e **Ray Tracing**.
-  - **Copy slabs** mantêm folga reduzida (`32 MiB`) e varredura ociosa rápida (`5 s`). O gate estrito (`LARP_COPY_SLAB_BUDGET=1`) fica *opt-in* para evitar *spill* excessivo via PCIe em Series X.
-  - Cache de mips mantidos (`kept_mips`) limitado a **64–128 MiB** em placas ≤ 8 GiB (override via `LARP_KEPT_MIPS_MB`).
-  - **Modo PSO enxuto (`LARP_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `LARP_PSO_LEAN_MAX=4000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
-  - **Liberação proativa de heaps vazios de buffers da placa (`LARP_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
-  - **LRU quente/frio + lista fantasma para mips (`LARP_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
+  - **Copy slabs** mantêm folga reduzida (`32 MiB`) e varredura ociosa rápida (`5 s`). O gate estrito (`GTA6_COPY_SLAB_BUDGET=1`) fica *opt-in* para evitar *spill* excessivo via PCIe em Series X.
+  - Cache de mips mantidos (`kept_mips`) limitado a **64–128 MiB** em placas ≤ 8 GiB (override via `GTA6_KEPT_MIPS_MB`).
+  - **Modo PSO enxuto (`GTA6_PSO_LEAN`, ativo automaticamente em ≤ 8,5 GiB)**: carrega no início apenas pipelines realmente desenhados (teto padrão `GTA6_PSO_LEAN_MAX=4000`), reduzindo centenas de MB de VRAM do driver e RAM comprometida sem recusar nenhum desenho.
+  - **Liberação proativa de heaps vazios de buffers da placa (`GTA6_EMPTY_HEAP_RELEASE_S=5`)**: devolve heaps ociosos em segundo plano (1 s ao atingir o alvo) com *backoff* exponencial se forem recriados logo em seguida.
+  - **LRU quente/frio + lista fantasma para mips (`GTA6_TEX_KEEP_HOT`, ativo por padrão)**: descarta texturas usadas uma única vez antes das reutilizadas (0 MB extra de VRAM, menos *pop-in* e menos releituras).
 - **Menor uso de RAM (meta ≤ 8 GB)**
-  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `LARP_ARENA_KEEP`).
+  - Pool morno do pager (`WARM_CAP_NORMAL`) reduzido para **96 MiB** (`32 MiB` sob pressão; override via `GTA6_ARENA_KEEP`).
   - Heaps de *upload / readback / shared* na RAM limitados a **64 MiB** com **3** reservas máximas (`4 s` ociosas, mantendo apenas 1 reserva quente).
-  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 MiB** conforme RAM do sistema (8 / 12+ GB; override via `LARP_INFLATE_CACHE_MB`).
+  - Cache de descompressão DirectStorage/zlib reduzido para **32 / 128 MiB** conforme RAM do sistema (8 / 12+ GB; override via `GTA6_INFLATE_CACHE_MB`).
   - Botão de 1 clique **"Preset 6 GB VRAM / 8 GB RAM"** no **`GTAKaliw-Setup.cmd`** para configurar tudo de uma vez.
-- **Envio adiantado (`LARP_SUBMIT_AHEAD`, ligado com 12+ threads)**: a espera pela tradução das listas e o preparo dos comandos saem da thread do jogo (`LARP_SUBMIT_AHEAD_TRANSLATE=0` devolve só a espera). Ligado por padrão a exemplo do VIctory Bogdy 3 (GPL-3.0); `LARP_SUBMIT_AHEAD=0` desliga.
+- **Envio adiantado (`GTA6_SUBMIT_AHEAD`, ligado com 12+ threads)**: a espera pela tradução das listas e o preparo dos comandos saem da thread do jogo (`GTA6_SUBMIT_AHEAD_TRANSLATE=0` devolve só a espera). Ligado por padrão a exemplo do VIctory Bogdy 3 (GPL-3.0); `GTA6_SUBMIT_AHEAD=0` desliga.
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
-  - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).
+  - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`GTA6_RESOLUTION` continua tendo prioridade quando definido por um launcher).
   - **Descoberta automática de DLSS + Streamline + Frame Generation**: mesmo sem variáveis de ambiente do launcher (runners personalizáveis), o `GTA6.exe` encontra automaticamente `dlss\`, `streamline\`, `fsr\`, `xess\`, `nvngx_latewarp.dll` e carrega `mfg\MFGUnlocker.dll` quando `3x` a `6x` estiver selecionado.
-  - **`LARP_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
-  - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
+  - **`GTA6_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
+  - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`GTA6_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
   - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
   - Suporte completo a **DLSS-G / Multi-Frame Generation (2x–6x em RTX 40 e 50)**, **NVIDIA Ray Reconstruction**, **Reflex**, **FSR 4** e **XeSS**.
   - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **LTO** (thin, para compilar mais rápido) e alocador **mimalloc v3**.
@@ -68,7 +68,7 @@ cargo build --release --locked -p larp
 
 O executável é gerado em `target\release\GTA6.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\GTA6.exe`.
 
-Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `GTA6.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Também é copiado o configurador pré-jogo **`GTAKaliw-Setup.cmd`** (tema Azul Meia-Noite) para escolher resolução, Frame Gen, Reflex e instalar/atualizar cada runtime ou aplicar o `NV-Profile` antes de iniciar o jogo. Se preferir baixar manualmente via terminal:
+Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `GTA6.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`**, **`XeSS`** e o **`VI:MP` 0.3.9** (em `vimp\`). Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Também é copiado o configurador pré-jogo **`GTAKaliw-Setup.cmd`** (tema Azul Meia-Noite) para escolher resolução, Frame Gen, Reflex e instalar/atualizar cada runtime ou aplicar o `NV-Profile` antes de iniciar o jogo. Se preferir baixar manualmente via terminal:
 
 ```powershell
 .\scripts\get-runtimes.ps1 -Destination target\release
@@ -99,13 +99,20 @@ Todas passam a valer ao reiniciar o jogo. No padrão, vale o que o launcher mand
 
 Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hustler, de CoinTosser e contribuidores; veja [`native/NOTICE.md`](native/NOTICE.md) e [`native/KALIW.md`](native/KALIW.md)).
 
-- Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e o renderizador normal assume se faltar algo. Em placas Radeon fica desligado (`LARP_NATIVE_RADEON=1` libera para teste).
+- Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e o renderizador normal assume se faltar algo. Em placas Radeon fica desligado (`GTA6_NATIVE_RADEON=1` libera para teste).
 - Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
-- Carrega os mesmos mods, das mesmas pastas, na mesma ordem. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
+- Carrega os mesmos mods, da mesma pasta `Mods`. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
 - Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
-- Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods**, **Online** e **Sair do jogo**. Sem o VI:MP na pasta mods, a página Online fica bloqueada.
+- Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods**, **Online** e **Sair do jogo**.
 - O `vicerpf_mods` não é carregado como DLL nele: o próprio leitor de arquivos abre os arquivos da pasta do mod.
 - Ainda não tem Ray Reconstruction, XeSS nem a geração de quadros da AMD. Para voltar, desligue **Renderizador nativo de PC** em **Configurações Avançadas → Início** ou ponha `native_renderer = off` no `settings.ini`.
+
+## Pasta do jogo: mods, online e início sem launcher
+
+- **Mods:** o jogo lê só a pasta `Mods` que fica dentro da pasta do jogo, ao lado de `game_scarlett_master.exe`. O VISE fica em `Mods\VISE`. A cada início, o que for novo nas pastas que os launchers usam (`mods` ao lado do `GTA6.exe` compilado e `%LOCALAPPDATA%\vodka`) é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações feitas pelo launcher em um mod já copiado precisam ser copiadas à mão.
+- **Online:** o [VI:MP](https://github.com/VI-MP/VI-MP) vem junto com a compilação. A página **Online** lista os servidores e entra neles. O cliente vai para `Mods` quando você entra em um servidor; se já houver um `vimp.asi` lá, ele fica.
+- **Sem launcher:** ao abrir o jogo pelo launcher, uma cópia pronta é mantida na pasta do jogo: `GTA6.exe` ao lado do jogo e o restante em `bin\`. Ela abre com as mesmas opções do último início pelo launcher e usa os mesmos saves. Cada compilação nova atualiza a cópia no primeiro início. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga. O registro fica em `bin\GTA6.log`.
+- **Opções por arquivo:** `gta6.env` ao lado do `GTA6.exe`, uma opção `GTA6_NOME=valor` por linha. `kaliw.env` e os nomes antigos `LARP_` continuam valendo, porque mods, VI:MP e launchers os usam.
 
 ## Preset padrão (6 GB VRAM / 8 GB RAM)
 

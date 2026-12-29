@@ -2,7 +2,7 @@
 //! (`native/crates/hustler-pc/src/panels/mods.rs`): what differs between the two programs is in each one's `host`.
 use std::{fs, path::{Path, PathBuf}, sync::OnceLock};
 
-use super::{bindings, host};
+use super::bindings;
 
 #[derive(Default)]
 struct Roots {
@@ -133,11 +133,8 @@ pub(super) fn inventory() -> Vec<Entry> {
     let Some(roots) = ROOTS.get() else { return Vec::new() };
     let mut list = Vec::new();
     for path in &roots.native {
-        let source = match path.parent().and_then(Path::file_name).and_then(|p| p.to_str()) {
-            Some(p) if p.eq_ignore_ascii_case("vodka") => "Vodka",
-            _ if host::home().map(|p| p.join("mods")).as_ref() == Some(path) => "Kaliw",
-            _ => "Externo",
-        };
+        // (The last one is the game's own `Mods`; `LARP_MODS_DIR` may name another before it.)
+        let source = if roots.native.last() == Some(path) { "GTA6" } else { "Externo" };
         folder(path, Kind::Native, source, &mut list);
     }
     if let Some(base) = &roots.vise {

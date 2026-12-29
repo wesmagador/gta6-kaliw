@@ -12,7 +12,7 @@ set /p GAME=<"game-folder.txt"
 set /p DLSS=<"dlss.txt"
 echo Starting the game. Keep this window open.
 echo The first start can restart the game once. That is normal.
-"%~dp0vodka-native.exe" play "%GAME%" %DLSS% --resolution auto
+"%~dp0gta6-native.exe" play "%GAME%" %DLSS% --resolution auto
 if errorlevel 1 echo The game stopped with an error.
 echo.
 echo The log is the newest play-....log in this folder:

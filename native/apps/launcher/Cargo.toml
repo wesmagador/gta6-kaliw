@@ -6,6 +6,10 @@ rust-version = "1.89"
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "gta6-native"
+path = "src/main.rs"
+
 [dependencies]
 blake3.workspace = true
 

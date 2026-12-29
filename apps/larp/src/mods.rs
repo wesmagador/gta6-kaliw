@@ -1,18 +1,15 @@
-//! Native mods: every `.dll` and `.asi` in the `mods` folder beside
-//! `vodka.exe` (and in `LARP_MODS_DIR`, when set) is loaded before the title
+//! Native mods: every `.dll` and `.asi` in the `Mods` folder of the title's
+//! own folder (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
-//! Launchers that install mods know VODKA's folder and not ours, so the mods
-//! of a VODKA installed for the player (`%LOCALAPPDATA%\vodka\mods`) load as
-//! well, after our own (`LARP_VODKA_MODS=0`: only our own). A file name found
-//! in both folders loads from ours.
+//! Launchers that install mods know other folders. What is new in those is
+//! copied into `Mods` before (`game_folder`), and only `Mods` is read.
 //!
-//! VISE is no file of a mods folder: its `xinput1_4.dll` stands beside the
-//! executable and starts `vise_core.dll`. Windows loads it from there for our
-//! import, unless the system's was loaded first; and one installed for VODKA
-//! it never finds. [`load_vise`] loads it by its path in both cases.
+//! VISE is a folder of its own in it, `Mods\VISE`: its `xinput1_4.dll` starts
+//! the `vise_core.dll` beside it. Windows never finds one there for our import,
+//! so [`load_vise`] loads it by its path.
 //!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
@@ -24,6 +21,7 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 
+use crate::game_folder;
 use larp_hle::vimp;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -129,30 +127,22 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
-/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, `mods`
-/// beside the executable, then VODKA's ([`vodka_dir`]).
+/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
+/// `Mods` in the title's folder (`mods` beside the executable, when that is not known).
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(dir));
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    if let Some(dir) = vodka_dir().map(|d| d.join("mods")).filter(|d| !dirs.contains(d)) {
+    let ours = game_folder::mods().map(Path::to_path_buf).or_else(|| own_dir().map(|dir| dir.join("mods")));
+    if let Some(dir) = ours.filter(|dir| !dirs.contains(dir)) {
         dirs.push(dir);
     }
     dirs
 }
 
-/// The folder VODKA is installed in for the player, whose mods we share.
-fn vodka_dir() -> Option<PathBuf> {
-    if std::env::var("LARP_VODKA_MODS").is_ok_and(|v| v.trim() == "0") {
-        return None;
-    }
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?).join("vodka"))
+fn own_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
 /// The first of `dirs` with a whole VISE: its proxy and the core it starts.
@@ -163,10 +153,9 @@ fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
         .map(|dir| dir.join("xinput1_4.dll"))
 }
 
-/// The proxy of an installed VISE, ours before VODKA's.
+/// The proxy of an installed VISE: the one among the mods, else one beside the executable.
 fn installed_vise() -> Option<PathBuf> {
-    let own = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    vise_proxy(&own.into_iter().chain(vodka_dir()).collect::<Vec<_>>())
+    vise_proxy(&game_folder::vise().into_iter().chain(own_dir()).collect::<Vec<_>>())
 }
 
 /// The same mods for the native renderer (`crate::native`): the folders as one
@@ -358,9 +347,9 @@ mod tests {
     }
 
     #[test]
-    fn vise_is_its_proxy_with_its_core_and_our_own_copy_first() {
+    fn vise_is_its_proxy_with_its_core_and_the_one_of_the_mods_first() {
         let root = std::env::temp_dir().join(format!("kaliw-vise-{}", std::process::id()));
-        let dirs = [root.join("own"), root.join("vodka")];
+        let dirs = [root.join("mods"), root.join("own")];
         for dir in &dirs {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("xinput1_4.dll"), b"").unwrap();

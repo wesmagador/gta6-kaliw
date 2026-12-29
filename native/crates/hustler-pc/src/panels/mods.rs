@@ -21,7 +21,7 @@ pub(super) use panel::{Panel, TABS};
 mod host {
     use std::path::{Path, PathBuf};
 
-    /// Kaliw's own folder: `kaliw-mods.ini` is there.
+    /// Kaliw's own folder.
     pub(super) fn home() -> Option<PathBuf> {
         super::super::kaliw().and_then(|exe| exe.parent().map(Path::to_path_buf)).or_else(|| Some(std::env::current_exe().ok()?.parent()?.to_path_buf()))
     }

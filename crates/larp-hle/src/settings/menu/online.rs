@@ -33,7 +33,7 @@ pub(in super::super) struct Panel {
     pub page: usize,
     selected: [usize; TABS.len()],
     scroll: [f32; TABS.len()],
-    /// A mods folder has VI:MP's client. Without it the whole screen is locked.
+    /// VI:MP's client is among the mods or came with the game. Without it the whole screen is locked.
     found: bool,
     ini: Option<PathBuf>,
     /// The text of `ini` at the last read, shown by the rows.
@@ -57,7 +57,7 @@ impl Panel {
     fn detect(&mut self, asi: Option<PathBuf>) {
         self.found = asi.is_some();
         self.hud = asi.as_deref().is_some_and(client::has_hud_switches);
-        self.ini = asi.map(|p| p.with_file_name("vimp.ini")).filter(|p| p.is_file());
+        self.ini = asi.as_deref().and_then(client::settings);
         self.armed = None;
         self.reload();
         if self.found {
@@ -220,7 +220,7 @@ impl Panel {
             let (title, about) = if self.link.loading() {
                 ("BUSCANDO SERVIDORES", "Consultando os servidores salvos e a lista pública do VI:MP.")
             } else if self.link.launcher_missing() {
-                ("VIMP.EXE NÃO ENCONTRADO", "O mod está na pasta mods, mas o programa que lista os servidores não. Instale o VI:MP e atualize esta tela.")
+                ("VIMP.EXE NÃO ENCONTRADO", "O programa que lista os servidores não veio com esta compilação. Compile de novo com internet para baixá-lo.")
             } else {
                 ("NENHUM SERVIDOR", "Nenhum servidor respondeu. Verifique sua conexão e atualize a lista.")
             };
@@ -270,7 +270,7 @@ impl Panel {
     fn field_content(&self) -> (Vec<Row>, Info) {
         let Some(current) = self.fields().get(self.selected()) else {
             let title = "VIMP.INI NÃO ENCONTRADO";
-            let about = "Estas opções ficam no arquivo vimp.ini, ao lado do vimp.asi. Reinstale o VI:MP e atualize esta tela.";
+            let about = "Estas opções ficam no arquivo vimp.ini, na pasta Mods do jogo. Reinicie o jogo para criá-lo de novo.";
             return (vec![heading(title)], Info { title: title.into(), about: about.into(), ..Default::default() });
         };
         let missing = |f: &Field| f.own_hud && !self.hud;
@@ -314,13 +314,13 @@ impl Panel {
     }
 }
 
-/// The locked screen: no mods folder has VI:MP.
+/// The locked screen: there is no VI:MP.
 fn missing(folders: Vec<String>) -> (Vec<Row>, Info) {
     let title = "VI:MP NÃO ENCONTRADO";
     let info = Info {
         title: title.into(),
         notice: Some("O modo online está bloqueado.".into()),
-        about: "O vimp.asi não está na pasta mods. Instale o VI:MP nela e atualize esta tela. Se o jogo já estava aberto, reinicie-o para carregar o mod.".into(),
+        about: "O VI:MP não veio com esta compilação nem está na pasta Mods do jogo. Compile de novo com internet para baixá-lo.".into(),
         footnote: (!folders.is_empty()).then(|| format!("Pastas verificadas: {}", folders.join(" · "))),
         ..Default::default()
     };

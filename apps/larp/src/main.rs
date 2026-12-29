@@ -9,6 +9,7 @@ mod copyback;
 mod envfile;
 mod evidence;
 mod first_person_fov;
+mod game_folder;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -290,9 +291,14 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let began = game_folder::Began::now();
     // SAFETY: nothing ran before this, so no thread of ours is there yet.
     let switches = unsafe { envfile::apply() };
-    let mut cli = Cli::try_parse();
+    // SAFETY: as above.
+    let mut cli = match unsafe { game_folder::alone() } {
+        Some(line) => Cli::try_parse_from(line),
+        None => Cli::try_parse(),
+    };
     // SAFETY: as above.
     let started = unsafe { start_options(&mut cli) };
     #[cfg(windows)]
@@ -329,7 +335,7 @@ fn main() -> Result<()> {
         "GTAKaliw build"
     );
     if !switches.is_empty() {
-        tracing::info!(switches = switches.join(" "), "switches from kaliw.env");
+        tracing::info!(switches = switches.join(" "), "switches from gta6.env");
     }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -446,6 +452,9 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            if execute {
+                game_folder::enter(&exe, &began);
+            }
             if execute && started.native_renderer {
                 let console = match console {
                     Console::SeriesX => "series-x",

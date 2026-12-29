@@ -140,8 +140,12 @@ impl Link {
         };
         let name = std::env::var("VIMP_NAME").ok().or_else(|| value(ini, "name").map(str::to_owned));
         let game = host::game();
-        let mods = host::var("LARP_MODS_DIR").is_none().then(|| mods_above(&layer)).flatten();
-        let args = play_args(addr, &layer, name.as_deref(), game.as_deref(), mods.as_deref(), host::pid());
+        // Said outright: VI:MP would look for them beside the game, whose `data` is not ours.
+        let given = |var: &str, dir: Option<PathBuf>| dir.filter(|_| host::var(var).is_none());
+        let data = given("LARP_DATA_DIR", host::data());
+        let cache = given("LARP_CACHE_DIR", host::cache());
+        let folders = [("--data", data.as_deref()), ("--cache", cache.as_deref())];
+        let args = play_args(addr, &layer, name.as_deref(), game.as_deref(), folders, host::pid());
         self.0.update(|inner| {
             inner.error = None;
             inner.joining = true;
@@ -178,7 +182,7 @@ impl Link {
 }
 
 fn worker(shared: &Shared, work: impl FnOnce() + Send + 'static) {
-    if std::thread::Builder::new().name("larp: online".into()).spawn(work).is_err() {
+    if std::thread::Builder::new().name("gta6: online".into()).spawn(work).is_err() {
         shared.update(|inner| {
             inner.loading = false;
             inner.joining = false;
@@ -187,45 +191,51 @@ fn worker(shared: &Shared, work: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn play_args(addr: &str, layer: &Path, name: Option<&str>, game: Option<&Path>, mods: Option<&Path>, pid: u32) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["play".into(), addr.into(), "--larp".into(), layer.into()];
+fn play_args(addr: &str, layer: &Path, name: Option<&str>, game: Option<&Path>, folders: [(&str, Option<&Path>); 2], pid: u32) -> Vec<OsString> {
+    // The game puts the client among its mods itself (`apps/larp/src/game_folder.rs`).
+    let mut args: Vec<OsString> = vec!["play".into(), addr.into(), "--no-install".into(), "--larp".into(), layer.into()];
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         args.extend(["--name".into(), name.into()]);
     }
     if let Some(game) = game {
         args.extend(["--game".into(), game.into()]);
     }
-    if let Some(mods) = mods {
-        let mut set = OsString::from("LARP_MODS_DIR=");
-        set.push(mods);
-        args.extend(["--set".into(), set]);
+    for (option, dir) in folders {
+        if let Some(dir) = dir {
+            args.extend([option.into(), dir.into()]);
+        }
     }
     args.extend(["--after-pid".into(), pid.to_string().into()]);
     args
 }
 
-/// Where VI:MP installs its client for a program in `target\release` or
-/// `bin`: the `mods` one folder up, which our own search does not include.
-fn mods_above(layer: &Path) -> Option<PathBuf> {
-    let dir = layer.parent()?;
-    let up = dir.parent()?;
-    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
-    (is(dir, "bin") || is(dir, "release") && is(up, "target")).then(|| up.join("mods"))
+/// The VI:MP that comes with the game: `vimp` beside its program.
+fn bundled(file: &str) -> Option<PathBuf> {
+    host::layer().and_then(|exe| Some(exe.parent()?.join("vimp").join(file))).filter(|p| p.is_file())
 }
 
-/// VI:MP writes its own place in `vimp.ini` when it installs the client or
-/// starts a game. A game opened before that finds the copy a launcher keeps,
-/// or the one VI:MP's own installer puts on the PC.
+/// Ours, else the one that started this game or wrote its place in
+/// `vimp.ini`, else the copy a launcher keeps or VI:MP's own installer put on
+/// the PC.
 fn program(ini: &str) -> Option<PathBuf> {
+    if let Some(ours) = bundled("vimp.exe") {
+        return Some(ours);
+    }
     let told = std::env::var("VIMP_NUI_HOST").ok().or_else(|| value(ini, "nui_host").map(str::to_owned));
     let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from);
     let usual = local.iter().flat_map(|dir| ["AmericasLauncher", "Programs"].map(|sub| dir.join(sub).join("VI-MP").join("vimp.exe")));
     told.filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().chain(usual).find(|p| p.is_file())
 }
 
-/// The loaded client, else the first one a mod folder has.
+/// The loaded client, else the first one a mod folder has, else ours, which
+/// goes there when a server is joined.
 pub(super) fn installed() -> Option<PathBuf> {
-    loaded().or_else(|| host::roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
+    loaded().or_else(|| host::roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file())).or_else(|| bundled("vimp.asi"))
+}
+
+/// The client's settings: beside it, else in a mod folder.
+pub(super) fn settings(asi: &Path) -> Option<PathBuf> {
+    std::iter::once(asi.with_file_name("vimp.ini")).chain(host::roots().iter().map(|dir| dir.join("vimp.ini"))).find(|p| p.is_file())
 }
 
 /// The folders looked in, for the player to read.
@@ -364,21 +374,13 @@ mod tests {
 
     #[test]
     fn switch_passes_what_vimp_needs() {
-        let args = play_args("203.0.113.1:7757", Path::new("GTA6.exe"), Some(" Alex "), Some(Path::new("game.exe")), Some(Path::new("mods")), 42);
+        let args = play_args("203.0.113.1:7757", Path::new("GTA6.exe"), Some(" Alex "), Some(Path::new("game.exe")), [("--data", Some(Path::new("saves"))), ("--cache", None)], 42);
         let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, [
-            "play", "203.0.113.1:7757", "--larp", "GTA6.exe", "--name", "Alex", "--game", "game.exe",
-            "--set", "LARP_MODS_DIR=mods", "--after-pid", "42",
+            "play", "203.0.113.1:7757", "--no-install", "--larp", "GTA6.exe", "--name", "Alex", "--game", "game.exe",
+            "--data", "saves", "--after-pid", "42",
         ]);
-        assert!(!play_args("a:1", Path::new("x"), Some(" "), None, None, 1).contains(&"--name".into()));
-    }
-
-    #[test]
-    fn mods_folder_is_the_one_vimp_installs_to() {
-        let root = Path::new("root");
-        assert_eq!(mods_above(&root.join("target").join("release").join("x.exe")), Some(root.join("target").join("mods")));
-        assert_eq!(mods_above(&root.join("bin").join("x.exe")), Some(root.join("mods")));
-        assert_eq!(mods_above(&root.join("x.exe")), None);
+        assert!(!play_args("a:1", Path::new("x"), Some(" "), None, [("--data", None), ("--cache", None)], 1).contains(&"--name".into()));
     }
 
     #[test]

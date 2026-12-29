@@ -6,6 +6,7 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 
 * `hustler-pc/src/render/framepace.rs` is VODKA Continued's `crates/larp-gpu/src/frame/framepace.rs` of the same commit, adapted there from @MiB119's VODKA PR #2566. It lived outside this folder.
 * Mods load. Upstream starts the title with `LARP_NO_MODS=1`. Kaliw names its mods folders in `KALIW_MODS_DIRS` and VISE's proxy in `KALIW_VISE`, and `hustler-pc/src/mods.rs` loads the same files in the same order as the normal renderer. The check after a preparation still runs without mods. Without `KALIW_MODS_DIRS` nothing changes.
+* `apps/launcher` is `gta6-native.exe` and takes `GTA6_NATIVE_ROOT` before `VODKA_NATIVE_ROOT`. The package keeps upstream's name.
 * The F10 menu has `native_renderer`, the way back to the normal renderer.
 * Keys only Kaliw has in `settings.ini` are known, so they bring no warnings.
 * `hustler-pc/src/system/replaced.rs`: files of the `vicerpf_mods` folder are opened by the engine's own reader. The mod's DLL, which counts on the console layer, is not loaded.

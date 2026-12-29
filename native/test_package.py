@@ -81,11 +81,11 @@ class Launch(unittest.TestCase):
             game.mkdir()
             for name in ("game_scarlett_master.exe", "shaders.rpf"):
                 (game / name).write_bytes(b"fixture")
-            exe = base / "vodka-native"
+            exe = base / "gta6-native"
             copyfile(os.environ["NATIVE_TEST_BINARY"], exe)
             exe.chmod(0o700)
             for name in package.TOOLS:
-                if name == "vodka-native.exe":
+                if name == "gta6-native.exe":
                     continue
                 tool = base / name
                 tool.write_text("#!" + sys.executable + "\n" + FIXTURE)

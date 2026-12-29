@@ -42,6 +42,8 @@ fn main() {
     replacements();
     ensure_runtimes();
     stage_setup_tool();
+    vimp();
+    starter();
     native_renderer();
     build_id();
 }
@@ -492,7 +494,7 @@ fn replacements() {
 /// The native renderer's programs (`native/README.md`), and what goes along
 /// with them.
 const NATIVE_PROGRAMS: [&str; 5] =
-    ["vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
+    ["gta6-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
 const NATIVE_NOTICES: [&str; 6] =
     ["LICENSE", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt", "README.md", "KALIW.md"];
 
@@ -550,6 +552,8 @@ fn native_renderer() {
         let programs = target.join(TARGET).join("release");
         let files = NATIVE_PROGRAMS.map(|name| programs.join(name)).into_iter().chain(NATIVE_NOTICES.map(|name| source.join(name)));
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        // (Its name until 2026-12-29.)
+        let _ = std::fs::remove_file(folder.join("vodka-native.exe"));
         for from in files {
             let to = folder.join(from.file_name().unwrap());
             std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -562,4 +566,74 @@ fn native_renderer() {
             source.display()
         );
     }
+}
+
+/// `GTA6.exe` for the title's own folder (`starter.rs`, `src/game_folder.rs`), in `native` until the game starts.
+/// Compiled here and alone: no other program of this build has the C++ library inside.
+fn starter() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("starter.rs");
+    println!("cargo:rerun-if-changed={}", source.display());
+    if !cfg!(windows)
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+        || std::env::var("PROFILE").as_deref() != Ok("release")
+    {
+        return;
+    }
+    let (Some(bin), Some(out)) = (profile_dir(), std::env::var_os("OUT_DIR").map(PathBuf::from)) else {
+        return;
+    };
+    let made = out.join("GTA6-starter.exe");
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc
+        .current_dir(&out)
+        .args(["--edition", "2024", "--crate-name", "gta6_starter", "--crate-type", "bin"])
+        .args(["-C", "opt-level=z", "-C", "panic=abort", "-C", "strip=symbols", "-C", "target-feature=+crt-static"])
+        .arg("--target")
+        .arg(std::env::var_os("TARGET").unwrap_or_default());
+    let icon = out.join("gtakaliw.res");
+    if icon.is_file() {
+        rustc.arg("-C").arg(format!("link-arg={}", icon.display()));
+    }
+    let done = rustc.arg("-o").arg(&made).arg(&source).output().and_then(|out| {
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(std::io::Error::other(said.lines().find(|l| l.starts_with("error")).unwrap_or("rustc failed").to_owned()));
+        }
+        // (Not beside GTA6.exe, where a launcher may look for the program to start.)
+        std::fs::create_dir_all(bin.join("native"))?;
+        std::fs::copy(&made, bin.join("native").join("GTA6-starter.exe"))
+    });
+    if let Err(why) = done {
+        println!("cargo:warning=GTAKaliw: no GTA6.exe for the game's own folder ({why}). Starting it from a launcher works.");
+    }
+}
+
+/// VI:MP, the online mode (`scripts/get-runtimes.ps1` has its files and their hashes), into `vimp` beside `GTA6.exe`.
+/// Apart from the other runtimes: the pinned shader options in `crates/larp-gpu/tests` hold that function.
+fn vimp() {
+    if !cfg!(windows)
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("PROFILE").as_deref() != Ok("release")
+        || std::env::var("GTAKALIW_SKIP_RUNTIMES").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let Some(bin) = profile_dir() else {
+        return;
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    // (Checked against its hashes each time this runs: another version of it may be there.)
+    let run = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(repo.join("scripts").join("get-runtimes.ps1"))
+        .arg("-Destination")
+        .arg(&bin)
+        .args(["-Components", "VIMP"])
+        .output();
+    let why = match run {
+        Ok(out) if out.status.success() => return,
+        Ok(out) => String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("see scripts/get-runtimes.ps1").to_owned(),
+        Err(e) => e.to_string(),
+    };
+    println!("cargo:warning=GTAKaliw: VI:MP was not downloaded ({why}). The Online page uses an installed one, if there is any. Build again to retry.");
 }

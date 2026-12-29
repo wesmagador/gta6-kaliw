@@ -47,7 +47,7 @@ echo.
 echo Building the shaders from your game files. This can take long and uses the whole processor.
 echo Do not close this window.
 echo.
-"%~dp0vodka-native.exe" prepare "%GAME%" %DLSS% --fetch
+"%~dp0gta6-native.exe" prepare "%GAME%" %DLSS% --fetch
 if errorlevel 1 goto failed
 echo.
 echo Done. Start "2 Play.cmd" now.

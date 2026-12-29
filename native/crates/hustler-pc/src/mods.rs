@@ -1,5 +1,5 @@
-//! Native mods: every `.dll` and `.asi` in the `mods` folder beside
-//! the program (and in `LARP_MODS_DIR`, when set) is loaded before the title
+//! Native mods: every `.dll` and `.asi` in the title's `Mods` folder
+//! (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
@@ -145,7 +145,7 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// Kaliw's (`KALIW_MODS_DIRS`), then `mods` beside the executable.
+/// Kaliw's (`KALIW_MODS_DIRS`). Without either, `mods` beside the executable.
 pub(crate) fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
@@ -156,10 +156,8 @@ pub(crate) fn mod_dirs() -> Vec<PathBuf> {
             dirs.push(dir);
         }
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
+    if dirs.is_empty() {
+        dirs.extend(std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("mods"))));
     }
     dirs
 }
@@ -278,8 +276,7 @@ mod tests {
         let found = super::mod_dirs();
         // SAFETY: as above.
         unsafe { std::env::remove_var("KALIW_MODS_DIRS") };
-        let own = std::env::current_exe().unwrap().with_file_name("mods");
-        assert_eq!(found[found.len() - 3..], [PathBuf::from("a"), PathBuf::from("b"), own]);
+        assert_eq!(found[found.len() - 2..], [PathBuf::from("a"), PathBuf::from("b")]);
     }
 
     #[test]

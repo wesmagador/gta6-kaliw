@@ -27,6 +27,19 @@ pub(super) fn var(name: &str) -> Option<OsString> {
     first(name).filter(|v| !v.is_empty()).map(OsString::from)
 }
 
+/// Where Kaliw has the saves and the settings, and what may be made again.
+pub(super) fn data() -> Option<PathBuf> {
+    folder("LARP_DATA_DIR")
+}
+
+pub(super) fn cache() -> Option<PathBuf> {
+    folder("KALIW_CACHE")
+}
+
+fn folder(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
 /// What it starts is Kaliw anew, as the player started it: without what Kaliw and its starter told this program.
 pub(super) fn prepare(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
@@ -49,7 +62,7 @@ pub(super) fn end() {
 /// Variables that Kaliw or its starter may have set.
 fn told_us(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    ["LARP_", "HUSTLER_", "VODKA_", "KALIW_"].iter().any(|of| name.starts_with(of))
+    ["LARP_", "HUSTLER_", "GTA6_", "VODKA_", "KALIW_"].iter().any(|of| name.starts_with(of))
 }
 
 /// Those that Kaliw had itself: one a line (`apps/larp/src/native.rs`).
@@ -70,6 +83,6 @@ mod tests {
     fn another_start_gets_what_the_player_started_kaliw_with() {
         let all: Vec<_> = began_with("LARP_RESOLUTION=3440x1440\nPATH=x\nLARP_MODS_DIR=C:\\a=b\nnothing\n").collect();
         assert_eq!(all, [("LARP_RESOLUTION", "3440x1440"), ("LARP_MODS_DIR", "C:\\a=b")]);
-        assert!(told_us("KALIW_EXE") && told_us("Vodka_Native_Root") && !told_us("VIMP_SERVER"));
+        assert!(told_us("KALIW_EXE") && told_us("Gta6_Native_Root") && !told_us("VIMP_SERVER"));
     }
 }

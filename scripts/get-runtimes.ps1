@@ -7,6 +7,7 @@ Directory containing GTA6.exe. Defaults to the parent of the scripts directory.
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
 Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
+Use VIMP for VI:MP, the online mode, which a release build also installs.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -19,7 +20,7 @@ param(
     [string]$Destination,
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'VIMP' -like "$word*"
     })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
@@ -158,6 +159,42 @@ $runtimes = @{
         Files = @(
             (New-RuntimeFile 'SDL3.dll' '66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40')
             (New-RuntimeFile 'sdl3-license.txt' '1C040B8271B37E5076359F8FD54240E371114112924D2DF81EF87C7D6A1DFDFD' 'LICENSE.txt')
+        )
+    }
+    VIMP = @{
+        Label = 'VI:MP 0.3.9 (GPL-3.0-or-later, source at github.com/VI-MP/VI-MP, tag v0.3.9)'
+        Folder = 'vimp'
+        Archive = 'https://github.com/VI-MP/VI-MP/releases/download/v0.3.9/VI-MP-v0.3.9-windows-x64.zip'
+        ArchiveSha256 = '68b69acf5df3428e4350d386bcb222493669024c883e822a20deb5a5aeb44bd6'
+        Files = @(
+            (New-RuntimeFile 'client.sha256' 'bf54e635e93c40d4a2bb62799be7e7c4bd7e5c9f32b7cc6c99a3c69443ba445f' 'VI-MP-v0.3.9-windows-x64/client.sha256')
+            (New-RuntimeFile 'LICENSE' '230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809' 'VI-MP-v0.3.9-windows-x64/LICENSE')
+            (New-RuntimeFile 'README-RELEASE.txt' 'f76fa5b6949d180d76442c2f0f29a14be10d863bd32bd262e0c7ce59873820a7' 'VI-MP-v0.3.9-windows-x64/README-RELEASE.txt')
+            (New-RuntimeFile 'THIRD_PARTY.md' '0f6213df35c8dc6fdd92c4f518f9308078fa239aae3e78b1d75089e0672a255a' 'VI-MP-v0.3.9-windows-x64/THIRD_PARTY.md')
+            (New-RuntimeFile 'ViceHook.dll' 'e33e949e1f11080ad9f4e56e8a2db7d937babb6c1cf710c48051304816a0bad5' 'VI-MP-v0.3.9-windows-x64/ViceHook.dll')
+            (New-RuntimeFile 'vimp.asi' 'f6942e71797166564d83b64881028d852fc40d973fed2b60856eb5e92200d4a7' 'VI-MP-v0.3.9-windows-x64/vimp.asi')
+            (New-RuntimeFile 'vimp.exe' '02c3637a51db860b400e6b8d109d215f8e1a181907e758edce43a96a4d544249' 'VI-MP-v0.3.9-windows-x64/vimp.exe')
+            (New-RuntimeFile 'vimp.ini.example' 'd26d0447b1059ca285daa489b2e9fbb6217fb4ea01cddbd98cd7349eff3c3ef0' 'VI-MP-v0.3.9-windows-x64/vimp.ini.example')
+            (New-RuntimeFile 'vimp_stream.dll' '75db1acba5356930d376717cb0792168985da8018e7ca7180c38d2150f533c42' 'VI-MP-v0.3.9-windows-x64/vimp_stream.dll')
+            (New-RuntimeFile 'loader/xinput1_4.dll' '1eca47acb73587241c7ea0e45be394d9fb72cc72b247dbc66cae47f41c448f32' 'VI-MP-v0.3.9-windows-x64/loader/xinput1_4.dll')
+            (New-RuntimeFile 'licenses/Cookie-Trainer-LICENSE.txt' '920d86726710e1d92ccd89e632b073045faa070acd009c4c7451e0a114dd629a' 'VI-MP-v0.3.9-windows-x64/licenses/Cookie-Trainer-LICENSE.txt')
+            (New-RuntimeFile 'licenses/gta6-hash-database-LICENSE.txt' '30a98ed9410090551eeb9be63ee06b0ce3ef58414561ebdd89e4760ae452ffb4' 'VI-MP-v0.3.9-windows-x64/licenses/gta6-hash-database-LICENSE.txt')
+            (New-RuntimeFile 'licenses/GTAVI-Native-Database-LICENSE.txt' '08d71809bda25ad0bf03d5892d1d2a4eb3325d4a8bcde28155f8a7d74eb764d9' 'VI-MP-v0.3.9-windows-x64/licenses/GTAVI-Native-Database-LICENSE.txt')
+            (New-RuntimeFile 'licenses/LICENSE-MinHook.txt' '573cb7e07f3c69bef5d9a02f76f17241ae5b0c0a3dd66758ee6535ee1dbbab55' 'VI-MP-v0.3.9-windows-x64/licenses/LICENSE-MinHook.txt')
+            (New-RuntimeFile 'licenses/LICENSE-opus.txt' 'cbd8bd07329a234413710c02b19d22c0cf78fc451882593e817130779b5455e3' 'VI-MP-v0.3.9-windows-x64/licenses/LICENSE-opus.txt')
+            (New-RuntimeFile 'licenses/LICENSE-ViceHook.txt' '9e0a9593d7fb8377b17384d20b5b6d9cc5326f843836db479227821be568ce49' 'VI-MP-v0.3.9-windows-x64/licenses/LICENSE-ViceHook.txt')
+            (New-RuntimeFile 'licenses/MinHook-LICENSE.txt' '573cb7e07f3c69bef5d9a02f76f17241ae5b0c0a3dd66758ee6535ee1dbbab55' 'VI-MP-v0.3.9-windows-x64/licenses/MinHook-LICENSE.txt')
+            (New-RuntimeFile 'licenses/NOTICE-ViceHook.md' 'f568983d2a8631e23353950ef6dfea4f728af8d807d15e46d21447a99a5bc730' 'VI-MP-v0.3.9-windows-x64/licenses/NOTICE-ViceHook.md')
+            (New-RuntimeFile 'licenses/OFL-Barlow.txt' 'b4cc842153e834885f3f9385ce26de4e1213d3ffbe473a6c0519e5522a8e3608' 'VI-MP-v0.3.9-windows-x64/licenses/OFL-Barlow.txt')
+            (New-RuntimeFile 'licenses/OFL-BarlowCondensed.txt' 'b4cc842153e834885f3f9385ce26de4e1213d3ffbe473a6c0519e5522a8e3608' 'VI-MP-v0.3.9-windows-x64/licenses/OFL-BarlowCondensed.txt')
+            (New-RuntimeFile 'licenses/OFL-MrDafoe.txt' 'eca0fcfe0f71912489dae4f8637c2c86a0b4fa3a5312f5b1e00e2930ba6894ad' 'VI-MP-v0.3.9-windows-x64/licenses/OFL-MrDafoe.txt')
+            (New-RuntimeFile 'licenses/OpenRage-LICENSE.txt' '65aac5bf9655ebb10429d00ab73100bb0303b3a5d4e38fe538221344186e1f7d' 'VI-MP-v0.3.9-windows-x64/licenses/OpenRage-LICENSE.txt')
+            (New-RuntimeFile 'licenses/ScriptHookVI-LICENSE.txt' 'fb4f5446ab37e4fdd421fbe38120401d75a92b2755eab82771732287a954b38a' 'VI-MP-v0.3.9-windows-x64/licenses/ScriptHookVI-LICENSE.txt')
+            (New-RuntimeFile 'licenses/ViceHook-LICENSE.txt' 'fe15bbb2017be99571f485bf0c811f8aab5ea858ab18d776c45d077245838cfb' 'VI-MP-v0.3.9-windows-x64/licenses/ViceHook-LICENSE.txt')
+            (New-RuntimeFile 'cs/CitizenFX.Core.Client.deps.json' 'c75f1f5e3c4c9af9c85f1a3d74368a3df5a572cbb5af4bd6b986fbbdd520b38e' 'VI-MP-v0.3.9-windows-x64/cs/CitizenFX.Core.Client.deps.json')
+            (New-RuntimeFile 'cs/CitizenFX.Core.Client.dll' '5abc13c19301c99067cc4ad5959cb858db10da2091124bb1a2cd038c22fc66c5' 'VI-MP-v0.3.9-windows-x64/cs/CitizenFX.Core.Client.dll')
+            (New-RuntimeFile 'cs/CitizenFX.Core.Client.runtimeconfig.json' '496353322d6695f2ab5009233672f177844a87c877b78d0ad5d7c623c90dc96f' 'VI-MP-v0.3.9-windows-x64/cs/CitizenFX.Core.Client.runtimeconfig.json')
+            (New-RuntimeFile 'cs/vimp-cs.exe' '8ff140d9f5708a0d10f9ecd8a334dab88188b144e5b7cc378ca42f3dc4da02d7' 'VI-MP-v0.3.9-windows-x64/cs/vimp-cs.exe')
         )
     }
 }

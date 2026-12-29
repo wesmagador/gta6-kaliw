@@ -103,7 +103,8 @@ pub(crate) fn modify(path: &Path, field: &str, before: Option<&str>, after: Opti
 }
 
 fn store() -> Option<PathBuf> {
-    host::home().map(|p| p.join("kaliw-mods.ini"))
+    // With the mods: every copy of the program shares them.
+    super::native_roots().last().cloned().or_else(host::home).map(|p| p.join("gta6-mods.ini"))
 }
 
 pub(super) fn saved() -> BTreeMap<String, u32> {

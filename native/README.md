@@ -20,11 +20,11 @@ Copy the resulting dist/native directory beside the launcher and command line bi
 
 ## Test package
 
-`test-package` has two command files for a standalone test folder: the programs and notices from `dist/native` with `1 Prepare.cmd` and `2 Play.cmd` beside them. They ask for the game folder once, say what is downloaded before it happens and start `vodka-native.exe` with the options below.
+`test-package` has two command files for a standalone test folder: the programs and notices from `dist/native` with `1 Prepare.cmd` and `2 Play.cmd` beside them. They ask for the game folder once, say what is downloaded before it happens and start `gta6-native.exe` with the options below.
 
 ## Prepare and play
 
-Run these commands from the test installation. Replace the example directory with your own game folder. The launcher accepts the same explicit --native arguments. The standalone native/vodka-native.exe accepts them without --native. All normal launch, preparation and F10 settings remain independent.
+Run these commands from the test installation. Replace the example directory with your own game folder. The launcher accepts the same explicit --native arguments. The standalone native/gta6-native.exe accepts them without --native. All normal launch, preparation and F10 settings remain independent.
 
 ```powershell
 .\vodka-continued.exe --native plan "D:\My game"

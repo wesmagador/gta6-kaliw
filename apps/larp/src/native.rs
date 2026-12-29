@@ -3,7 +3,7 @@
 //! settings file, saves and `LARP_*` variables. `native_renderer = on` hands a
 //! run over to it.
 //!
-//! Its starter, `vodka-native.exe play <folder> --hosted`, prepares what is
+//! Its starter, `gta6-native.exe play <folder> --hosted`, prepares what is
 //! missing (minutes, the first time) and then starts the title. Everything
 //! that goes wrong before that ends in the normal renderer. The integration
 //! follows VODKA Continued's launcher (`process/native.rs`, GPL-3.0-or-later).
@@ -46,7 +46,7 @@ fn note(line: &str) {
     let _ = log.file.write_all(text.as_bytes());
 }
 
-const STARTER: &str = "vodka-native.exe";
+const STARTER: &str = "gta6-native.exe";
 
 /// What the starter says (`native/apps/launcher/src/main.rs`).
 const PREPARING: &str = "Preparing now.";
@@ -164,7 +164,7 @@ fn end(started: bool, success: bool, errors: &[String]) -> End {
     if errors.iter().any(|line| line.contains(BUSY)) {
         return End::Busy;
     }
-    // Its last two lines say what stopped it and that VODKA is the way out.
+    // Its last two lines say what stopped it and that the other renderer is the way out.
     let said: Vec<&str> = errors.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("Native launch stopped")).collect();
     End::Failed(said[said.len().saturating_sub(3)..].join("\n"))
 }
@@ -254,7 +254,8 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
     }
     child
         .env("LARP_DATA_DIR", &cfg.data_dir)
-        .env("VODKA_NATIVE_ROOT", cfg.cache_dir.join("native"))
+        .env("GTA6_NATIVE_ROOT", cfg.cache_dir.join("native"))
+        .env("KALIW_CACHE", &cfg.cache_dir)
         .env("LARP_CONSOLE", run.console)
         .env("KALIW_SKIP_INTRO", if run.skip_intro { "1" } else { "0" });
     if let Some(mb) = run.stream_budget {
@@ -594,7 +595,7 @@ mod tests {
         assert_eq!(end(true, true, &[]), End::Played(true));
         assert_eq!(end(true, false, &errors(&["crashed"])), End::Played(false));
         assert_eq!(end(false, false, &errors(&["Another native session may be running (x)", "Native launch stopped. y"])), End::Busy);
-        let said = errors(&["one", "two", "", "three", "four", "Native launch stopped. Start VODKA normally to use the default renderer."]);
+        let said = errors(&["one", "two", "", "three", "four", "Native launch stopped. Start the game with the default renderer."]);
         assert_eq!(end(false, false, &said), End::Failed("two\nthree\nfour".into()));
         assert_eq!(end(false, false, &[]), End::Failed(String::new()));
     }

@@ -15,7 +15,7 @@ mod family;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROGRAM: &str = "game_scarlett_master.exe";
-const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia] [--resolution auto|<width>x<height>] [--fetch] [--allow-nvidia-profile] [--warmup-learned]\nVODKA's launcher adds --hosted: its variables stay, and Direct3D and NVIDIA files come from its installation.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.";
+const USAGE: &str = "gta6-native plan|prepare|play <game folder> [--nvidia] [--resolution auto|<width>x<height>] [--fetch] [--allow-nvidia-profile] [--warmup-learned]\nVODKA's launcher adds --hosted: its variables stay, and Direct3D and NVIDIA files come from its installation.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.";
 const TOOLS: [&str; 4] = [
     "hustler.exe",
     "hustler_game.dll",
@@ -102,7 +102,7 @@ fn is_launchers(key: &OsStr) -> bool {
 
 fn isolated(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    ["LARP_", "HUSTLER_", "VODKA_NATIVE_"]
+    ["LARP_", "HUSTLER_", "VODKA_NATIVE_", "GTA6_NATIVE_"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -538,7 +538,8 @@ fn start() -> Result<()> {
         .ok_or("Missing executable directory")?
         .to_path_buf();
     // VODKA's launcher keeps this beside its own shader cache, on the drive the player chose for that.
-    let root = match env::var_os("VODKA_NATIVE_ROOT") {
+    // (`VODKA_NATIVE_ROOT` is the name it has upstream.)
+    let root = match env::var_os("GTA6_NATIVE_ROOT").or_else(|| env::var_os("VODKA_NATIVE_ROOT")) {
         Some(root) if !root.is_empty() => PathBuf::from(root),
         _ => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
             .join("VodkaContinued")
@@ -553,7 +554,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "{e}\nNative launch stopped. Start VODKA normally to use the default renderer."
+                "{e}\nNative launch stopped. Start the game with the default renderer."
             );
             ExitCode::FAILURE
         }

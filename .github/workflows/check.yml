@@ -86,8 +86,8 @@ jobs:
       - name: Check the programs beside the executable
         run: |
           $release = Join-Path $PWD 'target\release'
-          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll') +
-              @('vodka-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
+          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'native\GTA6-starter.exe', 'vimp\vimp.exe', 'vimp\vimp.asi') +
+              @('gta6-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
           if (Test-Path "$release\gtakaliw.exe") { throw 'The last version would still be started.' }
@@ -98,3 +98,28 @@ jobs:
               & "$release\native\shadermaker.exe" has $release $package
               if ($LASTEXITCODE) { throw "The native renderer does not take the $package files." }
           }
+      - name: Check the copy in the game's own folder
+        run: |
+          $release = Join-Path $PWD 'target\release'
+          $game = Join-Path $env:RUNNER_TEMP 'a game'
+          $env:LARP_DATA_DIR = Join-Path $env:RUNNER_TEMP 'saves'
+          $env:LARP_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'cache'
+          New-Item -ItemType Directory -Force $game, "$release\mods" | Out-Null
+          # No title: the program stops there, after what it does before.
+          Set-Content "$game\game_scarlett_master.exe" 'fixture'
+          Set-Content "$release\mods\fixture.dll.disabled" 'fixture'
+          $ErrorActionPreference = 'Continue'
+          & "$release\GTA6.exe" run "$game\game_scarlett_master.exe" --console series-x --execute 2>&1 | Out-String | Write-Host
+          $ErrorActionPreference = 'Stop'
+          $wanted = 'GTA6.exe', 'Mods\fixture.dll.disabled', 'Mods\vimp.ini', 'bin\GTA6.exe', 'bin\native\hustler.exe', 'bin\vimp\vimp.exe', 'bin\D3D12\D3D12Core.dll', 'bin\gta6-inicio.txt'
+          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $game $_) -PathType Leaf) }
+          if ($missing) { throw "Missing: $($missing -join ', ')" }
+          Get-Content "$game\bin\gta6-inicio.txt"
+          # From there, without arguments, it begins the same run.
+          $env:LARP_CACHE_DIR = $null
+          Start-Process "$game\GTA6.exe" -Wait
+          Start-Sleep 5
+          $said = Get-Content "$game\bin\GTA6.log" -Raw
+          Write-Host $said
+          if ($said -notmatch 'game_scarlett_master|GTAKaliw build') { throw 'The copy did not start.' }
+          if ($said -match 'Usage:') { throw 'The copy does not know what to start.' }

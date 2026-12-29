@@ -162,7 +162,7 @@ impl Panel {
                 },
             };
             rows.push(Row::Setting(Setting {
-                label: e.name.rsplit_once('.').map_or(e.name.as_str(), |(stem, _)| stem).replace(['_', '-'], " "),
+                label: shown(&e.name).rsplit_once('.').map_or(shown(&e.name).as_str(), |(stem, _)| stem).replace(['_', '-'], " "),
                 control,
                 changed: false,
                 tag: Some(Tag { text: e.source.clone(), warn: e.conflict }),
@@ -187,7 +187,7 @@ impl Panel {
             } else { None };
             let fmt = match e.kind { Kind::Native => "Nativo", Kind::Plugin => "Plugin VISE", Kind::Script => "Script Luau" };
             info = Info {
-                title: e.name.clone(), about: guide.into(), notice,
+                title: shown(&e.name), about: guide.into(), notice,
                 facts: vec![
                     ("Origem".into(), format!("{} · {fmt}", e.source)),
                     ("Teclado".into(), key),
@@ -199,6 +199,14 @@ impl Panel {
             };
         }
         (rows, info)
+    }
+}
+
+/// A file's name for the player: mods that begin with this program's old name have its new one.
+fn shown(name: &str) -> String {
+    match name.get(..5) {
+        Some(old) if old.eq_ignore_ascii_case("larp_") => format!("gta6_{}", &name[5..]),
+        _ => name.to_owned(),
     }
 }
 
@@ -249,7 +257,7 @@ mod tests {
         let Ok(path) = std::env::var("KALIW_MODS_TEST_ROOT") else { return };
         let mut entries = Vec::new();
         for (dir, kind) in [("plugins", Kind::Plugin), ("scripts", Kind::Script), ("mods", Kind::Native)] {
-            super::super::list::folder(&std::path::Path::new(&path).join(dir), kind, "Vodka", &mut entries);
+            super::super::list::folder(&std::path::Path::new(&path).join(dir), kind, "GTA6", &mut entries);
         }
         let available: Vec<_> = entries.iter().filter(|e| e.key.is_some()).map(|e| e.name.as_str()).collect();
         println!("Detected {} mods. Editable: {available:?}", entries.len());

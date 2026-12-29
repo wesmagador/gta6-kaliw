@@ -1061,8 +1061,9 @@ fn input_files<'a>(paths: &'a [PathBuf], cache: Option<&Path>) -> impl Iterator<
     let cache = cache.and_then(|dir| dir.canonicalize().ok());
     paths.iter().flat_map(move |root| {
         let skip = cache.as_ref().and_then(|cache| nested_output(root, cache));
+        let title = root.join(crate::game_folder::TITLE).is_file();
         walkdir::WalkDir::new(root).into_iter().filter_entry(move |entry| {
-            entry.depth() == 0 || !entry.file_type().is_dir() || skip.as_ref().is_none_or(|skip| {
+            entry.depth() == 0 || !entry.file_type().is_dir() || !(title && entry.depth() == 1 && crate::game_folder::is_ours(entry.file_name())) && skip.as_ref().is_none_or(|skip| {
                 let mut parts = skip.components();
                 !entry.path().components().all(|part| parts.next().is_some_and(|p| same_component(part, p)))
                     || parts.next().is_some()
