@@ -378,7 +378,7 @@ fn load() -> Result<String, String> {
                 None
             }
         })
-        .ok_or("LARP_FSR_PATH unset (and no fsr\\amd_fidelityfx_loader_dx12.dll beside gtakaliw.exe)")?;
+        .ok_or("LARP_FSR_PATH unset (and no fsr\\amd_fidelityfx_loader_dx12.dll beside GTA6.exe)")?;
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect

@@ -364,10 +364,10 @@ mod tests {
 
     #[test]
     fn switch_passes_what_vimp_needs() {
-        let args = play_args("203.0.113.1:7757", Path::new("gtakaliw.exe"), Some(" Alex "), Some(Path::new("game.exe")), Some(Path::new("mods")), 42);
+        let args = play_args("203.0.113.1:7757", Path::new("GTA6.exe"), Some(" Alex "), Some(Path::new("game.exe")), Some(Path::new("mods")), 42);
         let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, [
-            "play", "203.0.113.1:7757", "--larp", "gtakaliw.exe", "--name", "Alex", "--game", "game.exe",
+            "play", "203.0.113.1:7757", "--larp", "GTA6.exe", "--name", "Alex", "--game", "game.exe",
             "--set", "LARP_MODS_DIR=mods", "--after-pid", "42",
         ]);
         assert!(!play_args("a:1", Path::new("x"), Some(" "), None, None, 1).contains(&"--name".into()));

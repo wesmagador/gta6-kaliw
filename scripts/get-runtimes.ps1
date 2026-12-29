@@ -2,7 +2,7 @@
 .SYNOPSIS
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
-Directory containing gtakaliw.exe. Defaults to the parent of the scripts directory.
+Directory containing GTA6.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.

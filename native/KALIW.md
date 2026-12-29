@@ -10,10 +10,10 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * Keys only Kaliw has in `settings.ini` are known, so they bring no warnings.
 * `hustler-pc/src/system/replaced.rs`: files of the `vicerpf_mods` folder are opened by the engine's own reader. The mod's DLL, which counts on the console layer, is not loaded.
 * `hustler-pc/src/render/hdr.rs`: HDR10 output. The values and the way through the engine are those of VODKA's HDR (Darner, bandaid and contributors).
-* `hustler-pc/src/render/fsr.rs`: AMD's FSR upscaler in the place where DLSS stands, for any card. It takes `amd_fidelityfx_loader_dx12.dll` from the folder beside `gtakaliw.exe`.
+* `hustler-pc/src/render/fsr.rs`: AMD's FSR upscaler in the place where DLSS stands, for any card. It takes `amd_fidelityfx_loader_dx12.dll` from the folder beside `GTA6.exe`.
 * `hustler-pc/src/wide.rs`: resolutions the title does not have, with [VI-Ultrawide v0.1.9 by outcome](https://github.com/outcome/VI-Ultrawide) (`crates/larp-ultrawide` of the workspace around this one).
 * `hustler-pc/src/panels/mods.rs` and `online.rs`: the pages Mods, Online and VI:MP. They compile Kaliw's own files (`crates/larp-hle/src/settings/menu/mods` and `online`). `KALIW_EXE`, `KALIW_PID` and `KALIW_ENV` tell this program who started it and how. The job objects let VI:MP out, which starts the game again on another server.
-* `frame_generation` goes to 6x (`hustler-pc/src/render/streamline.rs`). `KALIW_FG_HELPER` names the MFG Unlocker beside `gtakaliw.exe`, loaded before Streamline when 3x or more was chosen before the start. A refused count steps down.
+* `frame_generation` goes to 6x (`hustler-pc/src/render/streamline.rs`). `KALIW_FG_HELPER` names the MFG Unlocker beside `GTA6.exe`, loaded before Streamline when 3x or more was chosen before the start. A refused count steps down.
 * `hustler-pc/src/panels/waiting.rs`: the window before the game's own covers the screen, in Portuguese and in the look of Kaliw's menu (`crates/larp-overlay/src/loading.rs` of the workspace around this one).
 * `apps/launcher`: more threads while the player waits for the first preparation.
 * `apps/launcher`: a new generation takes the folder of the last one, so what Windows and the driver compiled for that path stays.
@@ -27,7 +27,7 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 
 ## How it is built and started
 
-`apps/larp/build.rs` builds this workspace on Windows release builds and puts its programs into `native\` beside `gtakaliw.exe`. `GTAKALIW_SKIP_NATIVE=1` leaves it out. `apps/larp/src/native.rs` starts it when `native_renderer = on`, and goes on with the normal renderer when it cannot run. It takes Direct3D, DLSS and Streamline from the folders beside `gtakaliw.exe`.
+`apps/larp/build.rs` builds this workspace on Windows release builds and puts its programs into `native\` beside `GTA6.exe`. `GTAKALIW_SKIP_NATIVE=1` leaves it out. `apps/larp/src/native.rs` starts it when `native_renderer = on`, and goes on with the normal renderer when it cannot run. It takes Direct3D, DLSS and Streamline from the folders beside `GTA6.exe`.
 
 What it prepares from the player's own game goes into `native` in the cache folder. The normal renderer's shader cache is not touched.
 

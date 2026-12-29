@@ -149,11 +149,11 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Applies GTAKaliw's embedded executable icon (resource ID 1) to the game's
-/// top-level window so taskbar, Alt+Tab and title bar match `gtakaliw.exe`.
+/// top-level window so taskbar, Alt+Tab and title bar match `GTA6.exe`.
 fn apply_window_icon(hwnd: HWND) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: `hwnd` is valid and just created on this thread; resource ID 1
-    // is embedded by `apps/larp/build.rs` into `gtakaliw.exe`.
+    // is embedded by `apps/larp/build.rs` into `GTA6.exe`.
     unsafe {
         if !wm::GetParent(hwnd).is_null() {
             return;

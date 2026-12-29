@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 GTAKaliw pre-launch configurator and runtime manager (Midnight Blue UI).
-Works both from the repository root and when staged beside gtakaliw.exe.
+Works both from the repository root and when staged beside GTA6.exe.
 #>
 [CmdletBinding()]
 param(
@@ -18,9 +18,9 @@ Add-Type -AssemblyName System.Drawing
 $scriptDir = Split-Path -Parent $PSCommandPath
 $parentDir = Split-Path -Parent $scriptDir
 if (-not $TargetDir) {
-    if (Test-Path -LiteralPath (Join-Path $parentDir 'gtakaliw.exe')) {
+    if (Test-Path -LiteralPath (Join-Path $parentDir 'GTA6.exe')) {
         $TargetDir = $parentDir
-    } elseif (Test-Path -LiteralPath (Join-Path $parentDir 'target\release\gtakaliw.exe')) {
+    } elseif (Test-Path -LiteralPath (Join-Path $parentDir 'target\release\GTA6.exe')) {
         $TargetDir = Join-Path $parentDir 'target\release'
     } else {
         $TargetDir = $parentDir
@@ -191,8 +191,8 @@ $form.Font = $fontUi
 $icoCandidate = Join-Path $parentDir 'assets\gtakaliw.ico'
 if (Test-Path -LiteralPath $icoCandidate) {
     try { $form.Icon = New-Object System.Drawing.Icon($icoCandidate) } catch {}
-} elseif (Test-Path -LiteralPath (Join-Path $TargetDir 'gtakaliw.exe')) {
-    try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Join-Path $TargetDir 'gtakaliw.exe')) } catch {}
+} elseif (Test-Path -LiteralPath (Join-Path $TargetDir 'GTA6.exe')) {
+    try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Join-Path $TargetDir 'GTA6.exe')) } catch {}
 }
 
 # Header
@@ -361,9 +361,9 @@ $btnAll.Cursor = [System.Windows.Forms.Cursors]::Hand
 $rightPanel.Controls.Add($btnAll)
 
 function Invoke-NvProfile {
-    $exe = Join-Path $TargetDir 'gtakaliw.exe'
+    $exe = Join-Path $TargetDir 'GTA6.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
-        $txtLog.AppendText("AVISO: gtakaliw.exe nao encontrado em $TargetDir`r`n")
+        $txtLog.AppendText("AVISO: GTA6.exe nao encontrado em $TargetDir`r`n")
         return
     }
     $txtLog.AppendText("> Aplicando NV-Profile shader heap (0x001abc0f, pode pedir UAC)...`r`n")
@@ -487,7 +487,7 @@ $btnAll.Add_Click({
 })
 
 $txtLog.AppendText("GTAKaliw pronto. Settings: $SettingsPath`r`n")
-$nvExeCheck = Join-Path $TargetDir 'gtakaliw.exe'
+$nvExeCheck = Join-Path $TargetDir 'GTA6.exe'
 if (Test-Path -LiteralPath $nvExeCheck) {
     try {
         $psiNv = New-Object System.Diagnostics.ProcessStartInfo

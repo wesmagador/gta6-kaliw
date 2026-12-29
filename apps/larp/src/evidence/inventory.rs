@@ -188,7 +188,7 @@ pub(super) fn verify(root: &Path, text: &str) -> Result<String> {
         );
         previous = name;
         let role = match name {
-            "gtakaliw.exe" | "gtakaliw-launcher.exe" | "vodka.exe" | "vodka-launcher.exe" => "executable",
+            "GTA6.exe" | "gtakaliw-launcher.exe" | "vodka.exe" | "vodka-launcher.exe" => "executable",
             _ if name.starts_with("shader-replace/") => "sidecar",
             _ => "file",
         };
@@ -255,7 +255,7 @@ pub(super) fn installed() -> Result<String> {
     ensure!(
         exe.file_name()
             .is_some_and(|n| {
-                n.eq_ignore_ascii_case("gtakaliw.exe") || n.eq_ignore_ascii_case("vodka.exe")
+                n.eq_ignore_ascii_case("GTA6.exe") || n.eq_ignore_ascii_case("vodka.exe")
             }),
         "unexpected executable name"
     );

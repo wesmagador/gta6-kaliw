@@ -483,7 +483,7 @@ fn give_up(settings: &Path, why: &str) {
     } else {
         "O jogo vai abrir com o renderizador normal."
     };
-    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}\n\nO registro fica em native\\{LOG}, ao lado do gtakaliw.exe."));
+    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}\n\nO registro fica em native\\{LOG}, ao lado do GTA6.exe."));
 }
 
 /// Runs the title with the native renderer. False: it did not come to that,
@@ -493,7 +493,7 @@ pub fn play(run: &Run) -> bool {
     larp_hle::modules::lifecycle::wait_for_previous();
     let starter = std::env::current_exe().ok().map(|exe| exe.with_file_name("native").join(STARTER));
     let Some(starter) = starter.filter(|path| path.is_file()) else {
-        give_up(run.settings, "Os arquivos dele não estão na pasta native, ao lado do gtakaliw.exe. Compile o Kaliw de novo.");
+        give_up(run.settings, "Os arquivos dele não estão na pasta native, ao lado do GTA6.exe. Compile o Kaliw de novo.");
         return false;
     };
     begin_log(&starter);

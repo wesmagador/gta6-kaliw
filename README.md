@@ -19,7 +19,7 @@
 
 ## Edições / Branches
 
-- **`main` (atual)**: **GTAKaliw Windows + NVIDIA/AMD Edition** — runner e compilador de shaders próprio com motor nativo Direct3D 12, identidade visual **Azul Meia-Noite (Midnight Blue)**, otimizações dedicadas para **placas de 8 GB de VRAM (ex.: RTX 4060)**, alvo padrão de **60 FPS** e executável independente **`target\release\gtakaliw.exe`** (pronto para runner personalizável no **AmericasLauncher**).
+- **`main` (atual)**: **GTAKaliw Windows + NVIDIA/AMD Edition** — runner e compilador de shaders próprio com motor nativo Direct3D 12, identidade visual **Azul Meia-Noite (Midnight Blue)**, otimizações dedicadas para **placas de 8 GB de VRAM (ex.: RTX 4060)**, alvo padrão de **60 FPS** e executável independente **`target\release\GTA6.exe`** (pronto para runner personalizável no **AmericasLauncher**).
 - **`linux`**: **GTAKaliw Linux Edition** — edição anterior baseada em PengVIn (Vulkan/RADV para Linux).
 
 ## Otimizações incluídas na edição Windows + NVIDIA
@@ -41,7 +41,7 @@
 - **60 FPS + Fidelidade Gráfica + NVIDIA RTX**
   - `settings.ini` gerado com **`resolution = 1920x1080`**, **`frame_rate = 60`** e **`reflex = default` (`On`)** por padrão (com opção **`Boost`** no menu F10 que trava os clocks da GPU no máximo durante trechos limitados pela CPU, usando marcadores `SIMULATION` / `RENDERSUBMIT` / `PRESENT`).
   - **Resolução editável** diretamente no **F10 → Display** (aplicada na próxima inicialização), em `settings.ini` ou no configurador pré-jogo **`GTAKaliw-Setup.cmd`** (`LARP_RESOLUTION` continua tendo prioridade quando definido por um launcher).
-  - **Descoberta automática de DLSS + Streamline + Frame Generation**: mesmo sem variáveis de ambiente do launcher (runners personalizáveis), o `gtakaliw.exe` encontra automaticamente `dlss\`, `streamline\`, `fsr\`, `xess\`, `nvngx_latewarp.dll` e carrega `mfg\MFGUnlocker.dll` quando `3x` a `6x` estiver selecionado.
+  - **Descoberta automática de DLSS + Streamline + Frame Generation**: mesmo sem variáveis de ambiente do launcher (runners personalizáveis), o `GTA6.exe` encontra automaticamente `dlss\`, `streamline\`, `fsr\`, `xess\`, `nvngx_latewarp.dll` e carrega `mfg\MFGUnlocker.dll` quando `3x` a `6x` estiver selecionado.
   - **`LARP_FRAME_CATCH_UP` ativo por padrão** para recuperar ticks perdidos em esperas curtas e manter ritmo estável.
   - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
   - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
@@ -49,7 +49,7 @@
   - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **LTO** (thin, para compilar mais rápido) e alocador **mimalloc v3**.
   - Frame pacing preciso com margem spin-wait de 1,5 ms para manter 60 FPS estáveis sem micro-travamentos de timer do Windows.
 - **Identidade GTAKaliw (Azul Meia-Noite)**
-  - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema **Azul Meia-Noite (`KALIW`, `#1d4ed8` / `#070b16`)**, executável próprio **`gtakaliw.exe`**, mensagens de erro/CLI, ícones (`assets/` e `launcher/`) e compilador de shaders próprio.
+  - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema **Azul Meia-Noite (`KALIW`, `#1d4ed8` / `#070b16`)**, executável próprio **`GTA6.exe`**, mensagens de erro/CLI, ícones (`assets/` e `launcher/`) e compilador de shaders próprio.
 
 ## Como compilar no Windows
 
@@ -66,9 +66,9 @@ set "RUSTFLAGS=-C target-cpu=x86-64-v3"
 cargo build --release --locked -p larp
 ```
 
-O executável é gerado em `target\release\gtakaliw.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\gtakaliw.exe`.
+O executável é gerado em `target\release\GTA6.exe` junto com os shaders compilados em `target\release\shader-replace\`. No **AmericasLauncher**, aponte o runner personalizável diretamente para `target\release\GTA6.exe`.
 
-Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `gtakaliw.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Também é copiado o configurador pré-jogo **`GTAKaliw-Setup.cmd`** (tema Azul Meia-Noite) para escolher resolução, Frame Gen, Reflex e instalar/atualizar cada runtime ou aplicar o `NV-Profile` antes de iniciar o jogo. Se preferir baixar manualmente via terminal:
+Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica automaticamente (via SHA-256) as bibliotecas de runtime necessárias em `target\release\` ao lado de `GTA6.exe`: **`D3D12` (Agility SDK 1.620.2)**, **`SDL3`**, **`DLSS`**, **`DLSSRR`**, **`DLSSLATEWARP` (Reflex 2 Frame Warp)**, **`Streamline`**, **`MFG-Unlocker`**, **`FSR`** e **`XeSS`**. Para pular essa etapa (ex.: build offline), defina `GTAKALIW_SKIP_RUNTIMES=1`. Também é copiado o configurador pré-jogo **`GTAKaliw-Setup.cmd`** (tema Azul Meia-Noite) para escolher resolução, Frame Gen, Reflex e instalar/atualizar cada runtime ou aplicar o `NV-Profile` antes de iniciar o jogo. Se preferir baixar manualmente via terminal:
 
 ```powershell
 .\scripts\get-runtimes.ps1 -Destination target\release

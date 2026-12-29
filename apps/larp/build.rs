@@ -38,11 +38,29 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         embed_icon();
     }
+    set_old_name_aside();
     replacements();
     ensure_runtimes();
     stage_setup_tool();
     native_renderer();
     build_id();
+}
+
+/// The program was `gtakaliw.exe` until 2026-12-29. AmericasLauncher goes on starting the program it
+/// found at first as long as that file is there, and looks for a new one only when it is not. So the
+/// old one gets another name, and what starts is what was built.
+fn set_old_name_aside() {
+    let Some(old) = profile_dir().map(|dir| dir.join("gtakaliw.exe")).filter(|old| old.is_file()) else {
+        return;
+    };
+    let aside = old.with_extension("exe.old");
+    let _ = std::fs::remove_file(&aside);
+    if let Err(e) = std::fs::rename(&old, &aside) {
+        println!(
+            "cargo:warning=GTAKaliw: {} is the last version, and a launcher may start it instead of GTA6.exe. Close the game and delete it ({e}).",
+            old.display()
+        );
+    }
 }
 
 fn rc_exe() -> PathBuf {
@@ -68,7 +86,7 @@ fn rc_exe() -> PathBuf {
 }
 
 /// Compiles and links the GTAKaliw icon and PE version metadata into
-/// `gtakaliw.exe` on MSVC builds without adding external build dependencies.
+/// `GTA6.exe` on MSVC builds without adding external build dependencies.
 fn embed_icon() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let icon = repo.join("assets").join("gtakaliw.ico");
@@ -106,8 +124,8 @@ fn embed_icon() {
                VALUE \"CompanyName\", \"Kaliw\\0\"\n\
                VALUE \"FileDescription\", \"GTAKaliw - The Kaliw supremacy\\0\"\n\
                VALUE \"FileVersion\", \"{ver}\\0\"\n\
-               VALUE \"InternalName\", \"gtakaliw\\0\"\n\
-               VALUE \"OriginalFilename\", \"gtakaliw.exe\\0\"\n\
+               VALUE \"InternalName\", \"GTA6\\0\"\n\
+               VALUE \"OriginalFilename\", \"GTA6.exe\\0\"\n\
                VALUE \"ProductName\", \"GTAKaliw\\0\"\n\
                VALUE \"ProductVersion\", \"{ver}\\0\"\n\
              END\n\
@@ -244,7 +262,7 @@ fn profile_dir() -> Option<PathBuf> {
 }
 
 /// Downloads and verifies the required Windows runtime DLLs beside
-/// `gtakaliw.exe` on release builds when missing.
+/// `GTA6.exe` on release builds when missing.
 fn ensure_runtimes() {
     println!("cargo:rerun-if-env-changed=GTAKALIW_SKIP_RUNTIMES");
     if !cfg!(windows)
@@ -309,7 +327,7 @@ fn ensure_runtimes() {
 }
 
 /// Copies the pre-launch configurator (`GTAKaliw-Setup.cmd` and helper scripts)
-/// beside `gtakaliw.exe` on Windows release builds so users can pick resolution
+/// beside `GTA6.exe` on Windows release builds so users can pick resolution
 /// and manage runtimes before opening the game.
 fn stage_setup_tool() {
     if !cfg!(windows)
@@ -479,7 +497,7 @@ const NATIVE_NOTICES: [&str; 6] =
     ["LICENSE", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt", "README.md", "KALIW.md"];
 
 /// Builds the native renderer, a workspace of its own, and puts it into
-/// `native\` beside `gtakaliw.exe` on release builds. Kaliw is whole without
+/// `native\` beside `GTA6.exe` on release builds. Kaliw is whole without
 /// it (the option then says what is missing), so a failure is a warning.
 fn native_renderer() {
     const TARGET: &str = "x86_64-pc-windows-msvc";
