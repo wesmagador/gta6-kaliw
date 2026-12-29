@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - Exit Game as a part of the game
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- "Exit Game" under Pause > Game works without a mod, in both renderers, and ends the game as closing its window does, with its saves written. `LARP_EXIT_GAME=0` leaves the console's menu. Taken from [tequila](https://github.com/recompdev/tequila), which has it from larp-more-better v0.9.1 (GPL-3.0-or-later); the idea is that of [Geofferey's mod](https://github.com/Geofferey/larp-exit-game).
+- `larp_exit_game.dll` is no longer copied into the game folder's `Mods`, and the copy made there before is removed. The launcher's stays, and while that mod is loaded the row is the mod's.
+- Tested without the title only.
+
 ## GTAKaliw - A ready copy in the game's own folder, and VI:MP as a part of the game
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

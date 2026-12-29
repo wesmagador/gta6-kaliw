@@ -173,9 +173,12 @@ fn sources(build: Option<&Path>, vodka: Option<&Path>) -> Vec<Source> {
     all
 }
 
-/// Notes and leftovers of a run or a compiler, which no mod needs, and VI:MP's client: the game has its own.
+/// A mod that is a part of the game now (`larp_hle::exit_game`).
+const BUILT_IN: &str = "larp_exit_game.dll";
+
+/// Notes and leftovers of a run or a compiler, which no mod needs, and what the game has itself.
 fn leftover(name: &str) -> bool {
-    ["lock", "vimp.asi", "vimp.ini"].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
+    ["lock", "vimp.asi", "vimp.ini", BUILT_IN].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
 }
 
 /// One name for a mod whether it is on or off (`x.dll.disabled`, `.disabled/x.asi`).
@@ -197,6 +200,14 @@ fn bring(mods: &Path, sources: &[Source]) -> io::Result<usize> {
     let before = known.len();
     let there: BTreeSet<String> = files(mods).iter().map(|f| key(f)).collect();
     let (mut copied, mut failed) = (0, None);
+    // (Our copy of it, made before the game had it. The launcher's stays.)
+    if known.contains(BUILT_IN) {
+        match fs::remove_file(mods.join(BUILT_IN)) {
+            Ok(()) => tracing::info!("{BUILT_IN} is a part of the game now and left the mods folder"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => failed = Some(error),
+        }
+    }
     for source in sources {
         let found = match source.only {
             None => files(&source.from),
@@ -571,6 +582,22 @@ mod tests {
         assert!(!home.exists());
         assert_eq!(online(&bundle, Some(&home), true, &folders).unwrap(), Some(home.join("online")));
         assert_eq!(at.read("gta6/online/vimp.ini").as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_mod_that_is_built_in_now_leaves_the_folder_and_stays_with_the_launcher() {
+        let at = Folder::new("built-in");
+        let mods = at.0.join("Mods");
+        let from = || [Source { from: at.0.join("theirs"), to: "", only: None }];
+        at.put("theirs/larp_exit_game.dll", "exit");
+        at.put("theirs/other.dll", "other");
+        assert_eq!(bring(&mods, &from()).unwrap(), 1);
+        assert!(!mods.join(BUILT_IN).exists());
+        at.put("Mods/larp_exit_game.dll", "exit");
+        at.put(&format!("Mods/{BROUGHT}"), "larp_exit_game.dll\r\nother.dll\r\n");
+        assert_eq!(bring(&mods, &from()).unwrap(), 0);
+        assert!(!mods.join(BUILT_IN).exists() && mods.join("other.dll").exists());
+        assert_eq!(at.read("theirs/larp_exit_game.dll").as_deref(), Some("exit"));
     }
 
     #[test]

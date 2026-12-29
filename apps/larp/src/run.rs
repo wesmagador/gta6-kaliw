@@ -319,6 +319,8 @@ pub fn run(
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     larp_hle::pause_sidebar::install_for(&hash, image.base());
+    // SAFETY: the image matches the original hash and the title has not started.
+    unsafe { larp_hle::exit_game::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

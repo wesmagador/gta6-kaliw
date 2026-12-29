@@ -114,6 +114,7 @@ Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hust
   - **Mods:** só os da pasta `Mods` que fica dentro da pasta do jogo, com o VISE em `Mods\VISE`. O que for novo nas pastas do launcher é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações de um mod já copiado precisam ser copiadas à mão.
   - **Saves:** ficam em `%LOCALAPPDATA%\gta6\data`. No primeiro início eles começam com uma cópia dos saves do launcher. Depois disso, o progresso e as configurações dos dois são separados.
   - O cache de shaders é o mesmo do launcher, para não compilar tudo de novo.
+- **Exit Game:** a opção de sair do próprio jogo, em **Pausa > Jogo**, funciona sem mod (`GTA6_EXIT_GAME=0` desliga). O `larp_exit_game.dll` não é mais copiado para `Mods`, e a cópia que já estava lá é removida. A do launcher fica onde está.
 - **Online:** o [VI:MP](https://github.com/VI-MP/VI-MP) faz parte do jogo. O cliente (`vimp\gta6-online.dll`) é compilado do código oficial com os [patches do Kaliw](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online) e só é carregado quando você entra em um servidor pela página **Online**. Um `vimp.asi` na pasta de mods não é usado. Servidores que só aceitam o arquivo oficial do VI:MP podem recusar este cliente.
 - **Opções por arquivo:** `gta6.env` ao lado do `GTA6.exe`, uma opção `GTA6_NOME=valor` por linha. `kaliw.env` e os nomes antigos `LARP_` continuam valendo, porque mods, VI:MP e launchers os usam.
 

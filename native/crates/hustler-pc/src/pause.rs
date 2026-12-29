@@ -4,6 +4,9 @@
 //! The entries are Kaliw's (`crates/larp-hle/src/pause_sidebar.rs`), the same file as in its normal renderer. This is what it asks for here.
 #[path = "../../../../crates/larp-hle/src/pause_sidebar.rs"]
 mod pause_sidebar;
+/// The menu's own "Exit Game", in the same way.
+#[path = "../../../../crates/larp-hle/src/exit_game.rs"]
+mod exit_game;
 
 mod pause_host {
     use crate::panels;
@@ -34,6 +37,10 @@ mod pause_host {
     }
 
     pub(super) const MODS_RUN_BEFORE: bool = true;
+
+    pub(super) fn end(why: &'static str) {
+        crate::system::end(why);
+    }
 }
 
 /// # Safety
@@ -42,6 +49,8 @@ pub(crate) unsafe fn install(base: usize) {
     // (Without Kaliw there are no such pages.)
     if std::env::var_os("KALIW_EXE").is_some_and(|exe| !exe.is_empty()) {
         pause_sidebar::install_for(crate::title::BUILD, base);
+        // SAFETY: by contract.
+        unsafe { exit_game::install(crate::title::BUILD, base) };
     }
 }
 

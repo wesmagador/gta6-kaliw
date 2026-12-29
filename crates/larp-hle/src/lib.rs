@@ -23,7 +23,12 @@ mod pause_host {
         open_exit_from_pause as open_exit, open_online_from_pause as open_online,
     };
     pub(crate) const MODS_RUN_BEFORE: bool = false;
+
+    pub(crate) fn end(why: &'static str) {
+        crate::modules::lifecycle::end_title(why, Box::new(|| {}));
+    }
 }
+pub mod exit_game;
 pub mod pause_sidebar;
 pub mod population;
 mod registry;

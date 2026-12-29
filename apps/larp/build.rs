@@ -519,7 +519,7 @@ fn native_renderer() {
     let folder = bin.join("native");
     println!("cargo:rerun-if-changed={}", source.display());
     // It has these from the workspace around it.
-    for shared in ["crates/larp-ultrawide/src", "crates/larp-overlay/src", "crates/larp-overlay/assets", "assets/gtakaliw.ico", "crates/larp-hle/src/settings/menu", "crates/larp-hle/src/pause_sidebar.rs", "crates/larp-hle/src/vimp.rs", "crates/larp-gpu/src/mfg_menu.rs"] {
+    for shared in ["crates/larp-ultrawide/src", "crates/larp-overlay/src", "crates/larp-overlay/assets", "assets/gtakaliw.ico", "crates/larp-hle/src/settings/menu", "crates/larp-hle/src/pause_sidebar.rs", "crates/larp-hle/src/exit_game.rs", "crates/larp-hle/src/vimp.rs", "crates/larp-gpu/src/mfg_menu.rs"] {
         println!("cargo:rerun-if-changed={}", repo.join(shared).display());
     }
     // One that is missing makes the next build try again.
