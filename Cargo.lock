@@ -319,6 +319,7 @@ dependencies = [
  "smallvec",
  "tracing",
  "windows",
+ "windows-core",
  "windows-sys",
  "zlib-rs",
 ]
@@ -354,7 +355,6 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-pe",
- "larp-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
