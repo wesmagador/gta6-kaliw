@@ -213,6 +213,11 @@ impl Menu {
         }
     }
 
+    /// An option was changed elsewhere, by a key of its own.
+    pub(super) fn refresh(&mut self) {
+        self.opts = (self.options.all)();
+    }
+
     pub(super) fn closed(&self) -> bool {
         self.closed
     }
@@ -998,7 +1003,7 @@ mod tests {
         let view = menu.view().unwrap();
         assert!(view.screen == Screen::Settings && view.from_pause);
         assert_eq!((view.tabs.len(), view.tabs[0].as_str(), view.tab), (9, "TELA", 0));
-        assert!(matches!(&view.rows[0], Row::Heading { title, .. } if title == "SAÍDA DE VÍDEO"));
+        assert!(matches!(&view.rows[..2], [Row::Heading { title, .. }, Row::Setting(first)] if title == "SAÍDA DE VÍDEO" && first.label == "Painel de FPS"));
         for _ in 0..9 {
             let view = menu.view().unwrap();
             assert!(!view.rows.is_empty(), "{}", view.tabs[view.tab]);

@@ -663,6 +663,14 @@ mod tests {
                     DestroyIcon(icon);
                 }
             }
+            // Not once the headers say the original's size: `icon::own` is asked before that.
+            let base = module as usize;
+            // SAFETY: mapped above, and nobody else uses it.
+            unsafe {
+                let had = says(base, read(base).expect("one of ours").info.size_of_image).unwrap();
+                assert!(LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, 32, 32, 0).is_null());
+                says(base, had).unwrap();
+            }
         });
     }
 

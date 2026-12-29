@@ -8,7 +8,10 @@
 - VI:MP's server menu (F2) still came up with VISE installed, which loaded a second copy of the client from its own plugins folder. VISE no longer sees that file unless the game starts on a server. `KALIW_VIMP_MENU=1` brings the menu back.
 - The game's window is called "Grand Theft Auto VI" instead of "Americas", in both renderers, and so is the screen that prepares the shaders.
 - After a long frame, such as a pipeline compiled during play, frame generation in the native renderer passed the pause on: in a measured session a stall of 1.3 seconds was followed by about six seconds of ever shorter ones. It now rests for four frames after a frame of a quarter of a second or more. The compile itself still happens once for something no list knows.
-- Tried in tests and as pictures of the menu only, not in the game yet.
+- The game's window in the native renderer lost its icon on the taskbar. Since the program says the original's size to mods, Windows did not find the icon any more, which lies behind that. It is now read before.
+- The MFG Unlocker's own menu no longer opens by itself, and its key is Insert instead of Backspace, which the game uses. A key chosen in that menu stays, also after an update of Kaliw.
+- `perf_overlay` (off, simple, full) counts in the native renderer too, as "Painel de FPS" at the top of the advanced settings' first page. F9 changes the same setting, so the game starts with the panel as it was left.
+- The new menu opens in the game on an RTX 4060. The rest was tried in tests only.
 
 ## GTAKaliw - Mods, icon and preparation of the native renderer
 

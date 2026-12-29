@@ -71,6 +71,8 @@ static THREAD: OnceLock<Sender<Event>> = OnceLock::new();
 enum Event {
     /// The menu was opened or closed, there are more or fewer figures, or the picture has another size.
     Changed,
+    /// F9: the settings keep how much there is of the figures now.
+    Figures,
     /// A key went down while the menu is open; again and again as long as it is held.
     Key { vk: u8, again: bool },
     /// The mouse did something in the window while the menu is open: where, and whether its left button is down.
@@ -97,16 +99,21 @@ pub fn install() {
         Ok(_) => _ = THREAD.set(say),
         Err(e) => tracing::warn!("panels: there are none: {e}"),
     }
-    let begins = std::env::var("LARP_PERF_OVERLAY").unwrap_or_default();
-    let figures = match begins.trim().to_ascii_lowercase().as_str() {
+    // (The settings are read by now.)
+    if FIGURES.load(Relaxed) > 0 {
+        tell(Event::Changed);
+    }
+}
+
+/// How much there is to be of the figures, by the settings; nothing: the player did not say.
+pub(crate) fn show_figures(chosen: Option<f64>) {
+    let begins = || match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => 0,
         "mini" | "small" | "simple" => 1,
         _ => 2,
     };
-    FIGURES.store(figures, Relaxed);
-    if figures > 0 {
-        tell(Event::Changed);
-    }
+    FIGURES.store(chosen.map_or_else(begins, |v| v.clamp(0.0, 2.0) as u8), Relaxed);
+    tell(Event::Changed);
 }
 
 /// The menu is open: pads, keys and the mouse are its own.
@@ -185,7 +192,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         For::Windows => return false,
         For::Figures if !again => {
             FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
-            tell(Event::Changed);
+            tell(Event::Figures);
         }
         For::Opening if !again => {
             OPEN.fetch_xor(true, Relaxed);
@@ -387,6 +394,14 @@ impl Panels {
         let another = std::mem::replace(&mut self.picture, picture) != picture;
         let figures = FIGURES.load(Relaxed);
         let mut menu_changed = another;
+        if events.iter().any(|event| matches!(event, Event::Figures)) {
+            if let Err(why) = settings::choose("perf_overlay", Some(figures.into())) {
+                tracing::warn!("panels: perf_overlay: {why}");
+            }
+            if let Some(menu) = &mut self.menu {
+                menu.refresh();
+            }
+        }
         if open() && self.menu.is_none() {
             let asked = lock(&BEGINS_AT).take();
             // (Where Kaliw did not start the game there are no mods, and no servers.)
@@ -409,7 +424,7 @@ impl Panels {
                             menu_changed |= menu.anew().is_some();
                         }
                     }
-                    Event::Changed => {}
+                    Event::Changed | Event::Figures => {}
                 }
                 if menu.closed() {
                     break;

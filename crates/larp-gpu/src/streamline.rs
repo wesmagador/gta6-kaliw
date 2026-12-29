@@ -459,6 +459,7 @@ pub(crate) fn load_mfg_unlocker() {
             }
         };
         let name = wide(path.as_os_str());
+        crate::mfg_menu::stays_closed(&path);
         // SAFETY: a terminated absolute DLL path explicitly provided by the user.
         let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
         if module.is_null() {

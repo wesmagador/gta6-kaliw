@@ -161,7 +161,14 @@ pub(super) fn resources(original: &[u8], info: &ImageInfo, old: [u32; 2], ico: &
 }
 
 /// Kaliw's, of the program this process was started as; nothing: it has none.
+///
+/// It is read once, and has to be before [`super::program::as_the_original`]: Windows finds no resources behind the size the headers say.
 pub(crate) fn own(small: bool) -> isize {
+    static READ: [std::sync::OnceLock<isize>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    *READ[usize::from(small)].get_or_init(|| read_own(small))
+}
+
+fn read_own(small: bool) -> isize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON};
     let [w, h] = if small { [SM_CXSMICON, SM_CYSMICON] } else { [SM_CXICON, SM_CYICON] };

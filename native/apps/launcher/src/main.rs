@@ -239,10 +239,11 @@ fn settle(root: &Path, last: Option<String>, id: String) -> String {
     }
     // (What a stop in the middle of this left.)
     let _ = fs::remove_dir_all(&aside);
-    // The player's own keys, which the game writes beside its program.
-    let keys = "bindings.ini";
-    if old.join(keys).is_file() && !new.join(keys).exists() {
-        let _ = fs::copy(old.join(keys), new.join(keys));
+    // What is the player's own beside the program: the keys, and the choices in the MFG Unlocker's menu.
+    for file in ["bindings.ini", "RTX40MFG-UI.ini", "RTX40MFG-UI-layout.ini"] {
+        if old.join(file).is_file() && !new.join(file).exists() {
+            let _ = fs::copy(old.join(file), new.join(file));
+        }
     }
     if fs::rename(&old, &aside).is_err() {
         return id;

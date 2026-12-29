@@ -197,6 +197,7 @@ fn helper() {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let named = |name| std::env::var_os(name).filter(|p| !p.is_empty());
     let Some(path) = named("LARP_PC_FG_HELPER").or_else(|| named("KALIW_FG_HELPER")) else { return };
+    super::mfg_menu::stays_closed(Path::new(&path));
     let file = wide(Path::new(&path));
     // SAFETY: a path that ends; it stays for good.
     let there = Path::new(&path).is_file() && !unsafe { LoadLibraryW(file.as_ptr()) }.is_null();

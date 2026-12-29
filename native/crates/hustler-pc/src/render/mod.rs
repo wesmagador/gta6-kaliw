@@ -105,6 +105,8 @@ mod tokens;
 mod trial;
 mod turns;
 pub(crate) mod views;
+#[path = "../../../../../crates/larp-gpu/src/mfg_menu.rs"]
+mod mfg_menu;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]

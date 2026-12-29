@@ -178,6 +178,8 @@ fn set_up() -> Result<Option<usize>, String> {
     }
     // (Others' changes go into the program as it is, before ours. The process that is there for the list is not played.)
     if !render::only_collects() {
+        // (While Windows still finds them.)
+        [false, true].into_iter().for_each(|small| _ = system::icon::own(small));
         // SAFETY: the process's program, read by `own` above; nobody has asked for its size yet.
         if let Err(why) = unsafe { system::program::as_the_original(&own) } {
             tracing::warn!("mods that look for the game by its size may not find it: {why}");

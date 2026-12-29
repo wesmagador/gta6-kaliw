@@ -106,6 +106,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+mod mfg_menu;
 pub mod streamline;
 pub mod regions;
 mod residency;

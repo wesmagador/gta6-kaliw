@@ -309,6 +309,7 @@ fn tell(o: &Opt) {
         Target::Reflex => streamline::hold_back(value),
         Target::Hdr => crate::render::hdr::choose(value),
         Target::HdrPaperWhite => crate::render::hdr::choose_white(value),
+        Target::PerfOverlay => crate::panels::show_figures(value),
         _ => {}
     }
 }

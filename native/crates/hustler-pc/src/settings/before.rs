@@ -60,7 +60,6 @@ pub(super) const LATER: &[&str] = &[
     "left_stick_curve",
     "right_stick_sensitivity",
     "right_stick_curve",
-    "perf_overlay",
     "panel_position",
     "menu_scale",
     "overlay_opacity",

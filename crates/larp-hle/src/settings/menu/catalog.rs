@@ -291,7 +291,7 @@ options! {
     }
     SCREEN("SAÍDA DE VÍDEO") {
         "perf_overlay" => row("Painel de FPS",
-            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM)."),
+            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM). A tecla F9 também alterna."),
         "display_mode" => row("Modo de tela", "Alt+Enter alterna entre janela e sem bordas durante o jogo."),
         "resolution" => row("Resolução",
             "Resolução de saída (padrão 1920×1080). Passa a valer ao reiniciar; LARP_RESOLUTION tem prioridade."),
