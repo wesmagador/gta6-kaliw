@@ -11,7 +11,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use larp_hle::settings::startup;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
 };
 
+mod pictures;
 mod shortcuts;
 
 /// What Steam starts the copy with.
@@ -198,6 +199,10 @@ const QUESTION: &str = "Mostrar no Steam que você está jogando Grand Theft Aut
     termine antes o que estiver fazendo nele.\n\n\
     Dá para mudar depois em Configurações Avançadas, na opção Status no Steam.";
 
+fn fill(list: PathBuf, id: u32) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("gta6: Steam".into()).spawn(move || pictures::fill(&list, id)).ok()
+}
+
 /// The number of the copy in `game` in Steam's list, where it is put when the player wants it.
 fn listed(settings: &Path, game: &Path) -> Result<Option<u32>, String> {
     let Some(steam) = Steam::installed() else { return Ok(None) };
@@ -210,6 +215,8 @@ fn listed(settings: &Path, game: &Path) -> Result<Option<u32>, String> {
     let list = steam.list().ok_or("nenhuma conta do Steam neste PC")?;
     let there = read(&list).map_err(|e| e.to_string())?;
     if let Some(id) = shortcuts::find(&there, program, ARGUMENT).map_err(|_| UNKNOWN)? {
+        // (Those who had the game in their library before it had pictures.)
+        fill(list, id);
         return Ok(Some(id));
     }
     if !crate::native::ask(QUESTION) {
@@ -217,7 +224,14 @@ fn listed(settings: &Path, game: &Path) -> Result<Option<u32>, String> {
         return Ok(None);
     }
     steam.close()?;
-    add(&list, program, folder).map(Some)
+    let id = add(&list, program, folder)?;
+    // Steam is closed, and shows them as it starts. It does not wait long for a slow network: they are then there next time.
+    let filled = fill(list, id);
+    let until = Instant::now() + Duration::from_secs(20);
+    while filled.as_ref().is_some_and(|thread| !thread.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(Some(id))
 }
 
 /// Tells Steam, unless the player does not want it. The game goes on whatever comes of it, and is over with the result.

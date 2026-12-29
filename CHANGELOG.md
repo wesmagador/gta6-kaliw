@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - The game's page in Steam has its pictures
+
+**Keep your shader cache.** No shader changes.
+
+- With **Status no Steam** on, the game's page in the player's Steam library gets a cover, a wide picture, one behind the page and a logo. They are Rockstar Games' own, fetched once from its site (about 5 MB) and cut to Steam's sizes on the PC. None of them is in this repository or in a build.
+- A picture the player chose stays, and one taken away does not come back. Without a network the next start tries again.
+- Steam has no description, news or achievements for a game from outside its shop.
+
 ## GTAKaliw - On and off a server while the game runs
 
 **Keep your shader cache.** No shader changes.

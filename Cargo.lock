@@ -258,6 +258,7 @@ dependencies = [
  "larp-ultrawide",
  "memchr",
  "mimalloc",
+ "miniz_oxide",
  "tracing",
  "walkdir",
  "windows",

@@ -24,6 +24,8 @@ mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
+# Takes the pictures for Steam out of their archive (MIT OR Zlib OR Apache-2.0).
+miniz_oxide = "0.8.9"
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
@@ -31,7 +33,14 @@ larp-overlay = { path = "../../crates/larp-overlay" }
 larp-ultrawide.workspace = true
 tracing.workspace = true
 # The start of the native renderer (`native.rs`).
-windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    # The pictures of the game's page in Steam (`steam/pictures.rs`).
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

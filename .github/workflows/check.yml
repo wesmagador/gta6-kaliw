@@ -41,6 +41,10 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: .\scripts\check.ps1
+      # The publisher's site may change at any time: that is to be known, and is no fault of a change here.
+      - name: Fetch the pictures for Steam
+        continue-on-error: true
+        run: cargo test --locked -p larp --bin GTA6 -- --ignored --nocapture the_pictures_are
 
   # The native renderer is a workspace of its own (native/KALIW.md). Its tests
   # that need a Direct3D 12 card are not among these.
