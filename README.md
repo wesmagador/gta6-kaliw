@@ -46,7 +46,7 @@
   - **Fidelidade gráfica v0.8.1**: correções de reflexos em espelhos e **NVIDIA Wave32** (`LARP_PINGPONG_EXCHANGE=0`), sombras solares e de cabelo, postes distantes (cube arrays), HDR com RCAS/CAS/NIS e *split lighting* paralelo por padrão — nível visual equiparado à edição PengVIn.
   - **DLSS** selecionado automaticamente em GPUs NVIDIA (com fallback para FSR/XeSS em AMD/Intel).
   - Suporte completo a **DLSS-G / Multi-Frame Generation (2x–6x em RTX 40 e 50)**, **NVIDIA Ray Reconstruction**, **Reflex**, **FSR 4** e **XeSS**.
-  - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **Fat LTO** e alocador **mimalloc v3**.
+  - **210 shaders de substituição** compilados com `dxc.exe` (`-O3`), **LTO** (thin, para compilar mais rápido) e alocador **mimalloc v3**.
   - Frame pacing preciso com margem spin-wait de 1,5 ms para manter 60 FPS estáveis sem micro-travamentos de timer do Windows.
 - **Identidade GTAKaliw (Azul Meia-Noite)**
   - Título de janela, overlay **F9** / **F10** com emblema geométrico **K** e tema **Azul Meia-Noite (`KALIW`, `#1d4ed8` / `#070b16`)**, executável próprio **`gtakaliw.exe`**, mensagens de erro/CLI, ícones (`assets/` e `launcher/`) e compilador de shaders próprio.
@@ -75,6 +75,8 @@ Durante o build `release` no Windows, o próprio `build.rs` baixa e verifica aut
 ```
 
 O build também compila o **renderizador nativo de PC** e coloca os programas dele em `target\release\native\`. Isso aumenta bastante o tempo do primeiro build. Para pular, defina `GTAKALIW_SKIP_NATIVE=1`; se essa parte falhar, o resto do Kaliw compila normalmente e o cargo mostra um aviso.
+
+O perfil de compilação rápida (`thin` LTO, 16 unidades) fica em `.cargo/config.toml`. Para o perfil antigo, mais lento de compilar, defina `CARGO_PROFILE_RELEASE_LTO=fat` e `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`.
 
 ## Opções de início (aba INÍCIO das Configurações Avançadas)
 

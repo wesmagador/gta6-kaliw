@@ -4,6 +4,7 @@
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
 
+- Building Kaliw takes less time: thin LTO and 16 codegen units (`.cargo/config.toml`). On a four-thread Windows machine a rebuild after an update went from 9:49 to 6:32. Timed hot paths did not get slower. The first build after this change compiles everything once.
 - Mods that look for the game by its size (Protagonist Swap, x3GPS and VI:MP's stream mod) did not find it in the native renderer and stayed off. Its program now says the original's size.
 - `vicerpf_mods` files the game asks for with a dot in the path, such as the HUD's `platform.ttpf`, were not used by the native renderer. The log now names each file that is taken from the mod.
 - Mods load once the pipelines are prepared, on every card. Some give up looking for the game after five minutes, and the first preparation takes longer.

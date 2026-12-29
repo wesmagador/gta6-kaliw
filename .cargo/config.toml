@@ -8,3 +8,12 @@ TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 # For an older one, set RUSTFLAGS to a single space: it replaces this.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# A player's own build, about a quarter to a third faster than the fat LTO and
+# single codegen unit of the manifest, with no measurable loss in hot paths. It
+# counts for `native/` too. It stands here because the root Cargo.toml is part of
+# the shader translation key: a change there prepares every shader again.
+# `scripts/build-release.ps1` sets fat LTO by environment, which wins over this.
+[profile.release]
+lto = "thin"
+codegen-units = 16
