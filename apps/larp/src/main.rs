@@ -301,7 +301,7 @@ fn main() -> Result<()> {
     // SAFETY: as above.
     let alone = unsafe { game_folder::alone() };
     // SAFETY: as above.
-    let saves = unsafe { game_folder::saves() };
+    let moved = unsafe { game_folder::one_place() };
     let mut cli = match alone {
         Some(line) => Cli::try_parse_from(line),
         None => Cli::try_parse(),
@@ -341,6 +341,9 @@ fn main() -> Result<()> {
         build = std::hint::black_box(BUILD_ID),
         "GTAKaliw build"
     );
+    for what in &moved {
+        tracing::info!("one place for every start: {what}");
+    }
     if !switches.is_empty() {
         tracing::info!(switches = switches.join(" "), "switches from gta6.env");
     }
@@ -460,11 +463,6 @@ fn main() -> Result<()> {
             title_args,
         } => {
             if execute {
-                if let Err(why) = &saves {
-                    // Starting over in an empty folder would look like lost progress.
-                    native::tell(why);
-                    anyhow::bail!("{why}");
-                }
                 // SAFETY: no mod is loaded and the title is not there yet; our own threads only write the log.
                 unsafe { game_folder::enter(&exe, &began, &mods::mod_dirs()) };
             }

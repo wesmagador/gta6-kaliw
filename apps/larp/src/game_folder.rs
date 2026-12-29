@@ -2,12 +2,11 @@
 //! What this program has in the title's own folder: a whole copy of itself (`x64`), so that the game
 //! starts without a launcher too (`x64\\GTA6.exe`), and the mods of that copy (`Mods`).
 //!
-//! A start from a launcher keeps the mods folders and the saves launchers know (`mods` beside the program, the folder
-//! of a VODKA installed for the player, `%LOCALAPPDATA%\larp\data`) and renews the copy. Only the copy reads `Mods`,
-//! and its saves are in `%LOCALAPPDATA%\gta6\data`, which begins with the launcher's. A file that is new in a
-//! launcher's mods folder is copied into `Mods` once; what is there already is never written over, and what the player
-//! deletes from `Mods` does not come back. `LARP_VODKA_MODS=0` leaves the second folder alone. `LARP_GAME_COPY=0`: no
-//! copy of the program. What is made again when it is missing (`cache`) is shared: it takes many minutes.
+//! A start from a launcher keeps the mods folders launchers know (`mods` beside the program, the folder of a VODKA
+//! installed for the player) and renews the copy. Only the copy reads `Mods`. Saves, settings and what is made again when
+//! it is missing are the same for both, in `%LOCALAPPDATA%\gta6` (`one_place`). A file that is new in a launcher's mods
+//! folder is copied into `Mods` once; what is there already is never written over, and what the player deletes from
+//! `Mods` does not come back. `LARP_VODKA_MODS=0` leaves the second folder alone. `LARP_GAME_COPY=0`: no copy of the program.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -95,7 +94,7 @@ pub unsafe fn enter(exe: &Path, began: &Began, folders: &[PathBuf]) {
         Err(error) => tracing::warn!(%error, folder = %mods.display(), "not every mod was copied into the game's folder"),
     }
     let server = std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty());
-    match online(&own.join("vimp"), local(if copy { "gta6" } else { "larp" }).as_deref(), copy, folders) {
+    match online(&own.join("vimp"), local(NEW).as_deref(), copy, folders) {
         Ok(Some(dir)) => {
             // SAFETY: the caller's promise.
             unsafe { std::env::set_var("GTA6_ONLINE_DIR", dir) };
@@ -398,8 +397,7 @@ fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
 pub struct Began {
     arguments: Vec<String>,
     switches: Vec<(String, String)>,
-    /// The launcher's saves, and its program's folder.
-    saves: Option<PathBuf>,
+    /// The launcher's program's folder.
     from: Option<PathBuf>,
 }
 
@@ -420,9 +418,8 @@ impl Began {
         if let Some(at) = arguments.iter().position(|a| a.to_ascii_lowercase().ends_with(TITLE)) {
             arguments.remove(at);
         }
-        let saves = larp_core::Config::load().ok().map(|cfg| cfg.data_dir);
         let from = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-        Self { arguments, switches, saves, from }
+        Self { arguments, switches, from }
     }
 
     /// As a file for the copy in `x64`; places inside this program's folder are the copy's there.
@@ -437,9 +434,8 @@ impl Began {
             }
         };
         let arguments = self.arguments.iter().map(|a| format!("argumento {}\r\n", moved(a)));
-        let places = [("saves", &self.saves), ("build", &self.from)];
-        let places = places.into_iter().filter_map(|(name, dir)| Some(format!("{name} {}\r\n", dir.as_ref()?.display())));
-        places.chain(arguments).chain(self.switches.iter().map(|(name, value)| format!("{name}={}\r\n", moved(value)))).collect()
+        let build = self.from.iter().map(|dir| format!("build {}\r\n", dir.display()));
+        build.chain(arguments).chain(self.switches.iter().map(|(name, value)| format!("{name}={}\r\n", moved(value)))).collect()
     }
 
     fn parse(text: &str) -> Self {
@@ -447,8 +443,6 @@ impl Began {
         for line in text.lines() {
             if let Some(argument) = line.strip_prefix("argumento ") {
                 began.arguments.push(argument.to_owned());
-            } else if let Some(dir) = line.strip_prefix("saves ") {
-                began.saves = Some(dir.into());
             } else if let Some(dir) = line.strip_prefix("build ") {
                 began.from = Some(dir.into());
             } else if let Some((name, value)) = line.split_once('=').filter(|(name, _)| name.starts_with("LARP_")) {
@@ -459,43 +453,154 @@ impl Began {
     }
 }
 
-/// Names the saves of the copy in the title's folder; the first time, they are a copy of the launcher's. VI:MP names
-/// others for a game on a server.
+/// Once: brings what earlier versions had in `%LOCALAPPDATA%\larp` to `%LOCALAPPDATA%\gta6`, the one place of every
+/// start. A place the player named is left alone. What cannot be moved now (a game runs) is used where it is, and moved by a
+/// later start. Says what it did.
 ///
 /// # Safety
 /// No other thread reads or writes the environment.
-pub unsafe fn saves() -> Result<(), String> {
-    let (Some(game), Some(ours)) = (own_game(), local("gta6").map(|dir| dir.join("data"))) else { return Ok(()) };
-    if std::env::var_os("LARP_DATA_DIR").is_some_and(|dir| !dir.is_empty()) {
-        return Ok(());
-    }
-    let began = Began::parse(&fs::read_to_string(game.join(HOME).join(START)).unwrap_or_default());
-    let theirs = began.saves.or_else(|| local("larp").map(|dir| dir.join("data")));
-    if let Some(theirs) = theirs {
-        first_saves(&theirs, &ours).map_err(|e| format!("Os saves não foram copiados de {} para {}: {e}", theirs.display(), ours.display()))?;
-    }
-    // SAFETY: the caller's promise.
-    unsafe { std::env::set_var("LARP_DATA_DIR", ours) };
-    Ok(())
-}
-
-/// Copies `theirs` when `ours` is not there; under its name only once it is whole.
-fn first_saves(theirs: &Path, ours: &Path) -> io::Result<()> {
-    if ours.exists() || !theirs.is_dir() {
-        return Ok(());
-    }
-    let part = beside(ours, "part");
-    if part.exists() {
-        fs::remove_dir_all(&part)?;
-    }
-    fs::create_dir_all(&part)?;
-    for file in files(theirs) {
-        // (The native renderer's copies of older saves stay with the launcher's.)
-        if !file.components().any(|c| c.as_os_str() == "saves-before-native") {
-            place(&theirs.join(&file), &part.join(&file))?;
+pub unsafe fn one_place() -> Vec<String> {
+    let (Some(old), Some(new)) = (local(OLD), local(NEW)) else { return Vec::new() };
+    let places = [("LARP_DATA_DIR", "data"), ("LARP_CACHE_DIR", "cache")];
+    for (name, sub) in places {
+        // (A launcher may name the old place itself.)
+        if std::env::var_os(name).is_some_and(|dir| same_place(Path::new(&dir), &old.join(sub))) {
+            // SAFETY: the caller's promise.
+            unsafe { std::env::remove_var(name) };
         }
     }
-    fs::rename(&part, ours)
+    let Ok(cfg) = larp_core::Config::load() else { return Vec::new() };
+    let mut said = Vec::new();
+    let usual = [cfg.data_dir == new.join("data"), cfg.cache_dir == new.join("cache")];
+    let stay = unite(&old, &new, usual, &mut said);
+    for ((name, sub), _) in places.into_iter().zip(stay).filter(|(_, stay)| *stay) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, old.join(sub)) };
+    }
+    said
+}
+
+const OLD: &str = "larp";
+const NEW: &str = "gta6";
+/// In `NEW`: what has been brought. Another program may make `OLD` again, and that is its own.
+const UNITED: &str = "pasta-unica.txt";
+/// In `NEW`: the saves that were not the newest, and what else was there twice.
+const ASIDE: &str = "saves-antigos";
+
+fn same_place(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    plain(a) == plain(b)
+}
+
+/// `usual`: whether the data and the cache are at their usual place. Which of them have to be used in `old` for now.
+fn unite(old: &Path, new: &Path, usual: [bool; 2], said: &mut Vec<String>) -> [bool; 2] {
+    let note = new.join(UNITED);
+    let mut done: BTreeSet<String> = fs::read_to_string(&note).unwrap_or_default().lines().map(|l| l.trim().to_owned()).collect();
+    let (before, mut stay) = (done.len(), [false; 2]);
+    let steps: [(&str, fn(&Path, &Path) -> io::Result<Option<String>>); 2] = [("data", one_data), ("cache", one_cache)];
+    for (n, (name, step)) in steps.into_iter().enumerate() {
+        if !usual[n] || done.contains(name) {
+            continue;
+        }
+        match step(old, new) {
+            Ok(what) => {
+                said.extend(what);
+                done.insert(name.to_owned());
+            }
+            Err(error) => {
+                // (A cache that came in part is whole again after a while; saves come at once or not at all.)
+                stay[n] = old.join(name).is_dir() && (name == "data" || !new.join(name).exists());
+                said.push(format!("{} was not moved to {} yet: {error}", old.join(name).display(), new.display()));
+            }
+        }
+    }
+    if done.len() == before {
+        return stay;
+    }
+    if done.len() == 2 {
+        for name in ["online", "bindings.ini"] {
+            let (from, to) = (old.join(name), new.join(name));
+            if from.exists()
+                && let Err(error) = if to.exists() { aside(&from, new, name).map(drop) } else { fs::rename(&from, &to) }
+            {
+                said.push(format!("{} was not moved: {error}", from.display()));
+            }
+        }
+        // (Only when nothing is left in it.)
+        if old.is_dir() {
+            said.push(match fs::remove_dir(old) {
+                Ok(()) => format!("{} is empty and gone", old.display()),
+                Err(_) => format!("{} still has files that are not the game's", old.display()),
+            });
+        }
+    }
+    if let Err(error) = fs::create_dir_all(new).and_then(|()| write(&note, &lines(&done))) {
+        said.push(format!("{}: {error}", note.display()));
+    }
+    stay
+}
+
+/// Of the launcher's saves and those of the copy in the title's folder, those last played go on; the others are kept.
+fn one_data(old: &Path, new: &Path) -> io::Result<Option<String>> {
+    let (theirs, ours) = (old.join("data"), new.join("data"));
+    if !theirs.is_dir() {
+        return Ok(None);
+    }
+    fs::create_dir_all(new)?;
+    if !ours.exists() {
+        fs::rename(&theirs, &ours)?;
+        return Ok(Some(format!("saves and settings moved to {}", ours.display())));
+    }
+    if last_saved(&theirs) <= last_saved(&ours) {
+        let kept = aside(&theirs, new, "launcher")?;
+        return Ok(Some(format!("{} has the newest saves; the launcher's are kept in {}", ours.display(), kept.display())));
+    }
+    let kept = aside(&ours, new, "inicio-direto")?;
+    if let Err(error) = fs::rename(&theirs, &ours) {
+        fs::rename(&kept, &ours)?;
+        return Err(error);
+    }
+    Ok(Some(format!("the launcher's saves are the newest and now in {}; the others are kept in {}", ours.display(), kept.display())))
+}
+
+/// When the newest file of a slot was written. (Not of the copies made before a start.)
+fn last_saved(data: &Path) -> Option<std::time::SystemTime> {
+    let slots = files(data).into_iter().filter(|file| file.components().any(|c| c.as_os_str() == "saves"));
+    slots.filter_map(|file| fs::metadata(data.join(file)).and_then(|m| m.modified()).ok()).max()
+}
+
+fn aside(from: &Path, new: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = new.join(ASIDE);
+    fs::create_dir_all(&dir)?;
+    let mut names = std::iter::once(name.to_owned()).chain((2..).map(|n| format!("{name}-{n}"))).map(|name| dir.join(name));
+    let to = names.find(|to| !to.exists()).ok_or(io::ErrorKind::AlreadyExists)?;
+    fs::rename(from, &to).map(|()| to)
+}
+
+/// The shaders, moved and not made again.
+fn one_cache(old: &Path, new: &Path) -> io::Result<Option<String>> {
+    let (theirs, ours) = (old.join("cache"), new.join("cache"));
+    if !theirs.is_dir() {
+        return Ok(None);
+    }
+    fs::create_dir_all(new)?;
+    absorb(&theirs, &ours)?;
+    Ok(Some(format!("shader cache moved to {}", ours.display())))
+}
+
+/// Moves `from` to `to`. What `to` has already is the newer one, and stays.
+fn absorb(from: &Path, to: &Path) -> io::Result<()> {
+    if !to.exists() {
+        return fs::rename(from, to);
+    }
+    if !(from.is_dir() && to.is_dir()) {
+        return if from.is_dir() { fs::remove_dir_all(from) } else { fs::remove_file(from) };
+    }
+    for entry in fs::read_dir(from)? {
+        let name = entry?.file_name();
+        absorb(&from.join(&name), &to.join(&name))?;
+    }
+    fs::remove_dir(from)
 }
 
 /// The folder of the online client's settings and logs: with a launcher the mods folder that has them, as VI:MP leaves
@@ -666,20 +771,81 @@ mod tests {
         assert_eq!(at.read("theirs/larp_exit_game.dll").as_deref(), Some("exit"));
     }
 
+    /// `one` of `where` as last saved so many seconds into 2001.
+    fn saved(at: &Folder, whose: &str, text: &str, seconds: u64) {
+        let name = format!("{whose}/data/title/saves/one");
+        at.put(&name, text);
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(978_307_200 + seconds);
+        fs::File::options().write(true).open(at.0.join(name)).unwrap().set_modified(time).unwrap();
+    }
+
+    fn united(at: &Folder) -> [bool; 2] {
+        unite(&at.0.join(OLD), &at.0.join(NEW), [true; 2], &mut Vec::new())
+    }
+
     #[test]
-    fn the_first_saves_are_a_copy_and_later_ones_are_left_alone() {
-        let at = Folder::new("saves");
-        let (theirs, ours) = (at.0.join("larp/data"), at.0.join("gta6/data"));
-        first_saves(&theirs, &ours).unwrap();
-        assert!(!ours.exists());
-        at.put("larp/data/title/saves/one", "1");
-        at.put("larp/data/title/saves-before-native/9/one", "0");
-        first_saves(&theirs, &ours).unwrap();
-        assert_eq!(files(&ours), [Path::new("title").join("saves").join("one")]);
-        at.put("larp/data/title/saves/one", "2");
-        first_saves(&theirs, &ours).unwrap();
-        assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some("1"));
-        assert_eq!(at.read("larp/data/title/saves/one").as_deref(), Some("2"));
+    fn the_saves_last_played_go_on_and_the_others_are_kept() {
+        for (launchers, copies, goes_on, kept) in [(9, 5, "launcher's", "inicio-direto"), (5, 9, "copy's", "launcher"), (5, 5, "copy's", "launcher")] {
+            let at = Folder::new("saves");
+            saved(&at, OLD, "launcher's", launchers);
+            saved(&at, NEW, "copy's", copies);
+            // (Newer, but no slot.)
+            at.put("larp/data/title/settings.ini", "x");
+            assert_eq!(united(&at), [false; 2]);
+            assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some(goes_on));
+            let other = at.read(&format!("gta6/{ASIDE}/{kept}/title/saves/one")).unwrap();
+            assert!(other != goes_on && !at.0.join(OLD).exists());
+        }
+    }
+
+    #[test]
+    fn everything_moves_once_and_strangers_stay() {
+        let at = Folder::new("one-place");
+        saved(&at, OLD, "mine", 1);
+        for (name, text) in [
+            ("larp/cache/native/pack", "pack"), ("larp/cache/shaders/a", "old"), ("gta6/cache/shaders/a", "new"), ("larp/cache/shaders/b", "b"),
+            ("larp/online/vimp.ini", "launcher"), ("gta6/online/vimp.ini", "copy"), ("larp/bindings.ini", "keys"), ("larp/mods/x.dll", "x"),
+        ] {
+            at.put(name, text);
+        }
+        assert_eq!(united(&at), [false; 2]);
+        for (name, text) in [
+            ("data/title/saves/one", "mine"), ("cache/native/pack", "pack"), ("cache/shaders/a", "new"), ("cache/shaders/b", "b"),
+            ("online/vimp.ini", "copy"), ("saves-antigos/online/vimp.ini", "launcher"), ("bindings.ini", "keys"),
+        ] {
+            assert_eq!(at.read(&format!("gta6/{name}")).as_deref(), Some(text), "{name}");
+        }
+        assert_eq!(files(&at.0.join(OLD)), [Path::new("mods").join("x.dll")]);
+        // Another program's, later.
+        saved(&at, OLD, "another's", 99);
+        assert_eq!(united(&at), [false; 2]);
+        assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some("mine"));
+        assert_eq!(at.read("larp/data/title/saves/one").as_deref(), Some("another's"));
+    }
+
+    #[test]
+    fn a_place_the_player_named_is_left_alone() {
+        let at = Folder::new("named");
+        saved(&at, OLD, "mine", 1);
+        at.put("larp/cache/a", "a");
+        assert_eq!(unite(&at.0.join(OLD), &at.0.join(NEW), [false, true], &mut Vec::new()), [false; 2]);
+        assert!(at.0.join("larp/data").is_dir() && at.0.join("gta6/cache/a").is_file() && !at.0.join("gta6/data").exists());
+        assert!(same_place(Path::new(r"C:\Users\A\larp\data\"), Path::new("c:/users/a/larp/data")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_a_running_game_has_open_is_used_where_it_is() {
+        let at = Folder::new("busy");
+        saved(&at, OLD, "launcher's", 9);
+        saved(&at, NEW, "copy's", 5);
+        at.put("larp/cache/a", "a");
+        let open = [fs::File::open(at.0.join("larp/data/title/saves/one")).unwrap(), fs::File::open(at.0.join("larp/cache/a")).unwrap()];
+        assert_eq!(united(&at), [true; 2]);
+        assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some("copy's"));
+        drop(open);
+        assert_eq!(united(&at), [false; 2]);
+        assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some("launcher's"));
     }
 
     #[test]
@@ -769,11 +935,10 @@ mod tests {
                 ("LARP_RESOLUTION".into(), "1920x1080".into()),
                 ("LARP_X".into(), "/build/release-2".into()),
             ],
-            saves: Some("/saves of mine".into()),
             from: Some(own.into()),
         };
         let again = Began::parse(&began.text(own, Path::new("/game/bin")));
-        assert_eq!((&again.arguments, &again.saves, &again.from), (&began.arguments, &began.saves, &began.from));
+        assert_eq!((&again.arguments, &again.from), (&began.arguments, &began.from));
         let values: Vec<_> = again.switches.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, ["/game/bin/fsr", "1920x1080", "/build/release-2"]);
         let line = command_line("me".into(), "title".into(), again.arguments);

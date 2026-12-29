@@ -1,5 +1,15 @@
 # Changelog
 
+## GTAKaliw - One place for saves, settings and shaders
+
+**Keep your shader cache.** No shader changes. The cache is moved, not made again.
+
+- A start from a launcher and one of `x64\GTA6.exe` have the same saves and settings, in `%LOCALAPPDATA%\gta6\data`, and the same shaders, in `%LOCALAPPDATA%\gta6\cache`.
+- The first start moves there what earlier versions had in `%LOCALAPPDATA%\larp`. Where both folders have saves, those last played go on and the others are kept in `gta6\saves-antigos`. While a game has the files open they are used where they are, and moved by a later start. The old folder is deleted only when nothing is left in it.
+- Other programs that keep their saves in `larp` (LarpCity, VODKA) do not find them there any more. What they make there later is not touched.
+- `LARP_DATA_DIR` and `LARP_CACHE_DIR` still name other places.
+- Tested without the title only.
+
 ## GTAKaliw - The game's page in Steam has its pictures
 
 **Keep your shader cache.** No shader changes.

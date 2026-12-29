@@ -32,7 +32,10 @@ if (-not (Test-Path -LiteralPath $getRuntimesScript)) {
     if (Test-Path -LiteralPath $alt) { $getRuntimesScript = $alt }
 }
 if (-not $SettingsPath) {
-    $SettingsPath = Join-Path $env:LOCALAPPDATA 'larp\data\7952987A\settings.ini'
+    $SettingsPath = Join-Path $env:LOCALAPPDATA 'gta6\data\7952987A\settings.ini'
+    # (Before the first start of a version with one place for everything.)
+    $before = Join-Path $env:LOCALAPPDATA 'larp\data\7952987A\settings.ini'
+    if (-not (Test-Path -LiteralPath $SettingsPath) -and (Test-Path -LiteralPath $before)) { $SettingsPath = $before }
 }
 
 # --- Midnight Blue Palette ---

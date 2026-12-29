@@ -135,8 +135,9 @@ jobs:
           if (Test-Path "$game\GTA6.exe") { throw 'The old starter is still beside the title.' }
           if (Test-Path "$game\bin") { throw 'The old folder is still there.' }
           if ((Get-Content "$home6\bindings.ini") -ne 'mine') { throw 'The player''s bindings were lost.' }
-          # A launcher's start keeps its own folders.
-          if (Test-Path "$env:LOCALAPPDATA\gta6") { throw 'A launcher start made the copy''s folders.' }
+          # The saves of earlier versions are now at the one place of every start.
+          if ((Get-Content "$new\one") -ne 'progress') { throw 'The saves were not moved.' }
+          if (Test-Path "$env:LOCALAPPDATA\larp\data") { throw 'The old saves are still there.' }
           if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
           # (2: a window's program, which opens no console.)
           $head = [IO.File]::ReadAllBytes("$home6\GTA6.exe")
@@ -156,8 +157,8 @@ jobs:
           if ($said -notmatch 'O jogo n.*abriu' -or $said -match 'malformed image') { throw 'The copy did not stay with the native renderer.' }
           if ($said -notmatch 'game_scarlett_master|GTAKaliw build') { throw 'The copy did not start.' }
           if ($said -match 'Usage:') { throw 'The copy does not know what to start.' }
-          # It has saves of its own, which begin with the launcher's, and its own online settings.
-          if (-not (Test-Path "$new\one") -or -not (Test-Path "$old\one")) { throw 'The saves were not copied.' }
+          # The same saves, and its own online settings.
+          if ((Get-Content "$new\one") -ne 'progress' -or (Test-Path $old)) { throw 'The copy has other saves.' }
           if ((Get-Content "$env:LOCALAPPDATA\gta6\online\vimp.ini") -ne 'mine') { throw 'The online settings were not copied.' }
           # Started by Steam while a game runs, it waits for its end and no more.
           $running = New-Object Threading.Mutex $true, 'Local\gta6-playing'
