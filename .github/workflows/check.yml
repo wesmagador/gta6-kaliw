@@ -1,69 +1,58 @@
 name: Windows checks
 
-# Measurement only, never merged: both profiles on the same machine, because
-# the runners' processors differ.
+# Measurement only, never merged: both profiles' code timed on one machine,
+# because the runners' processors differ.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: never
-
 defaults:
   run:
     shell: bash
 
 jobs:
-  build:
+  make:
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 60
     strategy:
-      fail-fast: false
       matrix:
-        order: ["fat-1 thin-16", "thin-16 fat-1"]
-    name: build ${{ matrix.order }}
+        profile: [fat-1, thin-16]
+        crate: [larp-gpu, larp-hle, larp-shader]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: |
-          echo "RESULT cpu $PROCESSOR_IDENTIFIER, $NUMBER_OF_PROCESSORS threads"
-          cargo fetch --locked; cp .cargo/config.toml /tmp/config.toml
-          for p in ${{ matrix.order }}; do
-            rm -rf target; git checkout -q -- crates native; cp /tmp/config.toml .cargo/config.toml
-            printf '\n[profile.release]\nlto = "%s"\ncodegen-units = %s\n' ${p%-*} ${p#*-} >> .cargo/config.toml
-            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p first $SECONDS s"
-            test -f target/release/native/hustler_game.dll
-            for f in crates/larp-gpu/src/dlssfg.rs crates/larp-hle/src/settings.rs crates/larp-game/src/settings.rs native/crates/larp-gpu/src/dlssfg.rs native/crates/larp-game/src/settings.rs native/crates/hustler-pc/src/render/streamline.rs; do printf '\n// bench\n' >> $f; done
-            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p update $SECONDS s"
-            printf '\n// bench 2\n' >> crates/larp-hle/src/settings.rs
-            SECONDS=0; cargo build --release --locked -p larp; echo "RESULT $p hle-only $SECONDS s"
-          done
+          p=${{ matrix.profile }}; c=${{ matrix.crate }}
+          printf '\n[profile.release]\nlto = "%s"\ncodegen-units = %s\n' ${p%-*} ${p#*-} >> .cargo/config.toml
+          cargo test --release --locked -p $c --lib --no-run
+          mkdir bin; cp target/release/deps/${c//-/_}-*.exe bin/$c-$p.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.crate }}-${{ matrix.profile }}
+          path: bin
 
   speed:
+    needs: make
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+          merge-multiple: true
       - run: |
           echo "RESULT cpu $PROCESSOR_IDENTIFIER, $NUMBER_OF_PROCESSORS threads"
-          cp .cargo/config.toml /tmp/config.toml; mkdir -p /tmp/bin
-          for p in fat-1 thin-16 fat-1b; do
-            q=${p%b}; cp /tmp/config.toml .cargo/config.toml
-            printf '\n[profile.release]\nlto = "%s"\ncodegen-units = %s\n' ${q%-*} ${q#*-} >> .cargo/config.toml
-            for c in larp-gpu larp-hle; do
-              cargo test --release --locked -p $c --lib --no-run --target-dir target/$q
-              exe=$(ls -t target/$q/release/deps/${c//-/_}-*.exe target/$q/release/build/$c/*/out/*.exe 2>/dev/null | head -1)
-              cp "$exe" /tmp/bin/$c-$p.exe
-            done
-          done
-          ls -l /tmp/bin
-      - run: |
-          for i in 1 2 3 4 5 6 7 8; do for p in fat-1 thin-16 fat-1b; do
-            (cd crates/larp-gpu; /tmp/bin/larp-gpu-$p.exe --ignored --nocapture time_a_frame_reset_of_views 2>&1 | grep 'views of' | sed "s/^/RESULT $p /")
-            (cd crates/larp-hle; /tmp/bin/larp-hle-$p.exe --ignored --nocapture reverb_benchmark 2>&1 | grep partitions | sed "s/^/RESULT $p /")
+          B=$PWD/bin; ls -l $B
+          cp $B/larp-gpu-fat-1.exe $B/larp-gpu-control.exe; cp $B/larp-hle-fat-1.exe $B/larp-hle-control.exe; cp $B/larp-shader-fat-1.exe $B/larp-shader-control.exe
+          for i in 1 2 3 4 5 6 7 8; do for p in fat-1 thin-16 control; do
+            (cd crates/larp-gpu; $B/larp-gpu-$p.exe --ignored --nocapture time_a_frame_reset_of_views 2>&1 | grep 'views of' | sed "s/^/RESULT $p /") || true
+            (cd crates/larp-hle; $B/larp-hle-$p.exe --ignored --nocapture reverb_benchmark 2>&1 | grep partitions | sed "s/^/RESULT $p /") || true
+            (cd crates/larp-shader; $B/larp-shader-$p.exe --test-threads=1 2>&1 | grep 'test result' | sed "s/^/RESULT $p shader tests /") || true
+            (cd crates/larp-gpu; $B/larp-gpu-$p.exe --test-threads=1 tablefill 2>&1 | grep 'test result' | sed "s/^/RESULT $p tablefill /") || true
           done; done
