@@ -81,8 +81,6 @@ pub enum Target {
     FramePacing,
     /// How bright the interface's white is on a screen in HDR, in nits.
     HdrPaperWhite,
-    /// This renderer itself: 0 the next start is Kaliw's normal renderer's, 1 this one's.
-    NativeRenderer,
     /// The opening videos at the next start: 0 they play, 1 they are left out. Kaliw does it.
     SkipIntro,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
@@ -127,7 +125,7 @@ impl Target {
             // (The blur of what is out of focus flickers with programs made from source: `ScreenEffect::by_default`.)
             Target::ScreenEffect(effect) => Some(if effect.by_default() { "on" } else { "off" }),
             Target::DisplayMode => Some("borderless"),
-            Target::FramePacing | Target::NativeRenderer => Some("on"),
+            Target::FramePacing => Some("on"),
             Target::SkipIntro => Some("the launcher's"),
             Target::VSync | Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
@@ -160,7 +158,6 @@ impl Target {
             | Target::DisplayMode
             | Target::VSync
             | Target::FramePacing
-            | Target::NativeRenderer
             | Target::SkipIntro
             | Target::Hdr
             | Target::HdrPaperWhite
@@ -500,17 +497,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
-    },
-    Setting {
-        // (Kaliw's menu has it under the same key, and is not there in this program.)
-        key: "native_renderer",
-        page: Page::Picture,
-        label: "Native PC renderer",
-        about: "Off: the next start uses Kaliw's normal renderer, with its own menu, XeSS and FSR frame generation.",
-        target: Target::NativeRenderer,
-        choices: SWITCH,
-        when: When::Start("another program draws"),
-        env: None,
     },
     Setting {
         // (Kaliw's too: it reads the file before it starts the game.)

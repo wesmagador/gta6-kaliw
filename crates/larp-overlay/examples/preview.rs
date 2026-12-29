@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         part: Some(0.37),
         status: "9.614 de 25.905 shaders (37%)".into(),
         right: loading::how_long(Some(341)),
-        close: "Cancelar e jogar com o renderizador normal".into(),
+        close: "Cancelar".into(),
         ..Loading::default()
     };
     save("loading", loading.draw([1920, 1080]))?;

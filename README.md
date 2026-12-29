@@ -84,7 +84,6 @@ Todas passam a valer ao reiniciar o jogo. No padrão, vale o que o launcher mand
 
 | Opção | `settings.ini` |
 | --- | --- |
-| Renderizador nativo de PC (experimental) | `native_renderer` |
 | Ray tracing por hardware | `ray_tracing` |
 | Fila de compute assíncrona | `async_compute` |
 | Ultrawide | `ultrawide` |
@@ -99,25 +98,24 @@ Todas passam a valer ao reiniciar o jogo. No padrão, vale o que o launcher mand
 
 Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hustler, de CoinTosser e contribuidores; veja [`native/NOTICE.md`](native/NOTICE.md) e [`native/KALIW.md`](native/KALIW.md)).
 
-- Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e o renderizador normal assume se faltar algo. Em placas Radeon fica desligado (`GTA6_NATIVE_RADEON=1` libera para teste).
-- Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
-- Carrega os mesmos mods, das mesmas pastas. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
+- Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e uma janela diz o que faltar. Em placas Radeon o jogo não abre, porque a placa pode parar de responder (`GTA6_NATIVE_RADEON=1` libera para teste).
+- Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, uma janela diz o motivo.
+- Carrega os mesmos mods, das mesmas pastas. Mods que dependem da imagem carregada pelo renderizador antigo podem não funcionar.
 - Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
 - Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods**, **Online** e **Sair do jogo**.
 - O `vicerpf_mods` não é carregado como DLL nele: o próprio leitor de arquivos abre os arquivos da pasta do mod.
-- Ainda não tem Ray Reconstruction, XeSS nem a geração de quadros da AMD. Para voltar, desligue **Renderizador nativo de PC** em **Configurações Avançadas → Início** ou ponha `native_renderer = off` no `settings.ini`.
+- Ainda não tem Ray Reconstruction, XeSS nem a geração de quadros da AMD. O renderizador antigo, que traduz as chamadas do console, não é mais usado em nenhum início, e a opção `native_renderer` não existe mais.
 
 ## Pasta do jogo: mods, online e início sem launcher
 
-- **Pelo launcher:** nada muda de lugar. Os mods vêm de `mods` ao lado do `GTA6.exe` compilado e de `%LOCALAPPDATA%\vodka\mods`, e os saves ficam em `%LOCALAPPDATA%\larp\data`. Cada início também mantém pronto o início sem launcher: na pasta do jogo fica só o `GTA6.exe`, e o programa que ele abre fica em `%LOCALAPPDATA%\gta6\programa`. Uma pasta `bin` deixada por uma versão anterior é removida. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga.
-- **Pelo `GTA6.exe` da pasta do jogo:** abre sem launcher, com as opções do último início pelo launcher. O registro fica em `%LOCALAPPDATA%\gta6\programa\GTA6.log`.
-  - **Só renderizador nativo:** o código do jogo roda direto no processador e desenha direto no Direct3D 12. O renderizador que traduz as chamadas do console nunca entra, nem como reserva; se algo faltar, uma janela diz o quê. Os shaders do console são convertidos uma vez, antes de jogar. Placas Radeon abrem pelo launcher.
+- **Pelo launcher:** nada muda de lugar. Os mods vêm de `mods` ao lado do `GTA6.exe` compilado e de `%LOCALAPPDATA%\vodka\mods`, e os saves ficam em `%LOCALAPPDATA%\larp\data`. Cada início também mantém uma cópia pronta na pasta do jogo: `GTA6.exe` ao lado do jogo e o restante em `x64\`, como nas versões de PC da série. A pasta `bin` de uma versão anterior vira `x64`. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga.
+- **Pelo `GTA6.exe` da pasta do jogo:** abre sem launcher, com as opções do último início pelo launcher. O registro fica em `x64\GTA6.log`.
   - **Mods:** só os da pasta `Mods` que fica dentro da pasta do jogo, com o VISE em `Mods\VISE`. O que for novo nas pastas do launcher é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações de um mod já copiado precisam ser copiadas à mão.
   - **Saves:** ficam em `%LOCALAPPDATA%\gta6\data`. No primeiro início eles começam com uma cópia dos saves do launcher. Depois disso, o progresso e as configurações dos dois são separados.
   - O cache de shaders é o mesmo do launcher, para não compilar tudo de novo.
 - **Exit Game:** a opção de sair do próprio jogo, em **Pausa > Jogo**, funciona sem mod (`GTA6_EXIT_GAME=0` desliga). O `larp_exit_game.dll` não é mais copiado para `Mods`, e a cópia que já estava lá é removida. A do launcher fica onde está.
 - **Online:** o [VI:MP](https://github.com/VI-MP/VI-MP) faz parte do jogo. O cliente (`vimp\gta6-online.dll`) é compilado do código oficial com os [patches do Kaliw](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online) e só é carregado quando você entra em um servidor pela página **Online**. Um `vimp.asi` na pasta de mods não é usado. Servidores que só aceitam o arquivo oficial do VI:MP podem recusar este cliente.
-- **Opções por arquivo:** `gta6.env` ao lado do `GTA6.exe` compilado (ou em `%LOCALAPPDATA%\gta6\programa`, para o início sem launcher), uma opção `GTA6_NOME=valor` por linha. `kaliw.env` e os nomes antigos `LARP_` continuam valendo, porque mods, VI:MP e launchers os usam.
+- **Opções por arquivo:** `gta6.env` ao lado do `GTA6.exe` compilado (ou em `x64`, na pasta do jogo, para o início sem launcher), uma opção `GTA6_NOME=valor` por linha. `kaliw.env` e os nomes antigos `LARP_` continuam valendo, porque mods, VI:MP e launchers os usam.
 
 ## Preset padrão (6 GB VRAM / 8 GB RAM)
 

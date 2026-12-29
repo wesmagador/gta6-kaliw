@@ -38,8 +38,6 @@ const fn option(key: &'static str, label: &'static str, about: &'static str, cho
 }
 
 pub(super) const EXTRA: &[Setting] = &[
-    option("native_renderer", "Native PC renderer",
-        "Experimental. Draws with a separate PC renderer. The first start prepares shaders for minutes.", SWITCH),
     option("ray_tracing", "Hardware ray tracing",
         "Off traces rays against an empty scene: less GPU work, no ray-traced shadows, reflections or light.", SWITCH),
     option("async_compute", "Async compute queue", "Runs the game's compute work beside its graphics work on the GPU.", SWITCH),
@@ -120,7 +118,6 @@ pub struct Arguments {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Started {
     pub arguments: Arguments,
-    pub native_renderer: bool,
     /// What the player's choices changed, for the log.
     pub changed: Vec<String>,
 }
@@ -180,7 +177,6 @@ fn launched(var: impl Fn(&str) -> String, given: &Arguments) -> BTreeMap<&'stati
         VARIABLES.iter().map(|v| (v.key, f64::from(u8::from((v.is_on)(&var(v.name)))))).collect();
     all.insert("skip_intro", f64::from(u8::from(given.title.iter().any(|arg| arg == SKIP_INTRO))));
     all.insert("stream_budget", given.stream_budget.unwrap_or(0) as f64);
-    all.insert("native_renderer", 0.0);
     all
 }
 
@@ -242,8 +238,7 @@ pub unsafe fn apply(path: &Path, given: Arguments) -> Started {
     if arguments.stream_budget != given.stream_budget {
         changed.push(arguments.stream_budget.map_or("--stream-budget removed".into(), |mb| format!("--stream-budget {mb}")));
     }
-    let native_renderer = chosen.get("native_renderer").is_some_and(|&v| v != 0.0);
-    Started { arguments, native_renderer, changed }
+    Started { arguments, changed }
 }
 
 /// The value of an option at `default`: the launcher's.
@@ -255,15 +250,6 @@ pub(super) fn default_value(key: &str) -> Option<f64> {
 pub fn written(path: &Path, key: &str) -> Option<String> {
     let text = read_settings(path).ok()??;
     file::File::parse(&text).entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned())
-}
-
-/// Writes one of these options into the settings file, for a run that ends
-/// before the menu is there.
-pub fn choose(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
-    let def = EXTRA.iter().find(|def| def.key == key && parse(def, value).is_some());
-    let def = def.ok_or_else(|| std::io::Error::other(format!("{key} = {value} is no option of the start")))?;
-    let mut file = file::File::parse(&read_settings(path)?.unwrap_or_else(file::default_text));
-    super::save_choice(path, &mut file, def, value)
 }
 
 #[cfg(test)]
@@ -282,7 +268,7 @@ mod tests {
     fn every_option_has_one_way_to_the_program() {
         for def in EXTRA {
             let variables = VARIABLES.iter().filter(|v| v.key == def.key).count();
-            let elsewhere = ["native_renderer", "skip_intro", "stream_budget"].contains(&def.key);
+            let elsewhere = ["skip_intro", "stream_budget"].contains(&def.key);
             assert_eq!(variables + usize::from(elsewhere), 1, "{}", def.key);
             assert_eq!((def.target, def.env), (Target::Startup, None));
             assert!(matches!(def.when, When::Start(_)));
@@ -392,15 +378,5 @@ mod tests {
             assert_eq!(all[def.key], f64::from(u8::from(on.contains(&def.key))), "{}", def.key);
         }
         assert_eq!(all["stream_budget"], 3400.0);
-    }
-
-    #[test]
-    fn one_option_is_written_without_the_menu() {
-        let path = std::env::temp_dir().join(format!("kaliw-startup-{}.ini", std::process::id()));
-        std::fs::write(&path, "[picture]\nnative_renderer = on\n; keep\nvsync = on\n").unwrap();
-        choose(&path, "native_renderer", "off").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[picture]\nnative_renderer = off\n; keep\nvsync = on\n");
-        assert!(choose(&path, "native_renderer", "maybe").is_err() && choose(&path, "gamma", "1").is_err());
-        std::fs::remove_file(path).unwrap();
     }
 }

@@ -464,17 +464,16 @@ fn main() -> Result<()> {
                 // SAFETY: no mod is loaded and the title is not there yet; our own threads only write the log.
                 unsafe { game_folder::enter(&exe, &began, &mods::mod_dirs()) };
             }
-            // (The copy that starts from the title's folder has this renderer alone.)
-            let only = game_folder::own_game().is_some();
-            if execute && (started.native_renderer || only) {
+            // The native renderer draws. What follows is for developers and tests: the translating one.
+            #[cfg(windows)]
+            if execute && std::env::var("LARP_TRANSLATING_RENDERER").map_or(true, |v| v.trim() != "1") {
                 let console = match console {
                     Console::SeriesX => "series-x",
                     Console::SeriesS => "series-s",
                 };
                 let skip_intro = title_args.iter().any(|arg| arg == larp_hle::settings::startup::SKIP_INTRO);
-                if native::play(&native::Run { exe: &exe, console, stream_budget, settings: &settings_ini(&exe), skip_intro, only }) {
-                    return Ok(());
-                }
+                native::play(&native::Run { exe: &exe, console, stream_budget, settings: &settings_ini(&exe), skip_intro });
+                return Ok(());
             }
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {

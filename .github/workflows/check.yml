@@ -112,17 +112,25 @@ jobs:
           # No title: the program stops there, after what it does before.
           Set-Content "$game\game_scarlett_master.exe" 'fixture'
           Set-Content "$release\mods\fixture.dll.disabled" 'fixture'
+          # As the last version left it.
+          New-Item -ItemType Directory -Force "$game\bin" | Out-Null
+          Set-Content "$game\bin\gta6-arquivos.txt" 'GTA6.exe'
+          Set-Content "$game\bin\bindings.ini" 'mine'
           $ErrorActionPreference = 'Continue'
+          # (The native renderer would say in a window that this is no title.)
+          $env:LARP_TRANSLATING_RENDERER = '1'
           & "$release\GTA6.exe" run "$game\game_scarlett_master.exe" --console series-x --execute 2>&1 | Out-String | Write-Host
+          $env:LARP_TRANSLATING_RENDERER = $null
           $ErrorActionPreference = 'Stop'
-          $home6 = "$env:LOCALAPPDATA\gta6\programa"
+          $home6 = "$game\x64"
           $wanted = "$game\GTA6.exe", "$game\Mods\fixture.dll.disabled", "$home6\GTA6.exe", "$home6\native\hustler.exe", "$home6\vimp\vimp.exe", "$home6\vimp\gta6-online.dll", "$home6\D3D12\D3D12Core.dll", "$home6\gta6-inicio.txt"
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
           Get-Content "$home6\gta6-inicio.txt"
-          if (Test-Path "$game\bin") { throw 'The program is still in the title''s folder.' }
+          if (Test-Path "$game\bin") { throw 'The old folder is still there.' }
+          if ((Get-Content "$home6\bindings.ini") -ne 'mine') { throw 'The player''s bindings were lost.' }
           # A launcher's start keeps its own folders.
-          if (Test-Path "$env:LOCALAPPDATA\gta6\data") { throw 'A launcher start made the copy''s folders.' }
+          if (Test-Path "$env:LOCALAPPDATA\gta6") { throw 'A launcher start made the copy''s folders.' }
           if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
           # From there, without arguments, it begins the same run.
           $env:LARP_CACHE_DIR = $null
@@ -146,6 +154,7 @@ jobs:
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'local'
           $env:LARP_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'cache'
           $env:VIMP_SERVER = '127.0.0.1:1'
+          $env:LARP_TRANSLATING_RENDERER = '1'
           # Not used: the game has its own.
           Set-Content "$env:LOCALAPPDATA\vodka\mods\vimp.asi" 'fixture'
           $ErrorActionPreference = 'Continue'

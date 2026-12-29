@@ -1,11 +1,11 @@
 //! The native PC renderer (`native/` in the repository, `native\` beside the
 //! executable): another program that draws the title itself. It reads the same
-//! settings file, saves and `LARP_*` variables. `native_renderer = on` hands a
-//! run over to it.
+//! settings file, saves and `LARP_*` variables. Every run of the title is
+//! handed over to it.
 //!
 //! Its starter, `gta6-native.exe play <folder> --hosted`, prepares what is
-//! missing (minutes, the first time) and then starts the title. Everything
-//! that goes wrong before that ends in the normal renderer. The integration
+//! missing (minutes, the first time) and then starts the title. What goes wrong
+//! before that is said in a window, and nothing else draws instead. The integration
 //! follows VODKA Continued's launcher (`process/native.rs`, GPL-3.0-or-later).
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -73,8 +73,6 @@ pub struct Run<'a> {
     pub settings: &'a Path,
     /// Past the opening videos.
     pub skip_intro: bool,
-    /// The start from the title's folder: the normal renderer never takes over.
-    pub only: bool,
 }
 
 /// Why this PC does not run it, in the player's words.
@@ -83,7 +81,7 @@ fn refused(build: u32, vendor: Option<u32>, any_radeon: bool) -> Option<&'static
         return Some("Ele precisa do Windows 10 2004 ou mais novo.");
     }
     (vendor == Some(AMD) && !any_radeon)
-        .then_some("Ele ainda não é confiável em placas Radeon: a placa pode parar de responder logo após o início.")
+        .then_some("Ele ainda não é confiável em placas Radeon: a placa pode parar de responder logo após o início. Para tentar mesmo assim, ponha GTA6_NATIVE_RADEON=1 no gta6.env, junto do programa.")
 }
 
 fn windows_build() -> u32 {
@@ -470,51 +468,22 @@ fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// `native_renderer = off`, so that the player is not asked or told again.
-fn switch_off(settings: &Path) -> bool {
-    startup::choose(settings, "native_renderer", "off")
-        .inspect_err(|e| tracing::warn!(%e, "native renderer: still on in the settings file"))
-        .is_ok()
-}
-
-/// Tells why the normal renderer draws, and lets go of the option.
-fn give_up(run: &Run, why: &str) {
-    if run.only {
-        return stopped(why);
-    }
-    let settings = run.settings;
-    note(&format!("não usado: {why}"));
-    tracing::warn!(why, "native renderer: not used, the normal one draws");
-    eprintln!("Renderizador nativo não usado: {why}");
-    let then = if switch_off(settings) {
-        "O jogo vai abrir com o renderizador normal. A opção foi desligada; ligue de novo em Configurações Avançadas > INÍCIO para tentar outra vez."
-    } else {
-        "O jogo vai abrir com o renderizador normal."
-    };
-    window::tell(&format!("O renderizador nativo não pôde ser usado.\n\n{why}\n\n{then}\n\nO registro fica em native\\{LOG}, ao lado do GTA6.exe."));
-}
-
 /// Tells why the game did not start.
-fn stopped(why: &str) {
+fn give_up(why: &str) {
     note(&format!("não iniciado: {why}"));
-    tracing::warn!(why, "native renderer: not started, and it is the only one of this start");
+    tracing::warn!(why, "native renderer: not started");
     eprintln!("O jogo não abriu: {why}");
-    window::tell(&format!("O jogo não abriu.\n\n{why}\n\nPelo launcher ele também pode abrir com o outro renderizador.\n\nO registro fica em %LOCALAPPDATA%\\gta6\\programa\\native\\{LOG}."));
+    window::tell(&format!("O jogo não abriu.\n\n{why}\n\nO registro fica em native\\{LOG}, junto do programa."));
 }
 
-/// Runs the title with the native renderer. False: it did not come to that,
-/// and the normal one is to go on.
-pub fn play(run: &Run) -> bool {
-    came_to_it(run) || run.only
-}
-
-fn came_to_it(run: &Run) -> bool {
+/// Runs the title, or tells why it does not start.
+pub fn play(run: &Run) {
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let starter = std::env::current_exe().ok().map(|exe| exe.with_file_name("native").join(STARTER));
     let Some(starter) = starter.filter(|path| path.is_file()) else {
-        give_up(run, "Os arquivos dele não estão na pasta native, ao lado do GTA6.exe. Compile o Kaliw de novo.");
-        return false;
+        give_up("Os arquivos dele não estão na pasta native, ao lado do GTA6.exe. Compile o Kaliw de novo.");
+        return;
     };
     begin_log(&starter);
     let vendor = card_vendor();
@@ -523,22 +492,22 @@ fn came_to_it(run: &Run) -> bool {
     note(&format!("Kaliw {}, Windows {build}, placa {vendor:x?}", env!("CARGO_PKG_VERSION")));
     if (FIRST_WINDOWS..TESTED_WINDOWS).contains(&build) {
         tracing::warn!(build, "native renderer: older than the Windows it is tested with");
-        eprintln!("Renderizador nativo: testado só no Windows 11 24H2 ou mais novo. O que faltar será dito antes de o jogo abrir.");
+        eprintln!("Testado só no Windows 11 24H2 ou mais novo. O que faltar será dito antes de o jogo abrir.");
     }
     if let Some(why) = refused(build, vendor, any_radeon) {
-        give_up(run, why);
-        return false;
+        give_up(why);
+        return;
     }
     let cfg = match larp_core::Config::load() {
         Ok(cfg) => cfg,
         Err(e) => {
-            give_up(run, &format!("{e:#}"));
-            return false;
+            give_up(&format!("{e:#}"));
+            return;
         }
     };
     if let Err(e) = run.settings.parent().map_or(Ok(()), back_up) {
-        give_up(run, &format!("A cópia de segurança dos seus saves falhou: {e}"));
-        return false;
+        give_up(&format!("A cópia de segurança dos seus saves falhou: {e}"));
+        return;
     }
     let command = command(&starter, run, &cfg, vendor == Some(NVIDIA));
     tracing::info!(?command, "native renderer: starting");
@@ -546,34 +515,11 @@ fn came_to_it(run: &Run) -> bool {
     note(&format!("fim: {end:?}"));
     tracing::info!(?end, "native renderer: ended");
     match end {
-        End::Played(true) => true,
-        End::Played(false) if run.only => {
-            window::tell(&format!("O jogo fechou com erro.\n\nO registro fica em %LOCALAPPDATA%\\gta6\\programa\\native\\{LOG}."));
-            true
-        }
-        End::Played(false) => {
-            let back = window::ask(
-                "O jogo fechou com erro no renderizador nativo, que ainda é experimental.\n\nUsar o renderizador normal no próximo início?",
-            );
-            if back {
-                switch_off(run.settings);
-            }
-            true
-        }
-        End::Busy => {
-            window::tell("O jogo já está aberto ou sendo preparado com o renderizador nativo.");
-            true
-        }
-        End::Cancelled => {
-            if !run.only {
-                eprintln!("Preparação do renderizador nativo cancelada: o renderizador normal abre desta vez.");
-            }
-            false
-        }
-        End::Failed(why) => {
-            give_up(run, &why);
-            false
-        }
+        End::Played(true) => {}
+        End::Played(false) => window::tell(&format!("O jogo fechou com erro.\n\nO registro fica em native\\{LOG}, junto do programa.")),
+        End::Busy => window::tell("O jogo já está aberto ou sendo preparado."),
+        End::Cancelled => eprintln!("Preparação cancelada."),
+        End::Failed(why) => give_up(&why),
     }
 }
 
@@ -615,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_run_that_never_began_goes_on_with_the_normal_renderer() {
+    fn a_run_that_never_began_says_why() {
         let errors = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
         assert_eq!(end(true, true, &[]), End::Played(true));
         assert_eq!(end(true, false, &errors(&["crashed"])), End::Played(false));
@@ -645,7 +591,7 @@ mod tests {
         std::fs::write(&settings, "[picture]\nresolution = 2560x1440\n").unwrap();
         let cfg = larp_core::Config { data_dir: dir.join("data"), cache_dir: dir.join("cache"), ..Default::default() };
         let exe = dir.join("game").join("game.exe");
-        let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings, skip_intro: false, only: false };
+        let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings, skip_intro: false };
         let child = command(Path::new("starter"), &run, &cfg, true);
         let args: Vec<_> = child.get_args().collect();
         assert_eq!(args, ["play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);

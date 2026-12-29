@@ -32,11 +32,6 @@ pub fn tell(text: &str) {
     message(text, MB_OK | MB_ICONINFORMATION);
 }
 
-/// Yes or no.
-pub fn ask(text: &str) -> bool {
-    message(text, MB_YESNO | MB_ICONQUESTION) == IDYES
-}
-
 /// What it is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
@@ -122,11 +117,11 @@ fn left(first: Option<(Instant, u32)>, done: u32, total: u32) -> Option<u64> {
 }
 
 fn view(now: &Now, over: Spot) -> Loading {
-    let close = "Cancelar e jogar com o renderizador normal".to_owned();
+    let close = "Cancelar".to_owned();
     match now.phase {
         Phase::Looks => Loading {
             heading: "ABRINDO O JOGO".into(),
-            detail: "Conferindo os arquivos do renderizador nativo.".into(),
+            detail: "Conferindo os arquivos.".into(),
             close,
             over,
             ..Loading::default()

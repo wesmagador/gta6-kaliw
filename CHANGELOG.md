@@ -1,11 +1,11 @@
 # Changelog
 
-## GTAKaliw - Only GTA6.exe in the game's folder, and the native renderer alone from there
+## GTAKaliw - The native renderer alone, and x64 in the game's folder
 
 **Keep your shader cache.** No shader changes.
 
-- The game's folder no longer has a `bin`. The small `GTA6.exe` there starts the program in `%LOCALAPPDATA%\gta6\programa`, which a start from a launcher keeps up to date. The old `bin` is removed at the next such start: the player's bindings and options move along, and a file that is not known to be ours stays.
-- Started from the game's folder, the game has the native renderer alone: its x86-64 code runs on the processor as it is, and the engine's drawing goes to Direct3D 12 directly. The renderer that translates the console's calls does not take over any more, not even after a failure. A window says what is missing. Launchers still have both.
+- The copy of the program in the game's folder is in `x64`, as in the series' PC versions, and no longer in `bin`. The next start from a launcher renames the folder, with the player's bindings and options in it.
+- Every start draws with the native renderer: the title's x86-64 code runs on the processor as it is, and the engine's drawing goes to Direct3D 12 directly. The renderer that translates the console's calls does not take over any more, also not after a failure, and the option `native_renderer` is gone. A window says why a game does not start. Radeon cards need `GTA6_NATIVE_RADEON=1`, XeSS and AMD's frame generation are not there. For developers `LARP_TRANSLATING_RENDERER=1` still starts the old one.
 - Tested without the title only.
 
 ## GTAKaliw - Exit Game as a part of the game
