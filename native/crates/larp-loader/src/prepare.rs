@@ -26,8 +26,11 @@ pub struct PreparedImage {
 
 impl PreparedImage {
     /// File name for the patched copy, unique per original build.
+    ///
+    /// (Kaliw: not `larp-image-`, as here these are only the title's small libraries. In the normal renderer the game itself has that name, and
+    /// mods that look for it wrote into one of these, past its end.)
     pub fn file_name(&self) -> String {
-        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
+        format!("larp-title-{}.dll", &self.original_hash.to_hex()[..16])
     }
 }
 

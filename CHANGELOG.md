@@ -10,6 +10,8 @@
 - Mods load once the pipelines are prepared, on every card. Some give up looking for the game after five minutes, and the first preparation takes longer.
 - The native renderer's program and windows have Kaliw's icon.
 - A new version of Kaliw takes the place of the last one in the native renderer's folder. Windows keeps compiled pipelines by the program's path, so every update compiled all 94,000 of them again, about 19 minutes on 14 threads in a measured start. Now only what changed is compiled. The player's `bindings.ini` there stays, too.
+- With the Achievements mod the native renderer closed right as the game began (0xc0000005 in `Achievements.dll`). The mod looks for the game by the libraries it asks for, did not find it, and took one of the title's small libraries for it. The program in memory now names the original's libraries, and those small libraries no longer have the name the game has in the normal renderer.
+- An update of Kaliw no longer translates the game's 26,000 programs for the native renderer again, about ten minutes in a measured start. The last pack is taken over when the game, the card and the translator are the same. Pairs of programs drawn since then are added to it.
 - None of this has been tried in the game yet.
 
 ## GTAKaliw - DLSS model K by default

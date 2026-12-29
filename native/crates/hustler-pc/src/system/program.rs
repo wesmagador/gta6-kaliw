@@ -323,6 +323,8 @@ pub struct Own {
     pub hash: [u8; 32],
     /// What this version is called, if it has a name.
     pub name: String,
+    /// Where the original's import table is in the image, and how long.
+    asks: [u32; 2],
 }
 
 /// The program this process was started as, if [`make`] wrote it.
@@ -388,21 +390,44 @@ unsafe fn read(base: usize) -> Option<Own> {
         has_load_config: true,
         codeview: None,
     };
-    Some(Own { info, hash: kept.hash, name: image.text(kept.name)? })
+    // (With the empty row at the table's end.)
+    let asks = [kept.imports, 20 * (info.imports.len() as u32 + 1)];
+    Some(Own { info, hash: kept.hash, name: image.text(kept.name)?, asks })
 }
 
 /// Kaliw, 2026-12-28. Mods look for the game among what is in memory, some by the build's size: as the program is longer by our two sections, those
 /// did not find it and stayed off. So from here on the headers and Windows' own list of modules say the original's size, `bytes`.
 ///
+/// The import table they name is the original's again, too: Windows is done with ours. The mod of the achievements looks in it for the console's
+/// library for requests, and without that it took one of the title's small libraries for the game and wrote past its end.
+///
 /// What is lost by it is only that an address in our two sections belongs to no module: nobody asks for those.
 ///
 /// # Safety
-/// The process's program is one of [`make`]'s, and `bytes` the size its original had.
-pub(crate) unsafe fn as_the_original(bytes: u32) -> Result<(), String> {
+/// The process's program is `own`, one of [`make`]'s.
+pub(crate) unsafe fn as_the_original(own: &Own) -> Result<(), String> {
     // SAFETY: the handle of the process's program; no reference is taken.
     let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
     // SAFETY: by the contract.
-    unsafe { says(base, bytes) }.map(|_| ())
+    unsafe {
+        says(base, own.info.size_of_image)?;
+        lists(base, own.asks).map(|_| ())
+    }
+}
+
+/// Has the headers of the module at `base` name `table` (where, how long) as its import table; what they named before.
+///
+/// # Safety
+/// `base` is a module Windows has mapped and bound.
+unsafe fn lists(base: usize, table: [u32; 2]) -> Result<[u32; 2], String> {
+    // SAFETY: the first page of an image holds its headers.
+    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let at = layout::data_directory_offset(head, dir::IMPORT).ok_or("the program's headers cannot be read")?;
+    let had = [read_u32(head, at), read_u32(head, at + 4)].map(|word| word.unwrap_or(0));
+    let bytes = |[place, size]: [u32; 2]| (u64::from(place) | u64::from(size) << 32).to_le_bytes();
+    // SAFETY: eight bytes of the headers, compared, which nobody runs.
+    unsafe { larp_loader::patch(base + at, &bytes(had), &bytes(table)) }.map_err(|e| format!("the program's headers: {e}"))?;
+    Ok(had)
 }
 
 /// Has the headers of the module at `base`, and Windows, say that it is `bytes` long; what they said before.
@@ -563,6 +588,11 @@ mod tests {
                 assert!(had > info.size_of_image);
                 assert_eq!(listed(), info.size_of_image);
                 assert_eq!(read(base).expect("still one of ours").hash, [7; 32]);
+                // And by the libraries it asks for, in memory, as in the file.
+                let ours = lists(base, own.asks).unwrap();
+                assert_eq!(table(base), read_u32(original, layout::data_directory_offset(original, dir::IMPORT).unwrap()).unwrap());
+                assert!(places(&read(base).expect("still one of ours").info) == places(&info));
+                lists(base, ours).unwrap();
                 says(base, had).unwrap();
                 assert_eq!(listed(), had);
             }

@@ -186,6 +186,31 @@ fn last(root: &Path) -> Option<String> {
     (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
 }
 
+/// Kaliw, 2026-12-29. Lays the pack of the last generation, with the note that says what it was made of, into the new one's folder.
+///
+/// `shadermaker make` compares that note with the game's programs, the card and the translator, and makes only what is new. Without it every new
+/// version of Kaliw translated the same 26,000 programs again, ten minutes on fourteen threads. A pack that is not as it was published is left.
+fn inherit(root: &Path, new: &Path) -> bool {
+    let Some(old) = last(root).map(|last| root.join(last)) else { return false };
+    let whole = || {
+        let published = fs::read_to_string(root.join("current")).ok()?;
+        (published.lines().nth(2)? == output_hash(&old).ok()?).then_some(())
+    };
+    let (pack, note) = ("render.pack", "render.pack.txt");
+    if !old.join(note).is_file() || whole().is_none() {
+        return false;
+    }
+    // (A second name for the same bytes: `make` puts a new pack in its place and writes into none.)
+    let laid = fs::hard_link(old.join(pack), new.join(pack)).or_else(|_| fs::copy(old.join(pack), new.join(pack)).map(|_| ()));
+    if laid.and_then(|()| fs::copy(old.join(note), new.join(note))).is_err() {
+        // (All of it or nothing.)
+        let _ = fs::remove_file(new.join(pack));
+        let _ = fs::remove_file(new.join(note));
+        return false;
+    }
+    true
+}
+
 /// Kaliw, 2026-12-28. Puts a finished generation where the last one was, and says under which name it is there.
 ///
 /// Windows and the graphics driver keep what they have compiled for the program's path. With a new folder for each new version of Kaliw, all of the
@@ -399,6 +424,7 @@ impl Session {
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
         }
         let pack = dir.join("render.pack");
+        inherit(&self.root, &dir);
         let mut make = self.tool("shadermaker.exe");
         make.env("VODKA_NATIVE_ADAPTER", adapter).arg("make").arg(&self.game).arg(&pack);
         if self.hosted {

@@ -223,18 +223,26 @@ fn make(job: &Job) -> Result<()> {
     all.keys().for_each(|hash| {
         digest.update(&hash.to_le_bytes());
     });
+    // (Raise its number when what `packmake.rs` makes changes: the note outlives versions of Kaliw. A test there reminds of it.)
+    let of = format!("vodka-native-v2 programs {} {settings}", &digest.finalize().to_hex()[..16]);
+    // Kaliw: what was drawn grows with each time the game is played. Only the joined halves depend on it, so it has a line of its own.
     for &(mesh, pixel, quad) in &required {
         digest.update(&mesh.to_le_bytes()).update(&pixel.to_le_bytes()).update(&[u8::from(quad)]);
     }
-    let of = format!("vodka-native-v2 {} {settings}", &digest.finalize().to_hex()[..16]);
+    let drawn = &digest.finalize().to_hex()[..16];
     let with = pairs.iter().map(|(mesh, pixel)| format!("{mesh:016x} {pixel:016x}\n")).collect::<String>();
-    let note = format!("{of}\n{with}");
+    let note = format!("{of}\ndrawn {drawn}\n{with}");
+    // (As it was written until 2026-12-29, both in one.)
+    let before = format!("vodka-native-v2 {drawn} {settings}");
     let (known, made) = (text_of(&job.note()), job.pack.exists());
-    if made && known == note {
+    if made && known == format!("{before}\n{with}") {
+        std::fs::write(job.note(), &note).map_err(at(&job.note()))?;
+    }
+    if made && (known == note || known == format!("{before}\n{with}")) {
         println!("  The pack is there already and nothing is new.");
         return Ok(());
     }
-    let same = made && known.lines().next() == Some(&of[..]);
+    let same = made && known.lines().next().is_some_and(|first| first == of || first == before);
     let work = job.work.join(&blake3::hash(of.as_bytes()).to_hex()[..16]);
     std::fs::create_dir_all(&work).map_err(at(&work))?;
     std::fs::write(work.join("pairs"), &with).map_err(at(&work))?;

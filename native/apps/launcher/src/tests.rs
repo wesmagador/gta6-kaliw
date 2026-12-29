@@ -180,6 +180,33 @@ fn a_new_generation_takes_the_place_of_the_last_one() {
 }
 
 #[test]
+fn the_last_pack_is_taken_over_only_if_it_is_whole() {
+    let dir = Folder::new("inherit");
+    let root = &dir.0;
+    let id = |n: u32| format!("{n:032x}");
+    let (old, new) = (root.join(id(1)), root.join(id(2)));
+    for folder in [&old, &new] {
+        fs::create_dir(folder).unwrap();
+    }
+    assert!(!inherit(root, &new), "there is none yet");
+    for name in ["larp.exe", "hustler_game.dll", "render.pack", "render.pack.txt"] {
+        fs::write(old.join(name), name).unwrap();
+    }
+    publish(root, &id(1), "key", &output_hash(&old).unwrap()).unwrap();
+    assert!(inherit(root, &new));
+    for name in ["render.pack", "render.pack.txt"] {
+        assert_eq!(fs::read_to_string(new.join(name)).unwrap(), name);
+        fs::remove_file(new.join(name)).unwrap();
+    }
+    fs::write(old.join("render.pack"), "damaged").unwrap();
+    assert!(!inherit(root, &new) && !new.join("render.pack").exists());
+    // One without its note says nothing of what it was made of.
+    publish(root, &id(1), "key", &output_hash(&old).unwrap()).unwrap();
+    fs::remove_file(old.join("render.pack.txt")).unwrap();
+    assert!(!inherit(root, &new) && !new.join("render.pack").exists());
+}
+
+#[test]
 fn second_writer_is_refused_until_release() {
     let dir = Folder::new("lock");
     let first = lock(&dir.0).unwrap();

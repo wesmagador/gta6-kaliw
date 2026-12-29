@@ -321,6 +321,19 @@ mod tests {
         Made { hash, stage, form: 0, mark: [stage; 16], bindings: bindings.to_vec(), code: code.to_vec() }
     }
 
+    /// Kaliw keeps a player's pack from one version to the next (`apps/launcher`, `inherit`), by a note that names the game's programs, the card
+    /// and the translator's sources, but not this file.
+    #[test]
+    fn a_change_here_is_a_reason_to_think_of_the_packs_that_are_there() {
+        let source = include_str!("packmake.rs").replace('\r', "");
+        let made_by = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            &blake3::hash(made_by.as_bytes()).to_hex()[..16],
+            "c5886c66efbcab90",
+            "if it makes other packs than before, raise `vodka-native-v2` in apps/shadermaker/src/main.rs; then put the new hash here"
+        );
+    }
+
     #[test]
     fn packs_are_joined_and_the_first_counts() {
         let folder = std::env::temp_dir().join(format!("packmake-{}", std::process::id()));
