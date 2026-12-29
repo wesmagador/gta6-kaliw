@@ -134,9 +134,13 @@ jobs:
           if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
           # From there, without arguments, it begins the same run.
           $env:LARP_CACHE_DIR = $null
-          Start-Process "$game\GTA6.exe" -Wait
-          Start-Sleep 15
-          $said = Get-Content "$home6\GTA6.log" -Raw
+          # (Not -Wait: that waits for the window of the copy it starts, too.)
+          Start-Process "$game\GTA6.exe"
+          foreach ($second in 1..60) {
+            Start-Sleep 1
+            $said = Get-Content "$home6\GTA6.log" -Raw -ErrorAction SilentlyContinue
+            if ($said -match 'O jogo n.*abriu') { break }
+          }
           Write-Host $said
           # (It says so in a window, which nobody closes here.)
           Get-Process GTA6 -ErrorAction SilentlyContinue | Where-Object Path -eq "$home6\GTA6.exe" | Stop-Process -Force
