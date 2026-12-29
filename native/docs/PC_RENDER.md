@@ -574,9 +574,10 @@ again with the next one.
 
 ### Panels
 
-`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), and Kaliw's menu (F10, `menu.rs`). Nothing of a panel is
-drawn by the card but the panel itself: a thread of ours works out what it says (`page.rs`), Windows' own drawing makes a picture of it in ordinary
-memory (`paint.rs`), and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
+`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), and Kaliw's menu (F10, `menu.rs`). Where Kaliw
+started the game, both are reached through its pause menu alone, and the two keys do nothing. Nothing of a panel is
+drawn by the card but the panel itself: a thread of ours works out what it says, `larp_overlay` makes a picture of it in ordinary
+memory, and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
 something on it changes, the figures four times a second. While none is open, that is a look at one number a frame, and the thread sleeps.
 
 The keys come from the window (`panels::message`, before the input side sees them), pads are read by the thread while the menu is open, and the game

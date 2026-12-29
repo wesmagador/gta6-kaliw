@@ -178,7 +178,7 @@ mod tests {
         let v = PerfView {
             fps: Some(60.0), frame_ms: Some(16.7), frames_ms: vec![16.7; 120],
             frame_generation: Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 120.0 }),
-            full: Some(Box::default()),
+            full: Some(Box::new(Full { pipelines: Pipelines { ready: 1200, ..Default::default() }, ..Default::default() })),
             ..Default::default()
         };
         let layout = Layout::new(&v);

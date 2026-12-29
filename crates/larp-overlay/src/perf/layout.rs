@@ -169,7 +169,7 @@ impl<'a> Layout<'a> {
     fn pipelines(&mut self, p: Pipelines) {
         if p.making > 0 || p.queued > 0 {
             self.push_row(ROW_H, "Shaders", format!("{} compilando", count(p.making.saturating_add(p.queued))), false);
-        } else {
+        } else if p.ready > 0 {
             self.push_row(ROW_H, "Shaders", format!("{} prontos", count(p.ready)), false);
         }
     }

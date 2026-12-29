@@ -67,7 +67,7 @@ impl Load {
     }
 }
 
-/// The game's memory (what is its alone, in the PC's memory or put away), and what is free.
+/// The game's memory (what is its alone, in the PC's memory or put away), and the PC's.
 fn memory() -> Option<[u64; 2]> {
     let mut game = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: questions about this process and the system; both structures say how large they are.
@@ -78,7 +78,7 @@ fn memory() -> Option<[u64; 2]> {
         }
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut all) != 0).then_some([game.PrivateUsage as u64, all.ullAvailPhys])
+        (GlobalMemoryStatusEx(&mut all) != 0).then_some([game.PrivateUsage as u64, all.ullTotalPhys])
     }
 }
 
@@ -98,8 +98,8 @@ mod tests {
 
     #[test]
     fn this_program_has_memory_and_takes_time() {
-        let [game, free] = memory().unwrap();
-        assert!(game > 1 << 20 && free > 1 << 20, "{game} {free}");
+        let [game, all] = memory().unwrap();
+        assert!(game > 1 << 20 && all > 1 << 30, "{game} {all}");
         let (mut load, mut figures, t) = (Load::default(), Figures::default(), Instant::now());
         load.fill(&mut figures, t);
         assert_eq!(figures.processor, None);

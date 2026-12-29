@@ -173,6 +173,11 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 }
 
 /// How busy the card is, in percent, if its driver says so.
+/// The size of the pictures the upscaler gets, and of those it makes; nothing: it is off.
+pub(crate) fn upscaled() -> Option<[[u32; 2]; 2]> {
+    dlss::sizes_now()
+}
+
 pub(crate) fn card_busy() -> Option<f32> {
     driver_profile::busy()
 }

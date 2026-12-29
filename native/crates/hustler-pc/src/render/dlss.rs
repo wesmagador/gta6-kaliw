@@ -457,6 +457,15 @@ fn choice() -> u64 {
     u64::from(who) << 32 | u64::from(scale.to_bits())
 }
 
+/// The sizes of the last picture: what came in, what went out (width and height in 16 bits each).
+static SIZES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn sizes_now() -> Option<[[u32; 2]; 2]> {
+    let (taken, sizes) = (TAKEN.load(Relaxed), SIZES.load(Relaxed));
+    let one = |shift: u32| (sizes >> shift) as u32 & 0xffff;
+    (taken != NOTHING && taken >> 32 != 0 && sizes != 0).then(|| [[one(48), one(32)], [one(16), one(0)]])
+}
+
 /// What the engine is told: at its first question what is wanted, from then on what its last reset took.
 fn taken() -> u64 {
     let wanted = choice();
@@ -961,6 +970,7 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let motion_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let output: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
+    SIZES.store([render, output].concat().iter().fold(0, |all, &n| all << 16 | u64::from(n & 0xffff)), Relaxed);
     let (milliseconds, before_exposure): (f32, f32) = (read(desc, 0x190), read(desc, 0x194));
     let reset = read::<u8>(desc, 0x198) != 0;
     static SAID: AtomicBool = AtomicBool::new(false);

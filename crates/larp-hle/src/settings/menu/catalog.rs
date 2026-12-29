@@ -291,7 +291,7 @@ options! {
     }
     SCREEN("SAÍDA DE VÍDEO") {
         "perf_overlay" => row("Painel de FPS",
-            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM). A tecla F9 também alterna."),
+            "Exibe o medidor de FPS na tela: Desativado, Simples (FPS e tempo de quadro) ou Completo (GPU, CPU, VRAM e RAM)."),
         "display_mode" => row("Modo de tela", "Alt+Enter alterna entre janela e sem bordas durante o jogo."),
         "resolution" => row("Resolução",
             "Resolução de saída (padrão 1920×1080). Passa a valer ao reiniciar; LARP_RESOLUTION tem prioridade."),
@@ -329,7 +329,7 @@ options! {
         "panel_position" => row("Posição do painel de FPS",
             "Escolhe em qual canto da tela o painel de FPS aparece."),
         "panel_side" => row("Lado do painel de FPS",
-            "Escolhe se o painel de FPS (F9) fica no canto superior direito ou esquerdo."),
+            "Escolhe se o painel de FPS fica no canto superior direito ou esquerdo."),
         "menu_scale" => row("Tamanho do menu",
             "Escala do menu Configurações Avançadas e dos seus textos.").slider(),
         "overlay_opacity" => row("Opacidade das sobreposições",

@@ -13,7 +13,6 @@ pub(crate) mod mods;
 #[path = "../../../../../crates/larp-hle/src/settings/menu/online.rs"]
 mod online;
 mod online_host;
-mod page;
 mod paint;
 pub(crate) mod waiting;
 
@@ -45,7 +44,6 @@ use crate::{render, settings};
 use figures::Figures;
 use load::Load;
 use menu::{Action, Do, Menu, Mouse, Options};
-use page::Page;
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
@@ -158,16 +156,18 @@ enum For {
     Menu,
 }
 
-/// ... with the menu `open` or not.
-fn meant(message: u32, wparam: usize, lparam: isize, open: bool) -> For {
+/// ... with the menu `open` or not. `keys`: F9 and F10 are the panels'. Where Kaliw started the game they are not, as in its normal renderer: what they
+/// do is in the menu, and that opens from the game's pause menu. (F10 is kept from Windows, which would wait for a key for the window's own menu.)
+fn meant(message: u32, wparam: usize, lparam: isize, open: bool, keys: bool) -> For {
     const ALT: isize = 1 << 29;
     const F4: usize = 0x73;
     const F9: usize = 0x78;
     const F10: usize = 0x79;
     match (wparam, message) {
-        (F9 | F10, WM_KEYUP | WM_SYSKEYUP) => For::Nobody,
-        (F9, WM_KEYDOWN | WM_SYSKEYDOWN) => For::Figures,
-        (F10, WM_KEYDOWN | WM_SYSKEYDOWN) => For::Opening,
+        (F9, WM_KEYUP | WM_SYSKEYUP) if keys => For::Nobody,
+        (F10, WM_KEYUP | WM_SYSKEYUP) => For::Nobody,
+        (F9, WM_KEYDOWN | WM_SYSKEYDOWN) if keys => For::Figures,
+        (F10, WM_KEYDOWN | WM_SYSKEYDOWN) => if keys || open { For::Opening } else { For::Nobody },
         // (Windows closes the window for it, and that ends the game.)
         (F4, WM_SYSKEYDOWN) if lparam & ALT != 0 => For::Windows,
         (_, WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR) if open => For::Nobody,
@@ -188,7 +188,8 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let again = lparam & STILL_DOWN != 0;
-    match meant(message, wparam, lparam, open()) {
+    static KEYS: OnceLock<bool> = OnceLock::new();
+    match meant(message, wparam, lparam, open(), *KEYS.get_or_init(|| kaliw().is_none())) {
         For::Windows => return false,
         For::Figures if !again => {
             FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
@@ -358,7 +359,6 @@ struct Panels {
     painted: [Option<Arc<Pane>>; 2],
     /// The size of the picture they were painted for.
     picture: [u32; 2],
-    failed: bool,
 }
 
 impl Panels {
@@ -475,55 +475,47 @@ impl Panels {
             if all {
                 load.fill(&mut numbers, now);
             }
-            let place = if settings::panel_left() { Place::Left } else { Place::Right };
-            self.painted[1] = self.paint(&numbers.page(all), settings::panel_scale(), place);
+            numbers.sizes = render::upscaled();
+            self.painted[1] = figures_pane(&numbers.view(all), picture).map(Arc::new);
         }
         let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
     }
-
-    /// A panel for the picture as it is; `scale`: of the usual size of its text.
-    fn paint(&mut self, page: &Page, scale: f32, place: Place) -> Option<Arc<Pane>> {
-        let [width, height] = self.picture.map(|n| n as f32);
-        // Text is a little over a sixtieth of the picture high, and smaller where the panel would not fit.
-        let em = (height / 64.0 * scale).min(0.94 * width / page.size[0]).min(0.94 * height / page.size[1]).max(6.0);
-        match paint::paint(page, em) {
-            Ok((size, texels)) => {
-                let free = [0, 1].map(|i| self.picture[i].saturating_sub(size[i]));
-                let margin = em.round() as u32;
-                let at = match place {
-                    Place::Left => free.map(|n| margin.min(n)),
-                    Place::Right => [free[0].saturating_sub(margin), margin.min(free[1])],
-                };
-                Some(Arc::new(Pane { at, size, texels }))
-            }
-            Err(why) => {
-                if !std::mem::replace(&mut self.failed, true) {
-                    tracing::warn!("panels: {why}");
-                }
-                None
-            }
-        }
-    }
 }
 
-#[derive(Clone, Copy)]
-enum Place {
-    Left,
-    Right,
+fn theme() -> &'static Theme {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()))
+}
+
+fn pane(at: [u32; 2], painted: &larp_overlay::Picture) -> Pane {
+    let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
+    let texels = painted.pixels.iter().zip(&painted.alpha).map(texel).collect();
+    Pane { at, size: [painted.width, painted.height], texels }
 }
 
 /// Kaliw's menu, for a picture of this size.
 fn menu_pane(view: &larp_overlay::SettingsView, picture: [u32; 2]) -> Pane {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
     let (corner, scale) = fits(picture);
-    let painted = view.draw(theme, scale);
-    let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
-    let texels = painted.pixels.iter().zip(&painted.alpha).map(texel).collect();
-    Pane { at: corner.map(|n| n.max(0.0) as u32), size: [painted.width as u32, painted.height as u32], texels }
+    pane(corner.map(|n| n.max(0.0) as u32), &view.draw(theme(), scale))
+}
+
+/// The figures in their corner, as large there as in Kaliw's normal renderer (`crates/larp-gpu/src/overlay/fit.rs`); nothing: there is no room.
+fn figures_pane(view: &larp_overlay::PerfView, picture: [u32; 2]) -> Option<Pane> {
+    let ([x, y], scale) = in_corner(view.size(), picture, settings::panel_scale(), settings::panel_left())?;
+    Some(pane([x, y], &view.draw_with_opacity(theme(), scale, 80)))
+}
+
+fn in_corner(size: larp_overlay::Size, picture: [u32; 2], larger: f32, left: bool) -> Option<([u32; 2], f32)> {
+    let [width, height] = picture;
+    let unit = height as f32 / 720.0;
+    let margin = (11.0 * unit).round() as u32;
+    let free = |n: u32| n.checked_sub(2 * margin).map(|n| n as f32);
+    let scale = (0.64 * unit * larger).max(11.0 / 13.5).min(free(width)? / size.width).min(free(height)? / size.height);
+    let x = if left { margin } else { width - margin - ((size.width * scale).round() as u32).min(width - 2 * margin) };
+    (scale >= 0.5).then_some(([x, margin], scale))
 }
 
 #[cfg(test)]
@@ -539,14 +531,17 @@ mod tests {
         assert_eq!([which(0x10, 0x2a << 16), which(0x10, 0x36 << 16)], [0xa0, 0xa1]);
         // Alt+F4 ends the game with the menu open too; F4 alone, and Alt with another key, are the menu's.
         const ALT: isize = 1 << 29;
-        let to = |message, wparam, lparam| meant(message, wparam, lparam, true);
+        let to = |message, wparam, lparam| meant(message, wparam, lparam, true, true);
         assert_eq!(to(WM_SYSKEYDOWN, 0x73, ALT), For::Windows);
         assert_eq!(to(WM_SYSKEYDOWN, 0x73, ALT | 1 << 30), For::Windows);
         assert_eq!(to(WM_KEYDOWN, 0x73, 0), For::Menu);
         assert_eq!(to(WM_SYSKEYDOWN, b'Q'.into(), ALT), For::Menu);
         assert_eq!((to(WM_SYSCHAR, b'q'.into(), ALT), to(WM_KEYUP, b'Q'.into(), 0)), (For::Nobody, For::Nobody));
         assert_eq!((to(WM_SYSKEYDOWN, 0x79, 0), to(WM_KEYDOWN, 0x78, 0), to(WM_KEYUP, 0x78, 0)), (For::Opening, For::Figures, For::Nobody));
-        assert_eq!([(WM_KEYDOWN, 0x57), (WM_KEYUP, 0x57), (WM_SYSKEYDOWN, 0x73)].map(|(m, vk)| meant(m, vk, 0, false)), [For::Windows; 3]);
+        assert_eq!([(WM_KEYDOWN, 0x57), (WM_KEYUP, 0x57), (WM_SYSKEYDOWN, 0x73)].map(|(m, vk)| meant(m, vk, 0, false, true)), [For::Windows; 3]);
+        // Kaliw leaves F9 to the game, and F10 only closes.
+        assert_eq!([0x78, 0x79].map(|vk| meant(WM_KEYDOWN, vk, 0, false, false)), [For::Windows, For::Nobody]);
+        assert_eq!(meant(WM_SYSKEYDOWN, 0x79, 0, true, false), For::Opening);
         // Without the thread nobody would close it again.
         assert!(!message(WM_KEYDOWN, 0x79, 0) && !open());
     }
@@ -563,6 +558,15 @@ mod tests {
         let moved = mouse(WM_MOUSEMOVE, 1, (7 << 16) | 0xfffe);
         assert!(matches!(moved, Some(Event::Mouse { what: Mouse::Moved, at: Some([-2, 7]), down: true })));
         assert!(mouse(WM_KEYDOWN, 0, 0).is_none());
+    }
+
+    #[test]
+    fn the_figures_lie_in_their_corner() {
+        let size = larp_overlay::Size::new(300.0, 200.0);
+        let (at, scale) = in_corner(size, [1920, 1080], 1.0, false).unwrap();
+        assert_eq!((at, scale), ([1920 - 17 - 288, 17], 0.96));
+        assert_eq!(in_corner(size, [1920, 1080], 1.0, true).unwrap().0, [17, 17]);
+        assert!(in_corner(size, [160, 90], 1.0, false).is_none());
     }
 
     #[test]
