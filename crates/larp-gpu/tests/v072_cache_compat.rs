@@ -222,7 +222,8 @@ fn replacement_inputs() {
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
         // GTAKaliw's own build options, and the local shadow tile fix (07c93bfb77fecebb).
-        "c36803e4d180ce1300863b2e30b3e355486176da7727321d7b375ed8b4d8cc78",
+        // Only two comments changed after c36803e4d180ce13: they name GTA6.exe.
+        "5de5e11103d83d4934e45d1f9e75e4106d9b779bb40784d7611cf84e734748c5",
     );
 }
 
