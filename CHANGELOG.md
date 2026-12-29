@@ -8,7 +8,7 @@
 - Mods that look for the game by its size (Protagonist Swap, x3GPS and VI:MP's stream mod) did not find it in the native renderer and stayed off. Its program now says the original's size.
 - `vicerpf_mods` files the game asks for with a dot in the path, such as the HUD's `platform.ttpf`, were not used by the native renderer. The log now names each file that is taken from the mod.
 - Mods load once the pipelines are prepared, on every card. Some give up looking for the game after five minutes, and the first preparation takes longer.
-- The native renderer's program and windows have Kaliw's icon.
+- The program and its windows have the title's logo as their icon, in both renderers.
 - A new version of Kaliw takes the place of the last one in the native renderer's folder. Windows keeps compiled pipelines by the program's path, so every update compiled all 94,000 of them again, about 19 minutes on 14 threads in a measured start. Now only what changed is compiled. The player's `bindings.ini` there stays, too.
 - With the Achievements mod the native renderer closed right as the game began (0xc0000005 in `Achievements.dll`). The mod looks for the game by the libraries it asks for, did not find it, and took one of the title's small libraries for it. The program in memory now names the original's libraries, and those small libraries no longer have the name the game has in the normal renderer.
 - [SumoNoir](https://github.com/Sumo1433)'s Achievements mod gets the player's achievements in the native renderer. That renderer never begins the console's online service, through whose requests the mod learns of them, so the game's list is now told to the mod directly. Nothing is sent over the network.
