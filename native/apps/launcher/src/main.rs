@@ -147,7 +147,7 @@ fn lock(root: &Path) -> Result<File> {
 }
 
 /// Kaliw, 2026-12-29: what the game's PC program is called, which is what Windows shows the player.
-const NAME: &str = "gtakaliw.exe";
+const NAME: &str = "GTA6.exe";
 /// ... and what it was called before. Its generation still has a pack worth taking over ([`inherit`]).
 const BEFORE: &str = "larp.exe";
 

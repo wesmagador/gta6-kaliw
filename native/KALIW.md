@@ -22,7 +22,7 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `hustler-pc/src/render/prepare.rs`: pipelines are prepared before mods load on every card, as upstream does for AMD's.
 * `hustler-pc/src/pause.rs`: Kaliw's entries in the pause menu, from `crates/larp-hle/src/pause_sidebar.rs`. `hustler-input` tells it what the player presses.
 * `crates/larp-hle/src/vimp.rs`: without a server VI:MP's client is not loaded, neither here nor by ViceHook.
-* `KALIW_SKIP_INTRO=0` has the starter play the opening videos. Upstream always leaves them out. The program it makes is `gtakaliw.exe`.
+* `KALIW_SKIP_INTRO=0` has the starter play the opening videos. Upstream always leaves them out. The program it makes is `GTA6.exe`.
 * `apps/launcher` (`inherit`) and `apps/shadermaker`: a new version takes the last `render.pack` over when its note names the same programs, card and translator. What was drawn has a line of its own in the note, and only the joined halves are made again for it. Raise `vodka-native-v2` when `packmake.rs` makes other packs; a test there reminds of it.
 
 ## How it is built and started

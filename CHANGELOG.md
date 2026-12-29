@@ -16,7 +16,7 @@
 - "Configurações Avançadas", "Mods" and "Online" are in the pause menu of the native renderer too. They open its F10 menu at that page.
 - The native renderer always left the opening videos out. Now they play as in the normal one. `skip_intro = on` leaves them out, also on the native F10 menu.
 - VI:MP's own server menu (F2) and its badge are gone from the story. Its client is loaded only when the game starts on a server, which Kaliw's Online page does, and its menu has no key there. `KALIW_VIMP_MENU=1` brings them back.
-- The game's program in the native renderer is `gtakaliw.exe` instead of `larp.exe`. Windows still showed the old name's empty icon. As Windows keeps compiled pipelines by the program's path, they are all compiled once more, about 19 minutes in a measured start. Translated programs are kept.
+- The game's program in the native renderer is `GTA6.exe` instead of `larp.exe`. Windows still showed the old name's empty icon. As Windows keeps compiled pipelines by the program's path, they are all compiled once more, about 19 minutes in a measured start. Translated programs are kept.
 - None of this has been tried in the game yet.
 
 ## GTAKaliw - DLSS model K by default
