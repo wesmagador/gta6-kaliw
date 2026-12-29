@@ -12,7 +12,7 @@ use windows::core::HRESULT;
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
 use super::tasks::lock;
-use super::{Game, game, put, saves, tasks, title, user};
+use super::{Game, achievements, game, put, saves, tasks, title, user};
 
 /// The ways these functions begin: `mov rax, rsp`, one or two registers kept, room on the stack.
 const R30: &[u8] = &[0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x30];
@@ -24,6 +24,7 @@ const B20: &[u8] = &[0x40, 0x53, 0x48, 0x83, 0xEC, 0x20];
 const B30: &[u8] = &[0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
 const D30: &[u8] = &[0x40, 0x57, 0x48, 0x83, 0xEC, 0x30];
 const BD0: &[u8] = &[0x40, 0x53, 0x48, 0x81, 0xEC, 0xD0, 0, 0, 0];
+const Q38: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38];
 const K08: &[u8] = &[0x48, 0x89, 0x5C, 0x24, 0x08];
 const K10: &[u8] = &[0x48, 0x89, 0x5C, 0x24, 0x10];
 const K20: &[u8] = &[0x48, 0x89, 0x5C, 0x24, 0x20];
@@ -49,6 +50,9 @@ services! {
     0x55D_CF80 B20 ended;
     0x55D_E048 K08 not_here;
     0x55E_A1B0 K10 not_online;
+
+    // What sends achievements to that service.
+    0x220_C0B0 Q38 achievements::send;
 
     0x55D_CAC0 R30 tasks::status;
     0x55D_D794 R40 tasks::create_queue;

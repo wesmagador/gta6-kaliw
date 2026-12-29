@@ -21,6 +21,19 @@ pub unsafe extern "system" fn hustler_start() {
     core::arch::naked_asm!("sub rsp, 40", "call {begin}", "add rsp, 40", "jmp rax", begin = sym begin)
 }
 
+/// The console's library for requests gives a request its body with these two. There are no requests here, but a mod that listens for the player's
+/// achievements looks for functions of these names (`hustler_pc::system::achievements`) and goes on to them once it has read the body.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn HCHttpCallRequestSetRequestBodyBytes(_call: usize, _body: *const u8, _size: u32) -> i32 {
+    0
+}
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn HCHttpCallRequestSetRequestBodyString(_call: usize, _body: *const std::ffi::c_char) -> i32 {
+    0
+}
+
 extern "system" fn begin() -> usize {
     /// After how many milliseconds memory given back goes back to Windows, and that a page of it only counts once it is used.
     const GOES_BACK_AFTER: i32 = 15;

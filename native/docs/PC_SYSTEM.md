@@ -443,6 +443,14 @@ once which was called:
 
     the game calls <name>, which there is none of
 
+### Achievements
+
+`system/achievements.rs` (Kaliw). The online service's library is never begun, so achievements the game wants to send would wait in its list for good.
+Once a frame the game calls the function that begins such a request (+0x220C0B0); it is ours. When a mod listens for them, each that is due is told to
+it as the request the library would have made, through the slot of `HCHttpCallRequestSetRequestBodyString`. `hustler_game.dll` exports that name and
+`HCHttpCallRequestSetRequestBodyBytes`, because the mod (SumoNoir's Achievements, github.com/Sumo1433) only takes slots that hold functions some
+library names so. Nothing leaves the PC. Without such a mod the list stays as it is.
+
 ## Memory written after it was given back
 
 `LARP_PC_HEAP_CHECK=1` (`system/heap_check.rs`) sets a trap for a mistake that shows only much later, elsewhere: blocks the game gives back to its main

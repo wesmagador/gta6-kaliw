@@ -1,5 +1,6 @@
 //! The game's side of the system: what it asked of the console, asked of Windows (docs/PC_SYSTEM.md).
 mod absent;
+mod achievements;
 mod alone;
 pub mod census;
 mod ending;
@@ -155,7 +156,9 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     ending::stops(game.stop);
     ending::install();
     let mut places = imports::places(&own.info, &[ours(base), game.answers.clone()].concat())?;
-    places.extend(absent::places(&own.info)?);
+    let told = achievements::places(&own.info);
+    places.extend(absent::places(&own.info)?.into_iter().filter(|(slot, _)| told.iter().all(|(ours, _)| ours != slot)));
+    places.extend(told);
     places.extend(absent::upscaler(&own.info));
     places.extend(movies::places(&own.info, &game.folder, &game.copies, &[memory::imports(base), threads::imports()].concat())?);
     // SAFETY: the build all of these are for, by its hash.

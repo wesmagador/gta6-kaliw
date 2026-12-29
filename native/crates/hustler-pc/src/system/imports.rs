@@ -14,7 +14,7 @@ pub(super) fn of_library<'a>(info: &'a ImageInfo, library: &'a str) -> impl Iter
 }
 
 /// Where the program keeps the address of a function.
-fn slot(info: &ImageInfo, library: &str, name: &str) -> Option<u32> {
+pub(super) fn slot(info: &ImageInfo, library: &str, name: &str) -> Option<u32> {
     of_library(info, library).find(|(_, symbol)| symbol.to_string() == name).map(|(slot, _)| slot)
 }
 
