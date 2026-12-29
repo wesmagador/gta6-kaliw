@@ -326,11 +326,14 @@ fn change(window: HWND, whole: bool) {
 
 // ---- What the engine calls ---------------------------------------------------------------------------------------------------------------
 
+/// The window's name for the player, in the taskbar and in Alt+Tab. (The engine's is the one it had while it was made.)
+const NAME: &std::ffi::CStr = c"Grand Theft Auto VI";
+
 /// The engine asks for a window as large as its pictures.
 extern "system" fn create(
     more: u32,
     class: *const u8,
-    name: *const u8,
+    _name: *const u8,
     _style: u32,
     _x: i32,
     _y: i32,
@@ -347,8 +350,8 @@ extern "system" fn create(
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
-    // SAFETY: the engine's class and name; a window of the thread that asks for it.
-    let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    // SAFETY: the engine's class and our name; a window of the thread that asks for it.
+    let window = unsafe { CreateWindowExA(more, class, NAME.as_ptr().cast(), style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     if !window.is_null() {
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);

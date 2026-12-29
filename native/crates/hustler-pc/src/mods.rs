@@ -178,6 +178,9 @@ pub fn load_mods() {
         tracing::info!("VI:MP stays out: no server was chosen (Online)");
     }
     if let Some(proxy) = std::env::var_os("KALIW_VISE").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        if vimp::stays_out() && !vimp::hide_from_vise(&proxy, load_library) {
+            tracing::warn!("VISE loads vimp.asi without a server");
+        }
         match load_library(&proxy) {
             Ok(()) => tracing::info!(path = %proxy.display(), "VISE loaded"),
             Err(code) => tracing::warn!(path = %proxy.display(), error = code, "VISE failed to load"),

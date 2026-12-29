@@ -5,7 +5,6 @@ pub(super) type Colour = [u8; 3];
 
 pub(super) const GROUND: Colour = [0x0d, 0x08, 0x18];
 pub(super) const HEAD: Colour = [0x17, 0x0f, 0x2a];
-pub(super) const CHOSEN: Colour = [0x2d, 0x1c, 0x50];
 pub(super) const LINE: Colour = [0x2f, 0x22, 0x49];
 pub(super) const EDGE: Colour = [0x45, 0x33, 0x6b];
 pub(super) const TEXT: Colour = [0xf4, 0xf0, 0xff];
@@ -20,11 +19,10 @@ pub(super) const BAD: Colour = [0xff, 0x5c, 0x7a];
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Side {
     Left,
-    Middle,
     Right,
 }
 
-/// How words look.
+/// How words look: one line in the middle of their room, cut off where it ends.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct How {
     pub(super) colour: Colour,
@@ -32,13 +30,11 @@ pub(super) struct How {
     pub(super) em: f32,
     pub(super) bold: bool,
     pub(super) side: Side,
-    /// They go on in the next line. (Otherwise they are one line in the middle of their room, cut off where it ends.)
-    pub(super) wrap: bool,
 }
 
 impl How {
     pub(super) const fn of(colour: Colour) -> How {
-        How { colour, em: 1.0, bold: false, side: Side::Left, wrap: false }
+        How { colour, em: 1.0, bold: false, side: Side::Left }
     }
 
     pub(super) const fn em(self, em: f32) -> How {
@@ -51,10 +47,6 @@ impl How {
 
     pub(super) const fn at(self, side: Side) -> How {
         How { side, ..self }
-    }
-
-    pub(super) const fn wrap(self) -> How {
-        How { wrap: true, ..self }
     }
 }
 

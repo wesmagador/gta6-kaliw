@@ -1,5 +1,15 @@
 # Changelog
 
+## GTAKaliw - The menus' old look in the native renderer, no VI:MP menu, the title's name
+
+**Keep your shader cache.** No shader changes.
+
+- "Configurações Avançadas", "Mods" and "Online" of the native renderer look and work as in the normal one: the whole screen in the look of the game's own settings, in Portuguese, with tabs, explanations, the mouse, `Del` for one option and `F` for a whole tab. F10 opens the settings.
+- VI:MP's server menu (F2) still came up with VISE installed, which loaded a second copy of the client from its own plugins folder. VISE no longer sees that file unless the game starts on a server. `KALIW_VIMP_MENU=1` brings the menu back.
+- The game's window is called "Grand Theft Auto VI" instead of "Americas", in both renderers, and so is the screen that prepares the shaders.
+- After a long frame, such as a pipeline compiled during play, frame generation in the native renderer passed the pause on: in a measured session a stall of 1.3 seconds was followed by about six seconds of ever shorter ones. It now rests for four frames after a frame of a quarter of a second or more. The compile itself still happens once for something no list knows.
+- Tried in tests and as pictures of the menu only, not in the game yet.
+
 ## GTAKaliw - Mods, icon and preparation of the native renderer
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

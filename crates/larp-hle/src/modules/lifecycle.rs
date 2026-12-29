@@ -59,6 +59,20 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 
+/// The window's name for the player, in the taskbar and in Alt+Tab.
+const NAME: PCWSTR = w!("Grand Theft Auto VI");
+const NAME_A: PCSTR = windows_sys::core::s!("Grand Theft Auto VI");
+
+/// The title gives its window the name it had while it was made.
+///
+/// # Safety
+/// `name` is null, or text that ends in a zero.
+unsafe fn is_working_name<T: Copy + Into<u32>>(name: *const T) -> bool {
+    let wanted = "Americas\0".chars().map(u32::from);
+    // SAFETY: by the contract. The comparison ends at the first difference, so at the zero at the latest.
+    !name.is_null() && wanted.enumerate().all(|(i, c)| unsafe { name.add(i).read() }.into() == c)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -74,8 +88,9 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size fitted, the working name replaced).
     let hwnd = unsafe {
+        let name = if is_working_name(name) { NAME } else { name };
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
@@ -100,8 +115,9 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: as in `CreateWindowExW`.
     let hwnd = unsafe {
+        let name = if is_working_name(name) { NAME_A } else { name };
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )

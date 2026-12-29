@@ -122,11 +122,11 @@ fn embed_icon() {
              BLOCK \"040904B0\"\n\
              BEGIN\n\
                VALUE \"CompanyName\", \"Kaliw\\0\"\n\
-               VALUE \"FileDescription\", \"GTAKaliw - The Kaliw supremacy\\0\"\n\
+               VALUE \"FileDescription\", \"Grand Theft Auto VI\\0\"\n\
                VALUE \"FileVersion\", \"{ver}\\0\"\n\
                VALUE \"InternalName\", \"GTA6\\0\"\n\
                VALUE \"OriginalFilename\", \"GTA6.exe\\0\"\n\
-               VALUE \"ProductName\", \"GTAKaliw\\0\"\n\
+               VALUE \"ProductName\", \"Grand Theft Auto VI\\0\"\n\
                VALUE \"ProductVersion\", \"{ver}\\0\"\n\
              END\n\
            END\n\
@@ -517,7 +517,7 @@ fn native_renderer() {
     let folder = bin.join("native");
     println!("cargo:rerun-if-changed={}", source.display());
     // It has these from the workspace around it.
-    for shared in ["crates/larp-ultrawide/src", "crates/larp-overlay/src", "crates/larp-overlay/assets", "assets/gtakaliw.ico", "crates/larp-hle/src/settings/menu/mods", "crates/larp-hle/src/settings/menu/online", "crates/larp-hle/src/pause_sidebar.rs", "crates/larp-hle/src/vimp.rs"] {
+    for shared in ["crates/larp-ultrawide/src", "crates/larp-overlay/src", "crates/larp-overlay/assets", "assets/gtakaliw.ico", "crates/larp-hle/src/settings/menu", "crates/larp-hle/src/pause_sidebar.rs", "crates/larp-hle/src/vimp.rs"] {
         println!("cargo:rerun-if-changed={}", repo.join(shared).display());
     }
     // One that is missing makes the next build try again.

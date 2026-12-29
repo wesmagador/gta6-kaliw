@@ -1,32 +1,50 @@
-//! Panels of ours over the picture (`docs/PC_RENDER.md`, "Panels"): how the game runs (F9) and the player's settings (F10).
+//! Panels of ours over the picture (`docs/PC_RENDER.md`, "Panels"): how the game runs (F9) and Kaliw's menu (F10).
 //!
 //! A thread of its own has them. It hears the keys from the window, reads the pads while the menu is open, does what the player wants, and paints a
 //! panel anew when something on it has changed. The renderer asks with every picture what lies over it: a look at one number as long as nothing does.
+#[path = "../../../../../crates/larp-hle/src/settings/menu/catalog.rs"]
+mod catalog;
+#[path = "../../../../../crates/larp-hle/src/settings/menu/controls.rs"]
 mod controls;
 mod figures;
 mod load;
 mod menu;
 pub(crate) mod mods;
+#[path = "../../../../../crates/larp-hle/src/settings/menu/online.rs"]
 mod online;
+mod online_host;
 mod page;
 mod paint;
 pub(crate) mod waiting;
 
-use std::collections::BTreeSet;
+/// What the files of Kaliw's menu that are compiled here as well (`catalog.rs`, `controls.rs`) ask of this program.
+mod host {
+    pub(super) use hustler_input::{AutoCenterMode, auto_center_hook_active, mnk};
+
+    pub(super) fn definitions() -> impl Iterator<Item = &'static larp_game::settings::Setting> {
+        larp_game::settings::SETTINGS.iter()
+    }
+}
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use hustler_input::{mnk, pad};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP};
+use hustler_input::pad;
+use larp_overlay::{Point, Theme};
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 
 use crate::{render, settings};
 use figures::Figures;
 use load::Load;
-use menu::{Act, Do, Is, Item, Leaf, Menu};
+use menu::{Action, Do, Menu, Mouse, Options};
 use page::Page;
 
 /// A panel as it lies over a picture.
@@ -55,6 +73,8 @@ enum Event {
     Changed,
     /// A key went down while the menu is open; again and again as long as it is held.
     Key { vk: u8, again: bool },
+    /// The mouse did something in the window while the menu is open: where, and whether its left button is down.
+    Mouse { what: Mouse, at: Option<[i16; 2]>, down: bool },
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,13 +114,13 @@ pub fn open() -> bool {
     OPEN.load(Relaxed)
 }
 
-/// The page the menu begins with when it is opened from elsewhere; empty: the first.
-static BEGINS_AT: Mutex<&str> = Mutex::new("");
+/// The game's own pause menu opened it, for this screen ([`Menu::open`]).
+static BEGINS_AT: Mutex<Option<&str>> = Mutex::new(None);
 
-/// Opens the menu at a page, from the game's own pause menu.
+/// Opens one of the menu's screens, from the game's own pause menu.
 pub(crate) fn open_at(page: &'static str) {
     if THREAD.get().is_some() && !OPEN.load(Relaxed) {
-        *lock(&BEGINS_AT) = page;
+        *lock(&BEGINS_AT) = Some(page);
         OPEN.store(true, Relaxed);
         tell(Event::Changed);
     }
@@ -155,6 +175,11 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     if THREAD.get().is_none() {
         return false;
     }
+    if open() && let Some(event) = mouse(message, wparam, lparam) {
+        // (The game takes nothing from it meanwhile, and the next key of a control may be a button of it.)
+        tell(event);
+        return false;
+    }
     let again = lparam & STILL_DOWN != 0;
     match meant(message, wparam, lparam, open()) {
         For::Windows => return false,
@@ -170,6 +195,23 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         For::Nobody | For::Figures | For::Opening => {}
     }
     true
+}
+
+/// What the mouse did, by the window's message.
+fn mouse(message: u32, wparam: usize, lparam: isize) -> Option<Event> {
+    const LEFT: usize = 1;
+    /// So far a notch of the wheel goes.
+    const NOTCH: f32 = 120.0;
+    let what = match message {
+        WM_MOUSEMOVE => Mouse::Moved,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Mouse::Down,
+        WM_LBUTTONUP => Mouse::Up,
+        WM_MOUSEWHEEL => Mouse::Wheel(-f32::from((wparam >> 16) as u16 as i16) / NOTCH),
+        _ => return None,
+    };
+    // (With the wheel it is a place on the screen, not in the window.)
+    let at = (message != WM_MOUSEWHEEL).then_some([lparam as i16, (lparam >> 16) as i16]);
+    Some(Event::Mouse { what, at, down: wparam & LEFT != 0 })
 }
 
 /// The key that went down: of those there are two of, which one.
@@ -200,8 +242,12 @@ fn wanted(vk: u8, again: bool) -> Option<Do> {
         0x27 => Do::Right,
         0x0d => Do::Enter,
         0x1b => Do::Back,
-        0x21 => Do::LeafBefore,
-        0x22 | 0x09 => Do::LeafAfter,
+        0x21 | b'Q' => Do::TabBefore,
+        // SAFETY: a plain question.
+        0x09 if unsafe { GetAsyncKeyState(0x10) } < 0 => Do::TabBefore,
+        0x22 | 0x09 | b'E' => Do::TabAfter,
+        0x2e => Do::Restore,
+        b'F' => Do::RestoreTab,
         _ => return None,
     };
     (!again || matches!(what, Do::Up | Do::Down | Do::Left | Do::Right)).then_some(what)
@@ -251,24 +297,13 @@ impl Pads {
             (pad::RIGHT, Do::Right),
             (pad::A, Do::Enter),
             (pad::B, Do::Back),
-            (pad::LEFT_SHOULDER, Do::LeafBefore),
-            (pad::RIGHT_SHOULDER, Do::LeafAfter),
+            (pad::LEFT_SHOULDER, Do::TabBefore),
+            (pad::RIGHT_SHOULDER, Do::TabAfter),
+            (pad::X, Do::Restore),
+            (pad::Y, Do::RestoreTab),
         ];
         all.iter().find(|(button, _)| what & button != 0).map(|&(_, what)| what)
     }
-}
-
-/// The name of something that is only known now, for as long as the game runs: what the menu shows has names that stay. (There are as many as the
-/// player has mods and has seen servers.)
-fn kept(name: &str) -> &'static str {
-    static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut all = lock(&ALL);
-    if let Some(name) = all.get(name) {
-        return name;
-    }
-    let name: &'static str = Box::leak(name.into());
-    all.insert(name);
-    name
 }
 
 /// Kaliw's program, if it is what started the game.
@@ -276,88 +311,38 @@ fn kaliw() -> Option<PathBuf> {
     std::env::var_os("KALIW_EXE").filter(|exe| !exe.is_empty()).map(PathBuf::from)
 }
 
-/// What Kaliw's menu has besides the settings, as long as the menu is open.
-struct Kaliw {
-    mods: mods::Mods,
-    online: online::Online,
+/// Where Kaliw's menu lies in a picture, and how large it is: it is laid out for 1920x1080.
+fn fits(picture: [u32; 2]) -> ([f32; 2], f32) {
+    let [width, height] = picture.map(|n| n as f32);
+    let scale = (width / 1920.0).min(height / 1080.0);
+    ([(width - 1920.0 * scale) / 2.0, (height - 1080.0 * scale) / 2.0], scale)
 }
 
-impl Kaliw {
-    /// (Not where Kaliw did not start the game: there are no mods then.)
-    fn open() -> Option<Kaliw> {
-        kaliw()?;
-        Some(Kaliw { mods: mods::Mods::open(), online: online::Online::open() })
+/// A place in the game's window as one of the menu's.
+fn place(at: [i16; 2], picture: [u32; 2]) -> Option<Point> {
+    let window = crate::system::window::handle()? as HWND;
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a plain question; Windows takes any number for a window.
+    if unsafe { GetClientRect(window, &mut client) } == 0 || client.right <= 0 || client.bottom <= 0 || picture[0] == 0 {
+        return None;
     }
-
-    /// Does what is one of these: how it went, and what there is to say.
-    fn does(&mut self, act: &Act, now: Instant) -> Option<Result<String, String>> {
-        match *act {
-            Act::Set { key, to } => self.mods.set(key, to).or_else(|| self.online.set(key, to)),
-            Act::Bind { key, to } => self.mods.bind(key, to),
-            Act::Combine { key, bits } => self.mods.combine(key, bits),
-            Act::Told(key) => self.mods.told(key).or_else(|| self.online.told(key, now)),
-            Act::Listen(_) | Act::Close => None,
-        }
-    }
+    Some(placed(at, [client.right, client.bottom], picture))
 }
 
-/// The buttons of a pad for a control: all that are held together until they are let go.
-#[derive(Default)]
-struct Chord {
-    /// Nothing was held since it began: what opened it does not count.
-    began: bool,
-    held: u32,
-}
-
-impl Chord {
-    fn read(&mut self, buttons: u32) -> Option<u32> {
-        if !self.began {
-            self.began = buttons == 0;
-            return None;
-        }
-        self.held |= buttons;
-        (buttons == 0 && self.held != 0).then_some(self.held)
-    }
-}
-
-/// All settings as the menu shows them.
-fn leaves(kaliw: Option<&Kaliw>) -> Vec<Leaf> {
-    use larp_game::settings::Page;
-    let all = settings::shown();
-    let leaf = |name, page| Leaf { name, items: all.iter().filter(|o| o.def.page == page).map(item).collect() };
-    let mut leaves = vec![leaf("Picture", Page::Picture), leaf("The engine's own", Page::Untested), controls::leaf()];
-    if let Some(kaliw) = kaliw {
-        leaves.push(kaliw.mods.leaf());
-        leaves.extend(kaliw.online.leaves());
-    }
-    leaves
-}
-
-fn item(o: &settings::Shown) -> Item {
-    use larp_game::settings::When;
-    let is = match &o.fixed {
-        Some((value, by)) => Is::Fixed { value: value.clone(), by },
-        None => {
-            let usual = if o.usual.is_empty() { "default".into() } else { format!("default ({})", o.usual) };
-            let of = std::iter::once(usual).chain(o.def.choices.iter().map(|c| c.text.to_owned())).collect();
-            Is::One { of, at: o.pick.map_or(0, |pick| pick + 1) }
-        }
-    };
-    let when = match o.def.when {
-        When::Now => None,
-        When::Reset => Some("The engine makes its pictures anew for it, which takes a moment."),
-        When::Start(_) => Some("It counts from the next start on."),
-    };
-    Item { key: o.def.key, label: o.def.label, about: o.def.about.into(), when, is }
+fn placed(at: [i16; 2], client: [i32; 2], picture: [u32; 2]) -> Point {
+    let (corner, scale) = fits(picture);
+    let [x, y] = [0, 1].map(|i| ((f32::from(at[i]) + 0.5) * picture[i] as f32 / client[i] as f32 - corner[i]) / scale);
+    Point::new(x, y)
 }
 
 /// What the thread has.
 #[derive(Default)]
 struct Panels {
     menu: Option<Menu>,
-    kaliw: Option<Kaliw>,
     pads: Pads,
-    chord: Option<Chord>,
+    /// Where the mouse was last, and when the menu's own figures are asked for anew.
+    pointer: Option<Point>,
+    rate: Option<Instant>,
     /// The figures: how much of them is painted, and when they are painted anew.
     figures: u8,
     load: Option<Load>,
@@ -374,6 +359,8 @@ impl Panels {
     const PADS: Duration = Duration::from_millis(12);
     /// How often there are new figures.
     const FIGURES: Duration = Duration::from_millis(250);
+    /// ... on the menu.
+    const RATE: Duration = Duration::from_millis(500);
 
     fn run(mut self, heard: &Receiver<Event>) {
         loop {
@@ -384,90 +371,71 @@ impl Panels {
             } else {
                 heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
-            let event = match event {
-                Ok(event) => Some(event),
-                Err(RecvTimeoutError::Timeout) => None,
+            let events: Vec<Event> = match event {
+                // (All there are, before anything is painted: a mouse says more than there are pictures.)
+                Ok(event) => std::iter::once(event).chain(heard.try_iter()).collect(),
+                Err(RecvTimeoutError::Timeout) => Vec::new(),
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            self.turn(event, Instant::now());
+            self.turn(events, Instant::now());
         }
     }
 
-    fn turn(&mut self, event: Option<Event>, now: Instant) {
+    fn turn(&mut self, events: Vec<Event>, now: Instant) {
         let packed = PICTURE.load(Relaxed);
         let picture = [(packed >> 32) as u32, packed as u32];
         let another = std::mem::replace(&mut self.picture, picture) != picture;
         let figures = FIGURES.load(Relaxed);
         let mut menu_changed = another;
         if open() && self.menu.is_none() {
-            self.kaliw = Kaliw::open();
-            let mut menu = Menu::new(leaves(self.kaliw.as_ref()));
-            menu.begins_at(std::mem::take(&mut *lock(&BEGINS_AT)));
-            if let Some(first) = settings::trouble().or_else(|| mnk::trouble().into_iter().next()) {
-                menu.tells(first);
-            }
-            self.menu = Some(menu);
-            self.pads = Pads::default();
-            menu_changed = true;
+            let asked = lock(&BEGINS_AT).take();
+            // (Where Kaliw did not start the game there are no mods, and no servers.)
+            let screen = asked.filter(|_| kaliw().is_some()).unwrap_or_default();
+            let options = Options { all: settings::shown, choose: settings::choose };
+            self.menu = Some(Menu::open(screen, asked.is_some(), options));
+            (self.pads, self.pointer, self.rate) = (Pads::default(), None, None);
         }
         if let Some(menu) = &mut self.menu {
-            let mut acts = Vec::new();
+            for event in events {
+                match event {
+                    Event::Key { vk, again } => menu.key(vk, again, now),
+                    Event::Mouse { what, at, down } => {
+                        self.pointer = at.and_then(|at| place(at, picture)).or(self.pointer);
+                        if let Some(at) = self.pointer {
+                            menu.mouse(what, at, down, now);
+                        }
+                        // (What the next event meets is what this one made of it.)
+                        if !matches!(what, Mouse::Moved) {
+                            menu_changed |= menu.anew().is_some();
+                        }
+                    }
+                    Event::Changed => {}
+                }
+                if menu.closed() {
+                    break;
+                }
+            }
+            if !menu.closed() {
+                let pad = hustler_input::pads_now();
+                let what = self.pads.read(Pads::buttons(&pad), now);
+                menu.pad(mods::buttons(&pad), what, now);
+                menu.turn(now);
+            }
             if !open() {
                 // (The key that closes it ends what was begun.)
-                acts.extend(menu.settle());
-                acts.push(Act::Close);
+                menu.close();
             }
-            match event {
-                Some(Event::Key { vk, again }) if menu.listens() => {
-                    if !again {
-                        acts.extend(menu.heard(vk));
-                    }
-                }
-                Some(Event::Key { vk, again }) => {
-                    if let Some(what) = wanted(vk, again) {
-                        acts.extend(menu.act(what, now));
-                        menu_changed = true;
-                    }
-                }
-                _ => {}
+            if self.rate.is_none_or(|next| now >= next) {
+                self.rate = Some(now + Self::RATE);
+                let own = Figures::of_frames(&render::frames::last_minute()).frame;
+                menu.runs_at(own.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms), render::streamline::shown_for_one());
             }
-            if menu.listens() {
-                acts.extend(mnk::take_rebind_mouse_vk().map(|vk| menu.heard(vk)).unwrap_or_default());
-            }
-            let pad = hustler_input::pads_now();
-            let what = self.pads.read(Pads::buttons(&pad), now);
-            if menu.listens_to_pads() {
-                if let Some(bits) = self.chord.get_or_insert_default().read(mods::buttons(&pad)) {
-                    acts.extend(menu.combined(Some(bits)));
-                }
-            } else if let Some(what) = what.filter(|_| self.chord.take().is_none()) {
-                // (No button of a pad can be a key.)
-                let what = if menu.listens() { menu.heard(0x1b) } else { menu.act(what, now) };
-                acts.extend(what);
-                menu_changed = true;
-            }
-            acts.extend(menu.due(now));
-            menu_changed |= !acts.is_empty();
-            let closes = acts.contains(&Act::Close);
-            for act in acts {
-                done(menu, &mut self.kaliw, act, now);
-            }
-            if let Some(kaliw) = &mut self.kaliw {
-                if menu.shows() == "Online" {
-                    kaliw.online.seen();
-                }
-                if !menu.busy() && kaliw.online.changed(now) {
-                    menu.renew(leaves(Some(kaliw)));
-                    if let Some((text, wrong)) = kaliw.online.says() {
-                        menu.notes(text, wrong);
-                    }
-                    menu_changed = true;
-                }
-            }
-            if closes {
-                mnk::set_capturing_rebind(false);
+            if menu.closed() {
                 OPEN.store(false, Relaxed);
-                (self.menu, self.kaliw, self.chord) = (None, None, None);
+                self.menu = None;
+                menu_changed = true;
+            } else {
+                menu_changed |= menu.anew().is_some();
             }
         }
         let figures_due = figures > 0 && (another || figures != self.figures || self.next.is_none_or(|next| now >= next));
@@ -479,7 +447,7 @@ impl Panels {
             return;
         }
         if menu_changed {
-            self.painted[0] = self.menu.as_ref().map(Menu::page).and_then(|page| self.paint(&page, 1.0, Place::Middle));
+            self.painted[0] = self.menu.as_ref().and_then(Menu::view).map(|view| Arc::new(menu_pane(view, picture)));
         }
         if figures == 0 {
             (self.painted[1], self.next, self.load) = (None, None, None);
@@ -511,7 +479,6 @@ impl Panels {
                 let free = [0, 1].map(|i| self.picture[i].saturating_sub(size[i]));
                 let margin = em.round() as u32;
                 let at = match place {
-                    Place::Middle => free.map(|n| n / 2),
                     Place::Left => free.map(|n| margin.min(n)),
                     Place::Right => [free[0].saturating_sub(margin), margin.min(free[1])],
                 };
@@ -529,39 +496,19 @@ impl Panels {
 
 #[derive(Clone, Copy)]
 enum Place {
-    Middle,
     Left,
     Right,
 }
 
-/// Does what the player wanted, and lets the menu say how it went.
-fn done(menu: &mut Menu, kaliw: &mut Option<Kaliw>, act: Act, now: Instant) {
-    if let Some(went) = kaliw.as_mut().and_then(|kaliw| kaliw.does(&act, now)) {
-        if let Err(why) = &went {
-            tracing::warn!("panels: {act:?}: {why}");
-        }
-        menu.renew(leaves(kaliw.as_ref()));
-        let wrong = went.is_err();
-        let (Ok(said) | Err(said)) = went;
-        if !said.is_empty() {
-            menu.notes(said, wrong);
-        }
-        return;
-    }
-    let (key, went) = match act {
-        Act::Close => return,
-        Act::Listen(on) => return mnk::set_capturing_rebind(on),
-        Act::Set { key, to } if controls::has(key) => (key, controls::set(key, to)),
-        Act::Set { key, to } => (key, settings::choose(key, to.checked_sub(1))),
-        Act::Bind { key, to } => (key, controls::bind(key, to)),
-        Act::Combine { key, .. } => (key, Err("there are no buttons for it".into())),
-        Act::Told(key) => (key, controls::told(key)),
-    };
-    if let Err(why) = &went {
-        tracing::warn!("panels: {key}: {why}");
-    }
-    menu.renew(leaves(kaliw.as_ref()));
-    menu.went(key, went);
+/// Kaliw's menu, for a picture of this size.
+fn menu_pane(view: &larp_overlay::SettingsView, picture: [u32; 2]) -> Pane {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
+    let (corner, scale) = fits(picture);
+    let painted = view.draw(theme, scale);
+    let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
+    let texels = painted.pixels.iter().zip(&painted.alpha).map(texel).collect();
+    Pane { at: corner.map(|n| n.max(0.0) as u32), size: [painted.width as u32, painted.height as u32], texels }
 }
 
 #[cfg(test)]
@@ -590,12 +537,17 @@ mod tests {
     }
 
     #[test]
-    fn buttons_held_together_count_once_they_are_let_go() {
-        let mut chord = Chord::default();
-        assert_eq!(chord.read(pad::A), None, "what opened it");
-        assert_eq!([0, pad::LEFT_SHOULDER, pad::LEFT_SHOULDER | pad::X, pad::X].map(|held| chord.read(held)), [None; 4]);
-        assert_eq!(chord.read(0), Some(pad::LEFT_SHOULDER | pad::X));
-        assert!(std::ptr::eq(kept("a name"), kept(&"a name".to_owned())));
+    fn a_place_in_the_window_is_one_in_the_menu() {
+        let near = |at: Point, x: f32, y: f32| (at.x - x).abs() < 1.0 && (at.y - y).abs() < 1.0;
+        assert!(near(placed([960, 540], [1920, 1080], [1920, 1080]), 960.0, 540.0));
+        assert!(near(placed([1280, 720], [2560, 1440], [1920, 1080]), 960.0, 540.0), "the window shows it larger");
+        assert!(near(placed([440, 0], [3440, 1440], [3440, 1440]), 0.0, 0.0), "in the middle of a wide picture");
+        assert_eq!(fits([1280, 960]).0, [0.0, 120.0]);
+        let wheel = mouse(WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, 0);
+        assert!(matches!(wheel, Some(Event::Mouse { what: Mouse::Wheel(1.0), at: None, down: false })));
+        let moved = mouse(WM_MOUSEMOVE, 1, (7 << 16) | 0xfffe);
+        assert!(matches!(moved, Some(Event::Mouse { what: Mouse::Moved, at: Some([-2, 7]), down: true })));
+        assert!(mouse(WM_KEYDOWN, 0, 0).is_none());
     }
 
     #[test]

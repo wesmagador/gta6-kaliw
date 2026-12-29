@@ -16,7 +16,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const TITLE: &str = "GTAKaliw";
+const TITLE: &str = "Grand Theft Auto VI";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -261,7 +261,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 
 fn show() {
     let class = wide("KaliwNativePreparation");
-    let title = wide("GTAKaliw");
+    let title = wide(TITLE);
     // SAFETY: a class and a window of our own with texts that outlive the
     // calls, and the message loop of this thread.
     unsafe {

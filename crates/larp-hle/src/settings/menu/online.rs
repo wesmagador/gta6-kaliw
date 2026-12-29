@@ -10,56 +10,26 @@ use larp_overlay::settings::{Control, Info, Row, Setting, Status, Tag};
 
 use super::Action;
 use super::mods::{modify, value};
+/// What this screen asks of the program around it: the native renderer's menu compiles it as well.
+use super::online_host as host;
 
+#[path = "online/client.rs"]
 mod client;
+#[path = "online/fields.rs"]
 mod fields;
+#[path = "online/servers.rs"]
 mod servers;
-
-/// What the shared files (`client.rs`, `fields.rs`, `servers.rs`: the native
-/// renderer's menu compiles them as well) ask of this program.
-mod host {
-    use std::path::PathBuf;
-
-    pub(super) fn roots() -> Vec<PathBuf> {
-        super::super::mods::native_roots().to_vec()
-    }
-
-    /// The program VI:MP starts the game with.
-    pub(super) fn layer() -> Option<PathBuf> {
-        std::env::current_exe().ok()
-    }
-
-    /// The title's own program.
-    pub(super) fn game() -> Option<PathBuf> {
-        crate::runtime::main_image().and_then(crate::runtime::image_path)
-    }
-
-    /// The process whose end VI:MP waits for.
-    pub(super) fn pid() -> u32 {
-        std::process::id()
-    }
-
-    pub(super) fn var(name: &str) -> Option<std::ffi::OsString> {
-        std::env::var_os(name).filter(|v| !v.is_empty())
-    }
-
-    pub(super) fn prepare(_: &mut std::process::Command) {}
-
-    pub(super) fn end() {
-        crate::modules::lifecycle::end_title("switching servers", Box::new(|| {}));
-    }
-}
 
 use fields::{Field, Kind};
 use servers::Server;
 
-pub(in crate::settings::menu) const TABS: [&str; 3] = ["SERVIDORES", "HUD", "CONFIGURAÇÕES"];
+pub(super) const TABS: [&str; 3] = ["SERVIDORES", "HUD", "CONFIGURAÇÕES"];
 
 /// A second confirmation of the same server within this time joins it.
 const ARMED_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-pub(in crate::settings) struct Panel {
+pub(in super::super) struct Panel {
     pub page: usize,
     selected: [usize; TABS.len()],
     scroll: [f32; TABS.len()],
@@ -77,7 +47,7 @@ pub(in crate::settings) struct Panel {
 }
 
 impl Panel {
-    pub(in crate::settings::menu) fn open() -> Self {
+    pub(super) fn open() -> Self {
         let mut panel = Self::default();
         panel.detect(client::installed());
         panel
@@ -109,7 +79,7 @@ impl Panel {
         }
     }
 
-    pub(in crate::settings::menu) fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         if !self.found {
             0
         } else if self.page == 0 {
@@ -119,20 +89,20 @@ impl Panel {
         }
     }
 
-    pub(in crate::settings::menu) fn selected(&self) -> usize {
+    pub(super) fn selected(&self) -> usize {
         self.selected[self.page]
     }
 
-    pub(in crate::settings::menu) fn scroll(&self) -> f32 {
+    pub(super) fn scroll(&self) -> f32 {
         self.scroll[self.page]
     }
 
-    pub(in crate::settings::menu) fn set_scroll(&mut self, to: f32) {
+    pub(super) fn set_scroll(&mut self, to: f32) {
         self.scroll[self.page] = to.max(0.0);
     }
 
     /// Takes what the worker found. True when the picture must change.
-    pub(in crate::settings::menu) fn poll(&mut self, now: Instant) -> bool {
+    pub(super) fn poll(&mut self, now: Instant) -> bool {
         let expired = self.armed.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ARMED_FOR);
         if expired {
             self.armed = None;
@@ -153,11 +123,11 @@ impl Panel {
     }
 
     /// What the worker is doing, or why it could not.
-    pub(in crate::settings::menu) fn status(&self) -> Option<Status> {
+    pub(super) fn status(&self) -> Option<Status> {
         self.link.status()
     }
 
-    pub(in crate::settings::menu) fn action(&mut self, action: Action, now: Instant) -> Result<Option<&'static str>, String> {
+    pub(super) fn action(&mut self, action: Action, now: Instant) -> Result<Option<&'static str>, String> {
         match action {
             Action::Tab(page) if page < TABS.len() => {
                 self.page = page;
@@ -238,7 +208,7 @@ impl Panel {
         Ok(Some(if field.restart { "Salvo. Reinicie o jogo para aplicar." } else { "Salvo." }))
     }
 
-    pub(in crate::settings::menu) fn content(&self) -> (Vec<Row>, Info) {
+    pub(super) fn content(&self) -> (Vec<Row>, Info) {
         if !self.found {
             return missing(client::folders());
         }
@@ -339,7 +309,7 @@ impl Panel {
     }
 
     #[cfg(test)]
-    pub(in crate::settings::menu) fn sample() -> Self {
+    pub(super) fn sample() -> Self {
         Self { found: true, servers: servers::parse(servers::SAMPLE), ..Default::default() }
     }
 }

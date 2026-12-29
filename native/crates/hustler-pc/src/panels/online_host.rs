@@ -1,0 +1,75 @@
+//! What Kaliw's "Online" screen (`crates/larp-hle/src/settings/menu/online.rs`) asks of this program. It is one of three: Kaliw's, which the player
+//! started, its starter's, and the game's, which this is. VI:MP starts Kaliw anew on another server once this game has ended.
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+
+pub(super) fn roots() -> Vec<PathBuf> {
+    super::mods::native_roots().to_vec()
+}
+
+pub(super) fn layer() -> Option<PathBuf> {
+    super::kaliw()
+}
+
+pub(super) fn game() -> Option<PathBuf> {
+    let folder = std::env::var_os("LARP_GAME_DIR").filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(folder).join(crate::title::PROGRAM))
+}
+
+/// Kaliw's process: it is the last to end.
+pub(super) fn pid() -> u32 {
+    std::env::var("KALIW_PID").ok().and_then(|pid| pid.trim().parse().ok()).unwrap_or_else(std::process::id)
+}
+
+/// A variable as Kaliw was started with it.
+pub(super) fn var(name: &str) -> Option<OsString> {
+    first(name).filter(|v| !v.is_empty()).map(OsString::from)
+}
+
+/// What it starts is Kaliw anew, as the player started it: without what Kaliw and its starter told this program.
+pub(super) fn prepare(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if told_us(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
+    if let Some(folder) = layer().and_then(|exe| Some(exe.parent()?.to_path_buf())) {
+        command.current_dir(folder);
+    }
+    for (name, value) in began_with(&std::env::var("KALIW_ENV").unwrap_or_default()) {
+        command.env(name, value);
+    }
+}
+
+pub(super) fn end() {
+    crate::system::end("another server");
+}
+
+/// Variables that Kaliw or its starter may have set.
+fn told_us(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["LARP_", "HUSTLER_", "VODKA_", "KALIW_"].iter().any(|of| name.starts_with(of))
+}
+
+/// Those that Kaliw had itself: one a line (`apps/larp/src/native.rs`).
+fn began_with(told: &str) -> impl Iterator<Item = (&str, &str)> {
+    told.lines().filter_map(|line| line.split_once('=')).filter(|(name, _)| told_us(name))
+}
+
+fn first(name: &str) -> Option<String> {
+    let all = std::env::var("KALIW_ENV").ok()?;
+    began_with(&all).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_start_gets_what_the_player_started_kaliw_with() {
+        let all: Vec<_> = began_with("LARP_RESOLUTION=3440x1440\nPATH=x\nLARP_MODS_DIR=C:\\a=b\nnothing\n").collect();
+        assert_eq!(all, [("LARP_RESOLUTION", "3440x1440"), ("LARP_MODS_DIR", "C:\\a=b")]);
+        assert!(told_us("KALIW_EXE") && told_us("Vodka_Native_Root") && !told_us("VIMP_SERVER"));
+    }
+}

@@ -574,13 +574,15 @@ again with the next one.
 
 ### Panels
 
-`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), and the player's settings (F10). Nothing of a panel is
+`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), and Kaliw's menu (F10, `menu.rs`). Nothing of a panel is
 drawn by the card but the panel itself: a thread of ours works out what it says (`page.rs`), Windows' own drawing makes a picture of it in ordinary
 memory (`paint.rs`), and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
 something on it changes, the figures four times a second. While none is open, that is a look at one number a frame, and the thread sleeps.
 
 The keys come from the window (`panels::message`, before the input side sees them), pads are read by the thread while the menu is open, and the game
-hears of neither then.
+hears of neither then. The mouse's messages go to the menu and on to the window.
+
+The menu is laid out for 1920x1080, painted by `larp_overlay` at the size of the picture, and lies in its middle.
 
 Pixels are drawn four at a time, and at a panel's edge some of the four lie outside of it. Nobody sees what comes of those, but they read too, and
 memory given by its address alone has no length the card could hold them to: the first version lost the device. The shader keeps them inside.

@@ -81,7 +81,7 @@ impl Loading {
         c.slanted_tab(Rect::new(w * 0.60, 0.0, 300.0, h), h * 0.18, WHITE, 0.035, true);
         c.slanted_tab(Rect::new(w * 0.78, 0.0, 130.0, h), h * 0.18, PINK, 0.06, true);
 
-        c.text(Point::new(MARGIN, baseline(86.0, MARK)), "GTAKALIW", MARK, WHITE);
+        c.text(Point::new(MARGIN, baseline(86.0, MARK)), "GRAND THEFT AUTO VI", MARK, WHITE);
         if !self.close.is_empty() {
             let rect = close_at(size);
             let over = self.over == Spot::Close;

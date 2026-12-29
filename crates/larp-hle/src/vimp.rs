@@ -38,9 +38,10 @@ pub unsafe fn no_menu_key() {
     unsafe { std::env::set_var(MENU_KEY, NO_KEY) };
 }
 
-/// Has the plugin host at `host`, just loaded, not find the client among the `.asi` files beside it.
-/// It looks for them on a thread of its own, a good while after it was loaded. False: it is another
-/// host than known, and loads the client.
+/// Has the plugin host at `host`, just loaded, neither find the client among its `.asi` files nor
+/// load it. It looks for them a good while after it was loaded: ViceHook on a thread of its own, and
+/// VISE's `vise_core.dll` when its proxy asks it to begin. False: it is another host than known, and
+/// may load the client.
 #[cfg(windows)]
 pub fn hide_from(host: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
@@ -48,12 +49,29 @@ pub fn hide_from(host: &Path) -> bool {
     let wide: Vec<u16> = host.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: a name that ends in a zero; mods stay loaded until the process ends.
     let base = unsafe { GetModuleHandleW(wide.as_ptr()) } as usize;
-    // SAFETY: a module Windows has mapped and bound, and functions like those they stand in for.
-    base != 0
-        && unsafe {
-            listing::instead(base, b"FindNextFileW", listing::next as *const () as usize)
-                && listing::instead(base, b"FindFirstFileW", listing::first as *const () as usize)
-        }
+    if base == 0 {
+        return false;
+    }
+    let instead = |name: &[u8], ours: *const ()| {
+        // SAFETY: a module Windows has mapped and bound, and functions like those they stand in for.
+        unsafe { listing::instead(base, name, ours as usize) }
+    };
+    // (Each host has some of them.)
+    let first = instead(b"FindFirstFileW", listing::first as *const ());
+    let first_ex = instead(b"FindFirstFileExW", listing::first_ex as *const ());
+    let next = instead(b"FindNextFileW", listing::next as *const ());
+    let load = instead(b"LoadLibraryW", listing::load as *const ());
+    let load_ex = instead(b"LoadLibraryExW", listing::load_ex as *const ());
+    next && (first || first_ex) || load || load_ex
+}
+
+/// Loads VISE's `vise_core.dll` beside its `proxy` and hides the client from it, before the proxy
+/// starts it. The proxy asks for the same file and gets what is loaded. True: there is no core here,
+/// or it cannot load the client.
+pub fn hide_from_vise(proxy: &Path, load: impl FnOnce(&Path) -> Result<(), u32>) -> bool {
+    let core = proxy.with_file_name("vise_core.dll");
+    // (One that does not load now does not for the proxy either.)
+    !core.is_file() || load(&core).is_err() || hide_from(&core)
 }
 
 #[cfg(not(windows))]
@@ -66,8 +84,11 @@ mod listing {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
-    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HMODULE, INVALID_HANDLE_VALUE, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileExW, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LoadLibraryW};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
     /// # Safety
@@ -81,14 +102,68 @@ mod listing {
 
     pub(super) unsafe extern "system" fn first(what: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE {
         // SAFETY: the caller's arguments, as Windows takes them.
+        unsafe { begun(FindFirstFileW(what, data), data) }
+    }
+
+    pub(super) unsafe extern "system" fn first_ex(
+        what: *const u16,
+        level: i32,
+        data: *mut c_void,
+        search: i32,
+        filter: *const c_void,
+        flags: u32,
+    ) -> HANDLE {
+        // SAFETY: as in `first`; every level there is fills in the same structure.
+        unsafe { begun(FindFirstFileExW(what, level, data, search, filter, flags), data.cast()) }
+    }
+
+    /// # Safety
+    /// `list` has just been begun, with its first file in `data`.
+    unsafe fn begun(list: HANDLE, data: *mut WIN32_FIND_DATAW) -> HANDLE {
+        // SAFETY: by the contract.
         unsafe {
-            let list = FindFirstFileW(what, data);
             if list == INVALID_HANDLE_VALUE || !is_client(data) || next(list, data) != 0 {
                 return list;
             }
             FindClose(list);
             SetLastError(ERROR_FILE_NOT_FOUND);
             INVALID_HANDLE_VALUE
+        }
+    }
+
+    /// # Safety
+    /// `path` is null or ends in a zero.
+    unsafe fn names_client(path: *const u16) -> bool {
+        if path.is_null() {
+            return false;
+        }
+        // SAFETY: by the contract.
+        let path = unsafe {
+            let len = (0..).position(|i| *path.add(i) == 0).unwrap_or(0);
+            String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        };
+        super::is_client(std::path::Path::new(&path))
+    }
+
+    pub(super) unsafe extern "system" fn load(path: *const u16) -> HMODULE {
+        // SAFETY: the caller's argument, as Windows takes it.
+        unsafe {
+            if names_client(path) {
+                SetLastError(ERROR_FILE_NOT_FOUND);
+                return std::ptr::null_mut();
+            }
+            LoadLibraryW(path)
+        }
+    }
+
+    pub(super) unsafe extern "system" fn load_ex(path: *const u16, file: HANDLE, flags: u32) -> HMODULE {
+        // SAFETY: as in `load`.
+        unsafe {
+            if names_client(path) {
+                SetLastError(ERROR_FILE_NOT_FOUND);
+                return std::ptr::null_mut();
+            }
+            LoadLibraryExW(path, file, flags)
         }
     }
 
@@ -169,7 +244,7 @@ mod tests {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{FindClose, WIN32_FIND_DATAW};
         let dir = std::env::temp_dir().join(format!("kaliw-vimp-{}", std::process::id()));
-        let list = |files: &[&str]| {
+        let list = |files: &[&str], ex: bool| {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             files.iter().for_each(|f| std::fs::write(dir.join(f), "").unwrap());
@@ -178,7 +253,11 @@ mod tests {
             // SAFETY: a name that ends in a zero, and room for what is found.
             unsafe {
                 let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
-                let list = listing::first(what.as_ptr(), &mut data);
+                let list = if ex {
+                    listing::first_ex(what.as_ptr(), 1, (&raw mut data).cast(), 0, std::ptr::null(), 0)
+                } else {
+                    listing::first(what.as_ptr(), &mut data)
+                };
                 while list != INVALID_HANDLE_VALUE {
                     let len = data.cFileName.iter().position(|&c| c == 0).unwrap();
                     found.push(String::from_utf16_lossy(&data.cFileName[..len]));
@@ -190,9 +269,41 @@ mod tests {
             }
             found
         };
-        assert_eq!(list(&["a.asi", "vimp.asi", "z.asi"]), ["a.asi", "z.asi"]);
-        assert_eq!(list(&["VIMP.asi", "z.asi"]), ["z.asi"]);
-        assert!(list(&["vimp.asi"]).is_empty() && list(&[]).is_empty());
+        for ex in [false, true] {
+            assert_eq!(list(&["a.asi", "vimp.asi", "z.asi"], ex), ["a.asi", "z.asi"]);
+            assert_eq!(list(&["VIMP.asi", "z.asi"], ex), ["z.asi"]);
+            assert!(list(&["vimp.asi"], ex).is_empty() && list(&[], ex).is_empty());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_host_does_not_load_the_client() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        let wide = |name: &str| name.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        // SAFETY: names that end in a zero.
+        unsafe {
+            for path in [r"C:\mods\plugins\VIMP.asi", "vimp.asi", "mods/vimp.asi"].map(wide) {
+                assert!(listing::load(path.as_ptr()).is_null() && GetLastError() == 2);
+                assert!(listing::load_ex(path.as_ptr(), std::ptr::null_mut(), 0).is_null() && GetLastError() == 2);
+            }
+            let system = wide("kernel32.dll");
+            assert!(!listing::load(system.as_ptr()).is_null());
+            assert!(!listing::load_ex(system.as_ptr(), std::ptr::null_mut(), 0).is_null());
+        }
+    }
+
+    #[test]
+    fn vises_core_is_loaded_before_its_proxy_only_where_there_is_one() {
+        let dir = std::env::temp_dir().join(format!("kaliw-vise-core-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = dir.join("xinput1_4.dll");
+        assert!(hide_from_vise(&proxy, |_| unreachable!()));
+        std::fs::write(dir.join("vise_core.dll"), "").unwrap();
+        assert!(hide_from_vise(&proxy, |core| { assert!(core.ends_with("vise_core.dll")); Err(193) }));
+        // (Said to be loaded, and it is not: nothing could be hidden.)
+        assert!(!hide_from_vise(&proxy, |_| Ok(())));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

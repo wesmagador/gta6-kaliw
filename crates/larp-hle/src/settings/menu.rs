@@ -9,9 +9,21 @@ mod input;
 mod mouse;
 pub(crate) mod mods;
 mod online;
+mod online_host;
 pub(crate) mod pointer;
 mod view;
 
+/// What the files that the native renderer's menu compiles as well (`catalog.rs`, `controls.rs`) ask of this program.
+mod host {
+    pub(super) use crate::modules::gameinput::mnk;
+    pub(super) use crate::settings::definitions;
+    pub(super) use crate::vehicle::{AutoCenterMode, auto_center_hook_active};
+}
+
+#[cfg(test)]
+mod catalog_tests;
+#[cfg(test)]
+mod controls_tests;
 #[cfg(test)]
 mod tests;
 

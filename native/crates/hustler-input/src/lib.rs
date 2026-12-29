@@ -144,6 +144,30 @@ pub fn pads_now() -> pad::PadState {
     frame::pads_now()
 }
 
+/// What the player used last, for the names of buttons in a panel of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    Keys,
+    Pad,
+    PlayStation,
+}
+
+pub fn device() -> Device {
+    match pad::last_input() {
+        Some(pad::LastInput::PlayStationPad) => Device::PlayStation,
+        Some(pad::LastInput::Pad) => Device::Pad,
+        Some(pad::LastInput::KeyboardMouse) => Device::Keys,
+        None if playstation::connected() => Device::PlayStation,
+        None if xinput::connected() => Device::Pad,
+        None => Device::Keys,
+    }
+}
+
+/// The kind of pad that is there, for a panel of ours that a pad moves through.
+pub fn pad_device() -> Device {
+    if playstation::connected() && !xinput::connected() { Device::PlayStation } else { Device::Pad }
+}
+
 /// How long ago the player last did something in the game's window with a pad, a key or the mouse, in a panel of ours too; `None`: nothing yet. What a script of inputs or a scene presses is nobody's hand.
 pub fn untouched_for() -> Option<std::time::Duration> {
     frame::untouched_for()

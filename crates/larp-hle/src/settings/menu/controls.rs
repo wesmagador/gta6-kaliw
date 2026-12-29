@@ -1,11 +1,11 @@
 //! Opções de mouse, teclado e atalhos salvas em bindings.ini.
+//! O menu do renderizador nativo compila este mesmo arquivo (`native/crates/hustler-pc/src/panels`).
 
 use std::path::PathBuf;
 
 use larp_overlay::settings::Control;
 
-use crate::modules::gameinput::mnk;
-use crate::vehicle::AutoCenterMode;
+use super::host::{AutoCenterMode, auto_center_hook_active, mnk};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Id {
@@ -23,10 +23,10 @@ pub(super) enum Id {
     ResetDefaults,
 }
 
-const AIM_SENS_STEPS: &[f32] = &[
+pub(super) const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050, 0.0060,
 ];
-const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
+pub(super) const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
 
 type Save = Result<PathBuf, String>;
 
@@ -291,7 +291,7 @@ pub(super) fn is_default(id: Id) -> bool {
 }
 
 pub(super) fn next_start(id: Id) -> bool {
-    id == Id::PromptStyle || (id == Id::VehicleAutoCenter && !crate::vehicle::auto_center_hook_active())
+    id == Id::PromptStyle || (id == Id::VehicleAutoCenter && !auto_center_hook_active())
 }
 
 pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
@@ -343,154 +343,4 @@ pub(super) fn bind(id: usize, vk: Option<u8>) -> Result<(), String> {
         let meta = mnk::CONTROLS.get(id).ok_or("unknown key binding")?;
         mnk::set_binding(meta.key, vk)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{env, fs, path::Path, process, thread};
-
-    fn isolated(initial: Option<&str>, check: impl FnOnce(&Path)) {
-        const CHILD: &str = "LARP_TEST_MENU_CONTROLS";
-        if let Some(root) = env::var_os(CHILD) {
-            let root = PathBuf::from(root);
-            let path = root.join("bindings.ini");
-            assert_eq!(root.parent(), Some(env::temp_dir().as_path()));
-            assert_eq!(env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
-            check(&path);
-            return;
-        }
-        let current = thread::current();
-        let test = current.name().unwrap();
-        let name = test.rsplit("::").next().unwrap();
-        let root = env::temp_dir().join(format!("larp-controls-{}-{name}", process::id()));
-        fs::create_dir(&root).unwrap();
-        let path = root.join("bindings.ini");
-        if let Some(text) = initial {
-            fs::write(&path, text).unwrap();
-        }
-        let output = process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, &root)
-            .env_remove("LARP_PROMPTS")
-            .env("LARP_MNK", "1")
-            .env("LARP_MNK_BINDINGS", &path)
-            .env("LARP_DATA_DIR", &root)
-            .output();
-        fs::remove_dir_all(root).unwrap();
-        let output = output.unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed;"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn edits_and_resets_use_the_live_defaults() {
-        isolated(None, |path| {
-            active().unwrap();
-            assert_eq!(mnk::bindings_path().as_deref(), Some(path));
-            for id in [
-                Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-                Id::VehicleAutoCenter, Id::NativeActions, Id::WheelWeaponSwitch, Id::AutoPadLayout, Id::PromptStyle,
-            ] {
-                let original = control(id, None, false);
-                assert!(is_default(id), "{id:?}");
-                assert!(!waits_for_start(id, None), "{id:?}");
-                let next = (index(id) + 1) % count(id);
-                assert_eq!(waits_for_start(id, Some(next)), next_start(id));
-                let preview = control(id, Some(next), false);
-                assert_ne!(preview, original);
-                assert!(is_default(id));
-                apply(id, next).unwrap();
-                assert!(!is_default(id));
-                assert_eq!(index(id), next);
-                assert_eq!(control(id, None, false), preview);
-                reset(id).unwrap();
-                assert_eq!(control(id, None, false), original);
-            }
-            for (i, meta) in mnk::CONTROLS.iter().enumerate() {
-                assert!(is_default(Id::Bind(i)), "{}", meta.key);
-                assert_eq!(default_text(Id::Bind(i)), mnk::format_binding(meta.key));
-            }
-            let i = mnk::CONTROLS.iter().position(|m| m.key == "A").unwrap();
-            bind(i, Some(6)).unwrap();
-            assert_eq!(control(Id::Bind(i), None, false), Control::Key { text: "Mouse5".into(), listening: false });
-            assert_eq!(control(Id::Bind(i), None, true), Control::Key { text: "Pressione uma tecla".into(), listening: true });
-            assert!(!is_default(Id::Bind(i)));
-            let confirm = || mnk::bound_keys().into_iter()
-                .find(|(button, _)| *button == larp_core::pad::PadControl::A)
-                .map(|(_, keys)| keys).unwrap_or_default();
-            assert_eq!(confirm(), [6]);
-            bind(i, None).unwrap();
-            assert_eq!(mnk::format_binding("A"), "(unbound)");
-            assert!(confirm().is_empty());
-            apply(Id::InvertY, 1).unwrap();
-            reset(Id::Bind(i)).unwrap();
-            assert_eq!(mnk::format_binding("A"), "Shift, Enter");
-            assert_eq!(confirm(), [16, 13]);
-            assert!(mnk::invert_y());
-            reset(Id::ResetDefaults).unwrap();
-            assert!(!mnk::invert_y());
-        });
-    }
-
-    #[test]
-    fn a_style_loaded_at_startup_is_not_waiting_for_the_next_start() {
-        isolated(Some("MoveUp = W\nPrompts = keys\n"), |_| {
-            assert!(!is_default(Id::PromptStyle));
-            assert!(!waits_for_start(Id::PromptStyle, None));
-            reset(Id::PromptStyle).unwrap();
-            assert!(is_default(Id::PromptStyle) && waits_for_start(Id::PromptStyle, None));
-        });
-    }
-
-    #[test]
-    fn resetting_everything_keeps_the_icon_style_the_environment_covers() {
-        isolated(Some("MoveUp = W\nPrompts = keys\nInvertY = 1\n"), |path| {
-            // SAFETY: this child process runs just this test.
-            unsafe { env::set_var("LARP_PROMPTS", "playstation") };
-            reset(Id::ResetDefaults).unwrap();
-            assert!(!mnk::invert_y());
-            assert_eq!(mnk::prompt_mode(), mnk::PromptMode::Keys);
-            assert!(fs::read_to_string(path).unwrap().contains("Prompts = keys"));
-        });
-    }
-
-    #[test]
-    fn off_step_sensitivity_survives_previews_and_failed_saves() {
-        let ini = "MoveUp = W\nAimSensitivity = 0.00153\nSensitivity = 0.211\n";
-        isolated(Some(ini), |path| {
-            assert_eq!(AIM_SENS_STEPS[index(Id::AimSensitivity)], 0.0015);
-            assert_eq!(STICK_SENS_STEPS[index(Id::StickSensitivity)], 0.220);
-            assert!(!is_default(Id::AimSensitivity));
-            let Control::Slider { value, .. } = control(Id::AimSensitivity, None, false) else { panic!() };
-            assert_eq!(value, "0.00153");
-            assert_eq!(fs::read_to_string(path).unwrap(), ini);
-
-            let blocker = path.with_extension("ini.new");
-            fs::create_dir(&blocker).unwrap();
-            assert!(reset(Id::AimSensitivity).is_err());
-            fs::remove_dir(blocker).unwrap();
-            assert_eq!(mnk::aim_sensitivity(), 0.00153);
-            fs::write(path, "MoveUp = bad key").unwrap();
-            assert!(apply(Id::InvertY, 1).is_err());
-            assert_eq!(fs::read_to_string(path).unwrap(), "MoveUp = bad key");
-            assert!(!mnk::invert_y());
-        });
-    }
-
-    #[test]
-    fn inactive_store_refuses_edits() {
-        isolated(Some("Enabled = 0\n"), |path| {
-            let reason = active().unwrap_err();
-            assert!(is_default(Id::Bind(0)));
-            assert_eq!(apply(Id::InvertY, 1).unwrap_err(), reason);
-            assert_eq!(bind(0, None).unwrap_err(), reason);
-            assert_eq!(reset(Id::ResetDefaults).unwrap_err(), reason);
-            assert_eq!(fs::read_to_string(path).unwrap(), "Enabled = 0\n");
-        });
-    }
 }

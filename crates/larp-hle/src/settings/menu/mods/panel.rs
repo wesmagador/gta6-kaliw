@@ -2,10 +2,10 @@ use super::{bindings, inventory, Entry, Kind};
 use super::super::Action;
 use larp_overlay::settings::{Control, Info, Row, Setting, Status, Tag};
 
-pub(in crate::settings::menu) const TABS: [&str; 3] = ["INSTALADOS", "TECLADO", "CONTROLE"];
+pub(in super::super) const TABS: [&str; 3] = ["INSTALADOS", "TECLADO", "CONTROLE"];
 
 #[derive(Default)]
-pub(in crate::settings) struct Panel {
+pub(in super::super::super) struct Panel {
     entries: Vec<Entry>,
     companion: Option<Entry>,
     pub page: usize,
@@ -28,7 +28,7 @@ fn combo(bits: u32, ps: bool) -> String {
 }
 
 impl Panel {
-    pub(in crate::settings::menu) fn open() -> Self {
+    pub(in super::super) fn open() -> Self {
         let mut entries = inventory();
         let companion = if entries.iter().any(|e| e.kind == Kind::Plugin && e.name.eq_ignore_ascii_case("hotcofvie.asi") && !e.conflict) {
             entries.iter().position(|e| e.kind == Kind::Script && e.name.eq_ignore_ascii_case("hotcofvie.luau") && !e.conflict)
@@ -37,10 +37,11 @@ impl Panel {
         Self { entries, companion, ..Default::default() }
     }
 
-    pub(in crate::settings::menu) fn count(&self) -> usize { self.entries.len() }
+    pub(in super::super) fn count(&self) -> usize { self.entries.len() }
 
     #[cfg(test)]
-    pub(in crate::settings::menu) fn sample() -> Self {
+    #[allow(dead_code)] // (The native renderer compiles this file too, without the tests that use it.)
+    pub(in super::super) fn sample() -> Self {
         let mut entries = Vec::new();
         for name in ["One.asi", "Two.asi", "Three.asi"] {
             entries.push(Entry {
@@ -56,7 +57,7 @@ impl Panel {
         Status { text: msg.into(), problem }
     }
 
-    pub(in crate::settings::menu) fn capture(&mut self, keys: &[u8], back: bool, mouse_down: bool) -> Option<Status> {
+    pub(in super::super) fn capture(&mut self, keys: &[u8], back: bool, mouse_down: bool) -> Option<Status> {
         let buttons = self.buttons;
         let choice = if back {
             self.listening = false;
@@ -85,7 +86,7 @@ impl Panel {
         })
     }
 
-    pub(in crate::settings::menu) fn action(&mut self, action: Action) -> Result<Option<&'static str>, String> {
+    pub(in super::super) fn action(&mut self, action: Action) -> Result<Option<&'static str>, String> {
         match action {
             Action::Tab(page) if page < TABS.len() => {
                 self.page = page;
@@ -132,7 +133,7 @@ impl Panel {
         Ok(None)
     }
 
-    pub(in crate::settings::menu) fn content(&self, ps: bool) -> (Vec<Row>, Info) {
+    pub(in super::super) fn content(&self, ps: bool) -> (Vec<Row>, Info) {
         let current = self.entries.get(self.selected);
         let mut rows = Vec::new();
         let total = self.entries.len();

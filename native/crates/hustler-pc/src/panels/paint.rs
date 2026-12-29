@@ -103,16 +103,14 @@ impl Canvas {
         let mut room = RECT { left: from[0].round() as i32, top: from[1].round() as i32, right: to[0].round() as i32, bottom: to[1].round() as i32 };
         let side = match how.side {
             Side::Left => DT_LEFT,
-            Side::Middle => DT_CENTER,
             Side::Right => DT_RIGHT,
         };
-        let lines = if how.wrap { DT_WORDBREAK | DT_EDITCONTROL } else { DT_SINGLELINE | DT_VCENTER };
         let [r, g, b] = how.colour.map(u32::from);
         // SAFETY: the canvas's own; the text is as long as is said.
         unsafe {
             let before = SelectObject(self.dc, font);
             SetTextColor(self.dc, r | g << 8 | b << 16);
-            DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut room, side | lines | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut room, side | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(self.dc, before);
         }
     }
@@ -213,7 +211,7 @@ mod tests {
         page.more(10.0);
         page.fill([1.0, 1.0], [4.0, 2.0], ACCENT);
         page.words([6.0, 1.0], [12.0, 2.0], "Settings", How::of(TEXT).em(1.5).bold());
-        page.words([6.0, 5.0], [12.0, 1.0], "in the middle", How::of(TEXT).at(Side::Middle));
+        page.words([6.0, 5.0], [12.0, 1.0], "at the right", How::of(TEXT).at(Side::Right));
         let numbers = vec![1.0, 2.0, 4.0, 40.0];
         page.marks.push(Mark::Columns { at: [1.0, 5.0], size: [4.0, 4.0], numbers, top: 4.0, lines: vec![3.0], colour: |n| if n > 3.0 { WARN } else { GOOD } });
         let ([w, h], texels) = paint(&page, 10.0).unwrap();
@@ -235,11 +233,11 @@ mod tests {
         let drawn = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| ys.flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| at(x, y) != over(GROUND)).count();
         assert!(drawn(60..180, 10..30) > 100);
         assert_eq!(drawn(60..180, 32..48), 0);
-        let (left, right) = (drawn(60..80, 50..60), drawn(160..180, 50..60));
-        assert!(drawn(80..160, 50..60) > 50 && left == 0 && right == 0, "{left} {right}");
+        let (left, right) = (drawn(60..100, 50..60), drawn(120..180, 50..60));
+        assert!(right > 50 && left == 0, "{left} {right}");
     }
 
-    /// The menu has such texts. Windows read at address 2 for them, and the game was over.
+    /// Windows read at address 2 for them, and the game was over.
     #[test]
     fn a_text_of_no_letters_draws_nothing() {
         let with = |how: Option<How>| {
@@ -248,18 +246,16 @@ mod tests {
             how.into_iter().for_each(|how| page.words([1.0, 1.0], [10.0, 2.0], "", how));
             paint(&page, 10.0).unwrap().1
         };
-        for how in [How::of(TEXT), How::of(TEXT).wrap()] {
-            assert_eq!(with(Some(how)), with(None));
-        }
+        assert_eq!(with(Some(How::of(TEXT))), with(None));
     }
 
     #[test]
-    fn a_long_text_goes_on_in_the_next_line_or_is_cut_off() {
+    fn a_long_text_is_cut_off() {
         let text = "a text that is far longer than the room there is for it on this panel";
-        let rows = |how: How| {
+        let rows = {
             let mut page = Page::wide(12.0);
             page.more(8.0);
-            page.words([1.0, 1.0], [10.0, 6.0], text, how);
+            page.words([1.0, 1.0], [10.0, 6.0], text, How::of(TEXT));
             let ([w, _], texels) = paint(&page, 20.0).unwrap();
             let ground = laid(texel(GROUND), 50.0, page.covers);
             let ink: Vec<_> = texels.chunks(w as usize).map(|row| row[10..row.len() - 10].iter().any(|&t| t != ground)).collect();
@@ -267,7 +263,6 @@ mod tests {
             let from = 4;
             ink[from..ink.len() - 4].windows(2).filter(|w| !w[0] && w[1]).count()
         };
-        assert_eq!(rows(How::of(TEXT)), 1);
-        assert!(rows(How::of(TEXT).wrap()) >= 3);
+        assert_eq!(rows, 1);
     }
 }

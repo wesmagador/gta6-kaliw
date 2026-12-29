@@ -267,6 +267,15 @@ impl PromptMode {
             _ => return None,
         })
     }
+
+    /// What the switch `LARP_PROMPTS` says: it wins over `bindings.ini`.
+    pub fn from_env() -> Option<Self> {
+        let asked = std::env::var("LARP_PROMPTS").ok()?;
+        match asked.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "none" => Some(Self::Xbox),
+            asked => Self::parse(asked),
+        }
+    }
 }
 
 /// Vehicle controls settings (`crate::vehicle`), from `bindings.ini`:
@@ -1179,6 +1188,8 @@ struct LiveStore {
     wrong: Mutex<Vec<String>>,
     /// Nobody could read the file yet: the text above is not what it says.
     unread: AtomicBool,
+    /// The style of the prompts and the camera's mode this run began with.
+    started: (PromptMode, AutoCenterMode),
 }
 
 /// Resolves an existing `bindings.ini` (env override -> package root -> exe dir ->
@@ -1287,7 +1298,8 @@ fn store() -> Option<&'static LiveStore> {
             );
             trouble.extend(not_understood(&wrong));
             watch_bindings();
-            Some(LiveStore { path, raw_text: Mutex::new(raw_text), bindings: Mutex::new(Arc::new(b)), wrong: Mutex::new(trouble), unread })
+            let started = (b.prompts, b.vehicle.auto_center);
+            Some(LiveStore { started, path, raw_text: Mutex::new(raw_text), bindings: Mutex::new(Arc::new(b)), wrong: Mutex::new(trouble), unread })
         })
         .as_ref()
 }
@@ -1525,6 +1537,11 @@ pub fn prompt_mode() -> PromptMode {
             .and_then(|text| understood(&text, false).ok())
             .map_or(PromptMode::Auto, |(b, _)| controller_prompts(&b))
     })
+}
+
+/// The style of the prompts and the camera's mode this run began with.
+pub fn started_with() -> Option<(PromptMode, AutoCenterMode)> {
+    store().map(|live| live.started)
 }
 
 pub fn set_prompt_mode(mode: PromptMode) -> Result<PathBuf, String> {
@@ -1845,6 +1862,11 @@ pub fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String>
         .map_or(&[][..], |m| m.aliases);
     let val = vk.map_or_else(|| "none".to_owned(), vk_name);
     mutate_key(control_key, aliases, &val)
+}
+
+/// Puts one control back to its first keys, which may be several.
+pub fn reset_binding(meta: &ControlMeta) -> Result<PathBuf, String> {
+    mutate_key(meta.key, meta.aliases, meta.default_text)
 }
 
 /// Everything as in the beginning. What the file said before stays beside it.

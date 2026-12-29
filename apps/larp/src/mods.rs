@@ -181,6 +181,9 @@ pub fn for_native() -> (std::ffi::OsString, Option<PathBuf>) {
 /// from the same path only counts it once more.
 fn load_vise() -> Option<PathBuf> {
     let proxy = installed_vise()?;
+    if vimp::stays_out() && !vimp::hide_from_vise(&proxy, load_library) {
+        tracing::warn!("VISE loads vimp.asi without a server");
+    }
     match load_library(&proxy) {
         Ok(()) => {
             tracing::info!(path = %proxy.display(), "VISE loaded");

@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -240,6 +241,35 @@ impl Bare {
     }
 }
 
+/// Frame generation rests for a few frames after one that took very long.
+///
+/// It spreads what it generates over the time it expects of a frame, and it takes that from the frames before. One that waited 1.3 s for a pipeline
+/// made it hold back every fourth frame after it for 1.1, 0.9, 0.7, 0.6, 0.5, 0.4 and 0.3 s: a stall of a second was one of six. Off, as in a menu,
+/// it expects nothing.
+#[derive(Default)]
+struct Rest {
+    last: Option<Instant>,
+    left: u32,
+}
+
+impl Rest {
+    const LONG: Duration = Duration::from_millis(250);
+    /// As many as may be on their way to the screen.
+    const FRAMES: u32 = 4;
+
+    /// A frame is shown `now`. Whether it is one of those without.
+    fn shown(&mut self, now: Instant) -> bool {
+        if self.last.replace(now).is_some_and(|last| now.saturating_duration_since(last) >= Self::LONG) {
+            self.left = Self::FRAMES;
+        }
+        let rests = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        rests
+    }
+}
+
+static REST_NOW: Mutex<Rest> = Mutex::new(Rest { last: None, left: 0 });
+
 type Given = Option<(Arc<Copies>, Option<ID3D12Resource>)>;
 static GIVEN: Mutex<VecDeque<Given>> = Mutex::new(VecDeque::new());
 static EARLIER: Mutex<Option<View>> = Mutex::new(None);
@@ -249,6 +279,7 @@ pub(super) fn present(number: u64, inputs: Option<Inputs>, bare: Option<ID3D12Re
     if !on() {
         return;
     }
+    let rests = held(&REST_NOW).shown(Instant::now());
     let mut earlier = held(&EARLIER);
     let view = inputs.as_ref().and_then(|i| View::of(i.camera.as_ref()?, i.said.planes, i.said.fov, i.said.depth_inverted));
     let camera = view.as_ref().map(|view| for_streamline(view, earlier.as_ref().unwrap_or(view)));
@@ -272,7 +303,7 @@ pub(super) fn present(number: u64, inputs: Option<Inputs>, bare: Option<ID3D12Re
         camera,
         hudless: bare.as_ref().map(|t| (t, BARE_REST.0 as u32)),
     });
-    let generated = streamline::present(number, frame.as_ref(), size, buffers, streamline::count());
+    let generated = streamline::present(number, frame.as_ref().filter(|_| !rests), size, buffers, streamline::count());
     *earlier = if generated { view } else { None };
     let mut given = held(&GIVEN);
     given.push_back(inputs.map(|i| (i.copies, bare)));
@@ -471,6 +502,18 @@ mod tests {
         let was = seen(point, &before);
         assert!((0..3).all(|i| (there[i] / there[3] - was[i]).abs() < 1e-6), "{there:?} {was:?}");
         assert!(was[0] > x, "it was further to the right before the camera went there");
+    }
+
+    #[test]
+    fn frame_generation_rests_after_a_stall_and_not_after_a_slow_frame() {
+        let (mut rest, mut now) = (Rest::default(), Instant::now());
+        let mut after = |ms| {
+            now += Duration::from_millis(ms);
+            rest.shown(now)
+        };
+        assert!([0, 40, 120, 249, 40].map(&mut after).iter().all(|rests| !rests), "the city at its slowest");
+        assert_eq!([1316, 40, 40, 40, 40, 40].map(&mut after), [true, true, true, true, false, false]);
+        assert_eq!([800, 700, 40, 40, 40, 40].map(&mut after), [true, true, true, true, true, false], "a game that loads");
     }
 
     #[test]
