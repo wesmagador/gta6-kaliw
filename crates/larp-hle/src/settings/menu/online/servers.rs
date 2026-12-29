@@ -28,7 +28,7 @@ impl Server {
             .map_or(&self.addr, |(_, name)| name)
     }
 
-    /// Shown in place of the join button.
+    /// Shown in place of the join button. (One the game can leave as it is has a button too: `online.rs`.)
     pub(super) fn state(&self) -> Option<&'static str> {
         if self.here {
             Some("Conectado")

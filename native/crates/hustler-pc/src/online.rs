@@ -1,0 +1,160 @@
+// Kaliw, 2026-12-29: GPL-3.0-or-later.
+//! A server joined and left while the game runs, as a session of its own: the client's side is `client/session.h` of
+//! github.com/wesmagador/gta6-mp (`hud-kaliw/0003-entrar-sem-reiniciar.patch`).
+//!
+//! The client is loaded when the player picks the first server, with what `vimp play` would have given it as variables; a game in which nobody goes
+//! online never has it. It has the game make a world of its own, and on the way back the story from its last save. Meanwhile the saves are set aside
+//! ([`crate::system::sessions`]): what the game saves on a server never reaches the story's.
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use crate::system::sessions::{self, Saves};
+use crate::mods::vimp;
+
+/// What the client says it is doing (`gta6_online_state`).
+pub(crate) const STORY: i32 = 0;
+pub(crate) const ONLINE: i32 = 2;
+
+type State = unsafe extern "C" fn() -> i32;
+type Ask = unsafe extern "C" fn();
+type SetHost = unsafe extern "C" fn(unsafe extern "C" fn(i32) -> i32);
+
+struct Client {
+    state: State,
+    join: Ask,
+    leave: Ask,
+}
+/// What `vimp play` may have said of the server before, and does not say of every one.
+const OF_THE_LAST: [&str; 5] = ["VIMP_PASSWORD", "VIMP_DISCORD_PASS", "VIMP_STREAM_DIR", "VIMP_STREAM_REV", "VIMP_LOADSCREEN_DIR"];
+
+static CLIENT: OnceLock<Client> = OnceLock::new();
+/// The server joined last.
+static SERVER: Mutex<Option<String>> = Mutex::new(None);
+
+/// This game can go to a server as it is: it has its own client and was not started on one.
+pub(crate) fn ready() -> bool {
+    static STARTED_ON_ONE: OnceLock<bool> = OnceLock::new();
+    // (Joining sets the variable: asked for the first time, it is still the start's.)
+    let started = *STARTED_ON_ONE.get_or_init(|| CLIENT.get().is_none() && std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty()));
+    let off = std::env::var("KALIW_ONLINE_RESTART").is_ok_and(|v| v.trim() == "1");
+    !started && !off && vimp::own().is_some()
+}
+
+pub(crate) fn phase() -> i32 {
+    // SAFETY: the client's function; it is never unloaded.
+    CLIENT.get().map_or(STORY, |client| unsafe { (client.state)() })
+}
+
+/// The server the game is on, or on the way to.
+pub(crate) fn server() -> Option<String> {
+    matches!(phase(), 1 | ONLINE).then(|| SERVER.lock().unwrap_or_else(PoisonError::into_inner).clone())?
+}
+
+/// Takes the game to the server that `vars` name. Not on a thread the game waits for.
+/// Ok(false): it cannot be done here, and the game has to be started anew for it.
+pub(crate) fn join(vars: &[(String, String)]) -> Result<bool, String> {
+    if !ready() {
+        return Ok(false);
+    }
+    let server = vars.iter().find(|(name, _)| name == "VIMP_SERVER").map(|(_, value)| value.clone()).ok_or("O VI:MP não disse em qual servidor entrar.")?;
+    if matches!(phase(), 1 | 3) {
+        return Err("O jogo ainda está trocando de sessão.".into());
+    }
+    // SAFETY: on Windows other threads may read the variables meanwhile.
+    unsafe { OF_THE_LAST.iter().for_each(|name| std::env::remove_var(name)) };
+    for (name, value) in vars.iter().map(|(name, value)| (&**name, &**value)).chain([("VIMP_SESSION", "1")]) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, value) };
+    }
+    *SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+    match CLIENT.get() {
+        // SAFETY: the client's function; it is never unloaded.
+        Some(client) => unsafe { (client.join)() },
+        None => {
+            let client = match vimp::own().ok_or_else(|| "it is not here".to_owned()).and_then(|dir| load(&dir)) {
+                Ok(client) => client,
+                Err(why) => {
+                    tracing::warn!(why, "online: the client does not go in while the game runs");
+                    return Ok(false);
+                }
+            };
+            let _ = CLIENT.set(client);
+        }
+    }
+    tracing::info!("online: joining a server from the running game");
+    leave_the_menu();
+    Ok(true)
+}
+
+/// Back to the story. False: the game is on no server it joined itself.
+pub(crate) fn leave() -> bool {
+    let Some(client) = CLIENT.get().filter(|_| phase() == ONLINE) else { return false };
+    // SAFETY: the client's function.
+    unsafe { (client.leave)() };
+    tracing::info!("online: back to the story");
+    leave_the_menu();
+    true
+}
+
+/// The pause menu has the world stand still, and with it the scripts the client runs in.
+fn leave_the_menu() {
+    let before = phase();
+    crate::panels::shut();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(500));
+        // (Once the session changes, the scripts run.)
+        if phase() != before || !hustler_input::in_a_menu() {
+            return;
+        }
+        hustler_input::press_menu();
+    }
+    tracing::warn!("online: the pause menu stays open; the session changes once the player closes it");
+}
+
+/// The client asks about the saves (`Host` in `session.h`): 0 not yet, 1 done, -1 it cannot be.
+unsafe extern "C" fn host(what: i32) -> i32 {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    match what {
+        1 => sessions::change(Saves::Server, &ASKED),
+        2 => sessions::change(Saves::Returning, &ASKED),
+        3 => sessions::change(Saves::Story, &ASKED),
+        4 => i32::from(sessions::story_was_read()),
+        _ => -1,
+    }
+}
+
+#[cfg(windows)]
+fn load(dir: &Path) -> Result<Client, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    for name in ["ViceHook.dll", vimp::CLIENT_FILE] {
+        if vimp::loaded(name) {
+            continue;
+        }
+        let path = dir.join(name);
+        crate::mods::load_library(&path).map_err(|error| {
+            tracing::warn!(path = %path.display(), error, "online: did not load");
+            format!("{name}: error {error}")
+        })?;
+        tracing::info!(path = %path.display(), "online: loaded");
+    }
+    let name: Vec<u16> = vimp::CLIENT_FILE.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: names that end in a zero; the module stays loaded.
+    let find = |function: &std::ffi::CStr| unsafe { GetProcAddress(GetModuleHandleW(name.as_ptr()), function.as_ptr().cast()) };
+    let all = (find(c"gta6_online_host"), find(c"gta6_online_state"), find(c"gta6_online_join"), find(c"gta6_online_leave"));
+    let (Some(set_host), Some(state), Some(join), Some(leave)) = all else {
+        return Err("another client than this program knows".into());
+    };
+    // SAFETY: the client's functions, declared like this at the end of its `vimp.cpp`.
+    unsafe {
+        std::mem::transmute::<_, SetHost>(set_host)(host);
+        Ok(Client { state: std::mem::transmute::<_, State>(state), join: std::mem::transmute::<_, Ask>(join), leave: std::mem::transmute::<_, Ask>(leave) })
+    }
+}
+
+#[cfg(not(windows))]
+fn load(_dir: &Path) -> Result<Client, String> {
+    let _: (Option<SetHost>, _) = (None, host as unsafe extern "C" fn(i32) -> i32);
+    Err("only on Windows".into())
+}

@@ -88,6 +88,153 @@ pub fn settle(at_most: Duration) -> bool {
     turns.1 >= last
 }
 
+// ---- A server's session ------------------------------------------------------------------------------------------------------------------
+
+/// Whose saves the game has. While it is on a server it joined ([`crate::online`]) they are copies in a folder of their own, which begins anew with every
+/// server: nothing the game saves there reaches the story's.
+pub(crate) mod sessions {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::*};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(u8)]
+    pub(crate) enum Saves {
+        Story = 0,
+        Server = 1,
+        /// The story's are read, and nothing is written over them: the server's world is still there until one of them is loaded.
+        Returning = 2,
+    }
+    static WHOSE: AtomicU8 = AtomicU8::new(Saves::Story as u8);
+    static READ: AtomicBool = AtomicBool::new(false);
+    /// When the client asked last.
+    static HEARD: Mutex<Option<Instant>> = Mutex::new(None);
+    /// The contents of a game that is loaded, not what is listed of it.
+    const STORY: &str = "SARC";
+    const CONTENTS: &str = "Save Game Data";
+
+    fn whose() -> Saves {
+        match WHOSE.load(Acquire) {
+            1 => Saves::Server,
+            2 => Saves::Returning,
+            _ => Saves::Story,
+        }
+    }
+
+    fn folder() -> PathBuf {
+        game().saves.with_file_name("online-saves")
+    }
+
+    fn aside(root: &Path) -> PathBuf {
+        root.strip_prefix(&game().saves).map_or_else(|_| root.to_owned(), |rest| folder().join(rest))
+    }
+
+    /// Where the saves of `root` are read and written now. In the saves' own turn, so that what was asked for before a change is done as before it.
+    pub(in super::super) fn to_read(root: &Path) -> PathBuf {
+        if whose() == Saves::Server { aside(root) } else { root.to_owned() }
+    }
+    pub(in super::super) fn to_write(root: &Path) -> PathBuf {
+        if whose() == Saves::Story { root.to_owned() } else { aside(root) }
+    }
+    pub(super) fn was_read(slot: &str, parts: &Parts) {
+        if whose() == Saves::Returning && slot.starts_with(STORY) && parts.iter().any(|(name, bytes)| name == CONTENTS && !bytes.is_empty()) {
+            READ.store(true, Release);
+        }
+    }
+
+    /// Whether the game has read the contents of one of the story's saves since it is on its way back.
+    pub(crate) fn story_was_read() -> bool {
+        READ.load(Acquire)
+    }
+
+    /// Has the change made behind the game's back: 0 while it is, then 1, or -1 if it could not be. `asked`: where the caller stands, 0 at first.
+    pub(crate) fn change(to: Saves, asked: &'static AtomicUsize) -> i32 {
+        // What was asked for, times four, and how far it is: 1 begun, 2 done, 3 not.
+        let mark = move |how: usize| (to as usize + 1) * 4 + how;
+        *lock(&HEARD) = Some(Instant::now());
+        let now = asked.load(Acquire);
+        if now == mark(1) {
+            return 0;
+        }
+        if now == mark(2) || now == mark(3) {
+            asked.store(0, Release);
+            return if now == mark(2) { 1 } else { -1 };
+        }
+        asked.store(mark(1), Release);
+        tasks::on_the_pool(Box::new(move || {
+            // (Who no longer asks has given up, and goes on in the story.)
+            let made = make(to, || lock(&HEARD).is_some_and(|heard| heard.elapsed() < Duration::from_secs(3)));
+            if let Err(e) = &made {
+                tracing::warn!("saves: {to:?}: {e}");
+            }
+            asked.store(mark(if made.is_ok() { 2 } else { 3 }), Release);
+        }));
+        0
+    }
+
+    pub(super) fn make(to: Saves, waited_for: impl Fn() -> bool) -> Io<()> {
+        // (After all that was handed in before.)
+        let _turn = turn();
+        if to == Saves::Server {
+            let copied = copy(&game().saves, &folder())?;
+            tracing::info!("saves: the story's {copied} slots are set aside for a server's session");
+            if !waited_for() {
+                return Err(Error::other("nobody waits for it any more"));
+            }
+        }
+        READ.store(false, Release);
+        WHOSE.store(to as u8, Release);
+        tracing::info!("saves: now {to:?}");
+        Ok(())
+    }
+
+    fn inside(folder: &Path) -> Io<Vec<PathBuf>> {
+        match std::fs::read_dir(folder) {
+            Ok(entries) => entries.map(|entry| Ok(entry?.path())).filter(|path| path.as_ref().map_or(true, |path| path.is_dir())).collect(),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Each slot as it is now: the settings in them are the player's on a server too. What they hold is linked, and never changed in its place.
+    fn copy(from: &Path, to: &Path) -> Io<usize> {
+        let patience = Patience::of(PATIENCE);
+        patience.with(|| match std::fs::remove_dir_all(to) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => std::fs::create_dir_all(to),
+        })?;
+        let mut copied = 0;
+        for player in inside(from)? {
+            for root in inside(&player)? {
+                let there = to.join(root.strip_prefix(from).map_err(Error::other)?);
+                std::fs::create_dir_all(&there)?;
+                for slot in patience.with(|| folders(&root))? {
+                    // (One that is broken is the story's to deal with.)
+                    let Ok(Some(saved)) = patience.with(|| latest(&slot)) else { continue };
+                    let parts: Vec<_> = saved.parts.iter().enumerate().map(|(n, (part, _))| (&**part, Part::Kept(saved.folder.join(n.to_string())))).collect();
+                    commit(&slot_folder(&there, &saved.name), saved.number, &saved.name, &saved.shown, &parts, &patience)?;
+                    copied += 1;
+                }
+            }
+        }
+        Ok(copied)
+    }
+
+    /// How long ago the story was last saved.
+    pub(crate) fn story_saved() -> Option<Duration> {
+        let mut newest = None;
+        for root in inside(&game().saves).ok()?.iter().flat_map(|player| inside(player).unwrap_or_default()) {
+            for slot in folders(&root).unwrap_or_default() {
+                if slot.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STORY))
+                    && let Ok(Some(saved)) = latest(&slot)
+                {
+                    newest = newest.max(std::fs::metadata(saved.folder.join(MANIFEST)).and_then(|meta| meta.modified()).ok());
+                }
+            }
+        }
+        newest?.elapsed().ok()
+    }
+}
+
 // ---- On disk -----------------------------------------------------------------------------------------------------------------------------
 
 /// Letters, digits, `-` and `_` stay; every other byte becomes `%XX`. (Never a dot, never a separator.)
@@ -609,7 +756,7 @@ pub(super) extern "system" fn room_async(store: *const Store, block: *mut Block)
         block,
         store.map(|store| {
             let _turn = turn();
-            Outcome::of(room_left(&store.root) as i64)
+            Outcome::of(room_left(&sessions::to_write(&store.root)) as i64)
         }),
     )
 }
@@ -622,7 +769,7 @@ pub(super) extern "system" fn remove_async(store: *const Store, name: *const c_c
     let gone = unsafe { held(store) }.and_then(|store| {
         let name = slot_name(name)?;
         let _turn = turn();
-        let gone = remove(&store.root, &name);
+        let gone = remove(&sessions::to_write(&store.root), &name);
         tracing::info!("saves: {name} removed: {gone:?}");
         gone
     });
@@ -641,6 +788,7 @@ fn tell_of(root: &Path, which: Option<&str>, context: *mut c_void, tell: OfSlot)
     };
     let found: Vec<_> = {
         let _turn = turn();
+        let root = &*sessions::to_read(root);
         let patience = Patience::of(PATIENCE);
         let slots = match which {
             Some(name) => {
@@ -695,7 +843,7 @@ pub(super) extern "system" fn each_part(slot: *const Slot, begins: *const c_char
     let begins = text(begins).unwrap_or_default();
     let saved = {
         let _turn = turn();
-        let folder = slot_folder(&slot.root, &slot.name);
+        let folder = slot_folder(&sessions::to_read(&slot.root), &slot.name);
         Patience::of(PATIENCE).with(|| latest(&folder))
     };
     let parts = match saved {
@@ -764,7 +912,9 @@ unsafe fn read_now(slot: *const Slot, names: *const *const c_char, count: u32) -
     // SAFETY: the game's handle, and by contract.
     let (slot, names) = unsafe { (held(slot)?, wanted(names, count)) };
     let _turn = turn();
-    read(&slot.root, &slot.name, names)
+    let parts = read(&sessions::to_read(&slot.root), &slot.name, names)?;
+    sessions::was_read(&slot.name, &parts);
+    Ok(parts)
 }
 
 pub(super) extern "system" fn read_parts(slot: *const Slot, names: *const *const c_char, count: *mut u32, size: usize, out: *mut u8) -> HRESULT {
@@ -841,7 +991,7 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
     tasks::on_the_pool(Box::new(move || {
         let done = {
             let _turn = ticket.come();
-            write(&update.root, &update.name, update.shown.as_deref(), &update.changes)
+            write(&sessions::to_write(&update.root), &update.name, update.shown.as_deref(), &update.changes)
         };
         let bytes: usize = update.changes.iter().filter_map(|(_, bytes)| bytes.as_ref().map(Vec::len)).sum();
         let after = asked.elapsed().as_millis();
@@ -1022,6 +1172,38 @@ mod tests {
         assert_eq!((list(), list()), ((NO_ACCESS, 0), (S_OK, 0)));
         drop(held);
         assert_eq!(list(), (S_OK, 2));
+    }
+
+    #[test]
+    fn a_servers_session_never_reaches_the_storys_saves() {
+        use sessions::{Saves, make, story_was_read, to_read, to_write};
+        // (The only test with the saves of the game itself: whose they are is the same for all.)
+        let root = &game().saves.join("0000000000000009").join("sessions");
+        std::fs::create_dir_all(root).unwrap();
+        let of = |name: &'static str, bytes: &'static [u8]| vec![new("Save Game Header", b"h"), new(name, bytes)];
+        write(root, "SARC0001", Some("Mine"), &of("Save Game Data", b"story")).unwrap();
+        make(Saves::Server, || true).unwrap();
+        let slot = Slot { root: root.clone(), name: "SARC0001".into() };
+        // SAFETY: a slot of our own, and all of its parts.
+        let game_reads = || unsafe { read_now(&slot, std::ptr::null(), 0) }.unwrap()[0].1.clone();
+        assert!(to_read(root) != *root && to_read(root) == to_write(root));
+        assert_eq!(game_reads(), b"story");
+        write(&to_write(root), "SARC0001", None, &of("Save Game Data", b"server")).unwrap();
+        write(&to_write(root), "SARC0002", None, &of("Save Game Data", b"server")).unwrap();
+        remove(&to_write(root), "SARC0002").unwrap();
+        assert_eq!((game_reads(), all(root, "SARC0001")[0].1.clone()), (b"server".to_vec(), b"story".to_vec()));
+        assert!(!story_was_read());
+        make(Saves::Returning, || true).unwrap();
+        assert!(to_read(root) == *root && to_write(root) != *root && !story_was_read());
+        assert_eq!(game_reads(), b"story");
+        assert!(story_was_read());
+        make(Saves::Story, || true).unwrap();
+        assert!(to_read(root) == *root && to_write(root) == *root && !story_was_read());
+        // The next server begins with the story's, not with what the last one left.
+        make(Saves::Server, || true).unwrap();
+        assert_eq!(game_reads(), b"story");
+        make(Saves::Story, || true).unwrap();
+        assert_eq!(all(root, "SARC0001").len(), 2);
     }
 
     #[test]

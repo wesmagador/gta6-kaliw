@@ -20,6 +20,10 @@ struct Inner {
     loading: bool,
     joining: bool,
     missing: bool,
+    /// It turned out that this server takes another start of the game.
+    anew: bool,
+    /// How long ago the story was last saved, when the list was read.
+    story: Option<Duration>,
     error: Option<String>,
 }
 
@@ -73,6 +77,10 @@ impl Link {
         self.0.lock().missing
     }
 
+    pub(super) fn story_saved(&self) -> Option<Duration> {
+        self.0.lock().story
+    }
+
     pub(super) fn clear_error(&self) {
         self.0.lock().error = None;
     }
@@ -80,7 +88,7 @@ impl Link {
     pub(super) fn status(&self) -> Option<Status> {
         let inner = self.0.lock();
         let working = if inner.joining {
-            Some("Verificando o servidor. O jogo será fechado e reaberto.")
+            Some(if inner.anew { "Este servidor exige reabrir o jogo. Ele será fechado e reaberto." } else { "Verificando o servidor…" })
         } else if inner.loading {
             Some("Atualizando a lista de servidores…")
         } else {
@@ -114,11 +122,13 @@ impl Link {
                 if list.is_empty() && !ok {
                     return Err(complaint(&text).unwrap_or("O VI:MP não conseguiu ler a lista de servidores.").into());
                 }
-                mark_current(&mut list, std::env::var("VIMP_SERVER").ok().as_deref());
+                mark_current(&mut list, host::current().as_deref());
                 Ok(list)
             });
+            let story = host::in_place().then(host::story_saved).flatten();
             shared.update(|inner| {
                 inner.loading = false;
+                inner.story = story;
                 match list {
                     Ok(list) => inner.list = Some(list),
                     Err(why) => inner.error = Some(why),
@@ -129,6 +139,8 @@ impl Link {
 
     /// Has `vimp.exe` check that it can start the game on `addr`, starts it
     /// for real, then closes this game. It waits for this process to end.
+    /// Where the game can go there as it is, the check says what the client
+    /// needs, and nothing is closed.
     pub(super) fn join(&self, addr: &str, ini: &str) {
         let Some(program) = program(ini) else {
             self.0.update(|inner| inner.error = Some("O vimp.exe não foi encontrado.".into()));
@@ -149,19 +161,28 @@ impl Link {
         self.0.update(|inner| {
             inner.error = None;
             inner.joining = true;
+            inner.anew = !host::in_place();
         });
         let shared = self.0.clone();
         worker(&self.0, move || {
             let mut check = args.clone();
             check.push("--dry-run".into());
             let result = run(&program, check).and_then(|(ok, text)| {
-                if ok { Ok(()) } else {
+                if ok { Ok(variables(&text)) } else {
                     Err(complaint(&text).unwrap_or("O VI:MP não conseguiu preparar o jogo para este servidor.").to_owned())
                 }
             });
             // Backing out of the screen while it checks keeps the player here.
             let result = if shared.closed.load(Ordering::Acquire) { Ok(false) } else {
-                result.and_then(|()| start(&program, &args)).map(|()| true)
+                result.and_then(|vars| {
+                    if host::in_place() && no_files(&program, &vars) {
+                        if shared.closed.load(Ordering::Acquire) || host::join_here(&vars)? {
+                            return Ok(false);
+                        }
+                    }
+                    shared.update(|inner| inner.anew = true);
+                    start(&program, &args).map(|()| true)
+                })
             };
             match result {
                 Ok(true) => {
@@ -179,6 +200,34 @@ impl Link {
             }
         });
     }
+
+    /// Back to the story, in a game that joined as it was.
+    pub(super) fn leave(&self) {
+        self.0.update(|inner| inner.error = None);
+        let shared = self.0.clone();
+        worker(&self.0, move || {
+            if !host::leave_here() {
+                shared.update(|inner| inner.error = Some("O jogo ainda está trocando de sessão.".into()));
+            }
+        });
+    }
+}
+
+/// What `vimp play --dry-run` would set for the client. What it does not show in full stays out.
+fn variables(text: &str) -> Vec<(String, String)> {
+    let line = |line: &str| {
+        let (name, value) = line.strip_prefix("  ")?.split_once('=')?;
+        let plain = name.starts_with("VIMP_") && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        (plain && !value.contains("***")).then(|| (name.to_owned(), value.trim_end().to_owned()))
+    };
+    text.lines().filter_map(line).collect()
+}
+
+/// The server has no files of its own for the game, which takes them only as it starts.
+fn no_files(program: &Path, vars: &[(String, String)]) -> bool {
+    let mut ask = command(program, &["stream-fetch"], 0);
+    ask.env_remove("VIMP_PASSWORD").envs(vars.iter().map(|(name, value)| (name, value)));
+    answer(ask).is_ok_and(|(_, text)| text.lines().any(|line| line.trim() == "none"))
 }
 
 fn worker(shared: &Shared, work: impl FnOnce() + Send + 'static) {
@@ -293,7 +342,11 @@ fn command(program: &Path, args: &[impl AsRef<OsStr>], flags: u32) -> Command {
 
 /// What the program printed (errors last), and whether it succeeded.
 fn run(program: &Path, args: Vec<OsString>) -> Result<(bool, String), String> {
-    let mut child = command(program, &args, 0)
+    answer(command(program, &args, 0))
+}
+
+fn answer(mut command: Command) -> Result<(bool, String), String> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -384,6 +437,12 @@ mod tests {
             "--data", "saves", "--after-pid", "42",
         ]);
         assert!(!play_args("a:1", Path::new("x"), Some(" "), None, [("--data", None), ("--cache", None)], 1).contains(&"--name".into()));
+    }
+
+    #[test]
+    fn the_check_says_what_the_client_needs() {
+        let text = "server a:1 as Alex (freeroam)\n  LARP_X=1\n  VIMP_SERVER=a:1\r\n  VIMP_PASSWORD=***\n  VIMP_DISCORD_PASS=a:1|***\n  VIMP_NAME=A=B\n  streamed files: VIMP_X=1\nVIMP_Y=2\n";
+        assert_eq!(variables(text), [("VIMP_SERVER".into(), "a:1".into()), ("VIMP_NAME".into(), "A=B".to_owned())]);
     }
 
     #[test]

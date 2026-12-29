@@ -3,6 +3,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
+
+use crate::online;
 
 pub(super) fn roots() -> Vec<PathBuf> {
     super::mods::native_roots().to_vec()
@@ -47,12 +50,41 @@ pub(super) fn prepare(command: &mut Command) {
             command.env_remove(name);
         }
     }
+    // (Said to the client in this game, not to the next one's.)
+    command.env_remove("VIMP_SESSION");
     if let Some(folder) = layer().and_then(|exe| Some(exe.parent()?.to_path_buf())) {
         command.current_dir(folder);
     }
     for (name, value) in began_with(&std::env::var("KALIW_ENV").unwrap_or_default()) {
         command.env(name, value);
     }
+}
+
+/// The game can go to a server without being started anew ([`crate::online`]).
+pub(super) fn in_place() -> bool {
+    online::ready()
+}
+
+/// Goes there with what `vimp play` would have set. Ok(false): it takes another start after all.
+pub(super) fn join_here(vars: &[(String, String)]) -> Result<bool, String> {
+    online::join(vars)
+}
+
+pub(super) fn leave_here() -> bool {
+    online::leave()
+}
+
+/// The server the game is on.
+pub(super) fn current() -> Option<String> {
+    if online::ready() { online::server() } else { std::env::var("VIMP_SERVER").ok().filter(|server| !server.is_empty()) }
+}
+
+pub(super) fn phase() -> i32 {
+    online::phase()
+}
+
+pub(super) fn story_saved() -> Option<Duration> {
+    crate::system::sessions::story_saved()
 }
 
 pub(super) fn end() {

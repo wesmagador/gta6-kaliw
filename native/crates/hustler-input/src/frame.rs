@@ -211,7 +211,10 @@ pub(crate) fn next() -> Keys {
     if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
         note_input(LastInput::KeyboardMouse);
     }
-    let pad = with_keys(pad, &typed);
+    let mut pad = with_keys(pad, &typed);
+    if !out && crate::menu_pressed() {
+        pad.buttons |= crate::pad::MENU;
+    }
     crate::pressed(&pad, keyboard, out);
     lock(&SHOWN).next(pad);
     keyboard

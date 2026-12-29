@@ -1,5 +1,14 @@
 # Changelog
 
+## GTAKaliw - On and off a server while the game runs
+
+**Keep your shader cache.** No shader changes.
+
+- The **Online** page joins a server without closing the game: the client is loaded when it is needed, and the title makes a new world for the server. **Sair** on the same page, or the pause menu's own row, goes back to the story from its last save. Progress since that save is not kept, so the page says how long ago it was.
+- On a server the title has copies of the story's saves in `online-saves`. Nothing saved there reaches the story, which is not written to again until one of its saves has been loaded.
+- A server with files of its own still starts the game anew, and so does any when `KALIW_ONLINE_RESTART=1`.
+- Not tested in the title yet: only the saves' side and the page have tests.
+
 ## GTAKaliw - 3x to 6x at once on an RTX 40
 
 **Keep your shader cache.** No shader changes.

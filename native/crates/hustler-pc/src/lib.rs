@@ -17,6 +17,7 @@
 pub mod d3d;
 pub mod engine;
 pub mod mods;
+mod online;
 pub mod panels;
 mod pause;
 pub mod render;

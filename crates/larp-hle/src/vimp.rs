@@ -46,7 +46,7 @@ pub fn load_client(load: impl Fn(&Path) -> Result<(), u32>) {
 }
 
 #[cfg(windows)]
-fn loaded(name: &str) -> bool {
+pub fn loaded(name: &str) -> bool {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a name that ends in a zero.
@@ -54,7 +54,7 @@ fn loaded(name: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn loaded(_name: &str) -> bool {
+pub fn loaded(_name: &str) -> bool {
     false
 }
 

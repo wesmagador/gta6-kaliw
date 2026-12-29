@@ -35,6 +35,32 @@ pub(super) fn cache() -> Option<PathBuf> {
 
 pub(super) fn prepare(_: &mut std::process::Command) {}
 
+/// Joining a server without another start is the native renderer's (`native/crates/hustler-pc/src/online.rs`).
+pub(super) fn in_place() -> bool {
+    false
+}
+
+pub(super) fn join_here(_: &[(String, String)]) -> Result<bool, String> {
+    Ok(false)
+}
+
+pub(super) fn leave_here() -> bool {
+    false
+}
+
+/// The server the game was started on.
+pub(super) fn current() -> Option<String> {
+    std::env::var("VIMP_SERVER").ok().filter(|server| !server.is_empty())
+}
+
+pub(super) fn phase() -> i32 {
+    0
+}
+
+pub(super) fn story_saved() -> Option<std::time::Duration> {
+    None
+}
+
 pub(super) fn end() {
     crate::modules::lifecycle::end_title("switching servers", Box::new(|| {}));
 }

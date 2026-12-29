@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[path = "../../../../crates/larp-hle/src/vimp.rs"]
-mod vimp;
+pub(crate) mod vimp;
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -60,7 +60,7 @@ enum ModEvent {
 }
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {

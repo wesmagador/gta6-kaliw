@@ -134,6 +134,13 @@ pub(crate) fn open_at(page: &'static str) {
     }
 }
 
+/// Closes the menu, as F10 does.
+pub(crate) fn shut() {
+    if OPEN.swap(false, Relaxed) {
+        tell(Event::Changed);
+    }
+}
+
 /// What lies over a picture of this size.
 pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     let picture = u64::from(size[0]) << 32 | u64::from(size[1]);

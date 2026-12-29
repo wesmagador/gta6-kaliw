@@ -83,6 +83,19 @@ fn pressed(pad: &pad::PadState, keys: keys::Keys, out: bool) {
     }
 }
 
+/// How many more frames have the pad's menu button down for us.
+static MENU_FOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Presses the button that closes the pause menu, for a panel that began something the game has to go on for.
+pub fn press_menu() {
+    MENU_FOR.store(4, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn menu_pressed() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    MENU_FOR.fetch_update(Relaxed, Relaxed, |frames| frames.checked_sub(1)).is_ok()
+}
+
 /// The game shows a menu, a map or anything else that is not its world.
 pub fn in_a_menu() -> bool {
     mouselook::menu_or_paused().is_some()

@@ -44,11 +44,13 @@ pub(in super::super) struct Panel {
     servers: Vec<Server>,
     seen: u64,
     armed: Option<(String, Instant)>,
+    /// How far the game is on its way to a server or back, when last looked at.
+    phase: i32,
 }
 
 impl Panel {
     pub(super) fn open() -> Self {
-        let mut panel = Self::default();
+        let mut panel = Self { phase: host::phase(), ..Self::default() };
         panel.detect(client::installed());
         panel
     }
@@ -107,9 +109,14 @@ impl Panel {
         if expired {
             self.armed = None;
         }
+        let phase = host::phase();
+        let moved = std::mem::replace(&mut self.phase, phase) != phase;
+        if moved && self.found {
+            self.link.refresh(&self.text);
+        }
         let generation = self.link.generation();
         if generation == self.seen {
-            return expired;
+            return expired || moved;
         }
         self.seen = generation;
         // A list still being read when the client went away is not shown.
@@ -124,7 +131,10 @@ impl Panel {
 
     /// What the worker is doing, or why it could not.
     pub(super) fn status(&self) -> Option<Status> {
-        self.link.status()
+        self.link.status().or_else(|| {
+            let (text, problem) = under_way(self.phase)?;
+            Some(Status { text: text.into(), problem })
+        })
     }
 
     pub(super) fn action(&mut self, action: Action, now: Instant) -> Result<Option<&'static str>, String> {
@@ -161,12 +171,23 @@ impl Panel {
                 if self.link.joining() {
                     return Ok(None);
                 }
-                if let Some(why) = server.blocked() {
+                let leaves = server.here && host::in_place();
+                if let Some(why) = server.blocked().filter(|_| !leaves) {
                     return Err(why.into());
                 }
                 if self.armed.take().is_none_or(|(addr, at)| addr != server.addr || now.saturating_duration_since(at) >= ARMED_FOR) {
                     self.armed = Some((server.addr.clone(), now));
-                    return Ok(Some("Confirme para fechar o jogo e entrar neste servidor."));
+                    return Ok(Some(if leaves {
+                        "Confirme para sair do servidor e voltar ao modo história."
+                    } else if host::in_place() {
+                        "Confirme para entrar neste servidor."
+                    } else {
+                        "Confirme para fechar o jogo e entrar neste servidor."
+                    }));
+                }
+                if leaves {
+                    self.link.leave();
+                    return Ok(None);
                 }
                 self.link.join(&server.addr, &self.text);
             }
@@ -230,6 +251,7 @@ impl Panel {
         let armed = |s: &Server| self.armed.as_ref().is_some_and(|(addr, _)| *addr == s.addr);
         let rows = self.servers.iter().map(|s| {
             let control = match s.state() {
+                Some(_) if s.here && host::in_place() => Control::Button(if armed(s) { "Confirmar" } else { "Sair" }.into()),
                 Some(state) => Control::Fixed(state.into()),
                 None => Control::Button(if armed(s) { "Confirmar" } else { "Entrar" }.into()),
             };
@@ -246,12 +268,16 @@ impl Panel {
             title: current.title().into(),
             notice: (current.online && !current.same)
                 .then(|| "Este servidor usa outra versão do VI:MP e pode recusar a entrada.".into()),
-            about: if current.here {
+            about: if current.here && host::in_place() {
+                "Você está jogando neste servidor. Sair volta ao modo história, no último salvamento, sem fechar o jogo."
+            } else if current.here {
                 "Você está jogando neste servidor."
             } else if current.locked {
                 "Este servidor pede senha. Entre nele pela janela do VI:MP."
             } else if !current.online {
                 "O servidor não respondeu. Atualize a lista para tentar novamente."
+            } else if host::in_place() {
+                "Entrar não fecha o jogo. O que você faz no servidor não altera o save da história, que continua do último salvamento quando você voltar."
             } else {
                 "Entrar fecha esta partida e reabre o jogo no servidor. O progresso do modo história é salvo antes de fechar."
             }.into(),
@@ -261,7 +287,7 @@ impl Panel {
                 ("Ping".into(), or_dash(format!("{} ms", current.ping))),
                 ("Versão".into(), or_dash(if current.same { "Compatível" } else { "Diferente" }.into())),
                 ("Senha".into(), or_dash(yes(current.locked).into())),
-            ],
+            ].into_iter().chain(self.link.story_saved().map(|ago| ("História salva".into(), how_long(ago)))).collect(),
             ..Default::default()
         };
         (rows, info)
@@ -311,6 +337,27 @@ impl Panel {
     #[cfg(test)]
     pub(super) fn sample() -> Self {
         Self { found: true, servers: servers::parse(servers::SAMPLE), ..Default::default() }
+    }
+}
+
+/// What the client says it is doing (`gta6_online_state` in `client/session.h` of the `gta6-mp` repository), and whether it is trouble.
+fn under_way(phase: i32) -> Option<(&'static str, bool)> {
+    match phase {
+        1 => Some(("Entrando no servidor…", false)),
+        3 => Some(("Voltando ao modo história…", false)),
+        4 => Some(("A história ainda não carregou. Escolha Carregar jogo no menu de pausa.", true)),
+        5 => Some(("A troca de sessão falhou. Reinicie o jogo antes de continuar a história.", true)),
+        _ => None,
+    }
+}
+
+fn how_long(ago: Duration) -> String {
+    match ago.as_secs() / 60 {
+        0 => "agora há pouco".into(),
+        minutes @ 1..60 => format!("há {minutes} min"),
+        minutes @ 60..1440 => format!("há {} h", minutes / 60),
+        minutes if minutes < 2880 => "há 1 dia".into(),
+        minutes => format!("há {} dias", minutes / 1440),
     }
 }
 
@@ -370,6 +417,13 @@ mod tests {
         assert!(panel.action(Action::Press, now).is_err());
         assert_eq!(std::fs::read_to_string(dir.join("vimp.ini")).unwrap(), "[vimp]\n");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_last_save_is_told_in_words() {
+        let told = [30, 90, 7300, 90_000, 200_000].map(|s| how_long(Duration::from_secs(s)));
+        assert_eq!(told, ["agora há pouco", "há 1 min", "há 2 h", "há 1 dia", "há 2 dias"]);
+        assert!(under_way(0).is_none() && under_way(2).is_none() && under_way(4).unwrap().1);
     }
 
     #[test]
