@@ -11,6 +11,7 @@
 - The game's window in the native renderer lost its icon on the taskbar. Since the program says the original's size to mods, Windows did not find the icon any more, which lies behind that. It is now read before.
 - The MFG Unlocker's own menu no longer opens by itself, and its key is Insert instead of Backspace, which the game uses. A key chosen in that menu stays, also after an update of Kaliw.
 - `perf_overlay` (off, simple, full) counts in the native renderer too, as "Painel de FPS" at the top of the advanced settings' first page. The panel is the one of the normal renderer, in Portuguese.
+- The pause menu's side list has "Sair do jogo" at its end, in both renderers. It asks first, then lets the game put itself aside, writes its saves and closes it. The Exit Game mod keeps its own entry under "Jogo".
 - The new menu opens in the game on an RTX 4060. The rest was tried in tests only.
 
 ## GTAKaliw - Mods, icon and preparation of the native renderer

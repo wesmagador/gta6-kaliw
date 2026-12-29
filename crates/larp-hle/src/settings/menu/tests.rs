@@ -1075,3 +1075,22 @@ fn reset_tab_confirmation_cancels_with_back_and_resets_only_active_tab() {
     assert!(option(&s, "upscaler").unwrap().wanted.is_some());
     std::fs::remove_file(s.path).unwrap();
 }
+
+#[test]
+fn leaving_the_game_is_asked_for_and_a_no_goes_back_to_the_pause_menu() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    super::open_exit(&mut s);
+    let asked = s.menu.shown.as_ref().unwrap().ask_reset.clone().unwrap();
+    assert_eq!(asked.title, "SAIR DO JOGO?");
+    // The press that opened it is still held, and is no yes.
+    assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
+    assert!(s.menu.open && s.menu.exit);
+    assert_eq!(input::navigation(&s.menu, CONFIRM), Some(Action::ConfirmResetTab));
+    assert!(poll(&mut s, 0, false, &[]));
+    assert!(poll(&mut s, BACK, true, &[0x1b]));
+    assert!(!s.menu.open && !s.menu.exit && !s.menu.ask_reset);
+    // The settings are the settings again.
+    super::open_from_pause(&mut s);
+    assert!(s.menu.shown.as_ref().unwrap().ask_reset.is_none());
+}

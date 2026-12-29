@@ -1,5 +1,5 @@
 // Kaliw, 2026-12-29: GPL-3.0-or-later.
-//! "Configurações Avançadas", "Mods" and "Online" in the game's own pause menu. They open the pages of the F10 menu ([`crate::panels`]).
+//! "Configurações Avançadas", "Mods", "Online" and "Sair do jogo" in the game's own pause menu. They open the pages of the F10 menu ([`crate::panels`]).
 //!
 //! The entries are Kaliw's (`crates/larp-hle/src/pause_sidebar.rs`), the same file as in its normal renderer. This is what it asks for here.
 #[path = "../../../../crates/larp-hle/src/pause_sidebar.rs"]
@@ -27,6 +27,10 @@ mod pause_host {
 
     pub(super) fn open_online() {
         panels::open_at("Online");
+    }
+
+    pub(super) fn open_exit() {
+        panels::open_at(panels::EXIT);
     }
 
     pub(super) const MODS_RUN_BEFORE: bool = true;

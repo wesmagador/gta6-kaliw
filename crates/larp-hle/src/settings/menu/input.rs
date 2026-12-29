@@ -210,7 +210,7 @@ fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
 pub(super) fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if menu.ask_reset {
         if keys & BACK != 0 {
-            return Some(Action::CancelResetTab);
+            return Some(if menu.exit { Action::Close(BACK_SOURCES) } else { Action::CancelResetTab });
         }
         return (keys & CONFIRM != 0).then_some(Action::ConfirmResetTab);
     }
@@ -289,6 +289,7 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     menu.online = None;
     menu.armed = false;
     menu.ask_reset = false;
+    menu.exit = false;
     menu.drag = None;
     menu.hover = None;
     menu.shown = None;

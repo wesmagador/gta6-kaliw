@@ -4,8 +4,19 @@
 use std::borrow::Cow;
 
 use larp_game::settings::Setting;
+use larp_overlay::settings::ResetPrompt;
 use super::controls::Id;
 use super::host::{definitions, mnk};
+
+/// A pergunta de "Sair do jogo", no menu de pausa.
+pub(super) fn exit_prompt() -> ResetPrompt {
+    ResetPrompt {
+        title: "SAIR DO JOGO?".into(),
+        body: "O jogo será fechado e você volta ao Windows. O que você fez depois do último salvamento pode ser perdido.".into(),
+        yes: "SIM".into(),
+        no: "NÃO".into(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {

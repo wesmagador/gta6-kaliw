@@ -103,7 +103,7 @@ Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hust
 - Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
 - Carrega os mesmos mods, das mesmas pastas, na mesma ordem. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
 - Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
-- Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods** e **Online**. Sem o VI:MP na pasta mods, a página Online fica bloqueada.
+- Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods**, **Online** e **Sair do jogo**. Sem o VI:MP na pasta mods, a página Online fica bloqueada.
 - O `vicerpf_mods` não é carregado como DLL nele: o próprio leitor de arquivos abre os arquivos da pasta do mod.
 - Ainda não tem Ray Reconstruction, XeSS nem a geração de quadros da AMD. Para voltar, desligue **Renderizador nativo de PC** em **Configurações Avançadas → Início** ou ponha `native_renderer = off` no `settings.ini`.
 

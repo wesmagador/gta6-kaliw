@@ -200,6 +200,13 @@ pub(crate) fn open_online_from_pause() {
     menu::open_online(s);
 }
 
+/// Asks whether to end the game, and ends it after a yes.
+pub(crate) fn open_exit_from_pause() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    menu::open_exit(s);
+}
+
 /// Opens the settings overlay directly from GTA VI's native Pause Menu sidebar.
 /// Sets `held = !0` so the activating Enter/A press never edits the first row.
 pub fn open_from_pause() {

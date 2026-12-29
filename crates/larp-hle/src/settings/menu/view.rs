@@ -144,12 +144,12 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     s.menu.positions[page].item = item;
     s.menu.items = items;
 
-    let ask_reset = s.menu.ask_reset.then(|| ResetPrompt {
+    let ask_reset = s.menu.ask_reset.then(|| if s.menu.exit { catalog::exit_prompt() } else { ResetPrompt {
         title: format!("REDEFINIR {}?", Tab::ALL[page].name()),
         body: "Todos os ajustes alterados nesta aba voltarão para os valores padrão. Suas escolhas em outras abas permanecem intactas.".into(),
         yes: "SIM".into(),
         no: "NÃO".into(),
-    });
+    } });
 
     let mut view = SettingsView {
         from_pause: s.menu.from_pause,

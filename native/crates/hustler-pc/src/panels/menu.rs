@@ -109,6 +109,9 @@ pub(super) struct Menu {
     rebind: Option<(usize, bool)>,
     armed: bool,
     ask_reset: bool,
+    /// What is asked is whether to end the game, and nothing else is shown.
+    exit: bool,
+    ends: bool,
     status: Option<Status>,
     hover: Option<Target>,
     drag: Option<Drag>,
@@ -184,7 +187,7 @@ impl Steps {
 }
 
 impl Menu {
-    /// `screen`: "Mods", "Online", or empty for the settings.
+    /// `screen`: "Mods", "Online", [`super::EXIT`], or empty for the settings.
     pub(super) fn open(screen: &str, from_pause: bool, options: Options) -> Menu {
         let opts = (options.all)();
         Menu {
@@ -198,7 +201,9 @@ impl Menu {
             pending: None,
             rebind: None,
             armed: false,
-            ask_reset: false,
+            ask_reset: screen == super::EXIT,
+            exit: screen == super::EXIT,
+            ends: false,
             status: None,
             hover: None,
             drag: None,
@@ -220,6 +225,11 @@ impl Menu {
 
     pub(super) fn closed(&self) -> bool {
         self.closed
+    }
+
+    /// It was closed with a yes to "Sair do jogo".
+    pub(super) fn ends(&self) -> bool {
+        self.ends
     }
 
     fn option(&self, key: &str) -> Option<&Shown> {
@@ -322,6 +332,11 @@ impl Menu {
                 if self.flush() {
                     (self.ask_reset, self.hover) = (true, None);
                 }
+            }
+            // (The question was all there was: back to the game's pause menu.)
+            Action::CancelResetTab | Action::ConfirmResetTab if self.exit => {
+                self.ends = action == Action::ConfirmResetTab;
+                self.closed = true;
             }
             Action::CancelResetTab => (self.ask_reset, self.hover) = (false, None),
             Action::ConfirmResetTab => {
@@ -769,12 +784,12 @@ impl Menu {
         view.scroll = self.positions[self.page].scroll;
         view.info = item.map(|item| self.info(item)).unwrap_or_default();
         view.status = view.status.or_else(|| self.stands(item?));
-        view.ask_reset = self.ask_reset.then(|| ResetPrompt {
+        view.ask_reset = self.ask_reset.then(|| if self.exit { catalog::exit_prompt() } else { ResetPrompt {
             title: format!("REDEFINIR {}?", Tab::ALL[self.page].name()),
             body: "Todos os ajustes alterados nesta aba voltarão para os valores padrão. Suas escolhas em outras abas permanecem intactas.".into(),
             yes: "SIM".into(),
             no: "NÃO".into(),
-        });
+        } });
         settle(&mut view, item.is_some());
         self.positions[self.page].scroll = view.scroll;
         view
@@ -1072,6 +1087,19 @@ mod tests {
         menu.does(Do::RestoreTab, now);
         menu.does(Do::Enter, now);
         assert!(chosen().is_empty() && menu.look().ask_reset.is_none());
+    }
+
+    #[test]
+    fn the_game_ends_after_a_yes_only() {
+        let (_one, _) = menu();
+        for (what, ends) in [(Do::Back, false), (Do::Enter, true)] {
+            let mut menu = Menu::open(super::super::EXIT, true, Options { all, choose });
+            assert!(menu.anew().is_some_and(|view| view.ask_reset.as_ref().is_some_and(|asked| asked.title == "SAIR DO JOGO?")));
+            menu.does(Do::Down, Instant::now());
+            assert!(!menu.closed());
+            menu.does(what, Instant::now());
+            assert_eq!((menu.closed(), menu.ends()), (true, ends));
+        }
     }
 
     #[test]

@@ -122,6 +122,9 @@ pub fn open() -> bool {
 /// The game's own pause menu opened it, for this screen ([`Menu::open`]).
 static BEGINS_AT: Mutex<Option<&str>> = Mutex::new(None);
 
+/// The screen that asks whether to end the game.
+pub(crate) const EXIT: &str = "Exit";
+
 /// Opens one of the menu's screens, from the game's own pause menu.
 pub(crate) fn open_at(page: &'static str) {
     if THREAD.get().is_some() && !OPEN.load(Relaxed) {
@@ -405,7 +408,7 @@ impl Panels {
         if open() && self.menu.is_none() {
             let asked = lock(&BEGINS_AT).take();
             // (Where Kaliw did not start the game there are no mods, and no servers.)
-            let screen = asked.filter(|_| kaliw().is_some()).unwrap_or_default();
+            let screen = asked.filter(|&screen| screen == EXIT || kaliw().is_some()).unwrap_or_default();
             let options = Options { all: settings::shown, choose: settings::choose };
             self.menu = Some(Menu::open(screen, asked.is_some(), options));
             (self.pads, self.pointer, self.rate) = (Pads::default(), None, None);
@@ -446,6 +449,9 @@ impl Panels {
                 menu.runs_at(own.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms), render::streamline::shown_for_one());
             }
             if menu.closed() {
+                if menu.ends() {
+                    crate::system::end("asked for in the pause menu");
+                }
                 OPEN.store(false, Relaxed);
                 self.menu = None;
                 menu_changed = true;

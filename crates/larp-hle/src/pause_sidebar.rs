@@ -83,6 +83,8 @@ const HASH_MODS: u32 = 0x4B41_4C59;
 const MODS_WIDGET: u32 = 0x4B41_4C5A;
 const HASH_ONLINE: u32 = 0x4B41_4C5B;
 const ONLINE_WIDGET: u32 = 0x4B41_4C5C;
+const HASH_EXIT: u32 = 0x4B41_4C5D;
+const EXIT_WIDGET: u32 = 0x4B41_4C5E;
 const LABEL_UTF8: &std::ffi::CStr = c"Configurações Avançadas";
 
 /// Owned pointer fields freed by widget/container/text destructors on 1.0.2.1.
@@ -144,6 +146,10 @@ static ONLINE_TEXT_OBJ: TextObject = TextObject {
     vtable: AtomicUsize::new(0),
     text: AtomicUsize::new(0),
 };
+static EXIT_TEXT_OBJ: TextObject = TextObject {
+    vtable: AtomicUsize::new(0),
+    text: AtomicUsize::new(0),
+};
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -155,6 +161,7 @@ static ORIG_PAGE_HOST_ENTER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SELECTABLE: AtomicUsize = AtomicUsize::new(0);
 static MODS_ACCEPT: AtomicUsize = AtomicUsize::new(0);
 static ONLINE_ACCEPT: AtomicUsize = AtomicUsize::new(0);
+static EXIT_ACCEPT: AtomicUsize = AtomicUsize::new(0);
 static KALIW_ACCEPT: AtomicUsize = AtomicUsize::new(0);
 
 const CHAIN_DELAY: Duration = Duration::from_secs(6);
@@ -213,6 +220,8 @@ pub fn install_for(hash: &str, base: usize) {
     MODS_TEXT_OBJ.text.store(c"Mods".as_ptr() as usize, Ordering::Release);
     ONLINE_TEXT_OBJ.vtable.store(base + VT_TEXT_OBJ, Ordering::Release);
     ONLINE_TEXT_OBJ.text.store(c"Online".as_ptr() as usize, Ordering::Release);
+    EXIT_TEXT_OBJ.vtable.store(base + VT_TEXT_OBJ, Ordering::Release);
+    EXIT_TEXT_OBJ.text.store(c"Sair do jogo".as_ptr() as usize, Ordering::Release);
     IMAGE_BASE.store(base, Ordering::Release);
 
     // SAFETY: verified 5-byte direct `call 0x004F_FE10` inside `0x0375_8400`,
@@ -324,6 +333,9 @@ unsafe extern "system" fn dict_lookup_call(dict: u32, hash: u32) -> *mut c_void 
     if hash == HASH_ONLINE && ONLINE_TEXT_OBJ.vtable.load(Ordering::Acquire) != 0 {
         return (&raw const ONLINE_TEXT_OBJ).cast_mut().cast();
     }
+    if hash == HASH_EXIT && EXIT_TEXT_OBJ.vtable.load(Ordering::Acquire) != 0 {
+        return (&raw const EXIT_TEXT_OBJ).cast_mut().cast();
+    }
     if hash == HASH_ADV_SETTINGS && ADV_TEXT_OBJ.vtable.load(Ordering::Acquire) != 0 {
         return (&raw const ADV_TEXT_OBJ).cast_mut().cast();
     }
@@ -362,6 +374,7 @@ unsafe extern "system" fn hook_page_enter(
     }
     MODS_ACCEPT.store(0, Ordering::Release);
     ONLINE_ACCEPT.store(0, Ordering::Release);
+    EXIT_ACCEPT.store(0, Ordering::Release);
     KALIW_ACCEPT.store(0, Ordering::Release);
     if unsafe { *((host as usize + 0x181) as *const u8) } != 0 {
         unsafe { bind_sidebar(base) };
@@ -435,9 +448,10 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
     let id = action as usize;
     let mods = id != 0 && id == MODS_ACCEPT.load(Ordering::Acquire);
     let online = id != 0 && id == ONLINE_ACCEPT.load(Ordering::Acquire);
+    let exit = id != 0 && id == EXIT_ACCEPT.load(Ordering::Acquire);
     let advanced = id != 0 && id == KALIW_ACCEPT.load(Ordering::Acquire);
     let captured = host::f10_open();
-    if base != 0 && (mods || online || advanced || captured)
+    if base != 0 && (mods || online || exit || advanced || captured)
         && unsafe { is_accept_message(base, message) }
     {
         if captured {
@@ -450,6 +464,8 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
                 host::open_mods();
             } else if online {
                 host::open_online();
+            } else if exit {
+                host::open_exit();
             } else {
                 host::open_settings();
             }
@@ -985,7 +1001,7 @@ unsafe fn bind_sidebar(base: usize) -> bool {
         return false;
     };
     let mut settings: Option<(u32, *mut c_void, *mut c_void)> = None;
-    let mut buttons = [std::ptr::null_mut(); 3];
+    let mut buttons = [std::ptr::null_mut(); 4];
     let mut last_provider: Option<u32> = None;
     for i in 0..count as usize {
         let child = unsafe { *children.add(i) };
@@ -1009,6 +1025,7 @@ unsafe fn bind_sidebar(base: usize) -> bool {
             HASH_ADV_SETTINGS => buttons[0] = child,
             HASH_MODS => buttons[1] = child,
             HASH_ONLINE => buttons[2] = child,
+            HASH_EXIT => buttons[3] = child,
             _ => {}
         }
     }
@@ -1025,6 +1042,7 @@ unsafe fn bind_sidebar(base: usize) -> bool {
         (HASH_ADV_SETTINGS, ADV_SETTINGS_WIDGET, &KALIW_ACCEPT),
         (HASH_MODS, MODS_WIDGET, &MODS_ACCEPT),
         (HASH_ONLINE, ONLINE_WIDGET, &ONLINE_ACCEPT),
+        (HASH_EXIT, EXIT_WIDGET, &EXIT_ACCEPT),
     ];
     for (idx, (label, widget, accept)) in entries.into_iter().enumerate() {
         let mut button = buttons[idx];
@@ -1105,7 +1123,7 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn custom_widgets_keep_separate_label_and_action_ids() {
-    let ids = [HASH_ADV_SETTINGS, HASH_MODS, HASH_ONLINE, ADV_SETTINGS_WIDGET, MODS_WIDGET, ONLINE_WIDGET];
+    let ids = [HASH_ADV_SETTINGS, HASH_MODS, HASH_ONLINE, HASH_EXIT, ADV_SETTINGS_WIDGET, MODS_WIDGET, ONLINE_WIDGET, EXIT_WIDGET];
     for (i, id) in ids.iter().enumerate() {
         assert!(!ids[..i].contains(id));
         assert!(!vise_pause_label(*id));

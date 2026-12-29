@@ -116,6 +116,8 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     armed: bool,
     ask_reset: bool,
+    /// What is asked is whether to end the game, and nothing else is shown.
+    exit: bool,
     held: u32,
     back_ids: [u64; BACK_PADS],
     repeat: Option<(u32, Instant)>,
@@ -214,6 +216,15 @@ pub(super) fn open_online(s: &mut State) {
     open_from_pause(s);
 }
 
+pub(super) fn open_exit(s: &mut State) {
+    s.menu.mods = None;
+    s.menu.online = None;
+    open_from_pause(s);
+    s.menu.exit = true;
+    s.menu.ask_reset = true;
+    view::refresh(s, Instant::now(), true);
+}
+
 pub(super) fn open_from_pause(s: &mut State) {
     s.menu.leave();
     s.menu.hover = None;
@@ -222,6 +233,7 @@ pub(super) fn open_from_pause(s: &mut State) {
     s.menu.from_pause = true;
     s.menu.swallow = None;
     s.menu.ask_reset = false;
+    s.menu.exit = false;
     // Prevent the activating Enter/A press from editing the first row.
     s.menu.held = !0;
     s.menu.repeat = None;
@@ -260,6 +272,12 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
             }
             s.menu.ask_reset = true;
             s.menu.hover = None;
+        }
+        // The question was all there was: back to the game's pause menu.
+        Action::CancelResetTab if s.menu.exit => input::close(s, 0, now),
+        Action::ConfirmResetTab if s.menu.exit => {
+            input::close(s, 0, now);
+            crate::modules::lifecycle::end_title("asked for in the pause menu", Box::new(|| {}));
         }
         Action::CancelResetTab => {
             if !s.menu.ask_reset {
