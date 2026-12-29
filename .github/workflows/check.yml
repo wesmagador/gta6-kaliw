@@ -115,19 +115,24 @@ jobs:
           $ErrorActionPreference = 'Continue'
           & "$release\GTA6.exe" run "$game\game_scarlett_master.exe" --console series-x --execute 2>&1 | Out-String | Write-Host
           $ErrorActionPreference = 'Stop'
-          $wanted = 'GTA6.exe', 'Mods\fixture.dll.disabled', 'bin\GTA6.exe', 'bin\native\hustler.exe', 'bin\vimp\vimp.exe', 'bin\vimp\gta6-online.dll', 'bin\D3D12\D3D12Core.dll', 'bin\gta6-inicio.txt'
-          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $game $_) -PathType Leaf) }
+          $home6 = "$env:LOCALAPPDATA\gta6\programa"
+          $wanted = "$game\GTA6.exe", "$game\Mods\fixture.dll.disabled", "$home6\GTA6.exe", "$home6\native\hustler.exe", "$home6\vimp\vimp.exe", "$home6\vimp\gta6-online.dll", "$home6\D3D12\D3D12Core.dll", "$home6\gta6-inicio.txt"
+          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
-          Get-Content "$game\bin\gta6-inicio.txt"
+          Get-Content "$home6\gta6-inicio.txt"
+          if (Test-Path "$game\bin") { throw 'The program is still in the title''s folder.' }
           # A launcher's start keeps its own folders.
-          if (Test-Path "$env:LOCALAPPDATA\gta6") { throw 'A launcher start made the copy''s folders.' }
+          if (Test-Path "$env:LOCALAPPDATA\gta6\data") { throw 'A launcher start made the copy''s folders.' }
           if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
           # From there, without arguments, it begins the same run.
           $env:LARP_CACHE_DIR = $null
           Start-Process "$game\GTA6.exe" -Wait
-          Start-Sleep 5
-          $said = Get-Content "$game\bin\GTA6.log" -Raw
+          Start-Sleep 15
+          $said = Get-Content "$home6\GTA6.log" -Raw
           Write-Host $said
+          # (It says so in a window, which nobody closes here.)
+          Get-Process GTA6 -ErrorAction SilentlyContinue | Where-Object Path -eq "$home6\GTA6.exe" | Stop-Process -Force
+          if ($said -notmatch 'O jogo n.*abriu' -or $said -match 'malformed image') { throw 'The copy did not stay with the native renderer.' }
           if ($said -notmatch 'game_scarlett_master|GTAKaliw build') { throw 'The copy did not start.' }
           if ($said -match 'Usage:') { throw 'The copy does not know what to start.' }
           # It has saves of its own, which begin with the launcher's, and its own online settings.

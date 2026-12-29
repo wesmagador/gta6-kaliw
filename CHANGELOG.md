@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - Only GTA6.exe in the game's folder, and the native renderer alone from there
+
+**Keep your shader cache.** No shader changes.
+
+- The game's folder no longer has a `bin`. The small `GTA6.exe` there starts the program in `%LOCALAPPDATA%\gta6\programa`, which a start from a launcher keeps up to date. The old `bin` is removed at the next such start: the player's bindings and options move along, and a file that is not known to be ours stays.
+- Started from the game's folder, the game has the native renderer alone: its x86-64 code runs on the processor as it is, and the engine's drawing goes to Direct3D 12 directly. The renderer that translates the console's calls does not take over any more, not even after a failure. A window says what is missing. Launchers still have both.
+- Tested without the title only.
+
 ## GTAKaliw - Exit Game as a part of the game
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
