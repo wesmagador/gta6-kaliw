@@ -1,5 +1,12 @@
 # Changelog
 
+## GTAKaliw - No GTA6.exe beside the title
+
+**Keep your shader cache.** No shader changes.
+
+- The game starts without a launcher from `x64\GTA6.exe` itself, without a console window and with its log in `x64\GTA6.log`. The small `GTA6.exe` beside the title, which only started that one, is gone: the next start from a launcher deletes it, unless it is another program. Shortcuts to it have to be made anew.
+- Tested without the title only.
+
 ## GTAKaliw - The native renderer alone, and x64 in the game's folder
 
 **Keep your shader cache.** No shader changes.

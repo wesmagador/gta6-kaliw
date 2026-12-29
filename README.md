@@ -108,8 +108,8 @@ Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hust
 
 ## Pasta do jogo: mods, online e início sem launcher
 
-- **Pelo launcher:** nada muda de lugar. Os mods vêm de `mods` ao lado do `GTA6.exe` compilado e de `%LOCALAPPDATA%\vodka\mods`, e os saves ficam em `%LOCALAPPDATA%\larp\data`. Cada início também mantém uma cópia pronta na pasta do jogo: `GTA6.exe` ao lado do jogo e o restante em `x64\`, como nas versões de PC da série. A pasta `bin` de uma versão anterior vira `x64`. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga.
-- **Pelo `GTA6.exe` da pasta do jogo:** abre sem launcher, com as opções do último início pelo launcher. O registro fica em `x64\GTA6.log`.
+- **Pelo launcher:** nada muda de lugar. Os mods vêm de `mods` ao lado do `GTA6.exe` compilado e de `%LOCALAPPDATA%\vodka\mods`, e os saves ficam em `%LOCALAPPDATA%\larp\data`. Cada início também mantém uma cópia pronta na pasta do jogo: tudo em `x64\`, como nas versões de PC da série. O pequeno `GTA6.exe` que versões anteriores deixavam ao lado do jogo é removido. A pasta `bin` de uma versão anterior vira `x64`. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga.
+- **Pelo `x64\GTA6.exe` da pasta do jogo:** abre sem launcher, com as opções do último início pelo launcher. O registro fica em `x64\GTA6.log`.
   - **Mods:** só os da pasta `Mods` que fica dentro da pasta do jogo, com o VISE em `Mods\VISE`. O que for novo nas pastas do launcher é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações de um mod já copiado precisam ser copiadas à mão.
   - **Saves:** ficam em `%LOCALAPPDATA%\gta6\data`. No primeiro início eles começam com uma cópia dos saves do launcher. Depois disso, o progresso e as configurações dos dois são separados.
   - O cache de shaders é o mesmo do launcher, para não compilar tudo de novo.

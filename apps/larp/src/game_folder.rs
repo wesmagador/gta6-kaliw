@@ -1,6 +1,6 @@
 // Kaliw, 2026-12-29: GPL-3.0-or-later.
-//! What this program has in the title's own folder: a whole copy of itself (`x64`) with a small starter beside the
-//! title, so that the game starts without a launcher too, and the mods of that copy (`Mods`).
+//! What this program has in the title's own folder: a whole copy of itself (`x64`), so that the game
+//! starts without a launcher too (`x64\\GTA6.exe`), and the mods of that copy (`Mods`).
 //!
 //! A start from a launcher keeps the mods folders and the saves launchers know (`mods` beside the program, the folder
 //! of a VODKA installed for the player, `%LOCALAPPDATA%\larp\data`) and renews the copy. Only the copy reads `Mods`,
@@ -27,8 +27,10 @@ const BIN: &str = "bin";
 /// VISE, whole, inside `Mods`.
 const VISE: &str = "VISE";
 const PROGRAM: &str = "GTA6.exe";
-/// Built by `build.rs` from `starter.rs`; it is `GTA6.exe` beside the title.
-const STARTER: &str = "native/GTA6-starter.exe";
+/// Without it a build is not whole, and is not copied.
+const NATIVE: &str = "native/gta6-native.exe";
+/// What the copy started from its folder says.
+const LOG: &str = "GTA6.log";
 /// What was brought into `Mods`, one a line.
 const BROUGHT: &str = "gta6-mods-copiados.txt";
 /// The files of ours in `x64`, one a line: those a newer build no longer has are deleted.
@@ -106,7 +108,7 @@ pub unsafe fn enter(exe: &Path, began: &Began, folders: &[PathBuf]) {
         Err(error) => tracing::warn!(%error, "the online settings are not there"),
     }
     // (On a server the saves and switches are VI:MP's for that game, and a title that starts itself anew has its own arguments.)
-    if copy || server || std::env::var_os("LARP_RELAUNCHED_FROM").is_some() || off("LARP_GAME_COPY") || !own.join(STARTER).is_file() {
+    if copy || server || std::env::var_os("LARP_RELAUNCHED_FROM").is_some() || off("LARP_GAME_COPY") || !own.join(NATIVE).is_file() {
         return;
     }
     if let Err(error) = renamed(&game) {
@@ -116,8 +118,22 @@ pub unsafe fn enter(exe: &Path, began: &Began, folders: &[PathBuf]) {
     match publish(&own, &game, began) {
         Ok(0) => {}
         Ok(n) => tracing::info!(files = n, folder = %game.display(), "copy of the program in the game's folder renewed"),
-        Err(error) => tracing::warn!(%error, folder = %game.display(), "no copy of the program in the game's folder"),
+        Err(error) => return tracing::warn!(%error, folder = %game.display(), "no copy of the program in the game's folder"),
     }
+    if let Err(error) = without_starter(&game) {
+        tracing::warn!(%error, "the old {PROGRAM} beside the title is still there");
+    }
+}
+
+/// Deletes the small `GTA6.exe` that earlier versions had beside the title to start the copy. Another program of that
+/// name, which does not say what ours said, stays.
+fn without_starter(game: &Path) -> io::Result<()> {
+    const SAYS: &[u8] = b", ao lado deste programa, precisa do GTA6.exe completo";
+    let old = game.join(PROGRAM);
+    if !fs::metadata(&old).is_ok_and(|m| m.is_file() && m.len() < 4 << 20) {
+        return Ok(());
+    }
+    if fs::read(&old)?.windows(SAYS.len()).any(|part| part == SAYS) { fs::remove_file(old) } else { Ok(()) }
 }
 
 /// The mods and our copy in the title's folder, which are no files of the title.
@@ -185,7 +201,7 @@ const BUILT_IN: &str = "larp_exit_game.dll";
 
 /// Notes and leftovers of a run or a compiler, which no mod needs, and what the game has itself.
 fn leftover(name: &str) -> bool {
-    ["lock", "vimp.asi", "vimp.ini", BUILT_IN].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
+    ["lock", "vimp.asi", "vimp.ini", "gta6-starter.exe", BUILT_IN].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
 }
 
 /// One name for a mod whether it is on or off (`x.dll.disabled`, `.disabled/x.asi`).
@@ -259,11 +275,16 @@ fn lines<'a>(all: impl IntoIterator<Item = &'a String>) -> String {
 
 /// Copies one file with its time, under its name only once it is whole.
 fn place(from: &Path, to: &Path) -> io::Result<()> {
+    place_as(from, to, |_| Ok(()))
+}
+
+/// The same, with a last `change` to the copy.
+fn place_as(from: &Path, to: &Path, change: fn(&Path) -> io::Result<()>) -> io::Result<()> {
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
     let part = beside(to, "part");
-    let done = fs::copy(from, &part).and_then(|_| {
+    let done = fs::copy(from, &part).and_then(|_| change(&part)).and_then(|()| {
         if let Ok(time) = fs::metadata(from).and_then(|m| m.modified()) {
             // (A read-only file keeps today's, and is copied again next time.)
             let _ = fs::File::options().write(true).open(&part).and_then(|f| f.set_modified(time));
@@ -274,6 +295,23 @@ fn place(from: &Path, to: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&part);
     }
     done
+}
+
+/// Makes a console program one without: Windows opens no console for it. The player opens the copy with a double click;
+/// the build itself stays as it is, for launchers and command lines. (One field of the file's header.)
+fn no_console(program: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = fs::File::options().read(true).write(true).open(program)?;
+    let mut head = Vec::new();
+    (&file).take(4096).read_to_end(&mut head)?;
+    let Some(at) = head.get(0x3C..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { return Ok(()) };
+    // The signature, the file header (20 bytes), and 68 bytes into the next one the kind: 3 is a console's, 2 a window's.
+    let kind = at.saturating_add(4 + 20 + 68);
+    if head.get(at..at.saturating_add(4)) != Some(b"PE\0\0") || head.get(kind..kind.saturating_add(2)) != Some(&[3, 0]) {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(kind as u64))?;
+    file.write_all(&[2, 0])
 }
 
 fn write(to: &Path, text: &str) -> io::Result<()> {
@@ -302,8 +340,7 @@ fn renamed(game: &Path) -> io::Result<()> {
     if old.join(FILES).is_file() && !new.exists() { fs::rename(old, new) } else { Ok(()) }
 }
 
-/// Brings the copy in `game` up to this program's folder. `GTA6.exe` beside the title comes last: it is there only
-/// with everything it starts.
+/// Brings the copy in `game` up to this program's folder.
 fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
     let bin = game.join(HOME);
     let mut all: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -328,7 +365,7 @@ fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
         if if ini { to.exists() } else { unchanged(&from, &to) } {
             continue;
         }
-        place(&from, &to)?;
+        place_as(&from, &to, if file == Path::new(PROGRAM) { no_console } else { |_| Ok(()) })?;
         copied += 1;
     }
     for name in PLAYERS {
@@ -352,11 +389,6 @@ fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
     let start = began.text(own, &bin);
     if fs::read_to_string(bin.join(START)).ok().as_deref() != Some(start.as_str()) {
         write(&bin.join(START), &start)?;
-    }
-    let (from, to) = (own.join(STARTER), game.join(PROGRAM));
-    if !unchanged(&from, &to) {
-        place(&from, &to)?;
-        copied += 1;
     }
     Ok(copied)
 }
@@ -496,6 +528,7 @@ pub unsafe fn alone() -> Option<Vec<OsString>> {
         return None;
     }
     let (me, game) = (std::env::current_exe().ok()?, own_game()?);
+    say_in(&game.join(HOME).join(LOG));
     let title = game.join(TITLE);
     let began = Began::parse(&fs::read_to_string(game.join(HOME).join(START)).unwrap_or_default());
     for (name, value) in &began.switches {
@@ -506,6 +539,26 @@ pub unsafe fn alone() -> Option<Vec<OsString>> {
     }
     Some(command_line(me.into(), title.into(), began.arguments))
 }
+
+/// What this process says from now on goes to `log`: it has no console (`no_console`).
+#[cfg(windows)]
+fn say_in(log: &Path) {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    const OUTPUT_AND_ERRORS: [i32; 2] = [-11, -12];
+    let Ok(file) = fs::File::create(log) else { return };
+    let Ok(second) = file.try_clone() else { return };
+    for (which, file) in OUTPUT_AND_ERRORS.into_iter().zip([file, second]) {
+        // SAFETY: an open file, which is never closed.
+        unsafe { SetStdHandle(which as u32, file.into_raw_handle()) };
+    }
+}
+
+#[cfg(not(windows))]
+fn say_in(_: &Path) {}
 
 fn command_line(me: OsString, title: OsString, arguments: Vec<String>) -> Vec<OsString> {
     let mut line = vec![me, "run".into(), title];
@@ -633,7 +686,7 @@ mod tests {
     fn the_copy_follows_the_build_and_keeps_what_is_the_players() {
         let at = Folder::new("copy");
         for (name, text) in [
-            ("GTA6.exe", "one"), (STARTER, "starter"), ("GTA6.pdb", "x"), ("native/a.exe", "a"), ("native/last.log", "x"),
+            ("GTA6.exe", "one"), ("native/GTA6-starter.exe", "old"), ("GTA6.pdb", "x"), ("native/a.exe", "a"), ("native/last.log", "x"),
             ("mfg/ui.ini", "default"), ("bindings.ini", "keys"), ("deps/x.dll", "x"),
         ] {
             at.put(&format!("own/{name}"), text);
@@ -641,8 +694,8 @@ mod tests {
         at.put(&format!("game/{TITLE}"), "title");
         let (own, game) = (at.0.join("own"), at.0.join("game"));
         let began = Began::default();
-        assert_eq!(publish(&own, &game, &began).unwrap(), 5);
-        assert_eq!(at.read("game/GTA6.exe").as_deref(), Some("starter"));
+        assert_eq!(publish(&own, &game, &began).unwrap(), 3);
+        assert!(!game.join(PROGRAM).exists() && !game.join("x64/native/GTA6-starter.exe").exists());
         assert_eq!(at.read("game/x64/GTA6.exe").as_deref(), Some("one"));
         assert!(!game.join("x64/deps").exists() && !game.join("x64/GTA6.pdb").exists() && !game.join("x64/native/last.log").exists());
         assert_eq!(publish(&own, &game, &began).unwrap(), 0);
@@ -655,6 +708,42 @@ mod tests {
         assert_eq!(at.read("game/x64/bindings.ini").as_deref(), Some("mine"));
         assert_eq!(at.read("game/x64/mfg/ui.ini").as_deref(), Some("mine"));
         assert!(!game.join("x64/native/a.exe").exists());
+    }
+
+    #[test]
+    fn only_our_old_starter_leaves_the_titles_folder() {
+        let at = Folder::new("starter");
+        let game = at.0.join("game");
+        without_starter(&game).unwrap();
+        at.put("game/GTA6.exe", "another program");
+        without_starter(&game).unwrap();
+        assert!(game.join(PROGRAM).exists());
+        at.put("game/GTA6.exe", "x A pasta x64, ao lado deste programa, precisa do GTA6.exe completo. x");
+        without_starter(&game).unwrap();
+        assert!(!game.join(PROGRAM).exists());
+    }
+
+    #[test]
+    fn the_copy_opens_no_console_and_the_build_stays() {
+        let at = Folder::new("console");
+        let mut program = vec![0u8; 0x200];
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        program[0x80 + 92] = 3;
+        fs::create_dir_all(at.0.join("own")).unwrap();
+        fs::write(at.0.join("own/GTA6.exe"), &program).unwrap();
+        let (own, game) = (at.0.join("own"), at.0.join("game"));
+        assert_eq!(publish(&own, &game, &Began::default()).unwrap(), 1);
+        assert_eq!(fs::read(own.join(PROGRAM)).unwrap(), program);
+        program[0x80 + 92] = 2;
+        assert_eq!(fs::read(game.join("x64/GTA6.exe")).unwrap(), program);
+        assert_eq!(publish(&own, &game, &Began::default()).unwrap(), 0);
+        // What is no program is left alone.
+        for text in ["", "MZ", "another file, which is longer than the place where a program says where its header is"] {
+            at.put("other", text);
+            no_console(&at.0.join("other")).unwrap();
+            assert_eq!(at.read("other").as_deref(), Some(text));
+        }
     }
 
     #[test]

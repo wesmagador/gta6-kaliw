@@ -10,6 +10,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
@@ -285,6 +286,8 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
         child.env("KALIW_VISE", proxy);
     }
     child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // (The copy in the title's folder has no console, and Windows would open one for this.)
+    child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     child
 }
 

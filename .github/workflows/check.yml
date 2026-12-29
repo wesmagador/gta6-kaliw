@@ -86,7 +86,7 @@ jobs:
       - name: Check the programs beside the executable
         run: |
           $release = Join-Path $PWD 'target\release'
-          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'native\GTA6-starter.exe', 'vimp\vimp.exe', 'vimp\gta6-online.dll') +
+          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'vimp\vimp.exe', 'vimp\gta6-online.dll') +
               @('gta6-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
@@ -116,6 +116,7 @@ jobs:
           New-Item -ItemType Directory -Force "$game\bin" | Out-Null
           Set-Content "$game\bin\gta6-arquivos.txt" 'GTA6.exe'
           Set-Content "$game\bin\bindings.ini" 'mine'
+          Set-Content "$game\GTA6.exe" 'A pasta x64, ao lado deste programa, precisa do GTA6.exe completo.'
           $ErrorActionPreference = 'Continue'
           # (The native renderer would say in a window that this is no title.)
           $env:LARP_TRANSLATING_RENDERER = '1'
@@ -123,19 +124,23 @@ jobs:
           $env:LARP_TRANSLATING_RENDERER = $null
           $ErrorActionPreference = 'Stop'
           $home6 = "$game\x64"
-          $wanted = "$game\GTA6.exe", "$game\Mods\fixture.dll.disabled", "$home6\GTA6.exe", "$home6\native\hustler.exe", "$home6\vimp\vimp.exe", "$home6\vimp\gta6-online.dll", "$home6\D3D12\D3D12Core.dll", "$home6\gta6-inicio.txt"
+          $wanted = "$game\Mods\fixture.dll.disabled", "$home6\GTA6.exe", "$home6\native\hustler.exe", "$home6\vimp\vimp.exe", "$home6\vimp\gta6-online.dll", "$home6\D3D12\D3D12Core.dll", "$home6\gta6-inicio.txt"
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
           Get-Content "$home6\gta6-inicio.txt"
+          if (Test-Path "$game\GTA6.exe") { throw 'The old starter is still beside the title.' }
           if (Test-Path "$game\bin") { throw 'The old folder is still there.' }
           if ((Get-Content "$home6\bindings.ini") -ne 'mine') { throw 'The player''s bindings were lost.' }
           # A launcher's start keeps its own folders.
           if (Test-Path "$env:LOCALAPPDATA\gta6") { throw 'A launcher start made the copy''s folders.' }
           if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
+          # (2: a window's program, which opens no console.)
+          $head = [IO.File]::ReadAllBytes("$home6\GTA6.exe")
+          if ($head[[BitConverter]::ToInt32($head, 0x3C) + 92] -ne 2) { throw 'The copy opens a console.' }
           # From there, without arguments, it begins the same run.
           $env:LARP_CACHE_DIR = $null
           # (Not -Wait: that waits for the window of the copy it starts, too.)
-          Start-Process "$game\GTA6.exe"
+          Start-Process "$home6\GTA6.exe"
           foreach ($second in 1..60) {
             Start-Sleep 1
             $said = Get-Content "$home6\GTA6.log" -Raw -ErrorAction SilentlyContinue

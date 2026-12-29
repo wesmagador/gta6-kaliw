@@ -43,7 +43,6 @@ fn main() {
     ensure_runtimes();
     stage_setup_tool();
     vimp();
-    starter();
     native_renderer();
     build_id();
 }
@@ -565,46 +564,6 @@ fn native_renderer() {
             "cargo:warning=GTAKaliw: the native renderer was not built ({why}). Everything else works. To see it all, run `cargo build --release --locked --target {TARGET}` in {}",
             source.display()
         );
-    }
-}
-
-/// `GTA6.exe` for the title's own folder (`starter.rs`, `src/game_folder.rs`), in `native` until the game starts.
-/// Compiled here and alone: no other program of this build has the C++ library inside.
-fn starter() {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("starter.rs");
-    println!("cargo:rerun-if-changed={}", source.display());
-    if !cfg!(windows)
-        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
-        || std::env::var("PROFILE").as_deref() != Ok("release")
-    {
-        return;
-    }
-    let (Some(bin), Some(out)) = (profile_dir(), std::env::var_os("OUT_DIR").map(PathBuf::from)) else {
-        return;
-    };
-    let made = out.join("GTA6-starter.exe");
-    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    rustc
-        .current_dir(&out)
-        .args(["--edition", "2024", "--crate-name", "gta6_starter", "--crate-type", "bin"])
-        .args(["-C", "opt-level=z", "-C", "panic=abort", "-C", "strip=symbols", "-C", "target-feature=+crt-static"])
-        .arg("--target")
-        .arg(std::env::var_os("TARGET").unwrap_or_default());
-    let icon = out.join("gtakaliw.res");
-    if icon.is_file() {
-        rustc.arg("-C").arg(format!("link-arg={}", icon.display()));
-    }
-    let done = rustc.arg("-o").arg(&made).arg(&source).output().and_then(|out| {
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            return Err(std::io::Error::other(said.lines().find(|l| l.starts_with("error")).unwrap_or("rustc failed").to_owned()));
-        }
-        // (Not beside GTA6.exe, where a launcher may look for the program to start.)
-        std::fs::create_dir_all(bin.join("native"))?;
-        std::fs::copy(&made, bin.join("native").join("GTA6-starter.exe"))
-    });
-    if let Err(why) = done {
-        println!("cargo:warning=GTAKaliw: no GTA6.exe for the game's own folder ({why}). Starting it from a launcher works.");
     }
 }
 
