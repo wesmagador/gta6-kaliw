@@ -24,6 +24,7 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 
+use larp_hle::vimp;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -289,6 +290,12 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let no_client = vimp::stays_out();
+    // SAFETY: the start's first thread, before any mod is loaded.
+    unsafe { vimp::no_menu_key() };
+    if no_client {
+        tracing::info!("VI:MP stays out: no server was chosen (Online)");
+    }
     let vise = load_vise();
     let roots = mod_dirs();
     larp_hle::settings::configure_mods(roots.clone(), vise);
@@ -300,10 +307,18 @@ pub fn load_mods() {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| !(vimp::is_client(p) && no_client))
                 .collect()
         })
         .collect();
-    load_folders(folders, load_library, |event| match event {
+    load_folders(folders, |path| {
+        load_library(path)?;
+        // (Before it looks for the plugins beside it.)
+        if no_client && ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
+            tracing::warn!(host = %path.display(), "this plugin host loads vimp.asi without a server");
+        }
+        Ok(())
+    }, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");

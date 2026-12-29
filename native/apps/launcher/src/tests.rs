@@ -132,7 +132,7 @@ fn interrupted_update_and_stale_or_partial_generations() {
     let id = "0123456789abcdef0123456789abcdef";
     let generation = dir.0.join(id);
     fs::create_dir(&generation).unwrap();
-    for name in ["larp.exe", "hustler_game.dll", "render.pack"] {
+    for name in [NAME, "hustler_game.dll", "render.pack"] {
         fs::write(generation.join(name), b"test").unwrap();
     }
     let digest = output_hash(&generation).unwrap();
@@ -150,15 +150,21 @@ fn interrupted_update_and_stale_or_partial_generations() {
 }
 
 #[test]
+fn the_opening_videos_play_only_when_kaliw_says_so() {
+    assert!(!skips_intro(true, Some("0")));
+    assert!(skips_intro(true, Some("1")) && skips_intro(true, None) && skips_intro(false, Some("0")));
+}
+
+#[test]
 fn a_new_generation_takes_the_place_of_the_last_one() {
     let dir = Folder::new("place");
     let root = &dir.0;
     let id = |n: u32| format!("{n:032x}");
     let make = |n: u32| {
         fs::create_dir(root.join(id(n))).unwrap();
-        fs::write(root.join(id(n)).join("larp.exe"), n.to_string()).unwrap();
+        fs::write(root.join(id(n)).join(NAME), n.to_string()).unwrap();
     };
-    let program = |name: &str| fs::read_to_string(root.join(name).join("larp.exe")).unwrap();
+    let program = |name: &str| fs::read_to_string(root.join(name).join(NAME)).unwrap();
     assert_eq!(last(root), None);
     make(1);
     assert_eq!(settle(root, last(root), id(1)), id(1), "the first one stays where it is");
@@ -189,7 +195,8 @@ fn the_last_pack_is_taken_over_only_if_it_is_whole() {
         fs::create_dir(folder).unwrap();
     }
     assert!(!inherit(root, &new), "there is none yet");
-    for name in ["larp.exe", "hustler_game.dll", "render.pack", "render.pack.txt"] {
+    // (Under the name the program had before.)
+    for name in [BEFORE, "hustler_game.dll", "render.pack", "render.pack.txt"] {
         fs::write(old.join(name), name).unwrap();
     }
     publish(root, &id(1), "key", &output_hash(&old).unwrap()).unwrap();

@@ -1,0 +1,48 @@
+// Kaliw, 2026-12-29: GPL-3.0-or-later.
+//! "Configurações Avançadas", "Mods" and "Online" in the game's own pause menu. They open the pages of the F10 menu ([`crate::panels`]).
+//!
+//! The entries are Kaliw's (`crates/larp-hle/src/pause_sidebar.rs`), the same file as in its normal renderer. This is what it asks for here.
+#[path = "../../../../crates/larp-hle/src/pause_sidebar.rs"]
+mod pause_sidebar;
+
+mod pause_host {
+    use crate::panels;
+
+    /// Mods are done with their first look at the menu. (Nobody pauses before the world is there.)
+    pub(super) fn ready() -> bool {
+        crate::render::frames::world_drawn()
+    }
+
+    pub(super) fn f10_open() -> bool {
+        panels::open()
+    }
+
+    pub(super) fn open_settings() {
+        panels::open_at("");
+    }
+
+    pub(super) fn open_mods() {
+        panels::open_at("Mods");
+    }
+
+    pub(super) fn open_online() {
+        panels::open_at("Online");
+    }
+
+    pub(super) const MODS_RUN_BEFORE: bool = true;
+}
+
+/// # Safety
+/// `base` is where the program of [`crate::title::BUILD`] is mapped, and nothing of it runs yet.
+pub(crate) unsafe fn install(base: usize) {
+    // (Without Kaliw there are no such pages.)
+    if std::env::var_os("KALIW_EXE").is_some_and(|exe| !exe.is_empty()) {
+        pause_sidebar::install_for(crate::title::BUILD, base);
+    }
+}
+
+/// What a frame's input is, as the game gets it: it confirms, it goes back or belongs to a panel, it opens the pause menu.
+pub(crate) fn pressed(confirms: bool, not_for_it: bool, pauses: bool) {
+    pause_sidebar::maybe_chain(pauses);
+    pause_sidebar::sample_confirmation(confirms, not_for_it);
+}

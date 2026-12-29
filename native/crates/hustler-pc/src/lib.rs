@@ -18,6 +18,7 @@ pub mod d3d;
 pub mod engine;
 pub mod mods;
 pub mod panels;
+mod pause;
 pub mod render;
 pub mod scale;
 pub mod scene;

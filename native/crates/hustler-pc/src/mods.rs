@@ -15,6 +15,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+#[path = "../../../../crates/larp-hle/src/vimp.rs"]
+mod vimp;
+
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
@@ -168,6 +171,12 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let no_client = vimp::stays_out();
+    // SAFETY: the start's first thread, before any mod is loaded.
+    unsafe { vimp::no_menu_key() };
+    if no_client {
+        tracing::info!("VI:MP stays out: no server was chosen (Online)");
+    }
     if let Some(proxy) = std::env::var_os("KALIW_VISE").filter(|v| !v.is_empty()).map(PathBuf::from) {
         match load_library(&proxy) {
             Ok(()) => tracing::info!(path = %proxy.display(), "VISE loaded"),
@@ -183,13 +192,21 @@ pub fn load_mods() {
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .filter(|p| !is_files_mod(p))
+                .filter(|p| !(vimp::is_client(p) && no_client))
                 .collect()
         })
         .collect();
     if let Some(folder) = replaced_files() {
         tracing::info!(mod_name = "vicerpf_mods", folder = %folder.display(), "mod's files are used by the program itself");
     }
-    load_folders(folders, load_library, |event| match event {
+    load_folders(folders, |path| {
+        load_library(path)?;
+        // (Before it looks for the plugins beside it.)
+        if no_client && ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
+            tracing::warn!(host = %path.display(), "this plugin host loads vimp.asi without a server");
+        }
+        Ok(())
+    }, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");

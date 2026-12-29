@@ -94,6 +94,18 @@ pub fn open() -> bool {
     OPEN.load(Relaxed)
 }
 
+/// The page the menu begins with when it is opened from elsewhere; empty: the first.
+static BEGINS_AT: Mutex<&str> = Mutex::new("");
+
+/// Opens the menu at a page, from the game's own pause menu.
+pub(crate) fn open_at(page: &'static str) {
+    if THREAD.get().is_some() && !OPEN.load(Relaxed) {
+        *lock(&BEGINS_AT) = page;
+        OPEN.store(true, Relaxed);
+        tell(Event::Changed);
+    }
+}
+
 /// What lies over a picture of this size.
 pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     let picture = u64::from(size[0]) << 32 | u64::from(size[1]);
@@ -390,6 +402,7 @@ impl Panels {
         if open() && self.menu.is_none() {
             self.kaliw = Kaliw::open();
             let mut menu = Menu::new(leaves(self.kaliw.as_ref()));
+            menu.begins_at(std::mem::take(&mut *lock(&BEGINS_AT)));
             if let Some(first) = settings::trouble().or_else(|| mnk::trouble().into_iter().next()) {
                 menu.tells(first);
             }

@@ -76,7 +76,7 @@ pub(super) const GONE: &[&str] = &[
     // (What its menu did at once to many options, each of which stands in the file by itself.)
     "quality_preset",
     "rt_preset",
-    // (Its alerts are its own renderer's. The others Kaliw gives at the start, as variables; here the introduction is always left out.)
+    // (Its alerts are its own renderer's. The others Kaliw gives at the start, as variables.)
     "perf_alerts",
     "vsync",
     "allow_tearing",
@@ -84,7 +84,6 @@ pub(super) const GONE: &[&str] = &[
     "stream_budget",
     // (A variable as well: `crate::wide` has it.)
     "ultrawide",
-    "skip_intro",
 ];
 
 /// What the player should know of a key that is no option here.

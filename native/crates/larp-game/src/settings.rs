@@ -83,6 +83,8 @@ pub enum Target {
     HdrPaperWhite,
     /// This renderer itself: 0 the next start is Kaliw's normal renderer's, 1 this one's.
     NativeRenderer,
+    /// The opening videos at the next start: 0 they play, 1 they are left out. Kaliw does it.
+    SkipIntro,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -124,6 +126,7 @@ impl Target {
             Target::ScreenEffect(effect) => Some(if effect.by_default() { "on" } else { "off" }),
             Target::DisplayMode => Some("borderless"),
             Target::FramePacing | Target::NativeRenderer => Some("on"),
+            Target::SkipIntro => Some("the launcher's"),
             Target::VSync | Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
@@ -155,6 +158,7 @@ impl Target {
             | Target::VSync
             | Target::FramePacing
             | Target::NativeRenderer
+            | Target::SkipIntro
             | Target::Hdr
             | Target::HdrPaperWhite
             | Target::CrowdDensity
@@ -502,6 +506,17 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::NativeRenderer,
         choices: SWITCH,
         when: When::Start("another program draws"),
+        env: None,
+    },
+    Setting {
+        // (Kaliw's too: it reads the file before it starts the game.)
+        key: "skip_intro",
+        page: Page::Picture,
+        label: "Skip intro",
+        about: "Goes past the opening videos to the start screen.",
+        target: Target::SkipIntro,
+        choices: SWITCH,
+        when: When::Start("the videos play before anything else"),
         env: None,
     },
     Setting {

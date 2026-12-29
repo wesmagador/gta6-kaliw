@@ -55,7 +55,7 @@ pub(super) const EXTRA: &[Setting] = &[
 ];
 
 /// The title's own argument for [`EXTRA`]'s `skip_intro`. It reads `argv[1]` alone.
-const SKIP_INTRO: &str = "-skipToIIS";
+pub const SKIP_INTRO: &str = "-skipToIIS";
 
 /// One option a variable carries: how a value reads, and what to set for on and for off (`None`: remove it).
 struct Variable {

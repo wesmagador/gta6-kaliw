@@ -319,11 +319,11 @@ mod tests {
 
     #[test]
     fn a_setting_changes_its_own_line() {
-        let (dir, mut online) = with("fields", "; VI:MP\r\n[vimp]\r\nname=Alex\r\ntag_range=150 ; metres\r\nmenu_key=F1\r\n", "official");
+        let (dir, mut online) = with("fields", "; VI:MP\r\n[vimp]\r\nname=Alex\r\ntag_range=150 ; metres\r\nchat_key=F1\r\n", "official");
         let now = Instant::now();
         assert!(online.set(&format!("{FIELD}tag_range"), 0).unwrap().is_ok());
         let there = || std::fs::read_to_string(dir.join("vimp.ini")).unwrap();
-        assert_eq!(there(), "; VI:MP\r\n[vimp]\r\nname=Alex\r\ntag_range=0 ; metres\r\nmenu_key=F1\r\n");
+        assert_eq!(there(), "; VI:MP\r\n[vimp]\r\nname=Alex\r\ntag_range=0 ; metres\r\nchat_key=F1\r\n");
         let players = fields::SETTINGS.iter().find(|f| f.key == "players_key").unwrap();
         let f1 = players.choices().iter().position(|c| c.0 == "F1").unwrap();
         assert!(online.set(&format!("{FIELD}players_key"), f1).unwrap().is_err(), "another has that key");

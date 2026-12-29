@@ -55,6 +55,8 @@ pub struct Host {
     pub held_out: fn() -> bool,
     /// The pads of a frame on their way to the game, and whether its window is in front: buttons that mean something else are taken out.
     pub shortcuts: fn(&mut pad::PadState, bool),
+    /// What the player does in this frame, by pad, key or mouse: they confirm; they go back, or it is not the game's; they open the pause menu.
+    pub pressed: fn(bool, bool, bool),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -66,6 +68,18 @@ fn held_out() -> bool {
 fn shortcuts(pad: &mut pad::PadState, focused: bool) {
     if let Some(host) = HOST.get() {
         (host.shortcuts)(pad, focused);
+    }
+}
+
+/// The frame's input as the game gets it; `out`: a panel of ours has it.
+fn pressed(pad: &pad::PadState, keys: keys::Keys, out: bool) {
+    const ENTER: u8 = 0x0d;
+    const ESCAPE: u8 = 0x1b;
+    const P: u8 = 0x50;
+    if let Some(host) = HOST.get() {
+        let button = |of: u32| pad.buttons & of != 0;
+        let back = button(pad::B | pad::MENU) || keys.has(ESCAPE);
+        (host.pressed)(button(pad::A) || keys.has(ENTER), out || back, button(pad::MENU) || keys.has(ESCAPE) || keys.has(P));
     }
 }
 

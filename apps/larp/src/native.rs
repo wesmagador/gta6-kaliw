@@ -70,6 +70,8 @@ pub struct Run<'a> {
     pub console: &'static str,
     pub stream_budget: Option<u64>,
     pub settings: &'a Path,
+    /// Past the opening videos.
+    pub skip_intro: bool,
 }
 
 /// Why this PC does not run it, in the player's words.
@@ -253,7 +255,8 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, nvidia: bool) -> 
     child
         .env("LARP_DATA_DIR", &cfg.data_dir)
         .env("VODKA_NATIVE_ROOT", cfg.cache_dir.join("native"))
-        .env("LARP_CONSOLE", run.console);
+        .env("LARP_CONSOLE", run.console)
+        .env("KALIW_SKIP_INTRO", if run.skip_intro { "1" } else { "0" });
     if let Some(mb) = run.stream_budget {
         child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
     }
@@ -616,7 +619,7 @@ mod tests {
         std::fs::write(&settings, "[picture]\nresolution = 2560x1440\n").unwrap();
         let cfg = larp_core::Config { data_dir: dir.join("data"), cache_dir: dir.join("cache"), ..Default::default() };
         let exe = dir.join("game").join("game.exe");
-        let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings };
+        let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings, skip_intro: false };
         let child = command(Path::new("starter"), &run, &cfg, true);
         let args: Vec<_> = child.get_args().collect();
         assert_eq!(args, ["play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);
@@ -624,6 +627,7 @@ mod tests {
         let has = |name: &str| envs[std::ffi::OsStr::new(name)].unwrap().to_owned();
         assert_eq!(has("LARP_DATA_DIR"), dir.join("data"));
         assert_eq!(has("VODKA_NATIVE_ROOT"), dir.join("cache").join("native"));
+        assert_eq!(has("KALIW_SKIP_INTRO"), "0");
         assert_eq!((has("LARP_CONSOLE"), has("LARP_STREAM_BUDGET_MB")), ("series-x".into(), "4096".into()));
         if std::env::var_os("LARP_RESOLUTION").is_none() {
             assert_eq!(has("LARP_RESOLUTION"), "2560x1440");

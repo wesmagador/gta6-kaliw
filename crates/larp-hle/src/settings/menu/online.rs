@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn two_actions_never_share_a_key() {
-        let (dir, mut panel) = with_ini("keys", "[vimp]\nmenu_key=F1\n");
+        let (dir, mut panel) = with_ini("keys", "[vimp]\nchat_key=F1\n");
         let now = Instant::now();
         panel.action(Action::Tab(2), now).unwrap();
         let row = fields::SETTINGS.iter().position(|f| f.key == "players_key").unwrap();

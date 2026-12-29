@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
+// What it needs of the program around it: the native renderer compiles this file too
+// (`native/crates/hustler-pc/src/pause.rs`).
+use super::pause_host as host;
+
 /// Retail build `1.0.2.1` (`game_scarlett_master.exe`).
 pub const BUILD_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -182,14 +186,16 @@ pub fn install_for(hash: &str, base: usize) {
             std::slice::from_raw_parts((base + CALL_DICT_LOOKUP_RVA) as *const u8, 5),
         )
     };
-    if enter_slot != base + EXP_PAGE_HOST_ENTER {
+    // In the native renderer mods run before this, so one may have its own there already.
+    // It is chained like one that comes later.
+    if !host::MODS_RUN_BEFORE && enter_slot != base + EXP_PAGE_HOST_ENTER {
         tracing::warn!(
             slot = format_args!("{enter_slot:#x}"),
             "pause sidebar: unexpected page-host-enter slot, skipping"
         );
         return;
     }
-    if sel_slot != base + EXP_SELECTABLE {
+    if !host::MODS_RUN_BEFORE && sel_slot != base + EXP_SELECTABLE {
         tracing::warn!(
             slot = format_args!("{sel_slot:#x}"),
             "pause sidebar: unexpected selectable slot, skipping"
@@ -237,7 +243,7 @@ pub(crate) fn maybe_chain(pause_trigger: bool) {
     if !ARMED.load(Ordering::Relaxed) || CHAIN_STATE.load(Ordering::Acquire) == 2 {
         return;
     }
-    if !crate::settings::has_applied() {
+    if !host::ready() {
         return;
     }
     let since = *FIRST_APPLIED.get_or_init(Instant::now);
@@ -430,7 +436,7 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
     let mods = id != 0 && id == MODS_ACCEPT.load(Ordering::Acquire);
     let online = id != 0 && id == ONLINE_ACCEPT.load(Ordering::Acquire);
     let advanced = id != 0 && id == KALIW_ACCEPT.load(Ordering::Acquire);
-    let captured = crate::modules::gameinput::f10_open();
+    let captured = host::f10_open();
     if base != 0 && (mods || online || advanced || captured)
         && unsafe { is_accept_message(base, message) }
     {
@@ -441,11 +447,11 @@ unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_v
         // native sidebar finish navigation when no fresh press was consumed.
         if CONFIRM.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) {
             if mods {
-                crate::settings::open_mods_from_pause();
+                host::open_mods();
             } else if online {
-                crate::settings::open_online_from_pause();
+                host::open_online();
             } else {
-                crate::settings::open_from_pause();
+                host::open_settings();
             }
             return 1;
         }

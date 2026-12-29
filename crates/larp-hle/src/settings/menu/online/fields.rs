@@ -80,8 +80,6 @@ pub(super) const SETTINGS: &[Field] = &[
         &[("Enter", "Enter"), ("T", "T"), ("Y", "Y"), ("U", "U")]),
     key("players_key", "Tecla da lista de jogadores", "Mostra ou oculta a lista de jogadores durante a partida.", "F3",
         &[("F3", "F3"), ("F1", "F1"), ("F12", "F12"), ("P", "P")]),
-    key("menu_key", "Tecla do menu do VI:MP", "Abre o menu do próprio VI:MP, com os ajustes avançados.", "F2",
-        &[("F2", "F2"), ("F1", "F1"), ("F12", "F12")]),
     switch("disable_phone", "Desativar o celular do jogo", "Impede que o celular do modo história abra durante a partida online."),
     switch("world_sync", "Hora e clima do servidor", "Usa a mesma hora e o mesmo clima para todos os jogadores do servidor."),
 ];

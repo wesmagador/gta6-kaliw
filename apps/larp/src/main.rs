@@ -451,7 +451,8 @@ fn main() -> Result<()> {
                     Console::SeriesX => "series-x",
                     Console::SeriesS => "series-s",
                 };
-                if native::play(&native::Run { exe: &exe, console, stream_budget, settings: &settings_ini(&exe) }) {
+                let skip_intro = title_args.iter().any(|arg| arg == larp_hle::settings::startup::SKIP_INTRO);
+                if native::play(&native::Run { exe: &exe, console, stream_budget, settings: &settings_ini(&exe), skip_intro }) {
                     return Ok(());
                 }
             }

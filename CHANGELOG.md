@@ -13,6 +13,10 @@
 - With the Achievements mod the native renderer closed right as the game began (0xc0000005 in `Achievements.dll`). The mod looks for the game by the libraries it asks for, did not find it, and took one of the title's small libraries for it. The program in memory now names the original's libraries, and those small libraries no longer have the name the game has in the normal renderer.
 - [SumoNoir](https://github.com/Sumo1433)'s Achievements mod gets the player's achievements in the native renderer. That renderer never begins the console's online service, through whose requests the mod learns of them, so the game's list is now told to the mod directly. Nothing is sent over the network.
 - An update of Kaliw no longer translates the game's 26,000 programs for the native renderer again, about ten minutes in a measured start. The last pack is taken over when the game, the card and the translator are the same. Pairs of programs drawn since then are added to it.
+- "Configurações Avançadas", "Mods" and "Online" are in the pause menu of the native renderer too. They open its F10 menu at that page.
+- The native renderer always left the opening videos out. Now they play as in the normal one. `skip_intro = on` leaves them out, also on the native F10 menu.
+- VI:MP's own server menu (F2) and its badge are gone from the story. Its client is loaded only when the game starts on a server, which Kaliw's Online page does, and its menu has no key there. `KALIW_VIMP_MENU=1` brings them back.
+- The game's program in the native renderer is `gtakaliw.exe` instead of `larp.exe`. Windows still showed the old name's empty icon. As Windows keeps compiled pipelines by the program's path, they are all compiled once more, about 19 minutes in a measured start. Translated programs are kept.
 - None of this has been tried in the game yet.
 
 ## GTAKaliw - DLSS model K by default

@@ -92,6 +92,11 @@ impl Menu {
         Menu { leaves, leaf: 0, places, changed: None, listening: false, said: None }
     }
 
+    /// The page it begins with; one that is not there: the first.
+    pub(super) fn begins_at(&mut self, page: &str) {
+        self.leaf = self.leaves.iter().position(|leaf| leaf.name == page).unwrap_or(0);
+    }
+
     /// The settings as they are by now. The player stays where they are.
     pub(super) fn renew(&mut self, leaves: Vec<Leaf>) {
         // (A list that comes from elsewhere has them in another order now and then.)

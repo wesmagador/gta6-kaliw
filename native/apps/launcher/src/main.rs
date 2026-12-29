@@ -83,6 +83,13 @@ fn is_size(text: &str) -> bool {
 /// (VODKA's launcher does not, and the game runs without any there.)
 const MODS: &str = "KALIW_MODS_DIRS";
 
+/// Kaliw says here whether the player goes past the opening videos: `0` plays them. Without a word they are left out, as upstream does.
+const INTRO: &str = "KALIW_SKIP_INTRO";
+
+fn skips_intro(hosted: bool, told: Option<&str>) -> bool {
+    !hosted || told != Some("0")
+}
+
 fn with_mods(hosted: bool, check: bool, folders: Option<&OsStr>) -> bool {
     hosted && !check && folders.is_some_and(|f| !f.is_empty())
 }
@@ -139,9 +146,15 @@ fn lock(root: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Kaliw, 2026-12-29: what the game's PC program is called, which is what Windows shows the player.
+const NAME: &str = "gtakaliw.exe";
+/// ... and what it was called before. Its generation still has a pack worth taking over ([`inherit`]).
+const BEFORE: &str = "larp.exe";
+
 fn output_hash(dir: &Path) -> Result<String> {
+    let program = if dir.join(NAME).is_file() { NAME } else { BEFORE };
     digest(
-        &["larp.exe", "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
+        &[program, "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
         b"vodka-native-v1",
     )
 }
@@ -319,10 +332,12 @@ impl Session {
     }
 
     fn runtime(&self, dir: &Path, check: bool) -> Command {
-        let mut cmd = child(&dir.join("larp.exe"), &self.root, self.hosted);
+        let mut cmd = child(&dir.join(NAME), &self.root, self.hosted);
         cmd.env("LARP_GAME_DIR", &self.game)
-            .env("LARP_CACHE_DIR", self.root.join("cache"))
-            .arg("-skipToIIS");
+            .env("LARP_CACHE_DIR", self.root.join("cache"));
+        if skips_intro(self.hosted, env::var(INTRO).ok().as_deref()) {
+            cmd.arg("-skipToIIS");
+        }
         // (With them, a `LARP_NO_MODS` of the player's own stays.)
         if !with_mods(self.hosted, check, env::var_os(MODS).as_deref()) {
             cmd.env("LARP_NO_MODS", "1");
@@ -401,7 +416,7 @@ impl Session {
             .tool("hustler.exe")
             .arg("pc-program")
             .arg(self.game.join(PROGRAM))
-            .arg(dir.join("larp.exe"))
+            .arg(dir.join(NAME))
             .arg("d137"))?;
         fs::copy(
             self.bin.join("hustler_game.dll"),

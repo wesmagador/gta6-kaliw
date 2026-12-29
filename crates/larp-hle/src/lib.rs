@@ -16,6 +16,14 @@ mod host;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+mod pause_host {
+    pub(crate) use crate::modules::gameinput::f10_open;
+    pub(crate) use crate::settings::{
+        has_applied as ready, open_from_pause as open_settings, open_mods_from_pause as open_mods,
+        open_online_from_pause as open_online,
+    };
+    pub(crate) const MODS_RUN_BEFORE: bool = false;
+}
 pub mod pause_sidebar;
 pub mod population;
 mod registry;
@@ -26,6 +34,7 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod vimp;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
