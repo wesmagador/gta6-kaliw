@@ -86,7 +86,7 @@ jobs:
       - name: Check the programs beside the executable
         run: |
           $release = Join-Path $PWD 'target\release'
-          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'native\GTA6-starter.exe', 'vimp\vimp.exe', 'vimp\vimp.asi') +
+          $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'native\GTA6-starter.exe', 'vimp\vimp.exe', 'vimp\gta6-online.dll') +
               @('gta6-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
@@ -102,7 +102,11 @@ jobs:
         run: |
           $release = Join-Path $PWD 'target\release'
           $game = Join-Path $env:RUNNER_TEMP 'a game'
-          $env:LARP_DATA_DIR = Join-Path $env:RUNNER_TEMP 'saves'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'local'
+          $old, $new = "$env:LOCALAPPDATA\larp\data\fixture\saves", "$env:LOCALAPPDATA\gta6\data\fixture\saves"
+          New-Item -ItemType Directory -Force $old, "$env:LOCALAPPDATA\vodka\mods" | Out-Null
+          Set-Content "$old\one" 'progress'
+          Set-Content "$env:LOCALAPPDATA\vodka\mods\vimp.ini" 'mine'
           $env:LARP_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'cache'
           New-Item -ItemType Directory -Force $game, "$release\mods" | Out-Null
           # No title: the program stops there, after what it does before.
@@ -111,10 +115,13 @@ jobs:
           $ErrorActionPreference = 'Continue'
           & "$release\GTA6.exe" run "$game\game_scarlett_master.exe" --console series-x --execute 2>&1 | Out-String | Write-Host
           $ErrorActionPreference = 'Stop'
-          $wanted = 'GTA6.exe', 'Mods\fixture.dll.disabled', 'Mods\vimp.ini', 'bin\GTA6.exe', 'bin\native\hustler.exe', 'bin\vimp\vimp.exe', 'bin\D3D12\D3D12Core.dll', 'bin\gta6-inicio.txt'
+          $wanted = 'GTA6.exe', 'Mods\fixture.dll.disabled', 'bin\GTA6.exe', 'bin\native\hustler.exe', 'bin\vimp\vimp.exe', 'bin\vimp\gta6-online.dll', 'bin\D3D12\D3D12Core.dll', 'bin\gta6-inicio.txt'
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $game $_) -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
           Get-Content "$game\bin\gta6-inicio.txt"
+          # A launcher's start keeps its own folders.
+          if (Test-Path "$env:LOCALAPPDATA\gta6") { throw 'A launcher start made the copy''s folders.' }
+          if (Test-Path "$game\Mods\vimp.ini") { throw 'The online settings are among the mods.' }
           # From there, without arguments, it begins the same run.
           $env:LARP_CACHE_DIR = $null
           Start-Process "$game\GTA6.exe" -Wait
@@ -123,3 +130,24 @@ jobs:
           Write-Host $said
           if ($said -notmatch 'game_scarlett_master|GTAKaliw build') { throw 'The copy did not start.' }
           if ($said -match 'Usage:') { throw 'The copy does not know what to start.' }
+          # It has saves of its own, which begin with the launcher's, and its own online settings.
+          if (-not (Test-Path "$new\one") -or -not (Test-Path "$old\one")) { throw 'The saves were not copied.' }
+          if ((Get-Content "$env:LOCALAPPDATA\gta6\online\vimp.ini") -ne 'mine') { throw 'The online settings were not copied.' }
+      - name: Load the online client as the game does
+        run: |
+          $code = @'
+          Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);'
+          $env:GTA6_ONLINE_DIR = Join-Path $env:RUNNER_TEMP 'online'
+          New-Item -ItemType Directory -Force $env:GTA6_ONLINE_DIR | Out-Null
+          foreach ($name in 'ViceHook.dll', 'vimp_stream.dll', 'gta6-online.dll') {
+              $module = [Win.Api]::LoadLibraryExW((Join-Path $PWD "target\release\vimp\$name"), [IntPtr]::Zero, 8)
+              if ($module -eq [IntPtr]::Zero) { Write-Host "$name $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; [Environment]::Exit(1) }
+              Write-Host "$name loaded"
+          }
+          [Diagnostics.Process]::GetCurrentProcess().Kill()
+          '@
+          Set-Content "$env:RUNNER_TEMP\load.ps1" $code
+          $said = pwsh -NoProfile -File "$env:RUNNER_TEMP\load.ps1" | Out-String
+          Write-Host $said
+          if ($said -notmatch 'gta6-online.dll loaded') { throw 'The online client does not load.' }
+          $global:LASTEXITCODE = 0

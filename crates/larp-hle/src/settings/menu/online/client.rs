@@ -192,7 +192,7 @@ fn worker(shared: &Shared, work: impl FnOnce() + Send + 'static) {
 }
 
 fn play_args(addr: &str, layer: &Path, name: Option<&str>, game: Option<&Path>, folders: [(&str, Option<&Path>); 2], pid: u32) -> Vec<OsString> {
-    // The game puts the client among its mods itself (`apps/larp/src/game_folder.rs`).
+    // The client is the game's own (`crates/larp-hle/src/vimp.rs`).
     let mut args: Vec<OsString> = vec!["play".into(), addr.into(), "--no-install".into(), "--larp".into(), layer.into()];
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         args.extend(["--name".into(), name.into()]);
@@ -227,15 +227,18 @@ fn program(ini: &str) -> Option<PathBuf> {
     told.filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().chain(usual).find(|p| p.is_file())
 }
 
-/// The loaded client, else the first one a mod folder has, else ours, which
-/// goes there when a server is joined.
+/// The game's own client. In a build without it, the loaded one, else the
+/// first one a mod folder has.
 pub(super) fn installed() -> Option<PathBuf> {
-    loaded().or_else(|| host::roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file())).or_else(|| bundled("vimp.asi"))
+    bundled("gta6-online.dll")
+        .or_else(loaded)
+        .or_else(|| host::roots().iter().map(|dir| dir.join("vimp.asi")).find(|p| p.is_file()))
 }
 
-/// The client's settings: beside it, else in a mod folder.
-pub(super) fn settings(asi: &Path) -> Option<PathBuf> {
-    std::iter::once(asi.with_file_name("vimp.ini")).chain(host::roots().iter().map(|dir| dir.join("vimp.ini"))).find(|p| p.is_file())
+/// The client's settings: where the program put them (`apps/larp/src/game_folder.rs`), else beside it.
+pub(super) fn settings(client: &Path) -> Option<PathBuf> {
+    let told = std::env::var_os("GTA6_ONLINE_DIR").map(|dir| PathBuf::from(dir).join("vimp.ini"));
+    told.into_iter().chain([client.with_file_name("vimp.ini")]).find(|p| p.is_file())
 }
 
 /// The folders looked in, for the player to read.

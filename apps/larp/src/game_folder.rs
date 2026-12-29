@@ -1,11 +1,13 @@
 // Kaliw, 2026-12-29: GPL-3.0-or-later.
-//! What this program has in the title's own folder: the mods (`Mods`), and a whole copy of itself (`bin`) with a small
-//! starter beside the title, so that the game starts without a launcher too.
+//! What this program has in the title's own folder: a whole copy of itself (`bin`) with a small starter beside the
+//! title, so that the game starts without a launcher too, and the mods of that copy (`Mods`).
 //!
-//! Launchers put mods where they always did (`mods` beside the program, and the folder of a VODKA installed for the
-//! player). A file that is new there is copied into `Mods` once; what is there already is never written over, and what
-//! the player deletes from `Mods` does not come back. `LARP_VODKA_MODS=0` leaves the second folder alone.
-//! `LARP_GAME_COPY=0`: no copy of the program.
+//! A start from a launcher keeps the mods folders and the saves launchers know (`mods` beside the program, the folder
+//! of a VODKA installed for the player, `%LOCALAPPDATA%\larp\data`) and renews the copy. Only the copy reads `Mods`,
+//! and its saves are in `%LOCALAPPDATA%\gta6\data`, which begins with the launcher's. A file that is new in a
+//! launcher's mods folder is copied into `Mods` once; what is there already is never written over, and what the player
+//! deletes from `Mods` does not come back. `LARP_VODKA_MODS=0` leaves the second folder alone. `LARP_GAME_COPY=0`: no
+//! copy of the program. What is made again when it is missing (`cache`) is shared: it takes many minutes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -37,48 +39,71 @@ const FOLDERS: [&str; 13] = [
 ];
 const LOOSE: [&str; 5] = ["SDL3.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "sdl3-license.txt", "shader-replace.sha256"];
 /// The player's own: copied when it is not there yet.
-const PLAYERS: [&str; 3] = ["bindings.ini", "gta6.env", "kaliw.env"];
+const PLAYERS: [&str; 4] = ["bindings.ini", "gta6.env", "kaliw.env", "kaliw-mods.ini"];
 
-static MODS_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// The mods folder of this run, once [`enter`] was called.
-pub fn mods() -> Option<&'static Path> {
-    MODS_DIR.get().map(PathBuf::as_path)
+/// The title's folder, when this is the copy there.
+pub fn own_game() -> Option<&'static Path> {
+    static GAME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GAME.get_or_init(|| {
+        let me = std::env::current_exe().ok()?;
+        let bin = me.parent()?;
+        let game = bin.parent()?;
+        (bin.file_name()?.eq_ignore_ascii_case(BIN) && game.join(TITLE).is_file()).then(|| game.to_path_buf())
+    })
+    .as_deref()
 }
 
-/// VISE's folder inside it.
+/// The one mods folder of the copy, and VISE's in it. A start from a launcher has its own.
+pub fn mods() -> Option<PathBuf> {
+    own_game().map(|game| existing(game, MODS))
+}
+
 pub fn vise() -> Option<PathBuf> {
     mods().map(|dir| dir.join(VISE))
 }
 
-/// Before the mods load, for the title at `exe`: takes in new mods, and renews the copy in its folder.
-pub fn enter(exe: &Path, began: &Began) {
+fn local(name: &str) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|dir| PathBuf::from(dir).join(name))
+}
+
+/// Before the mods load, for the title at `exe`: takes in new mods, and renews the copy in its folder. `folders`: where
+/// this run has its mods.
+///
+/// # Safety
+/// No other thread reads or writes the environment.
+pub unsafe fn enter(exe: &Path, began: &Began, folders: &[PathBuf]) {
     let Some(game) = std::path::absolute(exe).ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else { return };
     if !game.join(TITLE).is_file() {
         return;
     }
     let Some(own) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else { return };
     let mods = existing(&game, MODS);
-    let _ = MODS_DIR.set(mods.clone());
     let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
-    let vodka = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty() && !off("LARP_VODKA_MODS"))
-        .map(|dir| PathBuf::from(dir).join("vodka"));
-    match bring(&mods, &sources(&own, vodka.as_deref())) {
+    let copy = own_game().is_some();
+    let vodka = local("vodka").filter(|_| !off("LARP_VODKA_MODS"));
+    let build = if copy { Began::parse(&fs::read_to_string(own.join(START)).unwrap_or_default()).from } else { Some(own.clone()) };
+    // (A launcher's start does it as well, so that everything is there before the copy is first opened.)
+    let wanted = copy || !off("LARP_GAME_COPY");
+    match if wanted { bring(&mods, &sources(build.as_deref(), vodka.as_deref())) } else { Ok(0) } {
         Ok(0) => {}
         Ok(n) => tracing::info!(files = n, folder = %mods.display(), "mods copied into the game's folder"),
         Err(error) => tracing::warn!(%error, folder = %mods.display(), "not every mod was copied into the game's folder"),
     }
     let server = std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty());
-    // (An installed VI:MP stands in for ours, which is downloaded with the build.)
-    let bundle = std::iter::once(own.join("vimp"))
-        .chain(std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("AmericasLauncher").join("VI-MP")))
-        .find(|dir| dir.join("vimp.asi").is_file());
-    if let Some(Err(error)) = bundle.map(|bundle| vimp_client(&bundle, &mods, server)) {
-        tracing::warn!(%error, "VI:MP's client is not in the mods folder");
+    match online(&own.join("vimp"), local(if copy { "gta6" } else { "larp" }).as_deref(), copy, folders) {
+        Ok(Some(dir)) => {
+            // SAFETY: the caller's promise.
+            unsafe { std::env::set_var("GTA6_ONLINE_DIR", dir) };
+            if let Some(first) = folders.last() {
+                // SAFETY: as above.
+                unsafe { std::env::set_var("GTA6_MODS_DIR", first) };
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "the online settings are not there"),
     }
     // (On a server the saves and switches are VI:MP's for that game, and a title that starts itself anew has its own arguments.)
-    if server || std::env::var_os("LARP_RELAUNCHED_FROM").is_some() || off("LARP_GAME_COPY") || same_folder(&own, &game.join(BIN)) || !own.join(STARTER).is_file() {
+    if copy || server || std::env::var_os("LARP_RELAUNCHED_FROM").is_some() || off("LARP_GAME_COPY") || !own.join(STARTER).is_file() {
         return;
     }
     match publish(&own, &game, began) {
@@ -91,10 +116,6 @@ pub fn enter(exe: &Path, began: &Began) {
 /// The mods and our copy in the title's folder, which are no files of the title.
 pub fn is_ours(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(MODS) || name.eq_ignore_ascii_case(BIN)
-}
-
-fn same_folder(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// `name` in `dir` as it is spelled there.
@@ -128,12 +149,10 @@ struct Source {
     only: Option<fn(&str) -> bool>,
 }
 
-fn sources(own: &Path, vodka: Option<&Path>) -> Vec<Source> {
-    let mut all = vec![Source { from: own.join("mods"), to: "", only: None }];
-    if let Some(vodka) = vodka {
-        all.push(Source { from: vodka.join("mods"), to: "", only: None });
-    }
-    for base in [Some(own), vodka].into_iter().flatten() {
+fn sources(build: Option<&Path>, vodka: Option<&Path>) -> Vec<Source> {
+    let bases = || [build, vodka].into_iter().flatten();
+    let mut all: Vec<_> = bases().map(|base| Source { from: base.join("mods"), to: "", only: None }).collect();
+    for base in bases() {
         if !base.join("vise_core.dll").is_file() || !base.join("xinput1_4.dll").is_file() {
             continue;
         }
@@ -154,9 +173,9 @@ fn sources(own: &Path, vodka: Option<&Path>) -> Vec<Source> {
     all
 }
 
-/// Notes and leftovers of a run or a compiler, which no mod needs.
+/// Notes and leftovers of a run or a compiler, which no mod needs, and VI:MP's client: the game has its own.
 fn leftover(name: &str) -> bool {
-    name == "lock" || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
+    ["lock", "vimp.asi", "vimp.ini"].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
 }
 
 /// One name for a mod whether it is on or off (`x.dll.disabled`, `.disabled/x.asi`).
@@ -252,31 +271,6 @@ fn beside(path: &Path, end: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Puts what VI:MP's client lacks into `mods`: its settings always, for the Online page, and its files for a game on a
-/// server. A client that is there stays, whichever version it is; one switched off is switched on.
-fn vimp_client(bundle: &Path, mods: &Path, server: bool) -> io::Result<()> {
-    if !bundle.join("vimp.asi").is_file() {
-        return Ok(());
-    }
-    let ini = mods.join("vimp.ini");
-    if !ini.exists() && bundle.join("vimp.ini.example").is_file() {
-        place(&bundle.join("vimp.ini.example"), &ini)?;
-    }
-    if server {
-        for name in ["ViceHook.dll", "vimp_stream.dll", "vimp.asi"] {
-            let to = mods.join(name);
-            if to.exists() {
-                continue;
-            }
-            match [".disabled", ".off"].map(|end| mods.join(format!("{name}{end}"))).into_iter().find(|off| off.is_file()) {
-                Some(off) => fs::rename(off, &to)?,
-                None => place(&bundle.join(name), &to)?,
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether `to` is `from` already, by size and time (which some drives keep to two seconds).
 fn unchanged(from: &Path, to: &Path) -> bool {
     let (Ok(a), Ok(b)) = (fs::metadata(from), fs::metadata(to)) else { return false };
@@ -348,10 +342,13 @@ fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
 pub struct Began {
     arguments: Vec<String>,
     switches: Vec<(String, String)>,
+    /// The launcher's saves, and its program's folder.
+    saves: Option<PathBuf>,
+    from: Option<PathBuf>,
 }
 
 /// These name a place or a run and not what the player chose.
-const NOT_KEPT: [&str; 4] = ["LARP_GAME_DIR", "LARP_MODS_DIR", "LARP_GAME_COPY", "LARP_BUILD_ID"];
+const NOT_KEPT: [&str; 5] = ["LARP_DATA_DIR", "LARP_GAME_DIR", "LARP_MODS_DIR", "LARP_GAME_COPY", "LARP_BUILD_ID"];
 
 impl Began {
     /// Call it before anything changes the environment.
@@ -367,7 +364,9 @@ impl Began {
         if let Some(at) = arguments.iter().position(|a| a.to_ascii_lowercase().ends_with(TITLE)) {
             arguments.remove(at);
         }
-        Self { arguments, switches }
+        let saves = larp_core::Config::load().ok().map(|cfg| cfg.data_dir);
+        let from = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+        Self { arguments, switches, saves, from }
     }
 
     /// As a file for the copy in `bin`; places inside this program's folder are the copy's there.
@@ -382,7 +381,9 @@ impl Began {
             }
         };
         let arguments = self.arguments.iter().map(|a| format!("argumento {}\r\n", moved(a)));
-        arguments.chain(self.switches.iter().map(|(name, value)| format!("{name}={}\r\n", moved(value)))).collect()
+        let places = [("saves", &self.saves), ("build", &self.from)];
+        let places = places.into_iter().filter_map(|(name, dir)| Some(format!("{name} {}\r\n", dir.as_ref()?.display())));
+        places.chain(arguments).chain(self.switches.iter().map(|(name, value)| format!("{name}={}\r\n", moved(value)))).collect()
     }
 
     fn parse(text: &str) -> Self {
@@ -390,6 +391,10 @@ impl Began {
         for line in text.lines() {
             if let Some(argument) = line.strip_prefix("argumento ") {
                 began.arguments.push(argument.to_owned());
+            } else if let Some(dir) = line.strip_prefix("saves ") {
+                began.saves = Some(dir.into());
+            } else if let Some(dir) = line.strip_prefix("build ") {
+                began.from = Some(dir.into());
             } else if let Some((name, value)) = line.split_once('=').filter(|(name, _)| name.starts_with("LARP_")) {
                 began.switches.push((name.to_owned(), value.to_owned()));
             }
@@ -398,22 +403,77 @@ impl Began {
     }
 }
 
+/// Names the saves of the copy in the title's folder; the first time, they are a copy of the launcher's. VI:MP names
+/// others for a game on a server.
+///
+/// # Safety
+/// No other thread reads or writes the environment.
+pub unsafe fn saves() -> Result<(), String> {
+    let (Some(game), Some(ours)) = (own_game(), local("gta6").map(|dir| dir.join("data"))) else { return Ok(()) };
+    if std::env::var_os("LARP_DATA_DIR").is_some_and(|dir| !dir.is_empty()) {
+        return Ok(());
+    }
+    let began = Began::parse(&fs::read_to_string(game.join(BIN).join(START)).unwrap_or_default());
+    let theirs = began.saves.or_else(|| local("larp").map(|dir| dir.join("data")));
+    if let Some(theirs) = theirs {
+        first_saves(&theirs, &ours).map_err(|e| format!("Os saves não foram copiados de {} para {}: {e}", theirs.display(), ours.display()))?;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { std::env::set_var("LARP_DATA_DIR", ours) };
+    Ok(())
+}
+
+/// Copies `theirs` when `ours` is not there; under its name only once it is whole.
+fn first_saves(theirs: &Path, ours: &Path) -> io::Result<()> {
+    if ours.exists() || !theirs.is_dir() {
+        return Ok(());
+    }
+    let part = beside(ours, "part");
+    if part.exists() {
+        fs::remove_dir_all(&part)?;
+    }
+    fs::create_dir_all(&part)?;
+    for file in files(theirs) {
+        // (The native renderer's copies of older saves stay with the launcher's.)
+        if !file.components().any(|c| c.as_os_str() == "saves-before-native") {
+            place(&theirs.join(&file), &part.join(&file))?;
+        }
+    }
+    fs::rename(&part, ours)
+}
+
+/// The folder of the online client's settings and logs: with a launcher the mods folder that has them, as VI:MP leaves
+/// them there; else, and for the copy, `online` in `home`, which begins with the settings there are.
+fn online(bundle: &Path, home: Option<&Path>, copy: bool, folders: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    if !bundle.join(larp_hle::vimp::CLIENT_FILE).is_file() {
+        return Ok(None);
+    }
+    let has = |dir: &&PathBuf| dir.join("vimp.ini").is_file();
+    if let Some(dir) = folders.iter().find(has).filter(|_| !copy) {
+        return Ok(Some(dir.clone()));
+    }
+    let Some(dir) = home.map(|home| home.join("online")) else { return Ok(None) };
+    let ini = dir.join("vimp.ini");
+    if !ini.exists() {
+        let theirs = local("vodka").map(|dir| dir.join("mods"));
+        let known = folders.iter().chain(&theirs).find(has).map(|dir| dir.join("vimp.ini"));
+        place(&known.unwrap_or_else(|| bundle.join("vimp.ini.example")), &ini)?;
+    }
+    Ok(Some(dir))
+}
+
 /// The whole command line of a start from the title's folder, without a launcher: this program in `bin` and with no
 /// arguments. Sets the switches of the launcher's last start that the environment does not.
 ///
 /// # Safety
 /// No other thread reads or writes the environment.
 pub unsafe fn alone() -> Option<Vec<OsString>> {
-    let me = std::env::current_exe().ok()?;
     if std::env::args_os().len() > 1 {
         return None;
     }
-    let bin = me.parent()?;
-    let title = bin.parent()?.join(TITLE);
-    if !title.is_file() {
-        return None;
-    }
-    let began = Began::parse(&fs::read_to_string(bin.join(START)).unwrap_or_default());
+    let (me, game) = (std::env::current_exe().ok()?, own_game()?);
+    let title = game.join(TITLE);
+    let began = Began::parse(&fs::read_to_string(game.join(BIN).join(START)).unwrap_or_default());
     for (name, value) in &began.switches {
         if std::env::var_os(name).is_none() {
             // SAFETY: the caller's promise; a name from a file line without `=` or NUL.
@@ -480,7 +540,7 @@ mod tests {
         at.put("game/Mods/c.dll", "mine");
         at.put("vodka/mods/c.dll", "theirs");
         let (own, vodka, mods) = (at.0.join("own"), at.0.join("vodka"), at.0.join("game/Mods"));
-        assert_eq!(bring(&mods, &sources(&own, Some(&vodka))).unwrap(), 6);
+        assert_eq!(bring(&mods, &sources(Some(&own), Some(&vodka))).unwrap(), 6);
         assert_eq!(at.read("game/Mods/a.dll").as_deref(), Some("own"));
         assert_eq!(at.read("game/Mods/c.dll").as_deref(), Some("mine"));
         assert_eq!(at.read("game/Mods/VISE/plugins/.disabled/menu.asi").as_deref(), Some("menu"));
@@ -490,27 +550,43 @@ mod tests {
         fs::remove_file(mods.join("a.dll")).unwrap();
         fs::rename(mods.join("b.dll.disabled"), mods.join("b.dll")).unwrap();
         at.put("vodka/mods/d.dll", "d");
-        assert_eq!(bring(&mods, &sources(&own, Some(&vodka))).unwrap(), 1);
+        assert_eq!(bring(&mods, &sources(Some(&own), Some(&vodka))).unwrap(), 1);
         assert!(at.read("game/Mods/a.dll").is_none() && at.read("game/Mods/b.dll.disabled").is_none());
         assert_eq!(at.read("game/Mods/d.dll").as_deref(), Some("d"));
     }
 
     #[test]
-    fn the_client_is_added_for_a_server_and_one_there_stays() {
-        let at = Folder::new("client");
-        let (bundle, mods) = (at.0.join("vimp"), at.0.join("Mods"));
-        vimp_client(&bundle, &mods, true).unwrap();
-        assert!(!mods.exists());
-        for name in ["ViceHook.dll", "vimp_stream.dll", "vimp.asi", "vimp.ini.example"] {
-            at.put(&format!("vimp/{name}"), "official");
-        }
-        vimp_client(&bundle, &mods, false).unwrap();
-        assert_eq!(files(&mods), [PathBuf::from("vimp.ini")]);
-        at.put("Mods/vimp.asi.disabled", "mine");
-        vimp_client(&bundle, &mods, true).unwrap();
-        assert_eq!(at.read("Mods/vimp.asi").as_deref(), Some("mine"));
-        assert_eq!(at.read("Mods/ViceHook.dll").as_deref(), Some("official"));
-        assert_eq!(files(&mods).len(), 4);
+    fn the_online_settings_stay_with_a_launcher_and_begin_with_them_in_the_copy() {
+        let at = Folder::new("online");
+        let (bundle, home) = (at.0.join("vimp"), at.0.join("gta6"));
+        let folders = [at.0.join("own"), at.0.join("theirs")];
+        assert_eq!(online(&bundle, Some(&home), true, &folders).unwrap(), None);
+        at.put(&format!("vimp/{}", larp_hle::vimp::CLIENT_FILE), "client");
+        at.put("vimp/vimp.ini.example", "example");
+        assert_eq!(online(&bundle, Some(&home), false, &folders).unwrap(), Some(home.join("online")));
+        assert_eq!(at.read("gta6/online/vimp.ini").as_deref(), Some("example"));
+        fs::remove_dir_all(&home).unwrap();
+        at.put("theirs/vimp.ini", "mine");
+        assert_eq!(online(&bundle, Some(&home), false, &folders).unwrap(), Some(folders[1].clone()));
+        assert!(!home.exists());
+        assert_eq!(online(&bundle, Some(&home), true, &folders).unwrap(), Some(home.join("online")));
+        assert_eq!(at.read("gta6/online/vimp.ini").as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn the_first_saves_are_a_copy_and_later_ones_are_left_alone() {
+        let at = Folder::new("saves");
+        let (theirs, ours) = (at.0.join("larp/data"), at.0.join("gta6/data"));
+        first_saves(&theirs, &ours).unwrap();
+        assert!(!ours.exists());
+        at.put("larp/data/title/saves/one", "1");
+        at.put("larp/data/title/saves-before-native/9/one", "0");
+        first_saves(&theirs, &ours).unwrap();
+        assert_eq!(files(&ours), [Path::new("title").join("saves").join("one")]);
+        at.put("larp/data/title/saves/one", "2");
+        first_saves(&theirs, &ours).unwrap();
+        assert_eq!(at.read("gta6/data/title/saves/one").as_deref(), Some("1"));
+        assert_eq!(at.read("larp/data/title/saves/one").as_deref(), Some("2"));
     }
 
     #[test]
@@ -551,9 +627,11 @@ mod tests {
                 ("LARP_RESOLUTION".into(), "1920x1080".into()),
                 ("LARP_X".into(), "/build/release-2".into()),
             ],
+            saves: Some("/saves of mine".into()),
+            from: Some(own.into()),
         };
         let again = Began::parse(&began.text(own, Path::new("/game/bin")));
-        assert_eq!(again.arguments, began.arguments);
+        assert_eq!((&again.arguments, &again.saves, &again.from), (&began.arguments, &began.saves, &began.from));
         let values: Vec<_> = again.switches.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, ["/game/bin/fsr", "1920x1080", "/build/release-2"]);
         let line = command_line("me".into(), "title".into(), again.arguments);

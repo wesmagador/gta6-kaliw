@@ -101,7 +101,7 @@ Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hust
 
 - Testado no Windows 11 24H2. Do Windows 10 2004 em diante ele tenta, e o renderizador normal assume se faltar algo. Em placas Radeon fica desligado (`GTA6_NATIVE_RADEON=1` libera para teste).
 - Na primeira vez prepara os shaders a partir do seu próprio jogo, com uma janela de progresso. Se algo falhar antes de o jogo abrir, o renderizador normal assume e a opção é desligada.
-- Carrega os mesmos mods, da mesma pasta `Mods`. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
+- Carrega os mesmos mods, das mesmas pastas. Mods que dependem da imagem carregada pelo renderizador normal podem não funcionar nele.
 - Usa o mesmo `settings.ini` e os mesmos saves, copiados antes para `saves-before-native` (as 5 cópias mais novas ficam).
 - Tem DLSS, FSR, HDR10 e ultrawide (`resolution`, `ultrawide = on` e o `uw-options.ini`), e o menu de pausa dele traz **Configurações Avançadas**, **Mods**, **Online** e **Sair do jogo**.
 - O `vicerpf_mods` não é carregado como DLL nele: o próprio leitor de arquivos abre os arquivos da pasta do mod.
@@ -109,9 +109,12 @@ Vem do [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) (Hust
 
 ## Pasta do jogo: mods, online e início sem launcher
 
-- **Mods:** o jogo lê só a pasta `Mods` que fica dentro da pasta do jogo, ao lado de `game_scarlett_master.exe`. O VISE fica em `Mods\VISE`. A cada início, o que for novo nas pastas que os launchers usam (`mods` ao lado do `GTA6.exe` compilado e `%LOCALAPPDATA%\vodka`) é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações feitas pelo launcher em um mod já copiado precisam ser copiadas à mão.
-- **Online:** o [VI:MP](https://github.com/VI-MP/VI-MP) vem junto com a compilação. A página **Online** lista os servidores e entra neles. O cliente vai para `Mods` quando você entra em um servidor; se já houver um `vimp.asi` lá, ele fica.
-- **Sem launcher:** ao abrir o jogo pelo launcher, uma cópia pronta é mantida na pasta do jogo: `GTA6.exe` ao lado do jogo e o restante em `bin\`. Ela abre com as mesmas opções do último início pelo launcher e usa os mesmos saves. Cada compilação nova atualiza a cópia no primeiro início. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga. O registro fica em `bin\GTA6.log`.
+- **Pelo launcher:** nada muda de lugar. Os mods vêm de `mods` ao lado do `GTA6.exe` compilado e de `%LOCALAPPDATA%\vodka\mods`, e os saves ficam em `%LOCALAPPDATA%\larp\data`. Cada início também mantém uma cópia pronta na pasta do jogo: `GTA6.exe` ao lado do jogo e o restante em `bin\`. São cerca de 500 MB; `GTA6_GAME_COPY=0` desliga.
+- **Pelo `GTA6.exe` da pasta do jogo:** abre sem launcher, com as opções do último início pelo launcher. O registro fica em `bin\GTA6.log`.
+  - **Mods:** só os da pasta `Mods` que fica dentro da pasta do jogo, com o VISE em `Mods\VISE`. O que for novo nas pastas do launcher é copiado para lá uma vez. Nada que já esteja em `Mods` é substituído, e o que você apagar não volta. Atualizações de um mod já copiado precisam ser copiadas à mão.
+  - **Saves:** ficam em `%LOCALAPPDATA%\gta6\data`. No primeiro início eles começam com uma cópia dos saves do launcher. Depois disso, o progresso e as configurações dos dois são separados.
+  - O cache de shaders é o mesmo do launcher, para não compilar tudo de novo.
+- **Online:** o [VI:MP](https://github.com/VI-MP/VI-MP) faz parte do jogo. O cliente (`vimp\gta6-online.dll`) é compilado do código oficial com os [patches do Kaliw](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online) e só é carregado quando você entra em um servidor pela página **Online**. Um `vimp.asi` na pasta de mods não é usado. Servidores que só aceitam o arquivo oficial do VI:MP podem recusar este cliente.
 - **Opções por arquivo:** `gta6.env` ao lado do `GTA6.exe`, uma opção `GTA6_NOME=valor` por linha. `kaliw.env` e os nomes antigos `LARP_` continuam valendo, porque mods, VI:MP e launchers os usam.
 
 ## Preset padrão (6 GB VRAM / 8 GB RAM)

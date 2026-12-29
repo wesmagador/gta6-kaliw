@@ -7,7 +7,7 @@ Directory containing GTA6.exe. Defaults to the parent of the scripts directory.
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
 Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
-Use VIMP for VI:MP, the online mode, which a release build also installs.
+Use VIMP and ONLINE for VI:MP, the online mode, which a release build also installs.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -20,7 +20,7 @@ param(
     [string]$Destination,
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'VIMP' -like "$word*"
+        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'VIMP', 'ONLINE' -like "$word*"
     })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
@@ -161,6 +161,15 @@ $runtimes = @{
             (New-RuntimeFile 'sdl3-license.txt' '1C040B8271B37E5076359F8FD54240E371114112924D2DF81EF87C7D6A1DFDFD' 'LICENSE.txt')
         )
     }
+    # VI:MP's client as a part of the game, built from the same sources with the patches beside it.
+    ONLINE = @{
+        Label = "the game's online client (VI:MP 0.3.9, GPL-3.0-or-later, source and patches at github.com/wesmagador/gta6-mp)"
+        Folder = 'vimp'
+        Base = 'https://raw.githubusercontent.com/wesmagador/gta6-mp/0e402233050df1ec74cf65035108548674a10d2c'
+        Files = @(
+            (New-RuntimeFile 'gta6-online.dll' 'ae0f818d20d4c15d9623d8b2407d294ac237d0eceb26bee541978bf61217c9c0')
+        )
+    }
     VIMP = @{
         Label = 'VI:MP 0.3.9 (GPL-3.0-or-later, source at github.com/VI-MP/VI-MP, tag v0.3.9)'
         Folder = 'vimp'
@@ -172,7 +181,6 @@ $runtimes = @{
             (New-RuntimeFile 'README-RELEASE.txt' 'f76fa5b6949d180d76442c2f0f29a14be10d863bd32bd262e0c7ce59873820a7' 'VI-MP-v0.3.9-windows-x64/README-RELEASE.txt')
             (New-RuntimeFile 'THIRD_PARTY.md' '0f6213df35c8dc6fdd92c4f518f9308078fa239aae3e78b1d75089e0672a255a' 'VI-MP-v0.3.9-windows-x64/THIRD_PARTY.md')
             (New-RuntimeFile 'ViceHook.dll' 'e33e949e1f11080ad9f4e56e8a2db7d937babb6c1cf710c48051304816a0bad5' 'VI-MP-v0.3.9-windows-x64/ViceHook.dll')
-            (New-RuntimeFile 'vimp.asi' 'f6942e71797166564d83b64881028d852fc40d973fed2b60856eb5e92200d4a7' 'VI-MP-v0.3.9-windows-x64/vimp.asi')
             (New-RuntimeFile 'vimp.exe' '02c3637a51db860b400e6b8d109d215f8e1a181907e758edce43a96a4d544249' 'VI-MP-v0.3.9-windows-x64/vimp.exe')
             (New-RuntimeFile 'vimp.ini.example' 'd26d0447b1059ca285daa489b2e9fbb6217fb4ea01cddbd98cd7349eff3c3ef0' 'VI-MP-v0.3.9-windows-x64/vimp.ini.example')
             (New-RuntimeFile 'vimp_stream.dll' '75db1acba5356930d376717cb0792168985da8018e7ca7180c38d2150f533c42' 'VI-MP-v0.3.9-windows-x64/vimp_stream.dll')

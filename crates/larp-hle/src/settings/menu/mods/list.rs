@@ -133,8 +133,8 @@ pub(super) fn inventory() -> Vec<Entry> {
     let Some(roots) = ROOTS.get() else { return Vec::new() };
     let mut list = Vec::new();
     for path in &roots.native {
-        // (The last one is the game's own `Mods`; `LARP_MODS_DIR` may name another before it.)
-        let source = if roots.native.last() == Some(path) { "GTA6" } else { "Externo" };
+        let named = std::env::var_os("LARP_MODS_DIR").is_some_and(|dir| Path::new(&dir) == path);
+        let source = if named { "Externo" } else { "GTA6" };
         folder(path, Kind::Native, source, &mut list);
     }
     if let Some(base) = &roots.vise {

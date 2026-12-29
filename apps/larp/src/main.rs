@@ -295,7 +295,10 @@ fn main() -> Result<()> {
     // SAFETY: nothing ran before this, so no thread of ours is there yet.
     let switches = unsafe { envfile::apply() };
     // SAFETY: as above.
-    let mut cli = match unsafe { game_folder::alone() } {
+    let alone = unsafe { game_folder::alone() };
+    // SAFETY: as above.
+    let saves = unsafe { game_folder::saves() };
+    let mut cli = match alone {
         Some(line) => Cli::try_parse_from(line),
         None => Cli::try_parse(),
     };
@@ -453,7 +456,13 @@ fn main() -> Result<()> {
             title_args,
         } => {
             if execute {
-                game_folder::enter(&exe, &began);
+                if let Err(why) = &saves {
+                    // Starting over in an empty folder would look like lost progress.
+                    native::tell(why);
+                    anyhow::bail!("{why}");
+                }
+                // SAFETY: no mod is loaded and the title is not there yet; our own threads only write the log.
+                unsafe { game_folder::enter(&exe, &began, &mods::mod_dirs()) };
             }
             if execute && started.native_renderer {
                 let console = match console {

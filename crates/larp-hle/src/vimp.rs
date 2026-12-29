@@ -1,13 +1,18 @@
 // Kaliw, 2026-12-29: GPL-3.0-or-later.
-//! VI:MP without its own server menu: Kaliw's "Online" page has the servers. The native renderer
-//! compiles this file too (`native/crates/hustler-pc/src/mods.rs`).
+//! VI:MP as a part of the game. Its client comes with the program (`vimp\gta6-online.dll`, built from
+//! VI:MP's sources with `hud-kaliw` of github.com/wesmagador/gta6-mp) and is loaded from there for a game
+//! on a server; a `vimp.asi` among the mods is not used. In a build without it, that one still is. The
+//! native renderer compiles this file too (`native/crates/hustler-pc/src/mods.rs`).
 //!
 //! Without a server (`VIMP_SERVER`, which `vimp play` sets) the client only shows its F2 list and
-//! a badge that names it, and opens the list by itself in the story. So it stays out then. On a
-//! server its menu gets a key no keyboard has. `KALIW_VIMP_MENU=1` leaves everything as VI:MP has it.
-use std::path::Path;
+//! a badge that names it, and opens the list by itself in the story. So it stays out then: Kaliw's
+//! "Online" page has the servers. On a server its menu gets a key no keyboard has. `KALIW_VIMP_MENU=1`
+//! leaves the menu, and a client among the mods without a server, as VI:MP has them.
+use std::path::{Path, PathBuf};
 
 const CLIENT: &str = "vimp.asi";
+/// The game's own client.
+pub const CLIENT_FILE: &str = "gta6-online.dll";
 /// VI:MP takes a setting from here before `vimp.ini`.
 const MENU_KEY: &str = "VIMP_MENU_KEY";
 const NO_KEY: &str = "F24";
@@ -16,10 +21,47 @@ fn stays_out_with(server: Option<&str>, asked: Option<&str>) -> bool {
     asked.map(str::trim) != Some("1") && server.is_none_or(str::is_empty)
 }
 
-/// The client is there for nothing: the game was not started on a server.
+/// The folder of the VI:MP that comes with the program, when it has the client.
+pub fn own() -> Option<PathBuf> {
+    // (In the native renderer's program, Kaliw says where it is itself.)
+    let kaliw = std::env::var_os("KALIW_EXE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = kaliw.or_else(|| std::env::current_exe().ok())?.parent()?.join("vimp");
+    dir.join(CLIENT_FILE).is_file().then_some(dir)
+}
+
+/// Loads the game's own client for a game on a server, after the mods: it uses their ViceHook and stream
+/// library when they have them, and else those beside it.
+pub fn load_client(load: impl Fn(&Path) -> Result<(), u32>) {
+    let Some(dir) = own().filter(|_| std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty())) else { return };
+    for name in ["ViceHook.dll", "vimp_stream.dll", CLIENT_FILE] {
+        if loaded(name) {
+            continue;
+        }
+        let path = dir.join(name);
+        match load(&path) {
+            Ok(()) => tracing::info!(path = %path.display(), "online: loaded"),
+            Err(error) => tracing::warn!(path = %path.display(), error, "online: did not load"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn loaded(name: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a name that ends in a zero.
+    !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+}
+
+#[cfg(not(windows))]
+fn loaded(_name: &str) -> bool {
+    false
+}
+
+/// A client among the mods is not for this game: it has its own, or was not started on a server.
 pub fn stays_out() -> bool {
     let var = |name| std::env::var(name).ok();
-    stays_out_with(var("VIMP_SERVER").as_deref(), var("KALIW_VIMP_MENU").as_deref())
+    own().is_some() || stays_out_with(var("VIMP_SERVER").as_deref(), var("KALIW_VIMP_MENU").as_deref())
 }
 
 pub fn is_client(path: &Path) -> bool {

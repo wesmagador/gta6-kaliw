@@ -1,4 +1,4 @@
-//! Native mods: every `.dll` and `.asi` in the title's `Mods` folder
+//! Native mods: every `.dll` and `.asi` in Kaliw's mods folders
 //! (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
@@ -173,11 +173,11 @@ pub fn load_mods() {
     // SAFETY: the start's first thread, before any mod is loaded.
     unsafe { vimp::no_menu_key() };
     if no_client {
-        tracing::info!("VI:MP stays out: no server was chosen (Online)");
+        tracing::info!("VI:MP's client among the mods stays out");
     }
     if let Some(proxy) = std::env::var_os("KALIW_VISE").filter(|v| !v.is_empty()).map(PathBuf::from) {
         if vimp::stays_out() && !vimp::hide_from_vise(&proxy, load_library) {
-            tracing::warn!("VISE loads vimp.asi without a server");
+            tracing::warn!("VISE loads another VI:MP client");
         }
         match load_library(&proxy) {
             Ok(()) => tracing::info!(path = %proxy.display(), "VISE loaded"),
@@ -204,7 +204,7 @@ pub fn load_mods() {
         load_library(path)?;
         // (Before it looks for the plugins beside it.)
         if no_client && ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
-            tracing::warn!(host = %path.display(), "this plugin host loads vimp.asi without a server");
+            tracing::warn!(host = %path.display(), "this plugin host loads another VI:MP client");
         }
         Ok(())
     }, |event| match event {
@@ -221,6 +221,7 @@ pub fn load_mods() {
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
         }
     });
+    vimp::load_client(load_library);
 }
 
 #[cfg(test)]

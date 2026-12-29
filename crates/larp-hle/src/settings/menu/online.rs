@@ -33,7 +33,7 @@ pub(in super::super) struct Panel {
     pub page: usize,
     selected: [usize; TABS.len()],
     scroll: [f32; TABS.len()],
-    /// VI:MP's client is among the mods or came with the game. Without it the whole screen is locked.
+    /// VI:MP's client came with the game or is among the mods. Without it the whole screen is locked.
     found: bool,
     ini: Option<PathBuf>,
     /// The text of `ini` at the last read, shown by the rows.
@@ -270,7 +270,7 @@ impl Panel {
     fn field_content(&self) -> (Vec<Row>, Info) {
         let Some(current) = self.fields().get(self.selected()) else {
             let title = "VIMP.INI NÃO ENCONTRADO";
-            let about = "Estas opções ficam no arquivo vimp.ini, na pasta Mods do jogo. Reinicie o jogo para criá-lo de novo.";
+            let about = "Estas opções ficam no arquivo vimp.ini, criado ao abrir o jogo. Reinicie o jogo para criá-lo de novo.";
             return (vec![heading(title)], Info { title: title.into(), about: about.into(), ..Default::default() });
         };
         let missing = |f: &Field| f.own_hud && !self.hud;
@@ -320,7 +320,7 @@ fn missing(folders: Vec<String>) -> (Vec<Row>, Info) {
     let info = Info {
         title: title.into(),
         notice: Some("O modo online está bloqueado.".into()),
-        about: "O VI:MP não veio com esta compilação nem está na pasta Mods do jogo. Compile de novo com internet para baixá-lo.".into(),
+        about: "O VI:MP não veio com esta compilação. Compile de novo com internet para baixá-lo.".into(),
         footnote: (!folders.is_empty()).then(|| format!("Pastas verificadas: {}", folders.join(" · "))),
         ..Default::default()
     };

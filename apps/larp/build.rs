@@ -628,7 +628,7 @@ fn vimp() {
         .arg(repo.join("scripts").join("get-runtimes.ps1"))
         .arg("-Destination")
         .arg(&bin)
-        .args(["-Components", "VIMP"])
+        .args(["-Components", "VIMP,ONLINE"])
         .output();
     let why = match run {
         Ok(out) if out.status.success() => return,

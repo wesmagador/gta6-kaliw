@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use larp_hle::settings::startup;
 
 mod window;
+pub use window::tell;
 
 /// What the last start of it said, beside its programs. The launcher's log is
 /// written anew by the next start, with the normal renderer too.

@@ -1,16 +1,16 @@
 # Changelog
 
-## GTAKaliw - Mods, VI:MP and a ready copy in the game's own folder
+## GTAKaliw - A ready copy in the game's own folder, and VI:MP as a part of the game
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
 
-- Mods load from `Mods` in the game's folder, in both renderers, and from nowhere else (`LARP_MODS_DIR` still adds a folder). What is new in the folders launchers use is copied there once, VISE into `Mods\VISE`. Files already there are never replaced, and deleted ones do not return.
-- [VI:MP](https://github.com/VI-MP/VI-MP) 0.3.9 (GPL-3.0-or-later) comes with a release build, downloaded from its own release and checked by SHA-256. The Online page works without an installation. The client goes into `Mods` when a server is joined, and a client already there stays.
-- A start from a launcher keeps a whole copy of the program in the game's folder: `bin`, and a small `GTA6.exe` beside the title that starts it with the launcher's last options. `LARP_GAME_COPY=0` turns it off. Saves and caches stay where they are.
+- A start from a launcher keeps a whole copy of the program in the game's folder: `bin`, and a small `GTA6.exe` beside the title that starts it with the launcher's last options. `LARP_GAME_COPY=0` turns it off. The launcher's mods folders and saves stay where they are.
+- The copy has one mods folder, `Mods` in the game's folder (`LARP_MODS_DIR` still adds one), in both renderers. What is new in the launcher's folders is copied there once, VISE into `Mods\VISE`. Files already there are never replaced, and deleted ones do not return.
+- The copy's saves are in `%LOCALAPPDATA%\gta6\data`. They begin with a copy of the launcher's and are separate from then on. The shader cache is shared.
+- [VI:MP](https://github.com/VI-MP/VI-MP) 0.3.9 (GPL-3.0-or-later) is a part of the game. Its client is built from the official sources with Kaliw's HUD as `gta6-online.dll` ([patches](https://github.com/wesmagador/gta6-mp)), comes with a release build, checked by SHA-256, and is loaded by the game itself for a game on a server. A `vimp.asi` among the mods is not used any more. Servers are told of every mod as before, and one that takes only VI:MP's own files may refuse this client.
 - Shader preparation no longer reads `Mods` and `bin` as files of the game.
 - Switches may be called `GTA6_...` instead of `LARP_...`, in the environment and in `gta6.env` (`kaliw.env` still counts). The native renderer's starter is `gta6-native.exe`, NVIDIA's profile for a program without one is `GTA6`, and the Mods page says GTA6.
-- Pad combinations for mods are kept in `Mods\gta6-mods.ini`. Combinations saved before have to be chosen again.
-- Tested on Windows without the title only: the copy, the mods and the start from the game's folder. Joining a server with the bundled VI:MP was not played.
+- Tested on Windows without the title only: the copy, its mods and saves, and that the online client loads. Joining a server with it was not played.
 
 ## GTAKaliw - The menus' old look in the native renderer, no VI:MP menu, the title's name
 

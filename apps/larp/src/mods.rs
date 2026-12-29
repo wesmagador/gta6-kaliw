@@ -1,15 +1,20 @@
-//! Native mods: every `.dll` and `.asi` in the `Mods` folder of the title's
-//! own folder (and in `LARP_MODS_DIR`, when set) is loaded before the title
+//! Native mods: every `.dll` and `.asi` in the `mods` folder beside the
+//! program (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
-//! Launchers that install mods know other folders. What is new in those is
-//! copied into `Mods` before (`game_folder`), and only `Mods` is read.
+//! Launchers that install mods know VODKA's folder and not ours, so the mods
+//! of a VODKA installed for the player (`%LOCALAPPDATA%\vodka\mods`) load as
+//! well, after our own (`LARP_VODKA_MODS=0`: only our own). A file name found
+//! in both folders loads from ours. The copy in the title's folder has one
+//! mods folder instead, `Mods` there (`game_folder`).
 //!
-//! VISE is a folder of its own in it, `Mods\VISE`: its `xinput1_4.dll` starts
-//! the `vise_core.dll` beside it. Windows never finds one there for our import,
-//! so [`load_vise`] loads it by its path.
+//! VISE is no file of a mods folder: its `xinput1_4.dll` stands beside the
+//! executable, in VODKA's folder or in `Mods\VISE`, and starts `vise_core.dll`.
+//! [`load_vise`] loads it by its path.
+//!
+//! VI:MP's client is a part of the game (`larp_hle::vimp`), not one of these.
 //!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
@@ -127,18 +132,31 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
-/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `Mods` in the title's folder (`mods` beside the executable, when that is not known).
-fn mod_dirs() -> Vec<PathBuf> {
+/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, `mods`
+/// beside the executable, then VODKA's ([`vodka_dir`]). In the title's folder: `Mods` there.
+pub fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(dir));
     }
-    let ours = game_folder::mods().map(Path::to_path_buf).or_else(|| own_dir().map(|dir| dir.join("mods")));
-    if let Some(dir) = ours.filter(|dir| !dirs.contains(dir)) {
-        dirs.push(dir);
+    let usual = match game_folder::mods() {
+        Some(only) => vec![only],
+        None => own_dir().into_iter().chain(vodka_dir()).map(|dir| dir.join("mods")).collect(),
+    };
+    for dir in usual {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
     dirs
+}
+
+/// The folder VODKA is installed in for the player, whose mods we share.
+fn vodka_dir() -> Option<PathBuf> {
+    if std::env::var("LARP_VODKA_MODS").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?).join("vodka"))
 }
 
 fn own_dir() -> Option<PathBuf> {
@@ -153,9 +171,12 @@ fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
         .map(|dir| dir.join("xinput1_4.dll"))
 }
 
-/// The proxy of an installed VISE: the one among the mods, else one beside the executable.
+/// The proxy of an installed VISE, ours before VODKA's; in the title's folder the one among its mods.
 fn installed_vise() -> Option<PathBuf> {
-    vise_proxy(&game_folder::vise().into_iter().chain(own_dir()).collect::<Vec<_>>())
+    match game_folder::vise() {
+        Some(only) => vise_proxy(&[only]),
+        None => vise_proxy(&own_dir().into_iter().chain(vodka_dir()).collect::<Vec<_>>()),
+    }
 }
 
 /// The same mods for the native renderer (`crate::native`): the folders as one
@@ -171,7 +192,7 @@ pub fn for_native() -> (std::ffi::OsString, Option<PathBuf>) {
 fn load_vise() -> Option<PathBuf> {
     let proxy = installed_vise()?;
     if vimp::stays_out() && !vimp::hide_from_vise(&proxy, load_library) {
-        tracing::warn!("VISE loads vimp.asi without a server");
+        tracing::warn!("VISE loads another VI:MP client");
     }
     match load_library(&proxy) {
         Ok(()) => {
@@ -286,7 +307,7 @@ pub fn load_mods() {
     // SAFETY: the start's first thread, before any mod is loaded.
     unsafe { vimp::no_menu_key() };
     if no_client {
-        tracing::info!("VI:MP stays out: no server was chosen (Online)");
+        tracing::info!("VI:MP's client among the mods stays out");
     }
     let vise = load_vise();
     let roots = mod_dirs();
@@ -307,7 +328,7 @@ pub fn load_mods() {
         load_library(path)?;
         // (Before it looks for the plugins beside it.)
         if no_client && ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
-            tracing::warn!(host = %path.display(), "this plugin host loads vimp.asi without a server");
+            tracing::warn!(host = %path.display(), "this plugin host loads another VI:MP client");
         }
         Ok(())
     }, |event| match event {
@@ -328,6 +349,7 @@ pub fn load_mods() {
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     });
+    vimp::load_client(load_library);
 }
 
 #[cfg(test)]
