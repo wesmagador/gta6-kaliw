@@ -628,7 +628,7 @@ mod tests {
         let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
         let has = |name: &str| envs[std::ffi::OsStr::new(name)].unwrap().to_owned();
         assert_eq!(has("LARP_DATA_DIR"), dir.join("data"));
-        assert_eq!(has("VODKA_NATIVE_ROOT"), dir.join("cache").join("native"));
+        assert_eq!(has("GTA6_NATIVE_ROOT"), dir.join("cache").join("native"));
         assert_eq!(has("KALIW_SKIP_INTRO"), "0");
         assert_eq!((has("LARP_CONSOLE"), has("LARP_STREAM_BUDGET_MB")), ("series-x".into(), "4096".into()));
         if std::env::var_os("LARP_RESOLUTION").is_none() {

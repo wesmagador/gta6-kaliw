@@ -133,21 +133,21 @@ jobs:
           # It has saves of its own, which begin with the launcher's, and its own online settings.
           if (-not (Test-Path "$new\one") -or -not (Test-Path "$old\one")) { throw 'The saves were not copied.' }
           if ((Get-Content "$env:LOCALAPPDATA\gta6\online\vimp.ini") -ne 'mine') { throw 'The online settings were not copied.' }
-      - name: Load the online client as the game does
+          # The title is no program, so both starts ended with an error.
+          exit 0
+      - name: Load the online client for a game on a server
         run: |
-          $code = @'
-          Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);'
-          $env:GTA6_ONLINE_DIR = Join-Path $env:RUNNER_TEMP 'online'
-          New-Item -ItemType Directory -Force $env:GTA6_ONLINE_DIR | Out-Null
-          foreach ($name in 'ViceHook.dll', 'vimp_stream.dll', 'gta6-online.dll') {
-              $module = [Win.Api]::LoadLibraryExW((Join-Path $PWD "target\release\vimp\$name"), [IntPtr]::Zero, 8)
-              if ($module -eq [IntPtr]::Zero) { Write-Host "$name $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; [Environment]::Exit(1) }
-              Write-Host "$name loaded"
-          }
-          [Diagnostics.Process]::GetCurrentProcess().Kill()
-          '@
-          Set-Content "$env:RUNNER_TEMP\load.ps1" $code
-          $said = pwsh -NoProfile -File "$env:RUNNER_TEMP\load.ps1" | Out-String
+          $game = Join-Path $env:RUNNER_TEMP 'a game'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'local'
+          $env:LARP_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'cache'
+          $env:VIMP_SERVER = '127.0.0.1:1'
+          # Not used: the game has its own.
+          Set-Content "$env:LOCALAPPDATA\vodka\mods\vimp.asi" 'fixture'
+          $ErrorActionPreference = 'Continue'
+          $said = & target\release\GTA6.exe run "$game\game_scarlett_master.exe" --console series-x --execute 2>&1 | Out-String -Width 4096
+          $ErrorActionPreference = 'Stop'
           Write-Host $said
-          if ($said -notmatch 'gta6-online.dll loaded') { throw 'The online client does not load.' }
-          $global:LASTEXITCODE = 0
+          Get-ChildItem "$env:LOCALAPPDATA\vodka\mods" | Out-String | Write-Host
+          if ($said -match 'did not load|Mod vimp') { throw 'A client does not load.' }
+          if ($said -notmatch 'online: loaded.*gta6-online\.dll') { throw 'The online client is not loaded.' }
+          exit 0
