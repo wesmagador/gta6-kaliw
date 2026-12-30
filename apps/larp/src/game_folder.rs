@@ -37,8 +37,9 @@ const FILES: &str = "gta6-arquivos.txt";
 /// How the launcher last started the title: its arguments and switches.
 const START: &str = "gta6-inicio.txt";
 
-const FOLDERS: [&str; 13] = [
-    "D3D12", "dlss", "dlss-int8", "dlss-nr-compat", "fsr", "mfg", "native", "scripts", "shader-replace", "streamline",
+/// (`scripts` is for the build alone.)
+const FOLDERS: [&str; 12] = [
+    "D3D12", "dlss", "dlss-int8", "dlss-nr-compat", "fsr", "mfg", "native", "shader-replace", "streamline",
     "ultrawide", "vimp", "xess",
 ];
 const LOOSE: [&str; 5] = ["SDL3.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "sdl3-license.txt", "shader-replace.sha256"];
@@ -402,6 +403,10 @@ fn publish(own: &Path, game: &Path, began: &Began) -> io::Result<usize> {
         let path = Path::new(gone);
         if path.components().all(|c| matches!(c, Component::Normal(_))) {
             let _ = fs::remove_file(bin.join(path));
+            // (Windows deletes no folder that still has something.)
+            if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+                let _ = fs::remove_dir(bin.join(folder));
+            }
         }
     }
     let new = lines(all.keys());
@@ -900,7 +905,14 @@ mod tests {
         assert_eq!(at.read("game/x64/GTA6.exe").as_deref(), Some("second"));
         assert_eq!(at.read("game/x64/bindings.ini").as_deref(), Some("mine"));
         assert_eq!(at.read("game/x64/mfg/ui.ini").as_deref(), Some("mine"));
-        assert!(!game.join("x64/native/a.exe").exists());
+        assert!(!game.join("x64/native").exists(), "nor the folder that has nothing left");
+        // An earlier build's copy had a folder the game does not need.
+        let note = at.read(&format!("game/x64/{FILES}")).unwrap();
+        at.put(&format!("game/x64/{FILES}"), &format!("{note}scripts/get.ps1\r\n"));
+        at.put("game/x64/scripts/get.ps1", "old");
+        at.put("own/scripts/get.ps1", "new");
+        assert_eq!(publish(&own, &game, &began).unwrap(), 0);
+        assert!(!game.join("x64/scripts").exists());
     }
 
     #[test]
