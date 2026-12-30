@@ -165,9 +165,9 @@ $runtimes = @{
     ONLINE = @{
         Label = "the game's online client (VI:MP 0.3.9, GPL-3.0-or-later, source and patches at github.com/wesmagador/gta6-mp)"
         Folder = 'vimp'
-        Base = 'https://raw.githubusercontent.com/wesmagador/gta6-mp/9673819560db68bf805ff9f3c78469c55fd14a2b'
+        Base = 'https://raw.githubusercontent.com/wesmagador/gta6-mp/7118751145960c62a38df0ffd3056f01f6479927'
         Files = @(
-            (New-RuntimeFile 'gta6-online.dll' '181513e2b3df67ee337bfac7ac54db129476ced690fd0d5d1046ba4292880422')
+            (New-RuntimeFile 'gta6-online.dll' 'a88a62fbe639ca51f4a2698c4085bfe2bb911dd0c09c1797531f05f123ee4ab0')
         )
     }
     VIMP = @{
