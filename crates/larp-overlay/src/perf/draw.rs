@@ -1,61 +1,62 @@
 use super::graph;
-use super::layout::{
-    BADGE_STYLE, Block, FPS_STYLE, FPS_UNIT_STYLE, GTA_ACCENT, GTA_BG, GTA_BLUE_L, GTA_BLUE_R,
-    GTA_DANGER, GTA_GREEN, GTA_LINE, GTA_MUTED, GTA_SUB, GTA_TRACK, GTA_WARN, GTA_WHITE,
-    HEADER_STYLE, LABEL, Layout, PAD, TITLE, VALUE,
-};
+use super::layout::{BADGE_STYLE, Block, FPS_STYLE, FPS_UNIT_STYLE, LABEL, Layout, PAD, TITLE, VALUE};
+use crate::hud::{self, AMBER, AQUA, CORNER, GREEN, PINK, PLATE, PURPLE, RED, RULE, SOFT, Sign, WHITE};
 use crate::text::{TextStyle, baseline, fit, measure};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme};
 
-const SEGMENTS: usize = 5;
-const SEG_GAP: f32 = 2.0;
+/// So many frames a second fill the rim of the disc.
+const FULL_RATE: f32 = 120.0;
 
 impl Layout<'_> {
     pub fn draw(self, _t: &Theme, scale: f32, opacity: u32) -> Picture {
-        let mut canvas = Canvas::panel(self.size, scale, GTA_BG, opacity);
+        let mut canvas = Canvas::panel(self.size, scale, PLATE, opacity);
         for (r, block) in self.blocks {
             let y = r.center().y;
             match block {
-                Block::Header { badge } => header(&mut canvas, r, badge.as_deref()),
-                Block::Rate { displayed, real, frame_ms } => rate(&mut canvas, r, displayed, real, frame_ms),
-                Block::Divider => canvas.fill(r, GTA_LINE),
+                Block::Rate { displayed, real, frame_ms, badge } => rate(&mut canvas, r, displayed, real, frame_ms, badge.as_deref()),
+                Block::Divider => canvas.fill(Rect::new(r.x + PAD, r.y, r.width - 2.0 * PAD, r.height), RULE),
                 Block::Line { label, value, warn } => {
-                    let end = left(&mut canvas, r.x, y, label, LABEL, GTA_MUTED);
+                    let end = left(&mut canvas, r.x, y, label, LABEL, SOFT);
                     let room = (r.right() - end - 8.0).max(0.0);
-                    let colour = if warn { GTA_WARN } else { GTA_WHITE };
+                    let colour = if warn { AMBER } else { WHITE };
                     right(&mut canvas, r.right(), y, &fit(&value, VALUE, room), VALUE, colour);
                 }
-                Block::Meter { label, value, fraction, warn } => {
-                    left(&mut canvas, r.x, y, label, LABEL, GTA_MUTED);
-                    let bar_x = r.x + 54.0;
-                    let bar_r = r.right() - 78.0;
-                    if bar_r > bar_x + 20.0 {
-                        let fill_col = if warn { GTA_WARN } else { GTA_ACCENT };
-                        let frac = fraction.filter(|f| f.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
-                        segmented_bar(&mut canvas, Rect::new(bar_x, y - 2.5, bar_r - bar_x, 5.0), frac, fill_col);
+                Block::Meter { sign, label, value, fraction, warn } => {
+                    let own = match sign {
+                        Sign::Card => PINK,
+                        Sign::Chip => AQUA,
+                        Sign::Layers => PURPLE,
+                        Sign::Stick => GREEN,
+                    };
+                    let at = Point::new(r.x + 9.5, y);
+                    hud::disc(&mut canvas, at, 9.5);
+                    hud::sign(&mut canvas, sign, at, own);
+                    left(&mut canvas, r.x + 25.0, y, label, LABEL, WHITE);
+                    let bar = Rect::new(r.x + 64.0, y - 4.5, r.width - 64.0 - 80.0, 9.0);
+                    if bar.width > 20.0 {
+                        let part = fraction.filter(|f| f.is_finite()).unwrap_or(0.0);
+                        hud::bar(&mut canvas, bar, part, if warn { AMBER } else { own });
                     }
-                    let colour = if warn { GTA_WARN } else { GTA_WHITE };
+                    let colour = if warn { AMBER } else { WHITE };
                     right(&mut canvas, r.right(), y, &fit(&value, VALUE, 74.0), VALUE, colour);
                 }
                 Block::Limiter { heading, tip, urgent } => {
-                    let accent = if urgent { GTA_DANGER } else { GTA_WARN };
-                    canvas.surface(r, 0.0, GTA_SUB);
-                    canvas.fill(Rect::new(r.x, r.y, 3.0, r.height), accent);
+                    let accent = if urgent { RED } else { AMBER };
+                    canvas.fill(Rect::new(PAD, r.y + 8.0, 3.0, r.height - 16.0), accent);
                     let mut mid = r.y + 8.0 + 8.0;
                     for line in heading {
-                        left(&mut canvas, PAD + 4.0, mid, &line, TITLE, accent);
+                        left(&mut canvas, PAD + 9.0, mid, &line, TITLE, accent);
                         mid += 16.0;
                     }
                     for line in tip {
-                        left(&mut canvas, PAD + 4.0, mid, &line, LABEL, GTA_MUTED);
+                        left(&mut canvas, PAD + 9.0, mid, &line, LABEL, SOFT);
                         mid += 16.0;
                     }
                 }
                 Block::Graph(view) => graph::draw(&mut canvas, r, view),
             }
         }
-        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 0.0, 1.0, GTA_LINE);
-        canvas.finish(0.0)
+        canvas.finish(CORNER)
     }
 }
 
@@ -69,63 +70,41 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
     start
 }
 
-fn header(c: &mut Canvas, r: Rect, badge: Option<&str>) {
-    c.h_gradient(r, GTA_BLUE_L, GTA_BLUE_R);
-    c.fill(Rect::new(r.x, r.bottom() - 2.0, r.width, 2.0), GTA_ACCENT);
-    let y = r.center().y - 0.5;
-    left(c, PAD, y, "DESEMPENHO", HEADER_STYLE, GTA_WHITE);
-    if let Some(badge) = badge {
-        let max_w = (r.width * 0.45).max(40.0);
-        let text = fit(badge, BADGE_STYLE, max_w);
-        right(c, r.right() - PAD, y, &text, BADGE_STYLE, GTA_WHITE);
-    }
-}
-
-fn rate(c: &mut Canvas, r: Rect, displayed: f32, real: Option<f32>, frame_ms: Option<f32>) {
-    c.surface(r, 0.0, GTA_SUB);
-    c.fill(Rect::new(r.x, r.bottom() - 1.0, r.width, 1.0), GTA_LINE);
+fn rate(c: &mut Canvas, r: Rect, displayed: f32, real: Option<f32>, frame_ms: Option<f32>, badge: Option<&str>) {
     let y = r.center().y;
     let valid = displayed.is_finite() && displayed >= 0.0;
     let number = if valid { format!("{:.0}", displayed.clamp(0.0, 9999.0)) } else { "--".to_owned() };
-    let fps_col = if !valid {
-        GTA_MUTED
+    let colour = if !valid {
+        SOFT
     } else if displayed >= 55.0 {
-        GTA_GREEN
+        GREEN
     } else if displayed >= 30.0 {
-        GTA_WHITE
+        WHITE
     } else {
-        GTA_WARN
+        AMBER
     };
-    let end = left(c, PAD, y, &number, FPS_STYLE, fps_col);
-    let unit_end = left(c, end + 4.0, y + 2.5, "FPS", FPS_UNIT_STYLE, GTA_MUTED);
+    // A needle in a disc whose rim fills with the rate.
+    let at = Point::new(PAD + 16.0, y);
+    let part = if valid { (displayed / FULL_RATE).min(1.0) } else { 0.0 };
+    hud::gauge(c, at, 16.0, part, colour);
+    let turn = (part * 1.5 - 0.75) * std::f32::consts::PI;
+    let tip = Point::new(at.x + turn.sin() * 8.5, at.y - turn.cos() * 8.5);
+    c.line(&[at, tip], 2.2, colour);
+    c.circle(at, 2.4, colour);
 
-    let side = match (real.filter(|v| v.is_finite() && *v >= 0.0), frame_ms.filter(|v| v.is_finite() && *v >= 0.0)) {
-        (Some(base), Some(ms)) => Some(format!("{base:.0} base · {ms:.1} ms")),
-        (Some(base), None) => Some(format!("{base:.0} base")),
-        (None, Some(ms)) => Some(format!("{ms:.1} ms")),
-        (None, None) => None,
-    };
-    if let Some(side) = side {
-        let room = (r.right() - PAD - unit_end - 8.0).max(0.0);
-        right(c, r.right() - PAD, y + 1.0, &fit(&side, LABEL, room), LABEL, GTA_MUTED);
-    }
-}
+    let end = left(c, PAD + 42.0, y, &number, FPS_STYLE, WHITE);
+    let unit_end = left(c, end + 4.0, y + 4.0, "FPS", FPS_UNIT_STYLE, SOFT);
 
-fn segmented_bar(c: &mut Canvas, rect: Rect, fraction: f32, fill: Rgb) {
-    let seg_w = (rect.width - SEG_GAP * (SEGMENTS - 1) as f32) / SEGMENTS as f32;
-    if seg_w <= 1.0 {
-        return;
+    // (Where there is little room, how long a frame takes says less than the rate it is made of.)
+    let known = |v: Option<f32>| v.filter(|v| v.is_finite() && *v >= 0.0);
+    let (base, ms) = (known(real).map(|v| format!("{v:.0} base")), known(frame_ms).map(|v| format!("{v:.1} ms")));
+    let both = base.iter().chain(&ms).cloned().collect::<Vec<_>>().join(" · ");
+    let room = (r.right() - PAD - unit_end - 8.0).max(0.0);
+    if let Some(badge) = badge {
+        right(c, r.right() - PAD, y - 7.5, &fit(badge, BADGE_STYLE, room), BADGE_STYLE, WHITE);
     }
-    let filled = fraction.clamp(0.0, 1.0) * SEGMENTS as f32;
-    for i in 0..SEGMENTS {
-        let x = rect.x + i as f32 * (seg_w + SEG_GAP);
-        let seg = Rect::new(x, rect.y, seg_w, rect.height);
-        c.fill(seg, GTA_TRACK);
-        let part = (filled - i as f32).clamp(0.0, 1.0);
-        if part > 0.0 {
-            c.fill(Rect::new(seg.x, seg.y, seg.width * part, seg.height), fill);
-        }
-    }
+    let side = if measure(&both, LABEL) <= room { both } else { base.or(ms).unwrap_or_default() };
+    right(c, r.right() - PAD, y + 8.0, &fit(&side, LABEL, room), LABEL, SOFT);
 }
 
 #[cfg(test)]
@@ -133,15 +112,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segmented_bar_fills_exact_proportion_with_gaps() {
-        let mut canvas = Canvas::new(crate::Size::new(120.0, 12.0), 1.0, GTA_BG);
-        segmented_bar(&mut canvas, Rect::new(10.0, 3.0, 100.0, 5.0), 0.5, GTA_ACCENT);
-        let pic = canvas.finish(0.0);
-        let row = &pic.pixels[5 * 120..6 * 120];
-        // First two segments filled, third segment half-filled, last two empty track.
-        assert_eq!(row[12], GTA_ACCENT.0);
-        assert_eq!(row[58], GTA_ACCENT.0);
-        assert_eq!(row[62], GTA_TRACK.0);
-        assert_eq!(row[105], GTA_TRACK.0);
+    fn a_bar_is_as_full_as_it_says() {
+        let mut canvas = Canvas::new(crate::Size::new(120.0, 12.0), 1.0, PLATE);
+        hud::bar(&mut canvas, Rect::new(9.0, 1.0, 102.0, 9.0), 0.5, PINK);
+        let picture = canvas.finish(0.0);
+        let row = &picture.pixels[5 * 120..6 * 120];
+        assert_eq!([row[9], row[12], row[58], row[62], row[110]], [hud::RING.0, PINK.0, PINK.0, hud::DISC.0, hud::RING.0]);
     }
 }

@@ -28,6 +28,30 @@ pub extern "C" fn gta6_figures_bottom() -> i32 {
     hustler_pc::panels::figures_bottom()
 }
 
+/// The corner the figures are in (0 upper left, 1 upper right, 2 lower left, 3 lower right; -1: there are none), and where they end towards the
+/// middle of the picture, in thousandths of its height. The client puts its own panels after them.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_figures_place() -> i32 {
+    hustler_pc::panels::figures_place()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_figures_extent() -> i32 {
+    hustler_pc::panels::figures_extent()
+}
+
+/// The corner the player chose for the client's list of players (0) and for its panel about the server (1).
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_online_hud(which: i32) -> i32 {
+    hustler_pc::panels::online_corner(which)
+}
+
+/// How many milliseconds ago the player last asked the game for its hidden HUD, with any pad or key; -1: not yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_hud_asked() -> i32 {
+    hustler_pc::panels::hud_asked()
+}
+
 extern "system" fn begin() -> usize {
     /// After how many milliseconds memory given back goes back to Windows, and that a page of it only counts once it is used.
     const GOES_BACK_AFTER: i32 = 15;

@@ -371,9 +371,37 @@ fn listed(w: u32, h: u32) -> (u32, u32) {
     fits.max_by_key(|&(lw, lh)| u64::from(lw) * u64::from(lh)).unwrap_or((1280, 720))
 }
 
-/// Whether the figures of how the game runs are on the left side, and how large they are.
-pub(crate) fn panel_left() -> bool {
-    wanted(Target::PanelSide) == Some(0.0)
+/// The corner of the picture one of the panels is in; `usual`: nothing is chosen.
+pub(crate) fn corner(of: Target, usual: Corner) -> Corner {
+    wanted(of).map_or(usual, |n| Corner::ALL[(n.max(0.0) as usize).min(3)])
+}
+
+/// A corner of the picture, numbered as the settings and the client of a server have them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub(crate) const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub(crate) fn left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub(crate) fn top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+}
+
+/// What an option is now, as the file would name it.
+pub(crate) fn said(key: &str) -> Option<String> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
+    o.value().map(|v| o.text(v)).or_else(|| o.def.target.layer_default().map(str::to_owned))
 }
 
 pub(crate) fn panel_scale() -> f32 {

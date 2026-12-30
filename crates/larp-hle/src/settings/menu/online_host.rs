@@ -53,6 +53,15 @@ pub(super) fn current() -> Option<String> {
     std::env::var("VIMP_SERVER").ok().filter(|server| !server.is_empty())
 }
 
+/// The corner of one of the panels, as the settings file names it; none: this program has no such option.
+pub(super) fn corner(_: &str) -> Option<String> {
+    None
+}
+
+pub(super) fn set_corner(_: &str, _: &str) -> Result<(), String> {
+    Err("Só o renderizador nativo tem esta opção.".into())
+}
+
 pub(super) fn phase() -> i32 {
     0
 }

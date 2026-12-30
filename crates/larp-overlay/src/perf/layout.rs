@@ -1,39 +1,23 @@
 use super::{Cpu, FrameGeneration, FrameWarp, Full, PerfView, Pipelines};
 use crate::text::{self, Face, TextStyle};
-use crate::{Rect, Rgb, Size, count};
+use crate::hud::Sign;
+use crate::{Rect, Size, count};
 
-// GTA V Online HUD/menu palette.
-pub(super) const GTA_BG: Rgb = Rgb([0x0A, 0x0D, 0x12]);
-pub(super) const GTA_SUB: Rgb = Rgb([0x05, 0x07, 0x0A]);
-pub(super) const GTA_LINE: Rgb = Rgb([0x24, 0x2E, 0x3D]);
-pub(super) const GTA_BLUE_L: Rgb = Rgb([0x0D, 0x2C, 0x54]);
-pub(super) const GTA_BLUE_R: Rgb = Rgb([0x1B, 0x56, 0x9E]);
-pub(super) const GTA_ACCENT: Rgb = Rgb([0x4D, 0x94, 0xDB]);
-pub(super) const GTA_TRACK: Rgb = Rgb([0x22, 0x2B, 0x38]);
-pub(super) const GTA_GREEN: Rgb = Rgb([0x5D, 0xB6, 0x63]);
-pub(super) const GTA_WARN: Rgb = Rgb([0xF0, 0xB2, 0x32]);
-pub(super) const GTA_DANGER: Rgb = Rgb([0xE0, 0x32, 0x32]);
-pub(super) const GTA_WHITE: Rgb = Rgb([0xF2, 0xF5, 0xF8]);
-pub(super) const GTA_MUTED: Rgb = Rgb([0x9B, 0xA6, 0xB5]);
-
-pub(super) const SIMPLE_WIDTH: f32 = 236.0;
-pub(super) const FULL_WIDTH: f32 = 276.0;
-pub(super) const HEADER_H: f32 = 26.0;
-pub(super) const SIMPLE_RATE_H: f32 = 32.0;
-pub(super) const FULL_RATE_H: f32 = 34.0;
-pub(super) const PAD: f32 = 10.0;
-pub(super) const METER_H: f32 = 22.0;
+pub(super) const SIMPLE_WIDTH: f32 = 214.0;
+pub(super) const FULL_WIDTH: f32 = 284.0;
+pub(super) const RATE_H: f32 = 50.0;
+pub(super) const PAD: f32 = 12.0;
+pub(super) const METER_H: f32 = 25.0;
 pub(super) const ROW_H: f32 = 20.0;
 pub(super) const CAPTION: f32 = 22.0;
 pub(super) const GRAPH_H: f32 = CAPTION + 36.0;
 
-pub(super) const HEADER_STYLE: TextStyle = TextStyle::condensed(Face::Heading, 13.5, 86);
-pub(super) const BADGE_STYLE: TextStyle = TextStyle::condensed(Face::Bold, 11.5, 88);
-pub(super) const FPS_STYLE: TextStyle = TextStyle::condensed(Face::Heading, 20.5, 88);
-pub(super) const FPS_UNIT_STYLE: TextStyle = TextStyle::condensed(Face::Bold, 12.0, 90);
-pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 12.0);
-pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
-pub(super) const TITLE: TextStyle = TextStyle::new(Face::Bold, 12.5);
+pub(super) const BADGE_STYLE: TextStyle = TextStyle::new(Face::HudBold, 11.5);
+pub(super) const FPS_STYLE: TextStyle = TextStyle::new(Face::HudBold, 25.0);
+pub(super) const FPS_UNIT_STYLE: TextStyle = TextStyle::new(Face::Hud, 12.0);
+pub(super) const LABEL: TextStyle = TextStyle::new(Face::Hud, 12.0);
+pub(super) const VALUE: TextStyle = TextStyle::new(Face::HudBold, 12.0);
+pub(super) const TITLE: TextStyle = TextStyle::new(Face::HudBold, 12.5);
 
 pub(super) struct Layout<'a> {
     pub size: Size,
@@ -41,10 +25,9 @@ pub(super) struct Layout<'a> {
 }
 
 pub(super) enum Block<'a> {
-    Header { badge: Option<String> },
-    Rate { displayed: f32, real: Option<f32>, frame_ms: Option<f32> },
+    Rate { displayed: f32, real: Option<f32>, frame_ms: Option<f32>, badge: Option<String> },
     Line { label: &'static str, value: String, warn: bool },
-    Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool },
+    Meter { sign: Sign, label: &'static str, value: String, fraction: Option<f32>, warn: bool },
     Limiter { heading: Vec<String>, tip: Vec<String>, urgent: bool },
     Graph(&'a PerfView),
     Divider,
@@ -62,14 +45,12 @@ impl<'a> Layout<'a> {
         } else {
             view.render.map(|(_, [_, oh])| format!("{oh}P"))
         };
-        layout.push_full(HEADER_H, Block::Header { badge });
-
         let displayed = fg.map(|f| f.fps).or(view.fps).unwrap_or(f32::NAN);
-        let rate_h = if full.is_some() { FULL_RATE_H } else { SIMPLE_RATE_H };
-        layout.push_full(rate_h, Block::Rate {
+        layout.push_full(RATE_H, Block::Rate {
             displayed,
             real: fg.and(view.fps),
             frame_ms: view.frame_ms,
+            badge,
         });
 
         if let Some(full) = full {
@@ -118,10 +99,10 @@ impl<'a> Layout<'a> {
     fn full_body(&mut self, view: &'a PerfView, full: &'a Full) {
         self.size.height += 4.0;
         if let Some(gpu) = full.gpu_percent {
-            self.meter("GPU", percent(gpu), Some(gpu / 100.0), gpu >= 95.0);
+            self.meter(Sign::Card, "GPU", percent(gpu), Some(gpu / 100.0), gpu >= 95.0);
         }
         if let Some(Cpu { own, .. }) = full.cpu {
-            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
+            self.meter(Sign::Chip, "CPU", percent(own), Some(own / 100.0), own >= 90.0);
         }
         if let Some(vram) = &full.vram {
             let limit = vram.target.filter(|&n| n > 0).unwrap_or(vram.budget);
@@ -131,10 +112,10 @@ impl<'a> Layout<'a> {
             } else {
                 format!("{:.1} GB", gb(vram.used))
             };
-            self.meter("VRAM", text, frac, limit > 0 && vram.used > limit);
+            self.meter(Sign::Layers, "VRAM", text, frac, limit > 0 && vram.used > limit);
         }
         let ram_frac = (full.ram_total > 0).then(|| full.ram as f32 / full.ram_total as f32);
-        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram_frac, ram_frac.is_some_and(|f| f >= 0.92));
+        self.meter(Sign::Stick, "RAM", format!("{:.1} GB", gb(full.ram)), ram_frac, ram_frac.is_some_and(|f| f >= 0.92));
 
         self.size.height += 3.0;
         self.push_full(1.0, Block::Divider);
@@ -186,9 +167,9 @@ impl<'a> Layout<'a> {
         self.size.height = rect.bottom();
     }
 
-    fn meter(&mut self, label: &'static str, value: String, fraction: Option<f32>, warn: bool) {
+    fn meter(&mut self, sign: Sign, label: &'static str, value: String, fraction: Option<f32>, warn: bool) {
         let rect = Rect::new(PAD, self.size.height, self.size.width - 2.0 * PAD, METER_H);
-        self.blocks.push((rect, Block::Meter { label, value, fraction, warn }));
+        self.blocks.push((rect, Block::Meter { sign, label, value, fraction, warn }));
         self.size.height = rect.bottom();
     }
 }

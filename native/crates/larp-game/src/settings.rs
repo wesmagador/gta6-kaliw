@@ -96,9 +96,11 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
-    /// Which top corner the F9 performance overlay sits in
-    /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
+    /// Which corner of the screen the performance overlay sits in: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     PanelSide,
+    /// Those of the list of a server's players and of the panel about the server, numbered alike. Its client asks for them.
+    PlayersCorner,
+    ServerCorner,
     /// How much of the F9 panel there is: 0 none, 1 how fast the game runs, 2 all of it.
     PerfOverlay,
 }
@@ -133,6 +135,8 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
+            Target::PlayersCorner => Some("top right"),
+            Target::ServerCorner => Some("top left"),
             Target::PerfOverlay => Some("off"),
         }
     }
@@ -168,6 +172,8 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelSide
+            | Target::PlayersCorner
+            | Target::ServerCorner
             | Target::PerfOverlay => false,
         }
     }
@@ -430,7 +436,9 @@ const HDR_PAPER_WHITES: &[Choice] = degrees![80, 100, 120, 150, 180, 203, 250, 3
 pub const HDR_BLACK_LEVEL: usize = 0x488;
 
 /// The F9 overlay's corner.
-const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
+/// (The first two are named as when there were only these.)
+const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0), c("bottom left", 2.0), c("bottom right", 3.0)];
+const CORNERS: &[Choice] = &[c("top left", 0.0), c("top right", 1.0), c("bottom left", 2.0), c("bottom right", 3.0)];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -975,12 +983,32 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "panel_side",
         page: Page::Picture,
-        label: "F9 panel side",
-        about: "Put the F9 performance overlay in the top right (the default) or the top left corner of the screen.",
+        label: "Performance overlay corner",
+        about: "The corner of the screen the performance overlay is in: top right (the default), top left, or one of the lower two.",
         target: Target::PanelSide,
         choices: PANEL_SIDES,
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
+    },
+    Setting {
+        key: "players_corner",
+        page: Page::Picture,
+        label: "Player list corner",
+        about: "The corner of the screen a server's list of players is in. Panels in one corner stand below each other.",
+        target: Target::PlayersCorner,
+        choices: CORNERS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "server_corner",
+        page: Page::Picture,
+        label: "Server panel corner",
+        about: "The corner of the screen the panel about the server is in. Panels in one corner stand below each other.",
+        target: Target::ServerCorner,
+        choices: CORNERS,
+        when: When::Now,
+        env: None,
     },
     // (`LARP_PERF_OVERLAY` says what it is until the player chooses, so it is none that stands in the way.)
     Setting {
@@ -1179,7 +1207,12 @@ mod tests {
         assert_eq!(def.env, Some("LARP_HUD_SIDE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
         let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
-        assert_eq!(choices, [("left", 0.0), ("right", 1.0)]);
+        assert_eq!(choices, [("left", 0.0), ("right", 1.0), ("bottom left", 2.0), ("bottom right", 3.0)]);
+        for (key, usual) in [("players_corner", "top right"), ("server_corner", "top left")] {
+            let of = &SETTINGS[at(key)];
+            assert!(of.choices.iter().any(|c| c.text == usual) && of.target.layer_default() == Some(usual) && !of.target.in_block());
+            assert!(of.choices.iter().map(|c| c.value).eq(def.choices.iter().map(|c| c.value)));
+        }
     }
 
     #[test]

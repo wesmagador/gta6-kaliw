@@ -21,37 +21,55 @@ pub(super) struct Field {
     pub restart: bool,
     /// Only our build of the client reads it.
     pub own_hud: bool,
+    /// An option of the game's own, in its settings file and in the advanced settings too.
+    pub of_game: bool,
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "Desativado"), ("1", "Ativado")];
 
 const fn switch(key: &'static str, label: &'static str, about: &'static str) -> Field {
-    Field { key, label, about, kind: Kind::Switch, choices: OFF_ON, default: "1", restart: false, own_hud: false }
+    Field { key, label, about, kind: Kind::Switch, choices: OFF_ON, default: "1", restart: false, own_hud: false, of_game: false }
 }
 
 const fn list(
     key: &'static str, label: &'static str, about: &'static str, default: &'static str,
     choices: &'static [(&'static str, &'static str)],
 ) -> Field {
-    Field { key, label, about, kind: Kind::List, choices, default, restart: false, own_hud: false }
+    Field { key, label, about, kind: Kind::List, choices, default, restart: false, own_hud: false, of_game: false }
 }
 
 const fn key(
     key: &'static str, label: &'static str, about: &'static str, default: &'static str,
     choices: &'static [(&'static str, &'static str)],
 ) -> Field {
-    Field { key, label, about, kind: Kind::Key, choices, default, restart: false, own_hud: false }
+    Field { key, label, about, kind: Kind::Key, choices, default, restart: false, own_hud: false, of_game: false }
 }
+
+const fn corner(
+    key: &'static str, label: &'static str, about: &'static str, default: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+) -> Field {
+    Field { of_game: true, ..list(key, label, about, default, choices) }
+}
+
+const CORNERS: &[(&str, &str)] = &[
+    ("top left", "Superior esquerdo"), ("top right", "Superior direito"),
+    ("bottom left", "Inferior esquerdo"), ("bottom right", "Inferior direito"),
+];
 
 pub(super) const HUD: &[Field] = &[
     Field {
         own_hud: true,
-        ..switch("hud_badge", "HUD do servidor (inferior)", "Mostra ou oculta o painel na parte de baixo da tela com o nome do servidor, os jogadores e o ping.")
+        ..switch("hud_badge", "Painel do servidor", "O nome do servidor e o ping. Aparece por alguns segundos ao apertar a seta para baixo, junto com o minimapa e a vida.")
     },
+    corner("server_corner", "Canto do painel do servidor", "Em qual canto da tela o painel do servidor aparece, com o nível e os eventos. No mesmo canto que outro painel, um fica abaixo do outro.", "top left", CORNERS),
     Field {
         own_hud: true,
-        ..switch("hud_players", "Lista de jogadores (superior)", "Mostra ou oculta a lista de jogadores no alto da tela. A tecla da lista continua alternando a exibição durante a partida enquanto esta opção estiver ativada.")
+        ..switch("hud_players", "Lista de jogadores", "Aparece por alguns segundos ao apertar a seta para baixo, junto com o minimapa e a vida. A tecla da lista a mantém na tela até ser apertada de novo.")
     },
+    corner("players_corner", "Canto da lista de jogadores", "Em qual canto da tela a lista de jogadores aparece. No mesmo canto que outro painel, um fica abaixo do outro.", "top right", CORNERS),
+    corner("panel_side", "Canto do painel de FPS", "Em qual canto da tela o painel de FPS aparece. É a mesma opção das Configurações Avançadas.", "right",
+        &[("left", "Superior esquerdo"), ("right", "Superior direito"), ("bottom left", "Inferior esquerdo"), ("bottom right", "Inferior direito")]),
     list("tag_range", "Nomes sobre os jogadores", "Até que distância o nome aparece sobre cada jogador. Desativado oculta todos os nomes.", "150",
         &[("0", "Desativado"), ("50", "50 m"), ("100", "100 m"), ("150", "150 m"), ("250", "250 m"), ("500", "500 m")]),
     list("ui_scale", "Tamanho da interface", "Aumenta ou diminui tudo o que o VI:MP desenha na tela.", "1",

@@ -4,7 +4,7 @@ use super::controls::{self, Id};
 use super::host::{definitions, mnk};
 
 /// Linhas de opções que só o renderizador nativo tem.
-const NATIVE_ONLY: [&str; 3] = ["frame_pacing", "live_vsync", "panel_side"];
+const NATIVE_ONLY: [&str; 5] = ["frame_pacing", "live_vsync", "panel_side", "players_corner", "server_corner"];
 
 #[test]
 fn every_setting_and_control_appears_once_with_short_distinct_copy() {

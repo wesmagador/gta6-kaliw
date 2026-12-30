@@ -1,9 +1,7 @@
 use super::PerfView;
 use super::draw::{left, right};
-use super::layout::{
-    CAPTION, GTA_ACCENT, GTA_BG, GTA_DANGER, GTA_LINE, GTA_MUTED, GTA_SUB, GTA_WHITE, LABEL, PAD,
-    VALUE,
-};
+use super::layout::{CAPTION, LABEL, PAD, VALUE};
+use crate::hud::{PINK, PLATE, RED, RULE, SOFT, WHITE};
 use crate::text::fit;
 use crate::{Canvas, Point, Rect};
 
@@ -75,15 +73,14 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
 fn caption(c: &mut Canvas, r: Rect, view: &PerfView) {
     let y = r.y + CAPTION * 0.5;
     let label = if view.frame_generation.is_some() { "Quadro real" } else { "Tempo de quadro" };
-    let start = left(c, r.x + PAD, y, label, LABEL, GTA_MUTED);
+    let start = left(c, r.x + PAD, y, label, LABEL, SOFT);
     if let Some(ms) = view.frame_ms.filter(|v| v.is_finite() && *v >= 0.0) {
         let room = (r.right() - PAD - start - 8.0).max(0.0);
-        right(c, r.right() - PAD, y, &fit(&format!("{ms:.1} ms"), VALUE, room), VALUE, GTA_WHITE);
+        right(c, r.right() - PAD, y, &fit(&format!("{ms:.1} ms"), VALUE, room), VALUE, WHITE);
     }
 }
 
 pub(super) fn draw(c: &mut Canvas, r: Rect, view: &PerfView) {
-    c.surface(r, 0.0, GTA_SUB);
     caption(c, r, view);
     let plot = Rect::new(r.x, r.y + CAPTION, r.width, r.height - CAPTION);
     let (samples, threshold) = trace(&view.frames_ms, plot.width);
@@ -94,7 +91,7 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, view: &PerfView) {
     for target in [16.7, 33.3] {
         let ly = y(target);
         if ly > plot.y + 4.0 && ly < plot.bottom() - 4.0 {
-            c.fill(Rect::new(plot.x, ly, plot.width, 1.0), GTA_LINE);
+            c.fill(Rect::new(plot.x, ly, plot.width, 1.0), RULE);
         }
     }
     if samples.len() < 2 {
@@ -109,8 +106,8 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, view: &PerfView) {
         let mut fill = points.clone();
         fill.push(Point::new(plot.right() - inset, plot.bottom()));
         fill.push(Point::new(plot.x + inset, plot.bottom()));
-        c.polygon(&fill, GTA_BG.mix(GTA_ACCENT, 0.24));
-        c.line(&points, 1.6, GTA_ACCENT);
+        c.polygon(&fill, PLATE.mix(PINK, 0.24));
+        c.line(&points, 1.6, PINK);
 
         let base = y(threshold);
         for spike in peaks(&samples, threshold) {
@@ -118,9 +115,9 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, view: &PerfView) {
             let n = path.len();
             path.push(Point::new(path[n - 1].x, base));
             path.push(Point::new(path[0].x, base));
-            c.polygon(&path, GTA_BG.mix(GTA_DANGER, 0.34));
+            c.polygon(&path, PLATE.mix(RED, 0.34));
             c.clipped(Rect::new(plot.x, plot.y, plot.width, base - plot.y), |c| {
-                c.line(&path[..n], 1.8, GTA_DANGER);
+                c.line(&path[..n], 1.8, RED);
             });
         }
     });
@@ -144,7 +141,7 @@ mod tests {
         let width = picture.width as usize;
         for range in [0..4, width - 4..width] {
             let colored_rows = picture.pixels.chunks_exact(width)
-                .filter(|row| row[range.clone()].contains(&GTA_DANGER.0)).count();
+                .filter(|row| row[range.clone()].contains(&RED.0)).count();
             assert!(colored_rows >= 4, "only {colored_rows} rows at {range:?}");
         }
     }

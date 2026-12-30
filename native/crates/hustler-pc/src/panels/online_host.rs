@@ -79,6 +79,15 @@ pub(super) fn current() -> Option<String> {
     if online::ready() { online::server() } else { std::env::var("VIMP_SERVER").ok().filter(|server| !server.is_empty()) }
 }
 
+/// The corner of one of the panels, as the settings file names it; none: this program has no such option.
+pub(super) fn corner(key: &str) -> Option<String> {
+    crate::settings::said(key)
+}
+
+pub(super) fn set_corner(key: &str, name: &str) -> Result<(), String> {
+    crate::settings::choose(key, crate::settings::named(key, name)?)
+}
+
 pub(super) fn phase() -> i32 {
     online::phase()
 }

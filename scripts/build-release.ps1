@@ -599,6 +599,8 @@ try {
     $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
     $archivo = [IO.File]::ReadAllText((Join-Path $payload 'licenses/Archivo-OFL.txt'))
     [IO.File]::AppendAllText($notices, "`r`n`r`nArchivo`r`n`r`n$archivo")
+    $outfit = [IO.File]::ReadAllText((Join-Path $repo 'crates\larp-overlay\assets\OFL-Outfit.txt'))
+    [IO.File]::AppendAllText($notices, "`r`n`r`nOutfit`r`n`r`n$outfit")
     $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
     $nis = $nis -replace '(?m)^// ?', ''
     [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")

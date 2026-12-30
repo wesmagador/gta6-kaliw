@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use hustler_input::pad;
+use larp_game::settings::Target;
 use larp_overlay::{Point, Theme};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
@@ -46,6 +47,7 @@ use crate::{render, settings};
 use figures::Figures;
 use load::Load;
 use menu::{Action, Do, Menu, Mouse, Options};
+use settings::Corner;
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
@@ -146,9 +148,34 @@ pub(crate) fn achieved(id: u32) {
 /// How far down the figures go where they stand in the upper right corner, in thousandths of the picture's height; 0: there are none there. The client of
 /// a server has its list of players in that corner, and asks (`hud-kaliw/0004-lista-abaixo-dos-numeros.patch` of github.com/wesmagador/gta6-mp).
 pub fn figures_bottom() -> i32 {
-    FIGURES_BOTTOM.load(Relaxed)
+    if figures_place() == Corner::TopRight as i32 { figures_extent() } else { 0 }
 }
-static FIGURES_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+/// How many milliseconds ago the player asked the game for its hidden HUD; -1: not yet.
+pub fn hud_asked() -> i32 {
+    hustler_input::hud_asked().map_or(-1, |ago| ago.as_millis().min(i32::MAX as u128) as i32)
+}
+
+/// The corner the figures are in ([`Corner`]); -1: there are none.
+pub fn figures_place() -> i32 {
+    FIGURES_PLACE.load(Relaxed)
+}
+
+/// Where they end towards the middle of the picture, in thousandths of its height: their lower edge in an upper corner, their upper one in a lower.
+pub fn figures_extent() -> i32 {
+    FIGURES_EXTENT.load(Relaxed)
+}
+static FIGURES_PLACE: AtomicI32 = AtomicI32::new(-1);
+static FIGURES_EXTENT: AtomicI32 = AtomicI32::new(0);
+
+/// The corner the player chose for a panel of the server's client: 0 the list of players, 1 the panel about the server.
+pub fn online_corner(which: i32) -> i32 {
+    match which {
+        0 => settings::corner(Target::PlayersCorner, Corner::TopRight) as i32,
+        1 => settings::corner(Target::ServerCorner, Corner::TopLeft) as i32,
+        _ => -1,
+    }
+}
 
 /// Closes the menu, as F10 does.
 pub(crate) fn shut() {
@@ -530,7 +557,9 @@ impl Panels {
             numbers.sizes = render::upscaled();
             self.painted[1] = figures_pane(&numbers.view(all), picture).map(Arc::new);
         }
-        FIGURES_BOTTOM.store(self.painted[1].as_ref().map_or(0, |pane| bottom_at_the_right(pane.at, pane.size, picture)), Relaxed);
+        let corner = figures_corner();
+        FIGURES_EXTENT.store(self.painted[1].as_ref().map_or(0, |pane| extent(pane.at, pane.size, picture, corner)), Relaxed);
+        FIGURES_PLACE.store(self.painted[1].as_ref().map_or(-1, |_| corner as i32), Relaxed);
         let panes: Vec<_> = self.painted.iter().rev().flatten().chain(self.said.as_ref().map(|said| &said.0)).cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
@@ -557,13 +586,18 @@ fn menu_pane(view: &larp_overlay::SettingsView, picture: [u32; 2]) -> Pane {
 
 /// The figures in their corner, as large there as in Kaliw's normal renderer (`crates/larp-gpu/src/overlay/fit.rs`); nothing: there is no room.
 fn figures_pane(view: &larp_overlay::PerfView, picture: [u32; 2]) -> Option<Pane> {
-    let ([x, y], scale) = in_corner(view.size(), picture, settings::panel_scale(), settings::panel_left())?;
+    let ([x, y], scale) = in_corner(view.size(), picture, settings::panel_scale(), figures_corner(), crate::online::server().is_some())?;
     Some(pane([x, y], &view.draw_with_opacity(theme(), scale, 80)))
 }
 
-/// How far down a panel goes, in thousandths of the picture; 0: it stands at the left.
-fn bottom_at_the_right(at: [u32; 2], size: [u32; 2], picture: [u32; 2]) -> i32 {
-    if at[0] + size[0] / 2 < picture[0] / 2 { 0 } else { ((at[1] + size[1]) * 1000).div_ceil(picture[1].max(1)) as i32 }
+fn figures_corner() -> Corner {
+    settings::corner(Target::PanelSide, Corner::TopRight)
+}
+
+/// Where a panel ends towards the middle of the picture, in thousandths of its height.
+fn extent(at: [u32; 2], size: [u32; 2], picture: [u32; 2], corner: Corner) -> i32 {
+    let height = picture[1].max(1);
+    (if corner.top() { ((at[1] + size[1]) * 1000).div_ceil(height) } else { at[1] * 1000 / height }) as i32
 }
 
 /// What is said of these new achievements; nothing: the game has none of these numbers.
@@ -572,14 +606,16 @@ fn toast(ids: &[u32], progress: &crate::achievements::progress::Progress) -> Opt
     let new: Vec<_> = all.iter().filter(|one| ids.contains(&one.id)).collect();
     let got = all.iter().filter(|one| progress.get(one.id).unlocked()).count();
     let count = format!("{got} / {}", all.len());
+    let part = got as f32 / all.len() as f32;
     Some(match new[..] {
         [] => return None,
-        [one] => larp_overlay::Toast { heading: "CONQUISTA DESBLOQUEADA".into(), count, name: one.name.into(), about: one.about.into() },
+        [one] => larp_overlay::Toast { heading: "CONQUISTA DESBLOQUEADA".into(), count, name: one.name.into(), about: one.about.into(), part },
         _ => larp_overlay::Toast {
             heading: "CONQUISTAS DESBLOQUEADAS".into(),
             count,
             name: format!("{} conquistas novas", new.len()),
             about: "Veja a lista em Configurações Avançadas, na aba Conquistas.".into(),
+            part,
         },
     })
 }
@@ -598,14 +634,26 @@ fn toast_pane(toast: &larp_overlay::Toast, picture: [u32; 2], place: (u8, u8)) -
     pane([along(picture[0], painted.width, place.0, 2), along(picture[1], painted.height, place.1, 1)], &painted)
 }
 
-fn in_corner(size: larp_overlay::Size, picture: [u32; 2], larger: f32, left: bool) -> Option<([u32; 2], f32)> {
+/// A panel's place and scale in a corner, clear of what the game has there: the bars of health, stamina and focus at the upper left,
+/// the map at the lower left and, on a server, the player's money at the upper right and the client's line about the voice at the lower right.
+fn in_corner(size: larp_overlay::Size, picture: [u32; 2], larger: f32, corner: Corner, online: bool) -> Option<([u32; 2], f32)> {
     let [width, height] = picture;
     let unit = height as f32 / 720.0;
     let margin = (11.0 * unit).round() as u32;
-    let free = |n: u32| n.checked_sub(2 * margin).map(|n| n as f32);
-    let scale = (0.64 * unit * larger).max(11.0 / 13.5).min(free(width)? / size.width).min(free(height)? / size.height);
-    let x = if left { margin } else { width - margin - ((size.width * scale).round() as u32).min(width - 2 * margin) };
-    (scale >= 0.5).then_some(([x, margin], scale))
+    let of = |part: f32| (height as f32 * part).round() as u32;
+    let edge = match corner {
+        Corner::TopLeft => of(0.115),
+        Corner::TopRight if online => of(0.065),
+        Corner::BottomLeft => of(0.2),
+        Corner::BottomRight if online => of(0.18),
+        Corner::TopRight | Corner::BottomRight => margin,
+    };
+    let (wide, high) = (width.checked_sub(2 * margin)?, height.checked_sub(margin + edge)?);
+    let scale = (0.64 * unit * larger).max(11.0 / 13.5).min(wide as f32 / size.width).min(high as f32 / size.height);
+    let own = |n: f32, most: u32| ((n * scale).round() as u32).min(most);
+    let x = if corner.left() { margin } else { width - margin - own(size.width, wide) };
+    let y = if corner.top() { edge } else { height - edge - own(size.height, high) };
+    (scale >= 0.5).then_some(([x, y], scale))
 }
 
 #[cfg(test)]
@@ -653,10 +701,13 @@ mod tests {
     #[test]
     fn the_figures_lie_in_their_corner() {
         let size = larp_overlay::Size::new(300.0, 200.0);
-        let (at, scale) = in_corner(size, [1920, 1080], 1.0, false).unwrap();
-        assert_eq!((at, scale), ([1920 - 17 - 288, 17], 0.96));
-        assert_eq!(in_corner(size, [1920, 1080], 1.0, true).unwrap().0, [17, 17]);
-        assert!(in_corner(size, [160, 90], 1.0, false).is_none());
+        let at = |corner, online| in_corner(size, [1920, 1080], 1.0, corner, online).unwrap();
+        assert_eq!(at(Corner::TopRight, false), ([1920 - 17 - 288, 17], 0.96));
+        assert_eq!(at(Corner::TopLeft, false).0, [17, 124], "below the player's bars");
+        assert_eq!(at(Corner::TopRight, true).0[1], 70, "below the money");
+        assert_eq!(at(Corner::BottomLeft, true).0, [17, 1080 - 216 - 192], "over the map");
+        assert_eq!([false, true].map(|online| at(Corner::BottomRight, online).0[1]), [1080 - 17 - 192, 1080 - 194 - 192]);
+        assert!(in_corner(size, [160, 90], 1.0, Corner::TopRight, false).is_none());
     }
 
     #[test]
@@ -674,9 +725,10 @@ mod tests {
     }
 
     #[test]
-    fn the_list_of_players_hears_how_far_down_the_figures_go() {
-        assert_eq!(bottom_at_the_right([1640, 17], [263, 253], [1920, 1080]), 250);
-        assert_eq!(bottom_at_the_right([17, 17], [263, 253], [1920, 1080]), 0);
+    fn the_client_of_a_server_hears_where_the_figures_end() {
+        assert_eq!(extent([1640, 17], [263, 253], [1920, 1080], Corner::TopRight), 250);
+        assert_eq!(extent([17, 540], [263, 253], [1920, 1080], Corner::BottomLeft), 500);
+        assert_eq!([0, 1, 2].map(online_corner), [1, 0, -1]);
     }
 
     #[test]

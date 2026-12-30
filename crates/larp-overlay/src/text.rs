@@ -23,6 +23,10 @@ pub enum Face {
     ItalicBold,
     /// Italic 900, 118%: the mark and the large figures.
     ItalicBlack,
+    /// Outfit 500: the panels beside the game's HUD ([`crate::hud`]).
+    Hud,
+    /// Outfit 700: their figures.
+    HudBold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,14 +54,16 @@ const CAP_HEIGHT: f32 = 686.0;
 
 impl Face {
     fn font(self) -> &'static FontRef<'static> {
-        static FONTS: LazyLock<[FontRef<'static>; 6]> = LazyLock::new(|| {
-            let files: [&[u8]; 6] = [
+        static FONTS: LazyLock<[FontRef<'static>; 8]> = LazyLock::new(|| {
+            let files: [&[u8]; 8] = [
                 include_bytes!("../assets/Regular.ttf"),
                 include_bytes!("../assets/SemiBold.ttf"),
                 include_bytes!("../assets/Bold.ttf"),
                 include_bytes!("../assets/Heading.ttf"),
                 include_bytes!("../assets/ItalicBold.ttf"),
                 include_bytes!("../assets/ItalicBlack.ttf"),
+                include_bytes!("../assets/Hud.ttf"),
+                include_bytes!("../assets/HudBold.ttf"),
             ];
             files.map(|bytes| FontRef::try_from_slice(bytes).expect("embedded overlay font"))
         });
@@ -337,7 +343,7 @@ mod tests {
     use crate::Size;
     use Face::*;
 
-    const FACES: [Face; 6] = [Regular, SemiBold, Bold, Heading, ItalicBold, ItalicBlack];
+    const FACES: [Face; 8] = [Regular, SemiBold, Bold, Heading, ItalicBold, ItalicBlack, Hud, HudBold];
     const BODY: TextStyle = TextStyle::new(Regular, 14.5);
     const WHITE: Rgb = Rgb([255; 3]);
 

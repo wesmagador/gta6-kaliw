@@ -108,7 +108,6 @@ mod tests {
     fn check_size(view: &PerfView, scale: f32) {
         let size = view.size();
         let picture = view.draw(&Theme::EMBER, scale);
-        assert_eq!(picture.corner, 0);
         assert_eq!(picture.width, (size.width * scale).round() as u32);
         assert_eq!(picture.height, (size.height * scale).round() as u32);
         assert_eq!(picture.pixels.len(), (picture.width * picture.height) as usize);
@@ -126,7 +125,7 @@ mod tests {
         };
         let simple_size = v.size();
         assert_eq!(simple_size.width, layout::SIMPLE_WIDTH);
-        assert_eq!(simple_size.height, layout::HEADER_H + layout::SIMPLE_RATE_H + 2.0 * (1.0 + layout::ROW_H + 2.0) + 2.0);
+        assert_eq!(simple_size.height, layout::RATE_H + 2.0 * (1.0 + layout::ROW_H + 2.0) + 2.0);
         check_size(&v, 1.23);
         v.frame_generation = Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 124.0 });
         assert_eq!(v.size(), simple_size);
@@ -162,7 +161,7 @@ mod tests {
             ..Default::default()
         };
         let layout = Layout::new(&v);
-        assert_eq!(layout.size, Size::new(layout::SIMPLE_WIDTH, layout::HEADER_H + layout::SIMPLE_RATE_H));
+        assert_eq!(layout.size, Size::new(layout::SIMPLE_WIDTH, layout::RATE_H));
         assert!(!layout.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_))));
         v.limiter = Some(Limiter {
             headline: "VRAM nearly full".into(), figure: None, tip: None, urgent: true,
@@ -182,8 +181,7 @@ mod tests {
             ..Default::default()
         };
         let layout = Layout::new(&v);
-        assert!(matches!(layout.blocks.first(), Some((_, Block::Header { badge: Some(b) })) if b == "DLSS 2X"));
-        assert!(matches!(layout.blocks.get(1), Some((_, Block::Rate { displayed: 120.0, real: Some(60.0), .. }))));
+        assert!(matches!(layout.blocks.first(), Some((_, Block::Rate { displayed: 120.0, real: Some(60.0), badge: Some(b), .. })) if b == "DLSS 2X"));
         assert!(matches!(layout.blocks.last(), Some((_, Block::Graph(_)))));
         assert!(layout.size.height >= 160.0);
         check_size(&v, 11.0 / 13.5);

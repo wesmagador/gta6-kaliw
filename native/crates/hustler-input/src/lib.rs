@@ -76,11 +76,21 @@ fn pressed(pad: &pad::PadState, keys: keys::Keys, out: bool) {
     const ENTER: u8 = 0x0d;
     const ESCAPE: u8 = 0x1b;
     const P: u8 = 0x50;
+    if !out && pad.buttons & pad::DOWN != 0 && menu().is_none() {
+        *HUD_ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    }
     if let Some(host) = HOST.get() {
         let button = |of: u32| pad.buttons & of != 0;
         let back = button(pad::B | pad::MENU) || keys.has(ESCAPE);
         (host.pressed)(button(pad::A) || keys.has(ENTER), out || back, button(pad::MENU) || keys.has(ESCAPE) || keys.has(P));
     }
+}
+
+static HUD_ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long ago the game was last given the button that brings its hidden HUD up (the pad's down, or what stands for it on the keyboard).
+pub fn hud_asked() -> Option<std::time::Duration> {
+    HUD_ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map(|at| at.elapsed())
 }
 
 /// How many more frames have the pad's menu button down for us.

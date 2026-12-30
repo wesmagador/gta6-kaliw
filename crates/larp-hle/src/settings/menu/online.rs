@@ -71,6 +71,12 @@ impl Panel {
 
     fn reload(&mut self) {
         self.text = self.ini.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        // (Shown as if they stood in the same file.)
+        for field in fields::HUD.iter().filter(|f| f.of_game) {
+            if let Some(corner) = host::corner(field.key) {
+                self.text += &format!("\n{}={corner}", field.key);
+            }
+        }
     }
 
     fn fields(&self) -> &'static [Field] {
@@ -221,6 +227,11 @@ impl Panel {
             .find(|f| f.is_key() && f.key != field.key && f.current(&self.text).eq_ignore_ascii_case(new))
         {
             return Err(format!("Tecla já usada em \"{}\".", other.label));
+        }
+        if field.of_game {
+            let result = host::set_corner(field.key, new);
+            self.reload();
+            return result.map(|()| Some("Salvo."));
         }
         let path = self.ini.as_ref().ok_or("O VI:MP não está instalado.")?;
         let result = modify(path, field.key, value(&self.text, field.key), Some(new));

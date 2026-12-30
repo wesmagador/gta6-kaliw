@@ -12,6 +12,7 @@
 
 pub mod canvas;
 pub mod geometry;
+pub mod hud;
 pub mod loading;
 pub mod notice;
 pub mod perf;
