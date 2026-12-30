@@ -6,9 +6,9 @@
 //! online never has it. It has the game make a world of its own, and on the way back the story from its last save. Meanwhile the saves are set aside
 //! ([`crate::system::sessions`]): what the game saves on a server never reaches the story's.
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::system::sessions::{self, Saves};
 use crate::mods::vimp;
@@ -16,6 +16,7 @@ use crate::mods::vimp;
 /// What the client says it is doing (`gta6_online_state`).
 pub(crate) const STORY: i32 = 0;
 pub(crate) const ONLINE: i32 = 2;
+const LEAVING: i32 = 3;
 
 type State = unsafe extern "C" fn() -> i32;
 type Ask = unsafe extern "C" fn();
@@ -113,12 +114,80 @@ fn leave_the_menu() {
     tracing::warn!("online: the pause menu stays open; the session changes once the player closes it");
 }
 
+/// The way back to the story: not begun, the pause menu closes, it is closed.
+static WAY_BACK: AtomicU8 = AtomicU8::new(0);
+/// A menu that takes longer does not hold the player on the server. (The client asks for 20 seconds.)
+const CLOSES_WITHIN: Duration = Duration::from_secs(8);
+/// Between two presses: the menu fades out, and another press would open it again.
+const PRESSES_EVERY: Duration = Duration::from_millis(900);
+
+/// The client's own "Disconnect" stands in the pause menu, and the story does not load behind that: 2026-12-29, the game stood at its loading screen
+/// for 200 s and read no save. So the menu closes before the client has the story loaded, whichever way the player left. True: it is closed.
+fn menu_closed_for_the_story() -> bool {
+    match WAY_BACK.compare_exchange(0, 1, AcqRel, Acquire) {
+        Err(at) => return at == 2,
+        Ok(_) if hustler_input::menu().is_none() => {
+            WAY_BACK.store(2, Release);
+            return true;
+        }
+        Ok(_) => {}
+    }
+    // (Not on the client's thread: the game may hold that while the menu is there.)
+    let made = std::thread::Builder::new().name("pc-way-back".into()).spawn(|| {
+        crate::panels::shut();
+        let (from, mut pressed, mut clear) = (Instant::now(), None::<Instant>, 0);
+        while clear < 3 && from.elapsed() < CLOSES_WITHIN {
+            match hustler_input::menu() {
+                None => clear += 1,
+                Some(which) => {
+                    clear = 0;
+                    if pressed.is_none_or(|last| last.elapsed() >= PRESSES_EVERY) {
+                        tracing::info!(which, "online: closes the menu, for the story to load");
+                        hustler_input::press_menu();
+                        pressed = Some(Instant::now());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if clear < 3 {
+            tracing::warn!(which = hustler_input::menu(), "online: the menu stays open; the story may not load behind it");
+        }
+        WAY_BACK.store(2, Release);
+        watch_the_way_back();
+    });
+    if made.is_err() {
+        WAY_BACK.store(2, Release);
+    }
+    made.is_err()
+}
+
+/// Says in the log where the way back stands while the story is not there.
+fn watch_the_way_back() {
+    let from = Instant::now();
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_secs(10));
+        if phase() != LEAVING {
+            return;
+        }
+        tracing::warn!(seconds = from.elapsed().as_secs(), menu = hustler_input::menu(), read = sessions::story_was_read(), "online: the story is not back yet");
+    }
+}
+
 /// The client asks about the saves (`Host` in `session.h`): 0 not yet, 1 done, -1 it cannot be.
 unsafe extern "C" fn host(what: i32) -> i32 {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     match what {
         1 => sessions::change(Saves::Server, &ASKED),
-        2 => sessions::change(Saves::Returning, &ASKED),
+        2 if !menu_closed_for_the_story() => 0,
+        2 => {
+            let answer = sessions::change(Saves::Returning, &ASKED);
+            if answer != 0 {
+                // (For the next time.)
+                WAY_BACK.store(0, Release);
+            }
+            answer
+        }
         3 => sessions::change(Saves::Story, &ASKED),
         4 => i32::from(sessions::story_was_read()),
         _ => -1,

@@ -136,6 +136,9 @@ pub(crate) mod sessions {
         if whose() == Saves::Story { root.to_owned() } else { aside(root) }
     }
     pub(super) fn was_read(slot: &str, parts: &Parts) {
+        if whose() == Saves::Returning {
+            tracing::info!("saves: {slot} is read on the way back to the story ({} parts)", parts.len());
+        }
         if whose() == Saves::Returning && slot.starts_with(STORY) && parts.iter().any(|(name, bytes)| name == CONTENTS && !bytes.is_empty()) {
             READ.store(true, Release);
         }

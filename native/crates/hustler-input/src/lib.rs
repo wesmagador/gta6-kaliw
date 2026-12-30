@@ -98,7 +98,12 @@ fn menu_pressed() -> bool {
 
 /// The game shows a menu, a map or anything else that is not its world.
 pub fn in_a_menu() -> bool {
-    mouselook::menu_or_paused().is_some()
+    menu().is_some()
+}
+
+/// Which of them.
+pub fn menu() -> Option<&'static str> {
+    mouselook::menu_or_paused()
 }
 
 /// The number of the frame being made, and whether the world has been drawn.

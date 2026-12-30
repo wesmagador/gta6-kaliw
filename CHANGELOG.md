@@ -7,6 +7,7 @@
 - The start screen passes by itself, without a mod: a port of [Geofferey's larp-skip-player-inputs](https://github.com/Geofferey/larp-skip-player-inputs) 1.0.2 (GPL-3.0). `GTA6_SKIP_PLAYER_INPUTS=0` turns it off.
 - The native renderer keeps the player's achievements itself, says new ones on the picture with a sound, and lists them in a new page of the advanced settings, **Conquistas**, with the game's own list for the 100 %. From [SumoNoir's Achievements](https://github.com/Sumo1433/SumoNoir-Achievements) 3.2.1 (MIT). It goes on with that mod's `achievements\progress.txt` and `config.ini`. The pictures of the achievements belong to the game's owners and are not included. `GTA6_ACHIEVEMENTS=0` turns it off.
 - `larp_skip_player_inputs.dll`, `larp_exit_game.dll`, `vimp.asi`, `vimp_stream.dll`, `vimp_disconnect_story.dll` and, in the native renderer, `Achievements.dll` are not loaded and not listed in **Mods** any more. Copies this program made in the game's `Mods` folder are removed; the launcher's files stay where they are.
+- Leaving a server with **Disconnect** in the pause menu could stay at the loading screen for good: the story did not load behind the menu that was still open. The menu is closed first now. The log says where the way back stands if it takes long. Not proven in the game yet.
 - On a server, the list of players stands below the figures when those are in the upper right corner.
 - Tested without the title only.
 
