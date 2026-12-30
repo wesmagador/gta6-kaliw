@@ -510,6 +510,12 @@ pub(crate) fn lives(window: usize) -> bool {
     unsafe { IsWindow(window as HWND) != 0 }
 }
 
+/// Whether the player has it in front of all others.
+pub(crate) fn in_front(window: usize) -> bool {
+    // SAFETY: a plain query.
+    unsafe { GetForegroundWindow() == window as HWND && !is_small(window as HWND) }
+}
+
 /// It shows pictures of this size from here on.
 pub(crate) fn shows(window: usize, [width, height]: [u32; 2]) {
     if handle() != Some(window) {

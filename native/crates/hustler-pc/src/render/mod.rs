@@ -71,6 +71,7 @@ pub mod pictures;
 mod present;
 pub(crate) mod dlss;
 mod framegen;
+mod frozen;
 mod fsr;
 pub(crate) mod hdr;
 pub(crate) mod reflex;

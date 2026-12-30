@@ -23,6 +23,7 @@ use windows::core::{BOOL, Interface};
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
+use super::frozen::{Anew, Watch};
 use super::{framegen, frames, hdr, pictures, reflex, streamline};
 use crate::d3d::err;
 use crate::panels::Pane;
@@ -85,6 +86,7 @@ struct State {
     /// For frame generation.
     bare: Option<framegen::Bare>,
     chain: Option<Chain>,
+    watch: Watch,
     /// The window is gone, and the run ends.
     lost: bool,
     shown: u64,
@@ -115,6 +117,7 @@ impl Screen {
             air: Air::new(device)?,
             bare: None,
             chain: None,
+            watch: Watch::new(),
             lost: false,
             shown: 0,
             covered: 0,
@@ -153,8 +156,11 @@ impl Screen {
             let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
+        // (Which of them the screen had, DXGI knows: the two numbers go up together.)
+        let had = s.chain.as_ref().and_then(Chain::on_screen).map_or(String::new(), |(last, of)| format!("; on the screen: present {last} of {of}"));
+        let anew = if s.watch.tries > 0 { format!("; {} times its picture stood still", s.watch.tries) } else { String::new() };
         format!(
-            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
+            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{had}{anew}",
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
@@ -287,7 +293,29 @@ impl State {
         done?;
         self.shown += 1;
         frames::shown();
+        let last = || window::in_front(window).then(|| chain.on_screen()).flatten().map(|(last, _)| last);
+        if let Some(what) = self.watch.presented(Instant::now(), last) {
+            tracing::warn!("PC renderer: the screen has not taken a picture for seconds, though every present went well; anew: {what:?}");
+            self.anew(what)?;
+        }
         Ok(())
+    }
+}
+
+impl State {
+    /// The window's buffers, or all of its chain, are made again.
+    fn anew(&mut self, what: Anew) -> Result<(), String> {
+        self.air.settle(&self.queue)?;
+        let Some(chain) = &mut self.chain else { return Ok(()) };
+        match what {
+            Anew::Buffers => chain.change(&self.device, chain.size, chain.format),
+            Anew::Chain => {
+                streamline::resizing();
+                // (A window has one at a time: the next picture makes the other.)
+                self.chain = None;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -685,6 +713,13 @@ impl Chain {
     /// smaller.
     fn past_refresh(&self) -> bool {
         self.tears && !window::larger_than_screen(self.size)
+    }
+
+    /// The number of the present that was on the screen last, and of the last one there was.
+    fn on_screen(&self) -> Option<(u32, u32)> {
+        let mut said = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: plain queries.
+        unsafe { self.swap.GetFrameStatistics(&mut said).ok().zip(self.swap.GetLastPresentCount().ok()) }.map(|((), of)| (said.PresentCount, of))
     }
 
     fn present(&self) -> Result<(), String> {

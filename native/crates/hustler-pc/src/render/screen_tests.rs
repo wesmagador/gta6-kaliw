@@ -213,6 +213,32 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn the_window_goes_on_with_new_buffers_and_with_a_new_chain() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    static WINDOW: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    // (The game has one window.)
+    let same = |size| *WINDOW.get_or_init(|| hidden(size));
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), same, |_| Vec::new()).unwrap();
+    let object = 0x100usize;
+    let _held = texture(&gpu, &textures, object, [64, 32], 28, |x, y| x * y);
+    // SAFETY: as above.
+    let show = || unsafe { screen.show(1, &raw const *Box::leak(Box::new(plane(&object, 0)))) };
+    let mut shown = 0;
+    for what in [Anew::Buffers, Anew::Chain, Anew::Buffers, Anew::Chain] {
+        (0..5).for_each(|_| show());
+        shown += 5;
+        lock(&screen.0).anew(what).unwrap();
+    }
+    show();
+    let s = &*lock(&screen.0);
+    assert!(s.shown == shown + 1 && s.whys.is_empty(), "{} shown, {:?}", s.shown, s.whys);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// A present that fails after its list was opened, or as that closes, costs one picture: those after it are shown.
 #[test]
 fn a_present_that_failed_half_way_is_not_the_last() {

@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - A picture that stands still is noticed
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- Once, on an RTX 4060, the screen went on showing one picture of the loading screen while the game was played and saved behind it. Every present went well, and Alt+Tab did not help. Why is not known yet: the game had been started from Steam, with Steam's overlay in it.
+- When the screen has not taken a picture of the window in front for three seconds, though it did before and presents go on, the window gets its buffers anew, and then another swap chain, four times at most. The log says so, and says now and then which present was on the screen last. `LARP_SCREEN_WATCH=0` turns this off.
+- Whether DXGI tells of that very failure, and whether new buffers end it, is not proven: it has not come again yet.
+
 ## GTAKaliw - One place for saves, settings and shaders
 
 **Keep your shader cache.** No shader changes. The cache is moved, not made again.
