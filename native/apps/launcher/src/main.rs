@@ -68,6 +68,12 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
     cmd
 }
 
+/// Without a console window of its own: Kaliw's program has none its children could share.
+fn quiet(_cmd: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(_cmd, windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
 /// How many shaders are made at a time while the player waits, of so many processors: three quarters of them.
 fn threads(processors: usize) -> usize {
     (processors * 3).div_ceil(4).clamp(1, 256)
@@ -315,6 +321,7 @@ impl Session {
     fn tool(&self, name: &str) -> Command {
         let mut cmd = child(&self.bin.join(name), &self.root, false);
         if self.hosted {
+            quiet(&mut cmd);
             cmd.env("VODKA_NATIVE_PROGRESS", "1");
         }
         cmd
@@ -334,6 +341,9 @@ impl Session {
 
     fn runtime(&self, dir: &Path, check: bool) -> Command {
         let mut cmd = child(&dir.join(NAME), &self.root, self.hosted);
+        if self.hosted {
+            quiet(&mut cmd);
+        }
         cmd.env("LARP_GAME_DIR", &self.game)
             .env("LARP_CACHE_DIR", self.root.join("cache"));
         if skips_intro(self.hosted, env::var(INTRO).ok().as_deref()) {
@@ -532,11 +542,8 @@ impl Session {
     }
 }
 
-fn start() -> Result<()> {
-    let bin = env::current_exe()?
-        .parent()
-        .ok_or("Missing executable directory")?
-        .to_path_buf();
+fn start(args: &[String], bin: Option<PathBuf>) -> Result<()> {
+    let bin = bin.ok_or("Missing executable directory")?;
     // VODKA's launcher keeps this beside its own shader cache, on the drive the player chose for that.
     // (`VODKA_NATIVE_ROOT` is the name it has upstream.)
     let root = match env::var_os("GTA6_NATIVE_ROOT").or_else(|| env::var_os("VODKA_NATIVE_ROOT")) {
@@ -545,12 +552,19 @@ fn start() -> Result<()> {
             .join("VodkaContinued")
             .join("Native"),
     };
-    let mut session = Session::parse(&env::args().skip(1).collect::<Vec<_>>(), bin, root)?;
+    let mut session = Session::parse(args, bin, root)?;
     session.execute()
 }
 
 fn main() -> ExitCode {
-    match start() {
+    let bin = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    run_with(&env::args().skip(1).collect::<Vec<_>>(), bin)
+}
+
+/// Kaliw, 2026-12-29: `bin` has the programs. Kaliw's `GTA6.exe` has this file as a module and is this program itself (`apps/larp/src/native.rs`
+/// of the workspace around this one).
+pub fn run_with(args: &[String], bin: Option<PathBuf>) -> ExitCode {
+    match start(args, bin) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(

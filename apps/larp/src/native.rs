@@ -3,8 +3,8 @@
 //! settings file, saves and `LARP_*` variables. Every run of the title is
 //! handed over to it.
 //!
-//! Its starter, `gta6-native.exe play <folder> --hosted`, prepares what is
-//! missing (minutes, the first time) and then starts the title. What goes wrong
+//! Its starter is this program again, `GTA6.exe native-start play <folder> --hosted`.
+//! (It was a small program beside the others, and antivirus programs took it away.) It prepares what is missing (minutes, the first time) and then starts the title. What goes wrong
 //! before that is said in a window, and nothing else draws instead. The integration
 //! follows VODKA Continued's launcher (`process/native.rs`, GPL-3.0-or-later).
 
@@ -34,8 +34,8 @@ struct Log {
 
 static KEPT: Mutex<Option<Log>> = Mutex::new(None);
 
-fn begin_log(starter: &Path) {
-    let file = std::fs::File::create(starter.with_file_name(LOG)).ok();
+fn begin_log(programs: &Path) {
+    let file = std::fs::File::create(programs.join(LOG)).ok();
     *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = file.map(|file| Log { file, since: Instant::now(), left: LOG_MOST });
 }
 
@@ -48,7 +48,25 @@ fn note(line: &str) {
     let _ = log.file.write_all(text.as_bytes());
 }
 
-const STARTER: &str = "gta6-native.exe";
+/// The folder of its programs, beside this one, and one of them.
+const FOLDER: &str = "native";
+const PROGRAM: &str = "hustler.exe";
+/// The argument that makes this program the starter.
+const STARTS: &str = "native-start";
+
+#[allow(dead_code)]
+#[path = "../../../native/apps/launcher/src/main.rs"]
+mod starter;
+
+/// Is this process the starter, it does its work; the caller then ends with this code. Call it before anything else.
+pub fn started() -> Option<std::process::ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != STARTS {
+        return None;
+    }
+    let args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    Some(starter::run_with(&args, std::env::current_exe().ok().map(|exe| exe.with_file_name(FOLDER))))
+}
 
 /// What the starter says (`native/apps/launcher/src/main.rs`).
 const PREPARING: &str = "Preparing now.";
@@ -258,7 +276,7 @@ impl Job {
 fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, card: Option<(u32, u32)>) -> Command {
     let nvidia = card.is_some_and(|(vendor, _)| vendor == NVIDIA);
     let mut child = Command::new(starter);
-    child.arg("play").arg(run.exe.parent().unwrap_or(Path::new("."))).arg("--hosted");
+    child.arg(STARTS).arg("play").arg(run.exe.parent().unwrap_or(Path::new("."))).arg("--hosted");
     if nvidia {
         child.arg("--nvidia");
     }
@@ -540,12 +558,12 @@ fn give_up(why: &str) {
 pub fn play(run: &Run) {
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
-    let starter = std::env::current_exe().ok().map(|exe| exe.with_file_name("native").join(STARTER));
-    let Some(starter) = starter.filter(|path| path.is_file()) else {
+    let own = std::env::current_exe().ok().map(|exe| (exe.with_file_name(FOLDER), exe));
+    let Some((programs, own)) = own.filter(|(programs, _)| programs.join(PROGRAM).is_file()) else {
         give_up("Os arquivos dele não estão na pasta native, ao lado do GTA6.exe. Compile o Kaliw de novo.");
         return;
     };
-    begin_log(&starter);
+    begin_log(&programs);
     let card = card();
     let vendor = card.map(|(vendor, _)| vendor);
     let any_radeon = std::env::var(ANY_RADEON).is_ok_and(|v| v.trim() == "1");
@@ -571,7 +589,7 @@ pub fn play(run: &Run) {
         return;
     }
     let playing = crate::steam::playing(run.settings, run.exe.parent().unwrap_or(Path::new(".")));
-    let command = command(&starter, run, &cfg, card);
+    let command = command(&own, run, &cfg, card);
     tracing::info!(?command, "native renderer: starting");
     let end = follow(command, true).unwrap_or_else(|e| End::Failed(e.to_string()));
     drop(playing);
@@ -687,7 +705,7 @@ mod tests {
         let run = Run { exe: &exe, console: "series-x", stream_budget: Some(4096), settings: &settings, skip_intro: false };
         let child = command(Path::new("starter"), &run, &cfg, Some((NVIDIA, 0x2b85)));
         let args: Vec<_> = child.get_args().collect();
-        assert_eq!(args, ["play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);
+        assert_eq!(args, [STARTS.as_ref(), "play".as_ref(), dir.join("game").as_os_str(), "--hosted".as_ref(), "--nvidia".as_ref()]);
         let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
         let has = |name: &str| envs[std::ffi::OsStr::new(name)].unwrap().to_owned();
         assert_eq!(has("LARP_DATA_DIR"), dir.join("data"));

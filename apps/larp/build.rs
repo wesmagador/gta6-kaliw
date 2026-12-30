@@ -492,8 +492,8 @@ fn replacements() {
 
 /// The native renderer's programs (`native/README.md`), and what goes along
 /// with them.
-const NATIVE_PROGRAMS: [&str; 5] =
-    ["gta6-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
+const NATIVE_PROGRAMS: [&str; 4] =
+    ["hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
 const NATIVE_NOTICES: [&str; 6] =
     ["LICENSE", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt", "README.md", "KALIW.md"];
 
@@ -530,7 +530,7 @@ fn native_renderer() {
         .current_dir(&source)
         .args(["build", "--release", "--locked", "--target", TARGET, "--target-dir"])
         .arg(&target)
-        .args(["-p", "hustler-game", "-p", "hustler-shadermaker", "-p", "hustler-packtool", "-p", "vodka-native"])
+        .args(["-p", "hustler-game", "-p", "hustler-shadermaker", "-p", "hustler-packtool"])
         .env("DXC", dxc());
     // What the build around this one says about itself is not for this one.
     for (name, _) in std::env::vars_os() {
@@ -551,8 +551,10 @@ fn native_renderer() {
         let programs = target.join(TARGET).join("release");
         let files = NATIVE_PROGRAMS.map(|name| programs.join(name)).into_iter().chain(NATIVE_NOTICES.map(|name| source.join(name)));
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        // (Its name until 2026-12-29.)
-        let _ = std::fs::remove_file(folder.join("vodka-native.exe"));
+        // (What started it until 2026-12-29: `GTA6.exe` does it itself.)
+        for old in ["vodka-native.exe", "gta6-native.exe"] {
+            let _ = std::fs::remove_file(folder.join(old));
+        }
         for from in files {
             let to = folder.join(from.file_name().unwrap());
             std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;

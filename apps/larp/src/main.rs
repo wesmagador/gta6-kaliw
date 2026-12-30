@@ -291,7 +291,21 @@ enum Console {
     SeriesS,
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    if let Some(ended) = native::started() {
+        return ended;
+    }
+    match run_whole() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_whole() -> Result<()> {
     if steam::waited() {
         return Ok(());
     }

@@ -91,14 +91,13 @@ jobs:
         run: |
           $release = Join-Path $PWD 'target\release'
           $wanted = @('GTA6.exe', 'D3D12\D3D12Core.dll', 'streamline\sl.interposer.dll', 'dlss\nvngx_dlss.dll', 'vimp\vimp.exe', 'vimp\gta6-online.dll') +
-              @('gta6-native.exe', 'hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
+              @('hustler.exe', 'hustler_game.dll', 'shadermaker.exe', 'packtool.exe', 'NOTICE.md', 'KALIW.md' | ForEach-Object { "native\$_" })
           $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $release $_) -PathType Leaf) }
           if ($missing) { throw "Missing: $($missing -join ', ')" }
           if (Test-Path "$release\gtakaliw.exe") { throw 'The last version would still be started.' }
           & "$release\GTA6.exe" --version
           if ($LASTEXITCODE) { throw 'GTA6.exe does not start.' }
-          # (Windows' antivirus took the starter without them for a harmful program.)
-          if ((Get-Item "$release\native\gta6-native.exe").VersionInfo.ProductName -ne 'Kaliw') { throw 'The starter does not say what it is.' }
+          if (Test-Path "$release\native\gta6-native.exe") { throw 'The starter is a program of its own again.' }
           # The very runtime files the native renderer asks for.
           foreach ($package in 'direct3d', 'nvidia') {
               & "$release\native\shadermaker.exe" has $release $package
@@ -157,6 +156,8 @@ jobs:
           # (It says so in a window, which nobody closes here.)
           Get-Process GTA6 -ErrorAction SilentlyContinue | Where-Object Path -eq "$home6\GTA6.exe" | Stop-Process -Force
           if ($said -notmatch 'O jogo n.*abriu' -or $said -match 'malformed image') { throw 'The copy did not stay with the native renderer.' }
+          # (The starter, which is the copy itself, looked for the title's files.)
+          if ($said -notmatch 'Missing .*shaders\.rpf') { throw 'The starter did not run.' }
           if ($said -notmatch 'game_scarlett_master|GTAKaliw build') { throw 'The copy did not start.' }
           if ($said -match 'Usage:') { throw 'The copy does not know what to start.' }
           # The same saves, and its own online settings.

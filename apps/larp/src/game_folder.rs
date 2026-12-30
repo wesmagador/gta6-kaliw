@@ -27,7 +27,7 @@ const BIN: &str = "bin";
 const VISE: &str = "VISE";
 const PROGRAM: &str = "GTA6.exe";
 /// Without it a build is not whole, and is not copied.
-const NATIVE: &str = "native/gta6-native.exe";
+const NATIVE: &str = "native/hustler.exe";
 /// What the copy started from its folder says.
 const LOG: &str = "GTA6.log";
 /// What was brought into `Mods`, one a line.

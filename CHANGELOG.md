@@ -1,10 +1,12 @@
 # Changelog
 
-## GTAKaliw - The native starter says what it is
+## GTAKaliw - GTA6.exe starts the native renderer itself
 
-**Keep your shader cache.** No shader changes.
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
 
-- `gta6-native.exe` has a name, a version and the icon, as `GTA6.exe` has. Microsoft Defender's guessing model (`Bearfoos.A!ml`) had put the one a player built on their own PC in quarantine, and the game did not open (error 225). It is still not signed, so this may not be enough.
+- `native\gta6-native.exe` is gone: `GTA6.exe native-start` does its work. Microsoft Defender's guessing model (`Bearfoos.A!ml`) had put that small unsigned program in quarantine on the PC it was built on, once as the game was opened (error 225) and once during the build. A name, a version and an icon did not help.
+- The next build deletes the old file, and the next start from a launcher does so in the copy in the game's folder.
+- The programs are still not signed, so an antivirus may complain about another one.
 
 ## GTAKaliw - A picture that stands still is noticed
 
