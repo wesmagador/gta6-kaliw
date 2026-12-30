@@ -27,7 +27,7 @@
 //! load, they are loaded here as without it.
 
 use crate::game_folder;
-use larp_hle::vimp;
+use larp_hle::{built_in, vimp};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -321,6 +321,7 @@ pub fn load_mods() {
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .filter(|p| !(vimp::is_client(p) && no_client))
+                .filter(|p| !p.file_name().is_some_and(|name| built_in::is(&name.to_string_lossy())))
                 .collect()
         })
         .collect();

@@ -151,6 +151,8 @@ pub(super) fn inventory() -> Vec<Entry> {
             folder(&base.join(sub), kind, source, &mut list);
         }
     }
+    // (What the program has itself is no mod of it.)
+    list.retain(|e| !super::host::built_in(&e.name));
     // Keep plugins with a known menu shortcut first in the binding tabs.
     // Use the same stable order on every page to retain selection.
     list.sort_by_cached_key(|e| (e.key.is_none(), e.name.to_ascii_lowercase(), e.id()));

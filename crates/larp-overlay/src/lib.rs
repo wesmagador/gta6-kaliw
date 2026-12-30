@@ -18,6 +18,7 @@ pub mod perf;
 pub mod settings;
 pub mod text;
 pub mod theme;
+pub mod toast;
 pub mod widgets;
 
 pub use canvas::{Canvas, Picture};
@@ -26,6 +27,7 @@ pub use notice::Notice;
 pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
+pub use toast::Toast;
 
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {

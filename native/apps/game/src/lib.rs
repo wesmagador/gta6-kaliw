@@ -21,17 +21,11 @@ pub unsafe extern "system" fn hustler_start() {
     core::arch::naked_asm!("sub rsp, 40", "call {begin}", "add rsp, 40", "jmp rax", begin = sym begin)
 }
 
-/// The console's library for requests gives a request its body with these two. There are no requests here, but a mod that listens for the player's
-/// achievements looks for functions of these names (`hustler_pc::system::achievements`) and goes on to them once it has read the body.
+/// How far down the figures go in the upper right corner of the picture, for the client of a server, which has its list of players there
+/// (`hustler_pc::panels::figures_bottom`).
 #[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-pub extern "system" fn HCHttpCallRequestSetRequestBodyBytes(_call: usize, _body: *const u8, _size: u32) -> i32 {
-    0
-}
-#[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-pub extern "system" fn HCHttpCallRequestSetRequestBodyString(_call: usize, _body: *const std::ffi::c_char) -> i32 {
-    0
+pub extern "C" fn gta6_figures_bottom() -> i32 {
+    hustler_pc::panels::figures_bottom()
 }
 
 extern "system" fn begin() -> usize {

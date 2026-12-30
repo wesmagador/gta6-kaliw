@@ -204,6 +204,7 @@ fn set_up() -> Result<Option<usize>, String> {
         settings::install(base)?;
         render::install(base, &places)?;
         panels::install();
+        crate::achievements::install(&game.saves, panels::achieved);
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;

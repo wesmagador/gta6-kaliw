@@ -14,6 +14,7 @@
 //! * [`scene`]: scripted scenes for tests. [`mods`]: libraries of others beside the program.
 //!
 //! [`title`] names the build all addresses are of; [`d3d`] is what every caller of Direct3D shares.
+pub mod achievements;
 pub mod d3d;
 pub mod engine;
 pub mod mods;

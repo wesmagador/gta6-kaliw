@@ -195,12 +195,12 @@ fn sources(build: Option<&Path>, vodka: Option<&Path>) -> Vec<Source> {
     all
 }
 
-/// A mod that is a part of the game now (`larp_hle::exit_game`).
-const BUILT_IN: &str = "larp_exit_game.dll";
+/// Mods that are a part of the game now (`larp_hle::built_in`, and the native renderer's `achievements.rs`).
+const BUILT_IN: [&str; 5] = ["larp_exit_game.dll", "larp_skip_player_inputs.dll", "achievements.dll", "vimp_stream.dll", "vimp_disconnect_story.dll"];
 
 /// Notes and leftovers of a run or a compiler, which no mod needs, and what the game has itself.
 fn leftover(name: &str) -> bool {
-    ["lock", "vimp.asi", "vimp.ini", "gta6-starter.exe", BUILT_IN].contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
+    ["lock", "vimp.asi", "vimp.ini", "gta6-starter.exe"].contains(&name) || BUILT_IN.contains(&name) || [".log", ".pdb", ".lib", ".exp", ".part"].iter().any(|end| name.ends_with(end))
 }
 
 /// One name for a mod whether it is on or off (`x.dll.disabled`, `.disabled/x.asi`).
@@ -222,10 +222,10 @@ fn bring(mods: &Path, sources: &[Source]) -> io::Result<usize> {
     let before = known.len();
     let there: BTreeSet<String> = files(mods).iter().map(|f| key(f)).collect();
     let (mut copied, mut failed) = (0, None);
-    // (Our copy of it, made before the game had it. The launcher's stays.)
-    if known.contains(BUILT_IN) {
-        match fs::remove_file(mods.join(BUILT_IN)) {
-            Ok(()) => tracing::info!("{BUILT_IN} is a part of the game now and left the mods folder"),
+    // (Our copies of them, made before the game had them. The launcher's stay. The name on the disk can have capitals.)
+    for file in files(mods).iter().filter(|f| known.contains(&key(f)) && BUILT_IN.contains(&key(f).as_str())) {
+        match fs::remove_file(mods.join(file)) {
+            Ok(()) => tracing::info!("{} is a part of the game now and left the mods folder", file.display()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => failed = Some(error),
         }
@@ -763,11 +763,15 @@ mod tests {
         at.put("theirs/larp_exit_game.dll", "exit");
         at.put("theirs/other.dll", "other");
         assert_eq!(bring(&mods, &from()).unwrap(), 1);
-        assert!(!mods.join(BUILT_IN).exists());
+        assert!(!mods.join("larp_exit_game.dll").exists());
         at.put("Mods/larp_exit_game.dll", "exit");
-        at.put(&format!("Mods/{BROUGHT}"), "larp_exit_game.dll\r\nother.dll\r\n");
+        at.put("Mods/Achievements.dll", "achievements");
+        // (Not ours: the player put it there.)
+        at.put("Mods/vimp_stream.dll", "theirs");
+        at.put(&format!("Mods/{BROUGHT}"), "achievements.dll\r\nlarp_exit_game.dll\r\nother.dll\r\n");
         assert_eq!(bring(&mods, &from()).unwrap(), 0);
-        assert!(!mods.join(BUILT_IN).exists() && mods.join("other.dll").exists());
+        assert!(!mods.join("larp_exit_game.dll").exists() && !mods.join("Achievements.dll").exists());
+        assert!(mods.join("vimp_stream.dll").exists() && mods.join("other.dll").exists());
         assert_eq!(at.read("theirs/larp_exit_game.dll").as_deref(), Some("exit"));
     }
 

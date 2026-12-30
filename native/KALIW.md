@@ -20,7 +20,9 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `apps/launcher`: more threads while the player waits for the first preparation.
 * `apps/launcher`: a new generation takes the folder of the last one, so what Windows and the driver compiled for that path stays.
 * `hustler-pc/src/system/icon.rs` and `program.rs`: the program and its windows have Kaliw's icon. Before mods load, the headers and Windows' list of modules say the original's size and name its import table, by which some mods look for the game. `larp-loader` calls the title's small libraries `larp-title-*.dll`, as mods take a `larp-image-*.dll` for the game.
-* `hustler-pc/src/system/achievements.rs` and two exports of `apps/game`: SumoNoir's Achievements mod hears what the player achieved (docs/PC_SYSTEM.md, "Achievements").
+* `hustler-pc/src/system/achievements.rs`, `achievements/` and `panels/achievements.rs`: what the player achieved is kept, said and listed here (docs/PC_SYSTEM.md, "Achievements"). From SumoNoir's Achievements (MIT, `achievements/LICENSE.txt`).
+* `larp-hle/src/skip_start` and `larp-hle/src/built_in.rs` of the main workspace: the start screen passes by itself, and mods that are a part of the game stay out.
+* `gta6_figures_bottom` of `apps/game`: how far down the figures go, for the list of players on a server.
 * `hustler-pc/src/render/prepare.rs`: pipelines are prepared before mods load on every card, as upstream does for AMD's.
 * `hustler-pc/src/pause.rs`: Kaliw's entries in the pause menu, from `crates/larp-hle/src/pause_sidebar.rs`. `hustler-input` tells it what the player presses.
 * `crates/larp-hle/src/vimp.rs`: without a server VI:MP's client is not loaded, neither here nor by ViceHook.

@@ -17,6 +17,16 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../../../crates/larp-hle/src/vimp.rs"]
 pub(crate) mod vimp;
+#[path = "../../../../crates/larp-hle/src/built_in.rs"]
+mod of_kaliw;
+
+/// What this renderer has itself besides: `achievements.rs`.
+const ACHIEVEMENTS: &str = "Achievements.dll";
+
+/// Whether the mod of this file name is a part of this program.
+pub(crate) fn built_in(name: &str) -> bool {
+    of_kaliw::is(name) || name.eq_ignore_ascii_case(ACHIEVEMENTS)
+}
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -194,6 +204,7 @@ pub fn load_mods() {
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .filter(|p| !is_files_mod(p))
                 .filter(|p| !(vimp::is_client(p) && no_client))
+                .filter(|p| !p.file_name().is_some_and(|name| built_in(&name.to_string_lossy())))
                 .collect()
         })
         .collect();
@@ -251,6 +262,12 @@ mod tests {
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_part_of_the_game_is_no_mod() {
+        assert!(["achievements.dll", "larp_skip_player_inputs.dll", "larp_exit_game.dll"].iter().all(|name| super::built_in(name)));
+        assert!(!super::built_in("vicehook.dll") && !super::built_in("Modmee.asi"));
     }
 
     #[test]

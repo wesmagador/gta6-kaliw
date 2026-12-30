@@ -15,7 +15,7 @@ use larp_overlay::{KeyHint, Point};
 
 use super::catalog::{self, Item, Kind, Tab};
 use super::controls::{self, Id};
-use super::{mods, online};
+use super::{achievements, mods, online};
 use crate::settings::Shown;
 
 /// A value stands for so long before it counts: whoever goes through many of them means the last one.
@@ -83,6 +83,9 @@ struct Position {
     scroll: f32,
 }
 
+/// The pages of the settings, and "Conquistas".
+const PAGES: usize = Tab::ALL.len() + 1;
+
 struct Pending {
     item: Item,
     /// The choice itself, not its place in the order it is shown in.
@@ -102,8 +105,10 @@ pub(super) struct Menu {
     from_pause: bool,
     mods: Option<mods::Panel>,
     online: Option<online::Panel>,
+    /// The page after those of the settings, once it was shown.
+    achievements: Option<achievements::Panel>,
     page: usize,
-    positions: [Position; Tab::ALL.len()],
+    positions: [Position; PAGES],
     pending: Option<Pending>,
     /// The next key is for this control; and whether what asked for that has been let go.
     rebind: Option<(usize, bool)>,
@@ -196,6 +201,7 @@ impl Menu {
             from_pause,
             mods: (screen == "Mods").then(mods::Panel::open),
             online: (screen == "Online").then(online::Panel::open),
+            achievements: None,
             page: 0,
             positions: Default::default(),
             pending: None,
@@ -283,12 +289,17 @@ impl Menu {
         self.positions[self.page].item
     }
 
-    /// Of "Mods" or "Online", if it is one of them: how many rows, and which the player is at.
+    /// The settings are at their last page.
+    fn at_achievements(&self) -> bool {
+        self.page + 1 == PAGES
+    }
+
+    /// Of "Mods", "Online" or "Conquistas", if it is one of them: how many rows, and which the player is at.
     fn side(&self) -> Option<(usize, usize)> {
         match (&self.online, &self.mods) {
             (Some(panel), _) => Some((panel.count(), panel.selected())),
             (_, Some(panel)) => Some((panel.count(), panel.selected)),
-            _ => None,
+            _ => self.achievements.as_ref().filter(|_| self.at_achievements()).map(|panel| (panel.count(), panel.selected)),
         }
     }
 
@@ -297,7 +308,7 @@ impl Menu {
         match (&self.online, &self.mods) {
             (Some(panel), _) => (panel.page, online::TABS.len()),
             (_, Some(panel)) => (panel.page, mods::TABS.len()),
-            _ => (self.page, Tab::ALL.len()),
+            _ => (self.page, PAGES),
         }
     }
 
@@ -306,7 +317,15 @@ impl Menu {
     }
 
     fn act(&mut self, action: Action, now: Instant) {
-        if self.side().is_some() && !matches!(action, Action::Close | Action::Release) {
+        if self.at_achievements() && !matches!(action, Action::Close | Action::Release | Action::Tab(_) | Action::Scroll(_)) {
+            let went = self.achievements.as_mut().map_or(Ok(None), |panel| panel.action(action));
+            self.status = match went {
+                Ok(said) => said.map(|text| Status { text: text.into(), problem: false }),
+                Err(text) => Some(Status { text, problem: true }),
+            };
+            return;
+        }
+        if self.side().is_some() && !self.at_achievements() && !matches!(action, Action::Close | Action::Release) {
             if matches!(action, Action::Tab(_)) {
                 (self.hover, self.reveal) = (None, true);
             }
@@ -347,6 +366,9 @@ impl Menu {
                 self.leave();
                 if self.flush() {
                     (self.page, self.hover) = (page, None);
+                    if self.at_achievements() && self.achievements.is_none() {
+                        self.achievements = Some(achievements::Panel::open());
+                    }
                 }
             }
             Action::Select(item) if self.selected() != Some(item) => {
@@ -682,6 +704,9 @@ impl Menu {
         if let Some(panel) = &mut self.online {
             panel.poll(now);
         }
+        if self.at_achievements() && let Some(panel) = &mut self.achievements {
+            panel.poll(now);
+        }
     }
 
     /// F10, or somebody else, closes it: what was begun is ended.
@@ -760,6 +785,17 @@ impl Menu {
             panel.scroll = view.scroll;
             return view;
         }
+        view.tabs = Tab::ALL.iter().map(|tab| tab.name()).chain([achievements::TAB]).map(String::from).collect();
+        if self.at_achievements() {
+            if let Some(panel) = &self.achievements {
+                (view.rows, view.info) = panel.content();
+                (view.selected, view.scroll) = (panel.selected, self.positions[self.page].scroll);
+            }
+            let any = !view.rows.is_empty();
+            settle(&mut view, any);
+            self.positions[self.page].scroll = view.scroll;
+            return view;
+        }
         let mut items = Vec::new();
         for group in catalog::groups(Tab::ALL[self.page]) {
             let entries: Vec<Item> = group.items.iter().copied().filter(|&item| self.visible(item)).collect();
@@ -780,7 +816,6 @@ impl Menu {
         let item = items.get(view.selected).copied().flatten();
         self.items = items;
         self.positions[self.page].item = item;
-        view.tabs = Tab::ALL.map(|tab| tab.name().into()).into();
         view.scroll = self.positions[self.page].scroll;
         view.info = item.map(|item| self.info(item)).unwrap_or_default();
         view.status = view.status.or_else(|| self.stands(item?));
@@ -1017,9 +1052,9 @@ mod tests {
         let (_one, mut menu) = menu();
         let view = menu.view().unwrap();
         assert!(view.screen == Screen::Settings && view.from_pause);
-        assert_eq!((view.tabs.len(), view.tabs[0].as_str(), view.tab), (9, "TELA", 0));
+        assert_eq!((view.tabs.len(), view.tabs[0].as_str(), view.tabs[9].as_str(), view.tab), (10, "TELA", "CONQUISTAS", 0));
         assert!(matches!(&view.rows[..2], [Row::Heading { title, .. }, Row::Setting(first)] if title == "SAÍDA DE VÍDEO" && first.label == "Painel de FPS"));
-        for _ in 0..9 {
+        for _ in 0..10 {
             let view = menu.view().unwrap();
             assert!(!view.rows.is_empty(), "{}", view.tabs[view.tab]);
             menu.does(Do::TabAfter, Instant::now());

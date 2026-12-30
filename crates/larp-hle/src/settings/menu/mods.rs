@@ -14,6 +14,8 @@ use list::{Entry, Kind, inventory};
 mod host {
     use std::path::{Path, PathBuf};
 
+    pub(super) use crate::built_in::is as built_in;
+
     /// The program's own folder.
     pub(super) fn home() -> Option<PathBuf> {
         std::env::current_exe().ok()?.parent().map(Path::to_path_buf)

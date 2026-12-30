@@ -446,10 +446,10 @@ once which was called:
 ### Achievements
 
 `system/achievements.rs` (Kaliw). The online service's library is never begun, so achievements the game wants to send would wait in its list for good.
-Once a frame the game calls the function that begins such a request (+0x220C0B0); it is ours. When a mod listens for them, each that is due is told to
-it as the request the library would have made, through the slot of `HCHttpCallRequestSetRequestBodyString`. `hustler_game.dll` exports that name and
-`HCHttpCallRequestSetRequestBodyBytes`, because the mod (SumoNoir's Achievements, github.com/Sumo1433) only takes slots that hold functions some
-library names so. Nothing leaves the PC. Without such a mod the list stays as it is.
+Once a frame the game calls the function that begins such a request (+0x220C0B0); it is ours, and takes what is due. `achievements/` keeps it in
+`<data>/achievements/progress.txt`, in the form of SumoNoir's Achievements mod, whose work it is taken from (MIT). The game tells all of them again at
+every start; only one that was not at 100 % before is new, and said on the picture. The page "Conquistas" (`panels/achievements.rs`) reads the game's
+own figures for the 100 % from its memory, guarded, on a thread of its own. Nothing leaves the PC. `LARP_ACHIEVEMENTS=0`: the list stays as it is.
 
 ## Memory written after it was given back
 

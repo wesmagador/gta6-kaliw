@@ -7,6 +7,9 @@ mod pause_sidebar;
 /// The menu's own "Exit Game", in the same way.
 #[path = "../../../../crates/larp-hle/src/exit_game.rs"]
 mod exit_game;
+/// From the start screen to the game without a key.
+#[path = "../../../../crates/larp-hle/src/skip_start/mod.rs"]
+mod skip_start;
 
 mod pause_host {
     use crate::panels;
@@ -46,6 +49,8 @@ mod pause_host {
 /// # Safety
 /// `base` is where the program of [`crate::title::BUILD`] is mapped, and nothing of it runs yet.
 pub(crate) unsafe fn install(base: usize) {
+    // SAFETY: by contract.
+    unsafe { skip_start::install(crate::title::BUILD, base) };
     // (Without Kaliw there are no such pages.)
     if std::env::var_os("KALIW_EXE").is_some_and(|exe| !exe.is_empty()) {
         pause_sidebar::install_for(crate::title::BUILD, base);

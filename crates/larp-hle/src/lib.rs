@@ -28,6 +28,7 @@ mod pause_host {
         crate::modules::lifecycle::end_title(why, Box::new(|| {}));
     }
 }
+pub mod built_in;
 pub mod exit_game;
 pub mod pause_sidebar;
 pub mod population;
@@ -35,6 +36,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod skip_start;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;

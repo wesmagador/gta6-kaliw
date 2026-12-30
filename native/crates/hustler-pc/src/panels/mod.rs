@@ -7,6 +7,7 @@ mod catalog;
 #[path = "../../../../../crates/larp-hle/src/settings/menu/controls.rs"]
 mod controls;
 mod figures;
+mod achievements;
 mod load;
 mod menu;
 pub(crate) mod mods;
@@ -25,8 +26,9 @@ mod host {
     }
 }
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -69,6 +71,8 @@ static THREAD: OnceLock<Sender<Event>> = OnceLock::new();
 enum Event {
     /// The menu was opened or closed, there are more or fewer figures, or the picture has another size.
     Changed,
+    /// The player achieved something.
+    Achieved(u32),
     /// F9: the settings keep how much there is of the figures now.
     Figures,
     /// A key went down while the menu is open; again and again as long as it is held.
@@ -133,6 +137,18 @@ pub(crate) fn open_at(page: &'static str) {
         tell(Event::Changed);
     }
 }
+
+/// Says on the picture that the player achieved something.
+pub(crate) fn achieved(id: u32) {
+    tell(Event::Achieved(id));
+}
+
+/// How far down the figures go where they stand in the upper right corner, in thousandths of the picture's height; 0: there are none there. The client of
+/// a server has its list of players in that corner, and asks (`hud-kaliw/0004-lista-abaixo-dos-numeros.patch` of github.com/wesmagador/gta6-mp).
+pub fn figures_bottom() -> i32 {
+    FIGURES_BOTTOM.load(Relaxed)
+}
+static FIGURES_BOTTOM: AtomicI32 = AtomicI32::new(0);
 
 /// Closes the menu, as F10 does.
 pub(crate) fn shut() {
@@ -369,6 +385,9 @@ struct Panels {
     painted: [Option<Arc<Pane>>; 2],
     /// The size of the picture they were painted for.
     picture: [u32; 2],
+    /// What the player achieved and was not told yet; what is said now, and until when.
+    achieved: VecDeque<u32>,
+    said: Option<(Arc<Pane>, Instant)>,
 }
 
 impl Panels {
@@ -383,7 +402,7 @@ impl Panels {
         loop {
             let event = if self.menu.is_some() {
                 heard.recv_timeout(Self::PADS)
-            } else if let Some(next) = self.next {
+            } else if let Some(next) = self.next.into_iter().chain(self.said.as_ref().map(|said| said.1)).min() {
                 heard.recv_timeout(next.saturating_duration_since(Instant::now()))
             } else {
                 heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -398,11 +417,31 @@ impl Panels {
         }
     }
 
+    /// Says the next thing the player achieved, or ends what is said. True: the picture changes.
+    fn achievements(&mut self, picture: [u32; 2], now: Instant) -> bool {
+        let over = self.said.as_ref().is_some_and(|said| now >= said.1);
+        if over {
+            self.said = None;
+        }
+        if self.said.is_some() || self.achieved.is_empty() || picture[0] == 0 {
+            return over;
+        }
+        // (A story that was played without them brings all it has at once.)
+        let ids: Vec<u32> = if self.achieved.len() > 3 { self.achieved.drain(..).collect() } else { self.achieved.pop_front().into_iter().collect() };
+        let Some(toast) = toast(&ids, &crate::achievements::progress()) else { return over };
+        let choices = crate::achievements::choices();
+        self.said = Some((Arc::new(toast_pane(&toast, picture, crate::achievements::PLACES[choices.place].2)), now + Duration::from_secs_f32(choices.seconds)));
+        crate::achievements::ring(&choices);
+        true
+    }
+
     fn turn(&mut self, events: Vec<Event>, now: Instant) {
         let packed = PICTURE.load(Relaxed);
         let picture = [(packed >> 32) as u32, packed as u32];
         let another = std::mem::replace(&mut self.picture, picture) != picture;
         let figures = FIGURES.load(Relaxed);
+        self.achieved.extend(events.iter().filter_map(|event| if let Event::Achieved(id) = event { Some(*id) } else { None }));
+        let said_changed = self.achievements(picture, now);
         let mut menu_changed = another;
         if events.iter().any(|event| matches!(event, Event::Figures)) {
             if let Err(why) = settings::choose("perf_overlay", Some(figures.into())) {
@@ -434,7 +473,7 @@ impl Panels {
                             menu_changed |= menu.anew().is_some();
                         }
                     }
-                    Event::Changed | Event::Figures => {}
+                    Event::Changed | Event::Figures | Event::Achieved(_) => {}
                 }
                 if menu.closed() {
                     break;
@@ -467,7 +506,7 @@ impl Panels {
             }
         }
         let figures_due = figures > 0 && (another || figures != self.figures || self.next.is_none_or(|next| now >= next));
-        if !menu_changed && !figures_due && figures == self.figures {
+        if !menu_changed && !figures_due && !said_changed && figures == self.figures {
             return;
         }
         self.figures = figures;
@@ -491,7 +530,8 @@ impl Panels {
             numbers.sizes = render::upscaled();
             self.painted[1] = figures_pane(&numbers.view(all), picture).map(Arc::new);
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        FIGURES_BOTTOM.store(self.painted[1].as_ref().map_or(0, |pane| bottom_at_the_right(pane.at, pane.size, picture)), Relaxed);
+        let panes: Vec<_> = self.painted.iter().rev().flatten().chain(self.said.as_ref().map(|said| &said.0)).cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
@@ -519,6 +559,43 @@ fn menu_pane(view: &larp_overlay::SettingsView, picture: [u32; 2]) -> Pane {
 fn figures_pane(view: &larp_overlay::PerfView, picture: [u32; 2]) -> Option<Pane> {
     let ([x, y], scale) = in_corner(view.size(), picture, settings::panel_scale(), settings::panel_left())?;
     Some(pane([x, y], &view.draw_with_opacity(theme(), scale, 80)))
+}
+
+/// How far down a panel goes, in thousandths of the picture; 0: it stands at the left.
+fn bottom_at_the_right(at: [u32; 2], size: [u32; 2], picture: [u32; 2]) -> i32 {
+    if at[0] + size[0] / 2 < picture[0] / 2 { 0 } else { ((at[1] + size[1]) * 1000).div_ceil(picture[1].max(1)) as i32 }
+}
+
+/// What is said of these new achievements; nothing: the game has none of these numbers.
+fn toast(ids: &[u32], progress: &crate::achievements::progress::Progress) -> Option<larp_overlay::Toast> {
+    let all = crate::achievements::all();
+    let new: Vec<_> = all.iter().filter(|one| ids.contains(&one.id)).collect();
+    let got = all.iter().filter(|one| progress.get(one.id).unlocked()).count();
+    let count = format!("{got} / {}", all.len());
+    Some(match new[..] {
+        [] => return None,
+        [one] => larp_overlay::Toast { heading: "CONQUISTA DESBLOQUEADA".into(), count, name: one.name.into(), about: one.about.into() },
+        _ => larp_overlay::Toast {
+            heading: "CONQUISTAS DESBLOQUEADAS".into(),
+            count,
+            name: format!("{} conquistas novas", new.len()),
+            about: "Veja a lista em Configurações Avançadas, na aba Conquistas.".into(),
+        },
+    })
+}
+
+/// ... in its place: column (left, middle, right), row (top, bottom).
+fn toast_pane(toast: &larp_overlay::Toast, picture: [u32; 2], place: (u8, u8)) -> Pane {
+    const MARGIN: f32 = 48.0;
+    let (_, scale) = fits(picture);
+    let painted = toast.draw(scale);
+    let margin = (MARGIN * scale) as u32;
+    let along = |full: u32, own: u32, part: u8, most: u8| {
+        let free = full.saturating_sub(own);
+        let margin = margin.min(free / 2);
+        margin + (free - 2 * margin) * u32::from(part) / u32::from(most)
+    };
+    pane([along(picture[0], painted.width, place.0, 2), along(picture[1], painted.height, place.1, 1)], &painted)
 }
 
 fn in_corner(size: larp_overlay::Size, picture: [u32; 2], larger: f32, left: bool) -> Option<([u32; 2], f32)> {
@@ -580,6 +657,26 @@ mod tests {
         assert_eq!((at, scale), ([1920 - 17 - 288, 17], 0.96));
         assert_eq!(in_corner(size, [1920, 1080], 1.0, true).unwrap().0, [17, 17]);
         assert!(in_corner(size, [160, 90], 1.0, false).is_none());
+    }
+
+    #[test]
+    fn a_new_achievement_is_said_in_its_place_and_many_at_once() {
+        let mut progress = crate::achievements::progress::Progress::new();
+        (1..=5).for_each(|id| _ = progress.apply(id, 100, 9));
+        let one = toast(&[4], &progress).unwrap();
+        assert_eq!((one.name.as_str(), one.count.as_str()), ("Vice City, Baby!", "5 / 54"));
+        assert_eq!(toast(&[1, 2, 3, 4, 5], &progress).unwrap().name, "5 conquistas novas");
+        assert!(toast(&[1000], &progress).is_none(), "the mod kept numbers the game does not have");
+        let at = |place| toast_pane(&one, [1920, 1080], place);
+        let (bottom, corner) = (at((1, 1)), at((2, 0)));
+        assert_eq!((bottom.at[0], bottom.at[1]), ((1920 - bottom.size[0]) / 2, 1080 - 48 - bottom.size[1]));
+        assert_eq!((corner.at[0], corner.at[1]), (1920 - 48 - corner.size[0], 48));
+    }
+
+    #[test]
+    fn the_list_of_players_hears_how_far_down_the_figures_go() {
+        assert_eq!(bottom_at_the_right([1640, 17], [263, 253], [1920, 1080]), 250);
+        assert_eq!(bottom_at_the_right([17, 17], [263, 253], [1920, 1080]), 0);
     }
 
     #[test]
