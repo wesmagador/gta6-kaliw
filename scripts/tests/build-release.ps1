@@ -53,6 +53,7 @@ try {
     }
     $archivoLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-overlay/assets/OFL.txt'))
     Set-FixtureFile 'crates/larp-overlay/assets/OFL.txt' $archivoLicense
+    Set-FixtureFile 'crates/larp-overlay/assets/OFL-Outfit.txt' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-overlay/assets/OFL-Outfit.txt')))
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
