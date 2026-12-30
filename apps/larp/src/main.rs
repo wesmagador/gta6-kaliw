@@ -477,6 +477,7 @@ fn run_whole() -> Result<()> {
             title_args,
         } => {
             if execute {
+                game_folder::starts(&exe);
                 // SAFETY: no mod is loaded and the title is not there yet; our own threads only write the log.
                 unsafe { game_folder::enter(&exe, &began, &mods::mod_dirs()) };
             }

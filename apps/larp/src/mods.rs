@@ -133,7 +133,8 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, `mods`
-/// beside the executable, then VODKA's ([`vodka_dir`]). In the title's folder: `Mods` there.
+/// beside the executable, then VODKA's ([`vodka_dir`]). In the title's folder: `Mods` there, and so without a
+/// mod in either of them ([`games_own`]).
 pub fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
@@ -141,7 +142,7 @@ pub fn mod_dirs() -> Vec<PathBuf> {
     }
     let usual = match game_folder::mods() {
         Some(only) => vec![only],
-        None => own_dir().into_iter().chain(vodka_dir()).map(|dir| dir.join("mods")).collect(),
+        None => games_own().map_or_else(launchers, |only| vec![only]),
     };
     for dir in usual {
         if !dirs.contains(&dir) {
@@ -149,6 +150,26 @@ pub fn mod_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// The mods folders launchers know.
+fn launchers() -> Vec<PathBuf> {
+    own_dir().into_iter().chain(vodka_dir()).map(|dir| dir.join("mods")).collect()
+}
+
+/// The mods in the title's folder, for a launcher's start: a launcher that was reinstalled, or whose folders are gone,
+/// leaves the player without any, while those that were copied there are still whole.
+fn games_own() -> Option<PathBuf> {
+    static OWN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let own = game_folder::launched_mods()?;
+        let empty = !launchers().iter().any(|dir| game_folder::has_mods(dir)) && game_folder::has_mods(&own);
+        empty.then(|| {
+            tracing::info!(folder = %own.display(), "the launcher's folders have no mods: those in the game's folder are used");
+            own
+        })
+    })
+    .clone()
 }
 
 /// The folder VODKA is installed in for the player, whose mods we share.
@@ -171,11 +192,15 @@ fn vise_proxy(dirs: &[PathBuf]) -> Option<PathBuf> {
         .map(|dir| dir.join("xinput1_4.dll"))
 }
 
-/// The proxy of an installed VISE, ours before VODKA's; in the title's folder the one among its mods.
+/// The proxy of an installed VISE, ours before VODKA's; in the title's folder the one among its mods,
+/// and so where the mods are taken from there.
 fn installed_vise() -> Option<PathBuf> {
     match game_folder::vise() {
         Some(only) => vise_proxy(&[only]),
-        None => vise_proxy(&own_dir().into_iter().chain(vodka_dir()).collect::<Vec<_>>()),
+        None => {
+            let own = games_own().map(|mods| mods.join(game_folder::VISE));
+            vise_proxy(&own_dir().into_iter().chain(vodka_dir()).chain(own).collect::<Vec<_>>())
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 //! starts without a launcher too (`x64\\GTA6.exe`), and the mods of that copy (`Mods`).
 //!
 //! A start from a launcher keeps the mods folders launchers know (`mods` beside the program, the folder of a VODKA
-//! installed for the player) and renews the copy. Only the copy reads `Mods`. Saves, settings and what is made again when
+//! installed for the player) and renews the copy. It reads `Mods` only when those have no mods. Saves, settings and what is made again when
 //! it is missing are the same for both, in `%LOCALAPPDATA%\gta6` (`one_place`). A file that is new in a launcher's mods
 //! folder is copied into `Mods` once; what is there already is never written over, and what the player deletes from
 //! `Mods` does not come back. `LARP_VODKA_MODS=0` leaves the second folder alone. `LARP_GAME_COPY=0`: no copy of the program.
@@ -24,7 +24,7 @@ const HOME: &str = "x64";
 /// Its name in the first version of this.
 const BIN: &str = "bin";
 /// VISE, whole, inside `Mods`.
-const VISE: &str = "VISE";
+pub const VISE: &str = "VISE";
 const PROGRAM: &str = "GTA6.exe";
 /// Without it a build is not whole, and is not copied.
 const NATIVE: &str = "native/hustler.exe";
@@ -55,6 +55,29 @@ pub fn own_game() -> Option<&'static Path> {
         (bin.file_name()?.eq_ignore_ascii_case(HOME) && game.join(TITLE).is_file()).then(|| game.to_path_buf())
     })
     .as_deref()
+}
+
+/// Where the title of a launcher's start is.
+static LAUNCHED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Before the mods folders are asked for: this run starts the title at `exe`.
+pub fn starts(exe: &Path) {
+    if let Some(game) = std::path::absolute(exe).ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).filter(|game| game.join(TITLE).is_file()) {
+        let _ = LAUNCHED.set(game);
+    }
+}
+
+/// `Mods` in the title's folder, for a launcher's start whose own folders have no mods.
+pub fn launched_mods() -> Option<PathBuf> {
+    LAUNCHED.get().map(|game| existing(game, MODS)).filter(|dir| dir.is_dir())
+}
+
+/// Whether `dir` has a mod, on or off, that is no part of the game.
+pub fn has_mods(dir: &Path) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let name = key(Path::new(&entry.file_name()));
+        (name.ends_with(".dll") || name.ends_with(".asi")) && !leftover(&name) && entry.path().is_file()
+    })
 }
 
 /// The one mods folder of the copy, and VISE's in it. A start from a launcher has its own.
@@ -878,6 +901,19 @@ mod tests {
         assert_eq!(at.read("game/x64/bindings.ini").as_deref(), Some("mine"));
         assert_eq!(at.read("game/x64/mfg/ui.ini").as_deref(), Some("mine"));
         assert!(!game.join("x64/native/a.exe").exists());
+    }
+
+    #[test]
+    fn a_folder_has_mods_when_one_is_no_part_of_the_game() {
+        let root = std::env::temp_dir().join(format!("gta6-has-mods-{}", std::process::id()));
+        fs::create_dir_all(root.join("sub.dll")).unwrap();
+        for name in ["vimp.asi", "larp_exit_game.dll", "Achievements.dll.disabled", "README.md", "x3GPS.log"] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        assert!(!has_mods(&root) && !has_mods(&root.join("none")));
+        fs::write(root.join("x3GPS.dll.disabled"), b"").unwrap();
+        assert!(has_mods(&root), "one that is off is a mod as well");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
