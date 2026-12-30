@@ -8,6 +8,7 @@ mod catalog;
 mod controls;
 mod figures;
 mod achievements;
+mod curtain;
 mod load;
 mod menu;
 pub(crate) mod mods;
@@ -54,6 +55,8 @@ pub(crate) struct Pane {
     /// Its upper left corner in the picture.
     pub(crate) at: [u32; 2],
     pub(crate) size: [u32; 2],
+    /// So much of the picture it covers, its last column and row again and again beyond its own size.
+    pub(crate) covers: [u32; 2],
     /// Row by row: blue in the lowest byte, green, red, and how much it covers. The colours are multiplied by that.
     pub(crate) texels: Vec<u32>,
 }
@@ -191,7 +194,12 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         PICTURE.store(picture, Relaxed);
         tell(Event::Changed);
     }
-    if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
+    let panes = if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() };
+    match curtain::over(size, crate::online::covered(), Instant::now()) {
+        // (The panels stay on it.)
+        Some(curtain) => std::iter::once(curtain).chain(panes).collect(),
+        None => panes,
+    }
 }
 
 /// Whom a message for the game's window is for.
@@ -575,7 +583,8 @@ fn theme() -> &'static Theme {
 fn pane(at: [u32; 2], painted: &larp_overlay::Picture) -> Pane {
     let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
     let texels = painted.pixels.iter().zip(&painted.alpha).map(texel).collect();
-    Pane { at, size: [painted.width, painted.height], texels }
+    let size = [painted.width, painted.height];
+    Pane { at, size, covers: size, texels }
 }
 
 /// Kaliw's menu, for a picture of this size.

@@ -876,8 +876,9 @@ impl Pass {
         white: f32,
     ) -> Result<(), String> {
         let pipeline = self.pipeline(device, format, true)?;
-        let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits()];
+        // (Beyond its size the program takes its last column and row.)
+        let ([x, y], [width, height]) = (pane.at, pane.covers);
+        let constants = [x, y, pane.size[0], pane.size[1], white.to_bits()];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {

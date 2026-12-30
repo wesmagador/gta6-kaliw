@@ -1,5 +1,14 @@
 # Changelog
 
+## GTAKaliw - One money on a server, no prologue on the way in, and the mods of the game's folder
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- On a server, the game's own money display (the story's) is hidden, and only the server's stands there. The player's setting comes back on leaving. `setr vimp_game_money on` in the server's configuration leaves it. Scripts can read `vimp_client_hud_money`.
+- Joining a server begins a new story, and its prologue could be seen and heard for some seconds. The native renderer now keeps the picture black from the end of the loading screen until the player stands at the server's starting point, 25 seconds at most, and the prologue is ended as soon as the world is up.
+- A launcher's start whose mods folders (`mods` beside the program, `%LOCALAPPDATA%\vodka\mods`) have no mods uses `Mods` in the game's folder, and VISE in it. Before, such a start had no mods and an empty **Mods** page. With mods in a launcher's folder nothing changes.
+- Tested without the title only.
+
 ## GTAKaliw - Panels in the look of the game's HUD, each in a corner of the player's choice
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

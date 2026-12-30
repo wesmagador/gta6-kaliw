@@ -91,7 +91,7 @@ fn panels(size: [u32; 2]) -> Vec<Arc<Pane>> {
 /// A panel whose texels cover nothing, half, all.
 fn panel(at: [u32; 2], size: [u32; 2], n: u32) -> Pane {
     let texels = (0..size[0] * size[1]).map(|i| [0, 0x8020_4060, 0xff00_0000 | (n & 63) << 18 | i][i as usize % 3]).collect();
-    Pane { at, size, texels }
+    Pane { at, size, covers: size, texels }
 }
 
 fn plane(object: &usize, colours: u32) -> Plane {

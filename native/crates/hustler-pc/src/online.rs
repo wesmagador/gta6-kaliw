@@ -26,6 +26,8 @@ struct Client {
     state: State,
     join: Ask,
     leave: Ask,
+    /// Whether the picture is to stay black (`gta6_online_covered`); an older client does not say.
+    covered: Option<State>,
 }
 /// What `vimp play` may have said of the server before, and does not say of every one.
 const OF_THE_LAST: [&str; 5] = ["VIMP_PASSWORD", "VIMP_DISCORD_PASS", "VIMP_STREAM_DIR", "VIMP_STREAM_REV", "VIMP_LOADSCREEN_DIR"];
@@ -46,6 +48,12 @@ pub(crate) fn ready() -> bool {
 pub(crate) fn phase() -> i32 {
     // SAFETY: the client's function; it is never unloaded.
     CLIENT.get().map_or(STORY, |client| unsafe { (client.state)() })
+}
+
+/// The new world is there, and the player not yet where the server has them: nobody is to see how the story begins anew.
+pub(crate) fn covered() -> bool {
+    // SAFETY: the client's function; it is never unloaded.
+    CLIENT.get().and_then(|client| client.covered).is_some_and(|covered| unsafe { covered() } != 0)
 }
 
 /// The server the game is on, or on the way to.
@@ -246,10 +254,16 @@ fn load(dir: &Path) -> Result<Client, String> {
     let (Some(set_host), Some(state), Some(join), Some(leave)) = all else {
         return Err("another client than this program knows".into());
     };
+    let covered = find(c"gta6_online_covered");
     // SAFETY: the client's functions, declared like this at the end of its `vimp.cpp`.
     unsafe {
         std::mem::transmute::<_, SetHost>(set_host)(host);
-        Ok(Client { state: std::mem::transmute::<_, State>(state), join: std::mem::transmute::<_, Ask>(join), leave: std::mem::transmute::<_, Ask>(leave) })
+        Ok(Client {
+            state: std::mem::transmute::<_, State>(state),
+            join: std::mem::transmute::<_, Ask>(join),
+            leave: std::mem::transmute::<_, Ask>(leave),
+            covered: covered.map(|covered| std::mem::transmute::<_, State>(covered)),
+        })
     }
 }
 
