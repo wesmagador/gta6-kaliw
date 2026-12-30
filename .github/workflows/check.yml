@@ -97,6 +97,8 @@ jobs:
           if (Test-Path "$release\gtakaliw.exe") { throw 'The last version would still be started.' }
           & "$release\GTA6.exe" --version
           if ($LASTEXITCODE) { throw 'GTA6.exe does not start.' }
+          # (Windows' antivirus took the starter without them for a harmful program.)
+          if ((Get-Item "$release\native\gta6-native.exe").VersionInfo.ProductName -ne 'Kaliw') { throw 'The starter does not say what it is.' }
           # The very runtime files the native renderer asks for.
           foreach ($package in 'direct3d', 'nvidia') {
               & "$release\native\shadermaker.exe" has $release $package

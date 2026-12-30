@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - The native starter says what it is
+
+**Keep your shader cache.** No shader changes.
+
+- `gta6-native.exe` has a name, a version and the icon, as `GTA6.exe` has. Microsoft Defender's guessing model (`Bearfoos.A!ml`) had put the one a player built on their own PC in quarantine, and the game did not open (error 225). It is still not signed, so this may not be enough.
+
 ## GTAKaliw - A picture that stands still is noticed
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
