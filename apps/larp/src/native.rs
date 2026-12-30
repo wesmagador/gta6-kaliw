@@ -285,10 +285,17 @@ fn command(starter: &Path, run: &Run, cfg: &larp_core::Config, card: Option<(u32
         // to be started so again on another server.
         child.env("KALIW_EXE", exe).env("KALIW_PID", std::process::id().to_string()).env("KALIW_ENV", began_with());
     }
+    let (folders, vise) = crate::mods::for_native();
     if nvidia && let Some(unlocker) = unlocker(run.settings, rtx_40(card)) {
         child.env("KALIW_FG_HELPER", unlocker);
+        if let Some(ini) = vise.as_ref().map(|proxy| proxy.with_file_name("vise.ini")) {
+            match vise_gives_way(&ini) {
+                Ok(false) => {}
+                Ok(true) => tracing::info!(file = %ini.display(), "VISE's overlay gives way to frame generation (frame_gen_compat = safe)"),
+                Err(error) => tracing::warn!(file = %ini.display(), %error, "VISE's overlay may stop the picture while frames are generated"),
+            }
+        }
     }
-    let (folders, vise) = crate::mods::for_native();
     child.env("KALIW_MODS_DIRS", folders);
     if let Some(proxy) = vise {
         child.env("KALIW_VISE", proxy);
@@ -314,6 +321,47 @@ fn unlocker(settings: &Path, always: bool) -> Option<PathBuf> {
     }
     let file = std::env::current_exe().ok()?.with_file_name("mfg").join("MFGUnlocker.dll");
     file.is_file().then_some(file)
+}
+
+/// VISE's overlay draws in every present. Beside Streamline and the unlocker the screen kept one old picture from the moment
+/// that began, with the game running behind it. VISE has an option for this; a player who wrote it has chosen. Whether it was
+/// written now.
+fn vise_gives_way(ini: &Path) -> std::io::Result<bool> {
+    let old = match std::fs::read(ini) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read?,
+    };
+    let Some(new) = giving_way(&old) else { return Ok(false) };
+    let beside = |end: &str| ini.with_file_name(format!("vise.ini.{end}"));
+    if !old.is_empty() && !beside("antes-do-kaliw").exists() {
+        std::fs::write(beside("antes-do-kaliw"), &old)?;
+    }
+    std::fs::write(beside("part"), new)?;
+    std::fs::rename(beside("part"), ini).map(|()| true)
+}
+
+/// `ini` with the option in `[vise]`; nothing when it has one. (By bytes: whatever else is in it stays as it is.)
+fn giving_way(ini: &[u8]) -> Option<Vec<u8>> {
+    const OPTION: &str = "frame_gen_compat";
+    let end = if ini.windows(2).any(|two| two == b"\r\n") { "\r\n" } else { "\n" };
+    let line = format!("{OPTION} = safe{end}");
+    let (mut at, mut section) = (0, None);
+    for row in ini.split_inclusive(|&b| b == b'\n') {
+        at += row.len();
+        let text = String::from_utf8_lossy(row).trim_start_matches('\u{feff}').trim().to_ascii_lowercase();
+        if text.split_once('=').is_some_and(|(name, _)| name.trim() == OPTION) {
+            return None;
+        }
+        if text == "[vise]" && section.is_none() {
+            section = Some((at, row.ends_with(b"\n")));
+        }
+    }
+    let (at, added) = match section {
+        Some((at, true)) => (at, line),
+        Some((at, false)) => (at, format!("{end}{line}")),
+        None => (ini.len(), format!("{}[vise]{end}{line}", if ini.is_empty() || ini.ends_with(b"\n") { "" } else { end })),
+    };
+    Some([&ini[..at], added.as_bytes(), &ini[at..]].concat())
 }
 
 fn over_twice(rate: &str) -> bool {
@@ -559,6 +607,27 @@ mod tests {
         for (rate, wants) in [("off", false), ("0", false), ("2x", false), ("3x", true), ("6x", true), ("6", true), ("60", false), ("default", false)] {
             assert_eq!(over_twice(rate), wants, "{rate}");
         }
+    }
+
+    #[test]
+    fn vise_gives_way_unless_the_player_chose() {
+        let given = |ini: &str| giving_way(ini.as_bytes()).map(|new| String::from_utf8(new).unwrap());
+        assert_eq!(given("; a\n[vise]\nenable_overlay = true\n[x]\n").unwrap(), "; a\n[vise]\nframe_gen_compat = safe\nenable_overlay = true\n[x]\n");
+        assert_eq!(given("\u{feff}[VISE]\r\na=1\r\n").unwrap(), "\u{feff}[VISE]\r\nframe_gen_compat = safe\r\na=1\r\n");
+        assert_eq!(given("[vise]").unwrap(), "[vise]\nframe_gen_compat = safe\n");
+        assert_eq!(given("[x]\na=1").unwrap(), "[x]\na=1\n[vise]\nframe_gen_compat = safe\n");
+        assert_eq!(given("").unwrap(), "[vise]\nframe_gen_compat = safe\n");
+        assert_eq!(given("[vise]\n Frame_Gen_Compat=auto\n"), None);
+        // (What is commented out is no choice.)
+        assert!(given("[vise]\n; frame_gen_compat = auto\n").is_some());
+
+        let dir = std::env::temp_dir().join(format!("kaliw-vise-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("vise.ini");
+        std::fs::write(&ini, "[vise]\na = 1\n").unwrap();
+        assert!(vise_gives_way(&ini).unwrap() && !vise_gives_way(&ini).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("vise.ini.antes-do-kaliw")).unwrap(), "[vise]\na = 1\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

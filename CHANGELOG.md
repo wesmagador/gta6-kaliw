@@ -10,9 +10,10 @@
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
 
-- Once, on an RTX 4060, the screen went on showing one picture of the loading screen while the game was played and saved behind it. Every present went well, and Alt+Tab did not help. Why is not known yet: the game had been started from Steam, with Steam's overlay in it.
+- Twice, on an RTX 4060 with 3x frame generation and VISE, the screen went on showing one picture of the loading screen while the game was played and saved behind it. Every present went well, and Alt+Tab did not help. Both times it began as VISE's DirectX 12 overlay, which draws in every present, was installed beside Streamline and the MFG Unlocker.
+- VISE has an option for this. Where the MFG Unlocker is loaded, a start now writes `frame_gen_compat = safe` into VISE's `vise.ini`, unless that option is there with any value, and keeps the earlier file as `vise.ini.antes-do-kaliw`. Some notes of mods may not be shown over the game then. `frame_gen_compat = auto` brings the overlay back.
 - When the screen has not taken a picture of the window in front for three seconds, though it did before and presents go on, the window gets its buffers anew, and then another swap chain, four times at most. The log says so, and says now and then which present was on the screen last. `LARP_SCREEN_WATCH=0` turns this off.
-- Whether DXGI tells of that very failure, and whether new buffers end it, is not proven: it has not come again yet.
+- Not proven yet: whether the option ends it, whether DXGI tells of that very failure, and whether new buffers end it.
 
 ## GTAKaliw - One place for saves, settings and shaders
 
