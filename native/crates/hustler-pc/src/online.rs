@@ -85,8 +85,39 @@ pub(crate) fn join(vars: &[(String, String)]) -> Result<bool, String> {
         }
     }
     tracing::info!("online: joining a server from the running game");
+    note_the_hud();
     leave_the_menu();
     Ok(true)
+}
+
+/// Writes down which parts of the game's HUD come and go on a server, so that the server's own can keep to them: which names stand for the map, the
+/// player's health and the money is not known yet. The first game on a server only, and so many lines.
+fn note_the_hud() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("pc-hud-notes".into()).spawn(|| {
+            let (mut before, mut lines, mut seen_online) = (Vec::new(), 0, false);
+            while lines < 150 && !(seen_online && phase() != ONLINE) {
+                std::thread::sleep(Duration::from_millis(250));
+                if phase() != ONLINE {
+                    continue;
+                }
+                seen_online = true;
+                let now = hustler_input::hud_shown();
+                let (came, went) = (names(&now, &before), names(&before, &now));
+                if !(came.is_empty() && went.is_empty()) {
+                    tracing::info!("online: HUD: came [{came}] went [{went}]");
+                    lines += 1;
+                }
+                before = now;
+            }
+        });
+    });
+}
+
+/// Those of `these` that are not among `others`.
+fn names(these: &[u32], others: &[u32]) -> String {
+    these.iter().filter(|name| !others.contains(name)).map(|name| format!("{name:08x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Back to the story. False: the game is on no server it joined itself.
@@ -226,4 +257,13 @@ fn load(dir: &Path) -> Result<Client, String> {
 fn load(_dir: &Path) -> Result<Client, String> {
     let _: (Option<SetHost>, _) = (None, host as unsafe extern "C" fn(i32) -> i32);
     Err("only on Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_came_is_what_was_not_there() {
+        assert_eq!(super::names(&[1, 0x2c79_0e9c], &[1, 7]), "2c790e9c");
+        assert_eq!(super::names(&[1], &[1]), "");
+    }
 }

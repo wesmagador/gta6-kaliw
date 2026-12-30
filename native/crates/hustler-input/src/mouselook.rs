@@ -887,6 +887,20 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// The names (as the game hashes them) of all HUD components that show now.
+pub fn hud_shown() -> Vec<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Vec::new();
+    }
+    // SAFETY: `BASE` is the title's image; the table is read as it is for one name.
+    unsafe {
+        let Some((entries, count)) = hud_table(base) else { return Vec::new() };
+        let names = (0..count).map(|i| ((entries + (i * 16) as u64) as *const u32).read_unaligned());
+        names.filter(|&name| hud_comp_visible(base, entries, count, name)).collect()
+    }
+}
+
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
     let base = BASE.load(Ordering::Acquire);

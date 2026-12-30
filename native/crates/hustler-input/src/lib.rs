@@ -106,6 +106,11 @@ pub fn menu() -> Option<&'static str> {
     mouselook::menu_or_paused()
 }
 
+/// The parts of the game's HUD that show now, by the hash of their names.
+pub fn hud_shown() -> Vec<u32> {
+    mouselook::hud_shown()
+}
+
 /// The number of the frame being made, and whether the world has been drawn.
 fn progress() -> (u64, bool) {
     HOST.get().map_or((0, false), |host| ((host.frame)(), (host.world_drawn)()))
