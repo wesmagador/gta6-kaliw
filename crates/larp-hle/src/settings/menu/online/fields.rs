@@ -65,7 +65,7 @@ pub(super) const HUD: &[Field] = &[
     corner("server_corner", "Canto do painel do servidor", "Em qual canto da tela o painel do servidor aparece, com o nível e os eventos. No mesmo canto que outro painel, um fica abaixo do outro.", "top left", CORNERS),
     Field {
         own_hud: true,
-        ..switch("hud_players", "Lista de jogadores", "Aparece por alguns segundos ao apertar a seta para baixo, junto com o minimapa e a vida. A tecla da lista a mantém na tela até ser apertada de novo.")
+        ..switch("hud_players", "Lista de jogadores", "Aparece por alguns segundos ao apertar a seta para baixo, junto com o minimapa e a vida.")
     },
     corner("players_corner", "Canto da lista de jogadores", "Em qual canto da tela a lista de jogadores aparece. No mesmo canto que outro painel, um fica abaixo do outro.", "top right", CORNERS),
     corner("panel_side", "Canto do painel de FPS", "Em qual canto da tela o painel de FPS aparece. É a mesma opção das Configurações Avançadas.", "right",
@@ -96,8 +96,6 @@ pub(super) const SETTINGS: &[Field] = &[
         &[("N", "N"), ("CAPSLOCK", "Caps Lock"), ("LALT", "Alt esquerdo"), ("B", "B"), ("Z", "Z")]),
     key("chat_key", "Tecla do chat", "Abre o chat de texto.", "Enter",
         &[("Enter", "Enter"), ("T", "T"), ("Y", "Y"), ("U", "U")]),
-    key("players_key", "Tecla da lista de jogadores", "Mostra ou oculta a lista de jogadores durante a partida.", "F3",
-        &[("F3", "F3"), ("F1", "F1"), ("F12", "F12"), ("P", "P")]),
     switch("disable_phone", "Desativar o celular do jogo", "Impede que o celular do modo história abra durante a partida online."),
     switch("world_sync", "Hora e clima do servidor", "Usa a mesma hora e o mesmo clima para todos os jogadores do servidor."),
 ];

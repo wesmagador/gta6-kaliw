@@ -439,14 +439,14 @@ mod tests {
 
     #[test]
     fn two_actions_never_share_a_key() {
-        let (dir, mut panel) = with_ini("keys", "[vimp]\nchat_key=F1\n");
+        let (dir, mut panel) = with_ini("keys", "[vimp]\nchat_key=B\n");
         let now = Instant::now();
         panel.action(Action::Tab(2), now).unwrap();
-        let row = fields::SETTINGS.iter().position(|f| f.key == "players_key").unwrap();
+        let row = fields::SETTINGS.iter().position(|f| f.key == "voice_key").unwrap();
         panel.action(Action::ModRow(row), now).unwrap();
-        let f1 = fields::SETTINGS[row].choices().iter().position(|c| c.0 == "F1").unwrap();
-        assert!(panel.action(Action::PickChoice(f1), now).is_err());
-        assert_eq!(value(&panel.text, "players_key"), None);
+        let same = fields::SETTINGS[row].choices().iter().position(|c| c.0 == "B").unwrap();
+        assert!(panel.action(Action::PickChoice(same), now).is_err());
+        assert_eq!(value(&panel.text, "voice_key"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
