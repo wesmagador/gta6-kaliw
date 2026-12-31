@@ -1,6 +1,7 @@
 // VODKA Continued, 2026-12-26. Reuse the newest matching file texture without scanning its queue.
 // VODKA Continued, 2026-12-26. Drain spare textures in arrival order under memory pressure.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
+// VODKA Continued, 2026-12-27. Empty a heap only when each of its textures has a stretch in the others (awwab12).
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The card's side of the files' textures (`docs/PC_RENDER.md`, "The files' textures"): memory for them, the textures ([`Tex`]), room in which the
 //! processor lays their rows out ([`Card::lay`]), and the queue that copies those ([`Worker`]).
@@ -72,7 +73,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stretches {
     free: BTreeMap<u64, u64>,
     longest: u64,
@@ -113,6 +114,12 @@ impl Stretches {
         self.free.insert(at, len);
         self.longest = self.longest.max(len);
     }
+}
+
+/// Whether there is a stretch for each of these in the heaps `others`, dealt out as [`Card::take`] does. (That enough is free in all says little: it
+/// may lie in short stretches. What finds none gets a new heap, which is the emptiest then and is chosen next, and so on for good.)
+fn all_fit(sizes: &[u64], mut others: Vec<Stretches>) -> bool {
+    sizes.iter().all(|&bytes| others.iter_mut().any(|s| s.take(bytes).is_some()))
 }
 
 /// What a texture is made by. One object is as good as another made by the same.
@@ -222,6 +229,17 @@ struct Heap {
     closing: Option<Instant>,
     /// That came to nothing, then.
     rests: Option<Instant>,
+}
+
+impl Heap {
+    /// How long the stretches of its textures are: up to where the next one or a free one begins. (What nobody has any more does not move.)
+    fn taken(&self) -> Vec<u64> {
+        let ends = |at: u64| {
+            let next = self.of.range(at + 1..).next().map_or(self.bytes, |(&n, _)| n);
+            self.stretches.free.range(at..).next().map_or(next, |(&f, _)| f.min(next))
+        };
+        self.of.iter().filter(|(_, t)| t.strong_count() > 0).map(|(&at, _)| ends(at) - at).collect()
+    }
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -736,7 +754,15 @@ impl Card {
             let full = if short { 7 } else { 6 };
             let fits = |h: &Heap| h.used <= h.bytes / 8 * full && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits(h) && rested(h)).min_by_key(|h| h.used) {
+            let open = |h: &Heap| h.closing.is_none();
+            let mut some: Vec<(u64, usize)> =
+                (heaps.iter().enumerate()).filter_map(|(n, h)| h.as_ref().filter(|h| open(h) && h.used > 0 && fits(h) && rested(h)).map(|h| (h.used, n))).collect();
+            some.sort_unstable();
+            let chosen = some.into_iter().map(|(_, n)| n).find(|&n| {
+                let others = heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
+                heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
+            });
+            if let Some(h) = chosen.and_then(|n| heaps[n].as_mut()) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().cloned());
             }
@@ -1390,6 +1416,22 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    #[test]
+    fn what_has_no_stretch_elsewhere_stays_where_it_is() {
+        // Two heaps of 16 with 6 free each, in stretches of 3: 12 are free, and none of them takes 4.
+        let torn = || {
+            let mut s = Stretches::of(16);
+            assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
+            s.give(0, 3);
+            s.give(8, 3);
+            s
+        };
+        assert!(!all_fit(&[4], vec![torn(), torn()]));
+        assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
+        assert!(!all_fit(&[3, 3, 3, 3, 1], vec![torn(), torn()]));
+        assert!(all_fit(&[], Vec::new()) && !all_fit(&[1], Vec::new()));
+    }
+
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
         let mut done = Vec::new();
         loop {
@@ -1686,6 +1728,31 @@ mod tests {
                 assert!(card.read(t, l, level).expect("read") == pieces[&(level, 0)], "level {level}");
             }
         }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// Two textures of 5.4 MiB lie in each heap of 16, and a third fits nowhere: a third of the memory is free and none of it is of use. All stay where
+    /// they are. (They moved into new heaps again and again.)
+    #[test]
+    fn what_fits_nowhere_else_does_not_move() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        let k = described(3, 2048, 2048, 1, 12, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let all: Vec<_> = (0..20).map(|_| Tex::new(&card, &k, &l, 0)).collect();
+        for (n, t) in all.iter().enumerate() {
+            card.send(Job { handle: n as u64, into: t.clone(), uploads: Vec::new(), kept: None, since: Instant::now() });
+        }
+        let (began, mut moved) = (Instant::now(), 0);
+        while began.elapsed() < Duration::from_secs(3) {
+            worker.turn(&card, &mut |d| moved += usize::from(matches!(d, Done::Moved(_))));
+            worker.wait(&card);
+        }
+        println!("{moved} moved: {}", card.line());
+        assert!(all.iter().all(|t| t.there().is_some()) && card.memory().1 >= 2 * HEAP[1], "{}", card.line());
+        assert_eq!((moved, card.counts.emptied.load(Relaxed)), (0, 0), "{}", card.line());
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 
