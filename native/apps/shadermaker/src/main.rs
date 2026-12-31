@@ -211,6 +211,28 @@ fn put(file: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     std::fs::rename(&new, file).map_err(at(file))
 }
 
+/// What was made, without the number Windows gave the card. That is another one after each start of the PC, and the settings behind it say all of the
+/// card that a program depends on. (With it, the first new version of Kaliw after a restart translated all 26,000 programs again, half an hour.)
+fn without_the_boots_number(line: &str) -> String {
+    let is_number = |word: &str| word.len() == 16 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    match line.split_once(" sources ") {
+        Some((before, behind)) => match before.rsplit_once(' ') {
+            // (`programs <digest> <number>`, or in the oldest notes `<digest> <number>`: the digest stays.)
+            Some((kept, number)) if is_number(number) && kept.rsplit(' ').next().is_some_and(is_number) => format!("{kept} sources {behind}"),
+            _ => line.to_owned(),
+        },
+        None => line.to_owned(),
+    }
+}
+
+/// The note of a pack, its first line as it is compared.
+fn note_of(text: String) -> String {
+    match text.split_once('\n') {
+        Some((first, rest)) => format!("{}\n{rest}", without_the_boots_number(first)),
+        None => without_the_boots_number(&text),
+    }
+}
+
 fn make(job: &Job) -> Result<()> {
     println!("Looking for the graphics programs in your copy of the game...");
     let all = programs(job)?;
@@ -224,7 +246,7 @@ fn make(job: &Job) -> Result<()> {
         digest.update(&hash.to_le_bytes());
     });
     // (Raise its number when what `packmake.rs` makes changes: the note outlives versions of Kaliw. A test there reminds of it.)
-    let of = format!("vodka-native-v2 programs {} {settings}", &digest.finalize().to_hex()[..16]);
+    let of = without_the_boots_number(&format!("vodka-native-v2 programs {} {settings}", &digest.finalize().to_hex()[..16]));
     // Kaliw: what was drawn grows with each time the game is played. Only the joined halves depend on it, so it has a line of its own.
     for &(mesh, pixel, quad) in &required {
         digest.update(&mesh.to_le_bytes()).update(&pixel.to_le_bytes()).update(&[u8::from(quad)]);
@@ -233,8 +255,8 @@ fn make(job: &Job) -> Result<()> {
     let with = pairs.iter().map(|(mesh, pixel)| format!("{mesh:016x} {pixel:016x}\n")).collect::<String>();
     let note = format!("{of}\ndrawn {drawn}\n{with}");
     // (As it was written until 2026-12-29, both in one.)
-    let before = format!("vodka-native-v2 {drawn} {settings}");
-    let (known, made) = (text_of(&job.note()), job.pack.exists());
+    let before = without_the_boots_number(&format!("vodka-native-v2 {drawn} {settings}"));
+    let (known, made) = (note_of(text_of(&job.note())), job.pack.exists());
     if made && known == format!("{before}\n{with}") {
         std::fs::write(job.note(), &note).map_err(at(&job.note()))?;
     }
@@ -444,4 +466,23 @@ fn work(job: &Job) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_of_the_pc_leaves_the_pack_as_it_is() {
+        let made = |boot: &str, sources: &str| format!("vodka-native-v2 programs 0123456789abcdef {boot} sources {sources} loops 4");
+        let new = without_the_boots_number(&made("000000000001a2b3", "89abcdef"));
+        assert_eq!(new, "vodka-native-v2 programs 0123456789abcdef sources 89abcdef loops 4");
+        assert_eq!(without_the_boots_number(&made("00000000000fffff", "89abcdef")), new, "another start of the PC");
+        assert_ne!(without_the_boots_number(&made("000000000001a2b3", "89abcdee")), new, "another translator");
+        // What was written without the number stays, and so does a note of something else.
+        assert_eq!(without_the_boots_number(&new), new);
+        assert_eq!(without_the_boots_number("vodka-native-v2 0123456789abcdef 000000000001a2b3 sources 1"), "vodka-native-v2 0123456789abcdef sources 1");
+        assert_eq!([String::new(), "a b".into()].map(|t| without_the_boots_number(&t)), ["", "a b"]);
+        assert_eq!(note_of(format!("{}\ndrawn 1\n2 3\n", made("000000000001a2b3", "89abcdef"))), format!("{new}\ndrawn 1\n2 3\n"));
+    }
 }

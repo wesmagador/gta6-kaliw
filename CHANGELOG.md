@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - A new version after a restart of the PC keeps the converted shaders
+
+**Keep your shader cache.** No shader changes.
+
+- The note beside the native renderer's pack held the number Windows gives the graphics card, which is another one after each start of the PC. So the first new version of Kaliw after a restart converted all 26,000 of the game's graphics programs again, half an hour. The number is not compared any more. Packs made before are kept, too.
+
 ## GTAKaliw - The native renderer with less trouble when the card's memory is full
 
 **Keep your shader cache.** No shader changes. The first start compiles some more pipelines, once (about 4,800 forms the game otherwise makes in the middle of play).
