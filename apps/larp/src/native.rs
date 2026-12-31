@@ -34,8 +34,19 @@ struct Log {
 
 static KEPT: Mutex<Option<Log>> = Mutex::new(None);
 
+// A recovery launch otherwise truncates the only record of the disconnect.
+fn next_log(programs: &Path) -> std::io::Result<std::fs::File> {
+    let path = programs.join(LOG);
+    match std::fs::rename(&path, programs.join("abertura-anterior.log")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::File::create_new(path)
+}
+
 fn begin_log(programs: &Path) {
-    let file = std::fs::File::create(programs.join(LOG)).ok();
+    let file = next_log(programs).map_err(|e| tracing::warn!(%e, "native: could not rotate the log")).ok();
     *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = file.map(|file| Log { file, since: Instant::now(), left: LOG_MOST });
 }
 
@@ -607,6 +618,18 @@ pub fn play(run: &Run) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_launch_keeps_the_previous_session() {
+        let dir = std::env::temp_dir().join(format!("kaliw-log-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        for line in ["first", "online", "story"] {
+            next_log(&dir).unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(LOG)).unwrap(), "story");
+        assert_eq!(std::fs::read_to_string(dir.join("abertura-anterior.log")).unwrap(), "online");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn it_is_refused_where_it_cannot_run() {
