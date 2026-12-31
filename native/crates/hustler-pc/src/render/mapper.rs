@@ -1,3 +1,4 @@
+// Asynchronous tile mapping adapted from TrustNo1/Darner 6decdd9d (GPL-3.0-or-later).
 // VODKA Continued, 2026-12-26. Avoid temporary heap arrays for small mapping batches.
 // VODKA Continued, 2026-12-26. Batch native tile mappings by range.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -9,14 +10,16 @@
 //!
 //! To ask the queue takes 20 to 40 microseconds, for one tile or for a hundred, and to be told when it is done as long again. When a street comes into sight
 //! a thousand buffers do, all at once. So what is asked for is only written down ([`Mapper::map`]), and goes to the queue in one go: a moment later, by a
-//! thread that does nothing else ([`Mapper::work`]), or at the latest when lists are submitted.
+//! dedicated thread ([`Mapper::work`]). Submitting lists wakes that thread and queues a wait even if the mapping queue has yet to signal the fence.
+//! Without a worker, submission sends the mappings itself.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::core::Interface;
 
 use super::twins::Twins;
@@ -30,7 +33,7 @@ pub(super) struct Row {
     pub(super) tiles: u32,
 }
 
-/// So long others may come with the first, before the thread goes to the queue with them.
+/// Gather more rows for this long unless a submission needs the batch sooner.
 const GATHER: Duration = Duration::from_micros(200);
 
 /// A row as it was asked for.
@@ -47,6 +50,8 @@ struct Pending {
     value: u64,
     /// The thread that goes to the queue sleeps until somebody wakes it.
     asleep: bool,
+    /// A submission needs this batch immediately.
+    wanted: bool,
 }
 
 /// See the module.
@@ -58,6 +63,8 @@ pub(crate) struct Mapper {
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
     telling: Mutex<()>,
+    /// The dedicated mapping thread is running.
+    works: AtomicBool,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
@@ -241,9 +248,10 @@ impl Mapper {
         let made = Arc::new(Mapper {
             queue,
             fence,
-            pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
+            pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false, wanted: false }),
             some: Condvar::new(),
             telling: Mutex::new(()),
+            works: AtomicBool::new(false),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
@@ -290,6 +298,7 @@ impl Mapper {
                 return Ok(());
             }
             p.value += 1;
+            p.wanted = false;
             (std::mem::take(&mut p.rows), p.value - 1)
         };
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
@@ -326,9 +335,19 @@ impl Mapper {
         self.calls.fetch_add(1, Relaxed);
     }
 
-    /// Goes to the queue with what is asked for, a moment after the first, until the process ends. (Where nobody is in here that happens when lists are
-    /// submitted.)
+    /// Send each batch after gathering rows or as soon as a submission needs it.
     pub(crate) fn work(&self) {
+        // Restore synchronous submission if the worker exits.
+        struct Works<'a>(&'a AtomicBool);
+        impl Drop for Works<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        // SAFETY: only changes the priority of this thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        self.works.store(true, Release);
+        let _works = Works(&self.works);
         loop {
             let mut p = self.pending();
             while p.rows.is_empty() {
@@ -336,8 +355,7 @@ impl Mapper {
                 p = self.some.wait(p).unwrap_or_else(|e| e.into_inner());
             }
             p.asleep = false;
-            drop(p);
-            std::thread::sleep(GATHER);
+            drop(self.some.wait_timeout_while(p, GATHER, |p| !p.wanted).unwrap_or_else(|e| e.into_inner()));
             if let Err(why) = self.tell() {
                 // (The device is gone. Whoever submits lists says so.)
                 tracing::warn!(why, "PC renderer: no memory is put behind the card's addresses");
@@ -362,18 +380,38 @@ impl Mapper {
         }
     }
 
+    /// Return the fence value covering all mappings requested so far.
+    fn hurried(&self) -> Result<u64, String> {
+        if !self.works.load(Acquire) {
+            self.tell()?;
+            return Ok(self.told.load(Acquire));
+        }
+        let mut p = self.pending();
+        if p.rows.is_empty() {
+            // The worker may have taken the batch without signalling it yet.
+            return Ok(p.value - 1);
+        }
+        let first = !std::mem::replace(&mut p.wanted, true);
+        p.asleep = false;
+        let n = p.value;
+        drop(p);
+        if first {
+            self.some.notify_one();
+        }
+        Ok(n)
+    }
+
     /// Lists sent to `queue` from now on find all memory that was asked for before.
     pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
         if let Some(twins) = &self.twins {
             twins.before(queue)?;
         }
-        self.tell()?;
-        let n = self.told.load(Acquire);
+        let n = self.hurried()?;
         if self.done() >= n {
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
-        // SAFETY: a queue of the same device; the signal for the value is on ours already.
+        // SAFETY: both queues belong to the same device. The separate mapping queue can signal after this wait is queued.
         unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
     }
 
@@ -570,6 +608,23 @@ pub(super) mod tests {
                 assert!(since.elapsed() < Duration::from_secs(5), "nobody went");
                 std::thread::yield_now();
             }
+        }
+        // Hold the worker back until submission has queued the wait, then verify the mapping through an alias.
+        assert!(m.works.load(Acquire));
+        for turn in 0..50u32 {
+            let telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(10, turn % 4, 1)]);
+            let n = m.sent();
+            let waits = m.waits.load(Relaxed);
+            m.before(&gpu.queue).expect("a wait");
+            assert_eq!(m.waits.load(Relaxed), waits + 1);
+            assert_eq!(m.sent(), n);
+            assert!(m.done() < n, "the mapping must still be pending while the lock is held");
+            drop(telling);
+            gpu.write_buffer(&buffer, 10 * TILE + 200, &[turn as u8 + 1; 4]);
+            assert!(m.done() >= n);
+            m.map(&buffer, Some(&heap), &[row(11, turn % 4, 1)]);
+            assert_eq!(gpu.read_buffer(&buffer, 11 * TILE + 200, 4)[0], turn as u8 + 1);
         }
         println!("{}", m.line());
         let said = gpu.complaints();
