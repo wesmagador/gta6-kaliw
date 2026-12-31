@@ -661,6 +661,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LARP_PC_IDLE_TARGETS=1` | when the card's memory is short, textures drawn to that nothing has used for 3,600 frames move to the PC's memory, and back when they are used (`stale.rs`) |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PC_PIPELINES_KIN=0` | the forms the engine is known to make only during play are not compiled before it (`kin.rs`) |
 | `LARP_PC_PIPELINES_SOON=0` | a pipeline the engine creates during play is made when a draw wants it, not when it is created (`soon.rs`) |

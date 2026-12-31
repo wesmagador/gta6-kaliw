@@ -1,5 +1,18 @@
 # Changelog
 
+## GTAKaliw - The native renderer with less trouble when the card's memory is full
+
+**Keep your shader cache.** No shader changes. The first start compiles some more pipelines, once (about 4,800 forms the game otherwise makes in the middle of play).
+
+From [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) after `599c8d5`, up to 1.1.5. Each commit names its author and its original.
+
+- **Memory of the card:** textures nobody shows go sooner when it is short, two loads of one texture share a copy, spare heaps and finished uploads are given back, small buffers use their space better, and heaps are emptied only when their textures fit elsewhere. Windows is asked to put the files' textures away before those that are drawn to. By **Sinkleberg**, **Ibn_razzi**, **awwab12** and **Shorty**.
+- **Fewer waits:** forms of pipelines the game makes only during play are compiled before it, and others as soon as the game creates them (**akswfwq**). Handing lists over does not wait for the thread that maps memory (**Sinkleberg**).
+- **Files and sound:** neighbouring reads are done together, damaged ones are read again, and decoding sound takes less processor time (**Sinkleberg**, **Ibn_razzi**).
+- **Frame generation** keeps its count when Streamline warns that the card's memory is full (**Shorty**, after TrustNo1).
+- To try out, off by default: `LARP_PC_IDLE_TARGETS=1` moves pictures the game has not drawn to for a minute into the PC's memory when the card is full (**Sinkleberg**, from relaymlg and trustno1-coder, with a hint from awwab12).
+- Not measured in the title yet.
+
 ## GTAKaliw - One money on a server, no prologue on the way in, and the mods of the game's folder
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

@@ -29,6 +29,10 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `KALIW_SKIP_INTRO=0` has the starter play the opening videos. Upstream always leaves them out. The program it makes is `GTA6.exe`.
 * `apps/launcher` (`inherit`) and `apps/shadermaker`: a new version takes the last `render.pack` over when its note names the same programs, card and translator. What was drawn has a line of its own in the note, and only the joined halves are made again for it. Raise `vodka-native-v2` when `packmake.rs` makes other packs; a test there reminds of it.
 
+## Taken from newer versions, 2026-12-31
+
+`git log --grep "From VODKA Continued"` lists the commits taken from after `599c8d5` (memory of the card, pipelines during play, reads, sound), with their authors. Left out: what belongs to parts Kaliw does not have (Ray Reconstruction, Frame Warp, XeSS, raw reflections, telemetry) and the draw records' guard (`89908145`).
+
 ## How it is built and started
 
 `apps/larp/build.rs` builds this workspace on Windows release builds and puts its programs into `native\` beside `GTA6.exe`. `GTAKALIW_SKIP_NATIVE=1` leaves it out. `apps/larp/src/native.rs` starts it for every run of the title, and says in a window why it cannot. It takes Direct3D, DLSS and Streamline from the folders beside `GTA6.exe`.
