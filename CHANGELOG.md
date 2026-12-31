@@ -10,6 +10,14 @@
 - This is a rule of this program. A game started another way, or a program that puts itself into the running game, is for the server to refuse.
 - Tried with tests that put a library to sleep and wake it, not yet in the game.
 
+## GTAKaliw - The screen of joining a server looks like the game's
+
+**Keep your shader cache.** No shader changes.
+
+- While a server's files are downloaded, the whole picture is in the look of the screen that prepares the shaders: how many files of how many, a bar, and what is being fetched. Connecting, starting the resources, entering the world and a refusal are in the same look, and in Portuguese.
+- It stays until the player stands where the server has them, in place of the black picture (25 seconds at most, as before).
+- Not tested on a server yet. The client is a new build ([patch 0009](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online)).
+
 ## GTAKaliw - A DualSense as on the PS5, and no "select account"
 
 **Keep your shader cache.** No shader changes.
