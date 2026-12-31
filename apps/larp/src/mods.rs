@@ -321,11 +321,45 @@ fn unlisted_resolution(settings: &Path) -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
+/// A game on a server has what comes from the server and nothing of the player's: no mod, menu or replaced file. The client is loaded alone.
+/// Mods stay where they are, for the story.
+fn load_for_a_server() {
+    // SAFETY: the start's first thread, before anything else is loaded.
+    unsafe { vimp::no_menu_key() };
+    vimp::hide_every_plugin();
+    // (F10 still lists them.)
+    larp_hle::settings::configure_mods(mod_dirs(), None);
+    let (mut parts, mut left_out) = (Vec::new(), 0);
+    for dir in mod_dirs() {
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.is_file() && (has_ext(&path, "dll") || has_ext(&path, "asi")) {
+                if vimp::taken_on_a_server(&path) { parts.push(path) } else { left_out += 1 }
+            }
+        }
+    }
+    tracing::info!(left_out, "mods: none on a server");
+    // (The host first, and each file name once.)
+    parts.sort_by_key(|p| (has_ext(p, "asi"), file_stem(p).to_ascii_lowercase()));
+    parts.dedup_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
+    load_folders(vec![parts], |path| {
+        load_library(path)?;
+        if ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
+            tracing::warn!(host = %path.display(), "this plugin host may load other plugins");
+        }
+        Ok(())
+    }, |event| tracing::info!(?event, "online: a part of VI:MP among the mods"));
+    vimp::load_client(load_library);
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
+        return;
+    }
+    if vimp::on_a_server() {
+        load_for_a_server();
         return;
     }
     let no_client = vimp::stays_out();

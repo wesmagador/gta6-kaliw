@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../../../crates/larp-hle/src/vimp.rs"]
 pub(crate) mod vimp;
@@ -47,7 +48,7 @@ fn off() -> bool {
 
 /// The `rpf` folder beside [`FILES_MOD`], of the first folder that has it.
 pub fn replaced_files() -> Option<PathBuf> {
-    if off() { None } else { files_beside(&mod_dirs()) }
+    if off() || vimp::on_a_server() { None } else { files_beside(&mod_dirs()) }
 }
 
 fn files_beside(dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -172,11 +173,55 @@ pub(crate) fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// A game on a server has what comes from the server and nothing of the player's: no mod, menu or replaced file. The client is loaded alone.
+/// Mods stay where they are, for the story.
+fn load_for_a_server() {
+    // SAFETY: the start's first thread, before anything else is loaded.
+    unsafe { vimp::no_menu_key() };
+    vimp::hide_every_plugin();
+    let (mut parts, mut left_out) = (Vec::new(), 0);
+    for dir in mod_dirs() {
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.is_file() && (has_ext(&path, "dll") || has_ext(&path, "asi")) {
+                if vimp::taken_on_a_server(&path) { parts.push(path) } else { left_out += 1 }
+            }
+        }
+    }
+    tracing::info!(left_out, "mods: none on a server");
+    // (The host first, and each file name once.)
+    parts.sort_by_key(|p| (has_ext(p, "asi"), file_stem(p).to_ascii_lowercase()));
+    parts.dedup_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
+    load_folders(vec![parts], |path| {
+        load_library(path)?;
+        if ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
+            tracing::warn!(host = %path.display(), "this plugin host may load other plugins");
+        }
+        Ok(())
+    }, |event| tracing::info!(?event, "online: a part of VI:MP among the mods"));
+    vimp::load_client(load_library);
+}
+
+/// Some mod is in this process, or stands in for the game's files. It cannot be taken out again: a server takes another start of the game.
+static WITH_MODS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn with_mods() -> bool {
+    WITH_MODS.load(Ordering::Acquire)
+}
+
+/// Whether this file makes the game one with mods: the plugin host by itself and VI:MP's own library do nothing.
+fn counts(path: &Path) -> bool {
+    path.file_name().is_none_or(|name| !["vicehook.dll", "vimp_stream.dll"].iter().any(|own| name.eq_ignore_ascii_case(own)))
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
     if off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
+        return;
+    }
+    if vimp::on_a_server() {
+        load_for_a_server();
         return;
     }
     let no_client = vimp::stays_out();
@@ -190,7 +235,10 @@ pub fn load_mods() {
             tracing::warn!("VISE loads another VI:MP client");
         }
         match load_library(&proxy) {
-            Ok(()) => tracing::info!(path = %proxy.display(), "VISE loaded"),
+            Ok(()) => {
+                WITH_MODS.store(true, Ordering::Release);
+                tracing::info!(path = %proxy.display(), "VISE loaded");
+            }
             Err(code) => tracing::warn!(path = %proxy.display(), error = code, "VISE failed to load"),
         }
     }
@@ -209,6 +257,7 @@ pub fn load_mods() {
         })
         .collect();
     if let Some(folder) = replaced_files() {
+        WITH_MODS.store(true, Ordering::Release);
         tracing::info!(mod_name = "vicerpf_mods", folder = %folder.display(), "mod's files are used by the program itself");
     }
     load_folders(folders, |path| {
@@ -220,6 +269,7 @@ pub fn load_mods() {
         Ok(())
     }, |event| match event {
         ModEvent::Loaded(dll) => {
+            WITH_MODS.fetch_or(counts(&dll), Ordering::AcqRel);
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                     }
@@ -228,6 +278,7 @@ pub fn load_mods() {
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
         }
         ModEvent::LeftToHost { asi, host } => {
+            WITH_MODS.store(true, Ordering::Release);
             let name = file_stem(&asi);
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
         }
@@ -262,6 +313,12 @@ mod tests {
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_host_alone_is_no_mod() {
+        assert!(!super::counts("m/ViceHook.dll".as_ref()) && !super::counts("vimp_stream.dll".as_ref()));
+        assert!(super::counts("m/Menyoo.asi".as_ref()) && super::counts("m/dxgi.dll".as_ref()));
     }
 
     #[test]

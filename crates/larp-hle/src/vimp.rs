@@ -17,6 +17,40 @@ pub const CLIENT_FILE: &str = "gta6-online.dll";
 const MENU_KEY: &str = "VIMP_MENU_KEY";
 const NO_KEY: &str = "F24";
 
+/// This game was started on a server (`vimp play` says which). Nothing of the mods is loaded for it then: only VI:MP's own parts.
+pub fn on_a_server() -> bool {
+    std::env::var("VIMP_SERVER").is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// What VI:MP itself is made of. A build without a client of its own takes them from the mods.
+const PARTS: [&str; 3] = [CLIENT, "ViceHook.dll", "vimp_stream.dll"];
+
+fn part(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| PARTS.iter().any(|p| name.eq_ignore_ascii_case(p)))
+}
+
+/// Whether this file among the mods is loaded for a game on a server. With a client of its own the program needs none of them.
+pub fn taken_on_a_server(path: &Path) -> bool {
+    own().is_none() && part(path)
+}
+
+/// A game on a server: a plugin host finds no plugin beside it but, where the program has none of its own, the client.
+static SERVER_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on [`hide_from`] keeps every plugin but the client from a host.
+pub fn hide_every_plugin() {
+    SERVER_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a plugin host is not to find the file at `path`.
+#[cfg(any(windows, test))]
+fn hidden(path: &Path, server_only: bool, own_client: bool) -> bool {
+    if !server_only {
+        return is_client(path);
+    }
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")) && (own_client || !is_client(path))
+}
+
 fn stays_out_with(server: Option<&str>, asked: Option<&str>) -> bool {
     asked.map(str::trim) != Some("1") && server.is_none_or(str::is_empty)
 }
@@ -32,14 +66,19 @@ pub fn own() -> Option<PathBuf> {
 /// Loads the game's own client for a game on a server, after the mods: it uses their ViceHook and stream
 /// library when they have them, and else those beside it.
 pub fn load_client(load: impl Fn(&Path) -> Result<(), u32>) {
-    let Some(dir) = own().filter(|_| std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty())) else { return };
+    let Some(dir) = own().filter(|_| on_a_server()) else { return };
     for name in ["ViceHook.dll", "vimp_stream.dll", CLIENT_FILE] {
         if loaded(name) {
             continue;
         }
         let path = dir.join(name);
         match load(&path) {
-            Ok(()) => tracing::info!(path = %path.display(), "online: loaded"),
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "online: loaded");
+                if name == "ViceHook.dll" && !hide_from(&path) {
+                    tracing::warn!(path = %path.display(), "online: this plugin host may load plugins of its own");
+                }
+            }
             Err(error) => tracing::warn!(path = %path.display(), error, "online: did not load"),
         }
     }
@@ -133,13 +172,17 @@ mod listing {
     use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LoadLibraryW};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
+    fn kept_out(path: &str) -> bool {
+        super::hidden(std::path::Path::new(path), super::SERVER_ONLY.load(Ordering::Acquire), super::own().is_some())
+    }
+
     /// # Safety
     /// `data` was filled in by Windows.
     unsafe fn is_client(data: *const WIN32_FIND_DATAW) -> bool {
         // SAFETY: by the contract.
         let name = unsafe { (*data).cFileName };
         let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case(super::CLIENT)
+        kept_out(&String::from_utf16_lossy(&name[..len]))
     }
 
     pub(super) unsafe extern "system" fn first(what: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE {
@@ -184,7 +227,7 @@ mod listing {
             let len = (0..).position(|i| *path.add(i) == 0).unwrap_or(0);
             String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
         };
-        super::is_client(std::path::Path::new(&path))
+        kept_out(&path)
     }
 
     pub(super) unsafe extern "system" fn load(path: *const u16) -> HMODULE {
@@ -276,6 +319,17 @@ mod tests {
         assert!(stays_out_with(None, None) && stays_out_with(Some(""), Some("0")));
         assert!(!stays_out_with(Some("203.0.113.1:7788"), None) && !stays_out_with(None, Some("1")));
         assert!(is_client(Path::new("mods/VIMP.asi")) && !is_client(Path::new("mods/vimp_stream.dll")));
+    }
+
+    #[test]
+    fn a_server_gets_the_client_and_no_other_plugin() {
+        let hides = |name: &str, server, own| hidden(Path::new(name), server, own);
+        // The story: only the client stays out.
+        assert!(hides("vimp.asi", false, true) && !hides("Menyoo.asi", false, true));
+        // A server: every plugin does, and the client where the program has its own.
+        assert!(hides(r"mods/Menyoo.ASI", true, true) && hides("Kerosene.asi", true, false) && hides("vimp.asi", true, true));
+        assert!(!hides("vimp.asi", true, false) && !hides("dxgi.dll", true, true));
+        assert!(part(Path::new("mods/vicehook.dll")) && part(Path::new("VIMP.asi")) && !part(Path::new("vicerpf_mods.dll")));
     }
 
     /// Our own functions look through a folder as the plugin host does.

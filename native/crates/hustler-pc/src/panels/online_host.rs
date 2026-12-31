@@ -60,14 +60,19 @@ pub(super) fn prepare(command: &mut Command) {
     }
 }
 
-/// The game can go to a server without being started anew ([`crate::online`]).
+/// The game can go to a server without being started anew ([`crate::online`]): not with mods in it, which no server gets.
 pub(super) fn in_place() -> bool {
-    online::ready()
+    online::ready() && !with_mods()
+}
+
+/// Mods are in this game. It is started anew without them for a server.
+pub(super) fn with_mods() -> bool {
+    crate::mods::with_mods()
 }
 
 /// Goes there with what `vimp play` would have set. Ok(false): it takes another start after all.
 pub(super) fn join_here(vars: &[(String, String)]) -> Result<bool, String> {
-    online::join(vars)
+    if with_mods() { Ok(false) } else { online::join(vars) }
 }
 
 pub(super) fn leave_here() -> bool {

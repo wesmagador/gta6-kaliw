@@ -88,7 +88,11 @@ impl Link {
     pub(super) fn status(&self) -> Option<Status> {
         let inner = self.0.lock();
         let working = if inner.joining {
-            Some(if inner.anew { "Este servidor exige reabrir o jogo. Ele será fechado e reaberto." } else { "Verificando o servidor…" })
+            Some(if inner.anew && host::with_mods() {
+                "Mods não entram no online. O jogo será fechado e reaberto sem eles."
+            } else if inner.anew {
+                "Este servidor exige reabrir o jogo. Ele será fechado e reaberto."
+            } else { "Verificando o servidor…" })
         } else if inner.loading {
             Some("Atualizando a lista de servidores…")
         } else {

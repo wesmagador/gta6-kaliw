@@ -1,5 +1,14 @@
 # Changelog
 
+## GTAKaliw - No mods on a server
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- A game that starts on a server loads only the online client, with every renderer. Plugins (`.dll`, `.asi`), mod menus and replaced files of the `Mods` folder are left out, and the online client does not see them beside it. The folder is not changed: the story has its mods as before.
+- A game with mods that is asked to join a server closes and opens again on that server, without them, and the page Online says so. Without mods it joins in place, as before.
+- This is a rule of this program. A game started another way, or a program that puts itself into the running game, is for the server to refuse.
+- Tried with the unit tests only, not on a server yet.
+
 ## GTAKaliw - Textures that come sooner from a slow drive
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

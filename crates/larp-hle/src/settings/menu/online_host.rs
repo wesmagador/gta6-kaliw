@@ -40,6 +40,11 @@ pub(super) fn in_place() -> bool {
     false
 }
 
+/// Said only where the game could else go there as it is.
+pub(super) fn with_mods() -> bool {
+    false
+}
+
 pub(super) fn join_here(_: &[(String, String)]) -> Result<bool, String> {
     Ok(false)
 }
