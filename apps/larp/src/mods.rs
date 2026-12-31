@@ -326,7 +326,7 @@ fn unlisted_resolution(settings: &Path) -> Option<(u32, u32)> {
 fn load_for_a_server() {
     // SAFETY: the start's first thread, before anything else is loaded.
     unsafe { vimp::no_menu_key() };
-    vimp::hide_every_plugin();
+    vimp::hide_every_plugin(true);
     // (F10 still lists them.)
     larp_hle::settings::configure_mods(mod_dirs(), None);
     let (mut parts, mut left_out) = (Vec::new(), 0);

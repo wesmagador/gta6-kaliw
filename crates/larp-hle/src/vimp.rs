@@ -37,9 +37,9 @@ pub fn taken_on_a_server(path: &Path) -> bool {
 /// A game on a server: a plugin host finds no plugin beside it but, where the program has none of its own, the client.
 static SERVER_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// From now on [`hide_from`] keeps every plugin but the client from a host.
-pub fn hide_every_plugin() {
-    SERVER_ONLY.store(true, std::sync::atomic::Ordering::Release);
+/// From now on [`hide_from`] keeps every plugin but the client from a host, or (false) only the client again.
+pub fn hide_every_plugin(all: bool) {
+    SERVER_ONLY.store(all, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a plugin host is not to find the file at `path`.

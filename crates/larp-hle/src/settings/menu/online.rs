@@ -287,10 +287,10 @@ impl Panel {
                 "Este servidor pede senha. Entre nele pela janela do VI:MP."
             } else if !current.online {
                 "O servidor não respondeu. Atualize a lista para tentar novamente."
+            } else if host::in_place() && host::with_mods() {
+                "Entrar não fecha o jogo. Mods e menus de mods são desativados enquanto você estiver no servidor e voltam no modo história."
             } else if host::in_place() {
                 "Entrar não fecha o jogo. O que você faz no servidor não altera o save da história, que continua do último salvamento quando você voltar."
-            } else if host::with_mods() {
-                "Mods e menus de mods não entram no online. Entrar fecha esta partida e reabre o jogo no servidor sem eles. Eles continuam no modo história."
             } else {
                 "Entrar fecha esta partida e reabre o jogo no servidor. O progresso do modo história é salvo antes de fechar."
             }.into(),

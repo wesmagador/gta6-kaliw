@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) mod vimp;
 #[path = "../../../../crates/larp-hle/src/built_in.rs"]
 mod of_kaliw;
+pub(crate) mod aside;
 
 /// What this renderer has itself besides: `achievements.rs`.
 const ACHIEVEMENTS: &str = "Achievements.dll";
@@ -178,7 +179,7 @@ pub(crate) fn mod_dirs() -> Vec<PathBuf> {
 fn load_for_a_server() {
     // SAFETY: the start's first thread, before anything else is loaded.
     unsafe { vimp::no_menu_key() };
-    vimp::hide_every_plugin();
+    vimp::hide_every_plugin(true);
     let (mut parts, mut left_out) = (Vec::new(), 0);
     for dir in mod_dirs() {
         for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -201,7 +202,7 @@ fn load_for_a_server() {
     vimp::load_client(load_library);
 }
 
-/// Some mod is in this process, or stands in for the game's files. It cannot be taken out again: a server takes another start of the game.
+/// Some mod is in this process, or stands in for the game's files. For a server the first are taken out ([`aside`]); the files stay until the next start.
 static WITH_MODS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn with_mods() -> bool {
@@ -263,7 +264,11 @@ pub fn load_mods() {
     load_folders(folders, |path| {
         load_library(path)?;
         // (Before it looks for the plugins beside it.)
-        if no_client && ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))) && !vimp::hide_from(path) {
+        let host = ASI_HOSTS.iter().any(|host| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host)));
+        if host {
+            aside::listen(path);
+        }
+        if no_client && host && !vimp::hide_from(path) {
             tracing::warn!(host = %path.display(), "this plugin host loads another VI:MP client");
         }
         Ok(())

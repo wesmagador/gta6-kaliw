@@ -152,6 +152,7 @@ dependencies = [
  "blake3",
  "hustler-input",
  "hustler-sound",
+ "iced-x86",
  "larp-core",
  "larp-deflate",
  "larp-formats",
