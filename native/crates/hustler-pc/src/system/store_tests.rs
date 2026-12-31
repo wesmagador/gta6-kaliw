@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-27. Cover exact fits and full cache queue behavior.
+// VODKA Continued, 2026-12-27. Check a smaller launch limit preserves valid texture records.
 use super::super::files::tests::{Folder, bytes};
 use super::*;
 
@@ -44,6 +46,57 @@ fn what_is_kept_is_there_the_next_time() {
     // No more than it may have.
     store.write(&[new(5, 900_000), new(6, 100_000)]).unwrap();
     assert!(there(&store, 5, 900_000) && !there(&store, 6, 100_000));
+}
+
+#[test]
+fn a_lower_limit_preserves_existing_textures_and_stops_growth() {
+    let folder = Folder::new("lower-limit");
+    let files = || ["data.bin", "index.bin"].map(|name| std::fs::read(folder.0.join(name)).unwrap());
+    Store::open(&folder.0, 8192).unwrap().write(&[new(1, 2048)]).unwrap();
+    let saved = files();
+    {
+        let store = Store::open(&folder.0, 1024).unwrap();
+        assert!(there(&store, 1, 2048));
+        store.write(&[new(2, 64)]).unwrap();
+        assert!(!there(&store, 2, 64));
+    }
+    assert_eq!(files(), saved);
+    let store = Store::open(&folder.0, 8192).unwrap();
+    store.write(&[new(2, 64)]).unwrap();
+    assert!(there(&store, 1, 2048) && there(&store, 2, 64));
+}
+
+#[test]
+fn full_cache_avoids_queue_copies_and_still_accepts_an_exact_fit() {
+    let folder = Folder::new("cache-queue");
+    let first = new(1, 128);
+    let next = new(2, 64);
+    let size = |n: &New| (HEAD + n.name.len() + n.bytes.len()) as u64;
+    let limit = START as u64 + size(&first) + size(&next);
+    let store = Store::open(&folder.0, limit).unwrap();
+    store.write(&[first]).unwrap();
+    for large in [new(3, 65), new(10, 64)] {
+        store.keep(large.key, &large.name, &large.bytes);
+    }
+    assert_eq!(lock(&store.queue).bytes, 0);
+    store.keep(next.key, &next.name, &next.bytes);
+    assert_eq!(lock(&store.queue).bytes, 64);
+    // The writer must recheck space when two records would fit separately.
+    let other = new(5, 64);
+    store.keep(other.key, &other.name, &other.bytes);
+    let batch: Vec<_> = lock(&store.queue).new.drain(..).collect();
+    assert_eq!(batch.len(), 2);
+    store.write(&batch).unwrap();
+    assert!(there(&store, 2, 64));
+    assert_eq!(lock(&store.files).ends[0], limit);
+    assert_eq!(store.known.read().unwrap().len(), 2);
+    drop(store);
+    for cap in [limit, limit - 1] {
+        let store = Store::open(&folder.0, cap).unwrap();
+        store.keep(other.key, &other.name, &other.bytes);
+        assert!(lock(&store.queue).new.is_empty());
+        assert!(there(&store, 1, 128) && there(&store, 2, 64));
+    }
 }
 
 /// However the last run ended, what was whole is there, and what comes next is whole.

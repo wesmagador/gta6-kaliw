@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-27. Skip copies beyond the texture store limit, following skuzadev's BCPack check (GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/24754871783a134110ea862a16dcecf138ea1ec8
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d0456a4f39fedc2bfb8a3a0258f21769a1c33e22
 //! Textures as they are once unpacked, kept from one run of the game to the next (docs/PC_SYSTEM.md, "Files"): reading them again is quicker than
 //! unpacking them.
 //!
@@ -123,6 +126,8 @@ pub(super) struct Store {
     files: Mutex<Files>,
     /// So many bytes of data, and no more.
     most: u64,
+    /// The file only grows. A stale value can admit an extra copy, but the writer checks the actual end again.
+    remaining: AtomicU64,
     folder: PathBuf,
     new: AtomicU64,
 }
@@ -208,6 +213,7 @@ impl Store {
             more: Condvar::new(),
             files: Mutex::new(Files { data, index, ends }),
             most,
+            remaining: AtomicU64::new(most.saturating_sub(ends[0])),
             folder: folder.to_owned(),
             new: AtomicU64::new(0),
         })
@@ -236,6 +242,9 @@ impl Store {
 
     /// Keeps these for the next time, if there is time to write them.
     pub(super) fn keep(&self, key: Key, name: &str, bytes: &[u8]) {
+        if (HEAD + name.len() + bytes.len()) as u64 > self.remaining.load(Relaxed) {
+            return;
+        }
         {
             let mut queue = lock(&self.queue);
             if queue.bytes + bytes.len() > WAITING {
@@ -291,6 +300,7 @@ impl Store {
         }
         write_at(&files.index, &entries, files.ends[1])?;
         files.ends = [end, files.ends[1] + entries.len() as u64];
+        self.remaining.store(self.most.saturating_sub(end), Relaxed);
         self.new.fetch_add(places.len() as u64, Relaxed);
         self.known.write().unwrap_or_else(|e| e.into_inner()).extend(places);
         Ok(())
