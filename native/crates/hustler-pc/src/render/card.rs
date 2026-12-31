@@ -43,6 +43,11 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
+/// The same of ordinary memory the card reads over the bus.
+pub(super) fn shared_usage() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+}
+
 /// Tests: as if Windows gave us no more of the card's memory than so much (`LARP_PRETEND_BUDGET_MB`), as on a smaller card.
 pub(super) fn pretended(room: u64) -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
@@ -55,6 +60,10 @@ pub(super) fn pretended(room: u64) -> u64 {
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn low_memory(used: u64, budget: u64) -> bool {
+    budget.saturating_sub(used) < SHORT
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static PRETEND_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -63,7 +72,7 @@ thread_local! {
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    IS_SHORT.store(memory_used().is_some_and(|[used, room]| low_memory(used, room)), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

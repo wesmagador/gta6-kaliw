@@ -411,7 +411,7 @@ unsafe fn read_back(
 }
 
 /// What is in memory of the processor's that the card wrote.
-fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
+pub(super) fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
     let mut p = std::ptr::null_mut();
     // SAFETY: the card is through with it (the caller waited); read within its size.
     unsafe {
