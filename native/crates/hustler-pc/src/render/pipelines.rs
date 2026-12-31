@@ -171,9 +171,15 @@ impl Made {
         Some(&self.there()?.state)
     }
 
+    // Adapted from TrustNo1/Darner b34f30b1 (GPL-3.0-or-later).
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
+        // A draw can see null while take checks for recent use. Wait for it to restore or retire the state.
+        now().or_else(|| {
+            let _whole = lock(&self.done);
+            now()
+        })
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).
@@ -286,12 +292,12 @@ impl Made {
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
     fn take(&self, until: u32) -> Option<Box<State>> {
         meanwhile(0);
-        // (A draw that finds none meanwhile comes to this lock too, in [`Shared::ask`].)
         let mut done = lock(&self.done);
         let state = self.state.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if state.is_null() {
             return None;
         }
+        meanwhile(2);
         if self.last.load(Ordering::SeqCst) > until {
             self.state.store(state, Ordering::SeqCst);
             return None;
@@ -1350,9 +1356,7 @@ pub(crate) mod tests {
     use crate::d3d::tests::{buffer, mapped, transition};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
-    // -------------------------------------------------------------------
     // Without a card.
-    // -------------------------------------------------------------------
 
     fn described(vertex: u64, pixel: Option<u64>, graphics: Graphics) -> Pipeline {
         Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics) }
@@ -1488,9 +1492,7 @@ pub(crate) mod tests {
         assert_eq!((s.0[4], s.0[8] >> 32, s.0.len()), (15 | 62 << 32, 1, 9));
     }
 
-    // -------------------------------------------------------------------
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
-    // -------------------------------------------------------------------
 
     fn shader_output() -> std::path::PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1820,7 +1822,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// What this thread does once at each place of [`meanwhile`].
-        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 2]> = const { std::cell::RefCell::new([None, None]) };
+        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 3]> = const { std::cell::RefCell::new([None, None, None]) };
     }
 
     #[test]
@@ -1845,10 +1847,24 @@ pub(crate) mod tests {
                 *lock(&had) = made.state().unwrap().as_raw() as usize;
             }
         };
-        MEANWHILE.set([Some(Box::new(draw)), None]);
+        MEANWHILE.set([Some(Box::new(draw)), None, None]);
         turns(1);
         assert!(MEANWHILE.with_borrow(|m| m[0].is_none()), "nobody looked for idle ones");
         assert_eq!((made.state().map_or(0, |s| s.as_raw() as usize), going(), pipelines.stats().gone), (*lock(&had), 0, 0));
+        turns(STAYS - 1);
+        assert!(made.state().is_some() && going() == 0);
+        // A draw comes while it is out only to see whether it can go: it has it all the same, whether it asks or only looks.
+        let (drew, how) = std::sync::mpsc::channel();
+        let draw = {
+            let (pipelines, made) = (pipelines.clone(), made.clone());
+            move || {
+                std::thread::spawn(move || drew.send((pipelines.want(&made), made.state().is_some())).unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        MEANWHILE.set([None, None, Some(Box::new(draw))]);
+        turns(1);
+        assert_eq!((how.recv().unwrap(), going(), pipelines.stats().gone), ((true, true), 0, 0));
         turns(STAYS - 1);
         assert!(made.state().is_some() && going() == 0);
         // A draw comes when nobody can keep it any more: it asks for it, and does not miss that it has to be made again.
@@ -1865,7 +1881,7 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        MEANWHILE.set([None, Some(Box::new(draw))]);
+        MEANWHILE.set([None, Some(Box::new(draw)), None]);
         turns(1);
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
@@ -2379,9 +2395,7 @@ pub(crate) mod tests {
         assert!(again == QUAD_MASK_SHADER, "quad mask differs from the build. Check DXC and dxil.dll, then rebuild hustler-pc");
     }
 
-    // -------------------------------------------------------------------
     // With the game's files and on the card.
-    // -------------------------------------------------------------------
 
     fn kind(p: &Pipeline, quad: bool) -> String {
         let Some(g) = &p.graphics else { return "compute".to_owned() };
