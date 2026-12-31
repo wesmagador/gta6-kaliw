@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
@@ -111,7 +112,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if wait != WAIT {
         tracing::info!("PC renderer: a draw waits up to {} ms for its pipeline (LARP_PC_RENDER_WAIT), then it is left out", wait.as_millis());
     }
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let programs = Programs::new(pipelines, Box::new(device::program), wait).noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();

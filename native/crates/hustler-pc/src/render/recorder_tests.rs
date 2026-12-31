@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1200, GPL-3.0-or-later.
@@ -401,11 +402,11 @@ impl Desk {
         let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
-        let descriptions: Vec<Arc<[u8]>> = objects.iter().map(description).collect();
+        let descriptions: Vec<_> = objects.iter().map(description).map(crate::render::programs::Description::new).collect();
         let programs = Programs::new(
             Pipelines::new(&gpu.device, Arc::new(pack(name, programs)), 2).expect("pipelines"),
             // (The objects are numbers from one.)
-            Box::new(move |o| descriptions.get(o.checked_sub(1)?).cloned()),
+            Box::new(move |programs, o| descriptions.get(o.checked_sub(1)?)?.program(programs, o)),
             Duration::from_secs(20),
         );
         let ran = Arc::new(Mutex::new(Ran::default()));

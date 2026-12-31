@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Use the build compiler and shader source in the native tests.
 //! The engine's pipelines as pipelines of the card.
@@ -1878,7 +1879,7 @@ pub(crate) mod tests {
         use std::collections::HashSet;
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
-        use super::super::programs::Programs;
+        use super::super::programs::{Description, Programs};
         /// So many pipelines, and threads that draw with eight of them for a while and then with others.
         const OF: usize = 64;
         const THREADS: usize = 4;
@@ -1892,8 +1893,8 @@ pub(crate) mod tests {
             ];
             [&[1, 0][..], &V_TRIANGLE.to_le_bytes(), &[1], &of.concat()].concat().into()
         };
-        let all: Vec<Arc<[u8]>> = (1..=OF as u32).map(words).collect();
-        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        let all: Vec<_> = (1..=OF as u32).map(words).map(Description::new).collect();
+        let describe = Box::new(move |programs: &Programs, object: usize| all[object - 1].program(programs, object));
         let programs = Programs::new(Pipelines::new(&device, pack, 3).unwrap().at_most(8), describe, Duration::from_secs(20));
         /// How often a thread came round, and the state it draws with now.
         #[derive(Default)]

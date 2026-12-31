@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 //! The engine's device: what its code takes for the console's (`docs/PC_RENDER.md`, "The device").
 //!
 //! The engine asks one object for everything it draws with: memory for buffers and textures, the records of views, pipelines, queues and lists. Its
@@ -17,6 +18,7 @@ use super::files::{self, Asked, Files};
 use super::met::Met;
 use super::objects::{self, DEVICE, DISPLAY, DONE, HEAP, Head, Method, NOT_THERE, Objects, PIPELINE, Table, fine, given, kept, none, object, one_of, stays, thing};
 use super::pace::Pace;
+use super::programs::{Description, Program, Programs};
 use super::resources::{self, Block, Give, Hears, Of, Take};
 use super::sizes::{self, Size};
 use super::views::Writer;
@@ -464,21 +466,28 @@ struct Described {
     head: Head,
     /// Where the console's has a packet that sets it, for code of the engine's that does not run.
     console: [u64; 14],
-    words: Arc<[u8]>,
+    description: Description,
 }
 
 static PIPELINES: Table<30> = Table(object::<Described, 30>(none!(PIPELINE: 0 1 2)));
 
+/// Only borrow the pipeline while the engine holds it. The recorder takes its own reference to the program.
+pub(super) fn program(programs: &Programs, object: usize) -> Option<Arc<Program>> {
+    // SAFETY: the engine names objects it holds.
+    unsafe { one_of::<Described, 30>(object, &PIPELINES) }?.description.program(programs, object)
+}
+
 /// How the engine described the pipeline at `object`.
+#[cfg(test)]
 pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
     // SAFETY: the engine names objects it holds.
-    unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.words.clone())
+    unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.description.words.clone())
 }
 
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);
-    answer(out, given(Described { head: Head::new(&PIPELINES), console: [0; 14], words }))
+    answer(out, given(Described { head: Head::new(&PIPELINES), console: [0; 14], description: Description::new(words) }))
 }
 
 /// `D3D12_COMPUTE_PIPELINE_STATE_DESC`, and settings for the console's card.
