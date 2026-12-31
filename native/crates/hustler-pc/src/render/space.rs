@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
 // VODKA Continued, 2026-12-26. Take the smallest free short range directly after the tail fills.
 // VODKA Continued, 2026-12-26. Record each short alias owner for direct retirement.
 // VODKA Continued, 2026-12-26. Adapted from tikD1337, Darner #1237, GPL-3.0-or-later.
@@ -430,6 +431,35 @@ struct Shown {
     later: [OnceLock<ID3D12Resource>; 2],
     heap: ID3D12Heap,
     flags: D3D12_RESOURCE_FLAGS,
+    /// No earlier block overlaps this one, even partly.
+    first: bool,
+}
+
+/// A later block can span an older, smaller one. Preserve the first covering block in that case.
+fn covering(address: u64, end: u64, blocks: usize, tag: impl FnOnce() -> u16, block: impl Fn(usize) -> (u64, u64, bool)) -> Result<usize, (u64, u64)> {
+    // Keep the short linear search for a handful of blocks.
+    if blocks > 4
+        && let Some(n) = usize::from(tag() & BLOCK).checked_sub(1)
+        && n < blocks
+    {
+        let (from, to, first) = block(n);
+        if first && from <= address && end <= to {
+            return Ok(n);
+        }
+    }
+    // On a miss these bounds exclude all earlier blocks. A partial overlap leaves no room for the request.
+    let (mut left, mut right) = (0, u64::MAX);
+    for n in 0..blocks {
+        let (from, to, _) = block(n);
+        if from > address {
+            right = right.min(from);
+        } else if to < end {
+            left = left.max(to);
+        } else {
+            return Ok(n);
+        }
+    }
+    Err((left, right))
 }
 
 /// See the module.
@@ -1057,13 +1087,20 @@ impl Space {
         let end = address + len.max(1);
         let blocks = self.counts.shows.load(Relaxed) as usize;
         // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
-            self.lies_in(n, address, end);
-            return Ok(());
-        }
+        let tag = || self.shown_at(address / GRANULE);
+        let block = |n: usize| self.shown[n].get().map_or((0, 0, false), |s| (s.from, s.to, s.first));
+        let (left, right) = match covering(address, end, blocks, tag, block) {
+            Ok(n) => {
+                self.lies_in(n, address, end);
+                return Ok(());
+            }
+            Err(gap) => gap,
+        };
         let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
-        let made = self.open(address, end, asks)?;
+        let mut made = self.open(address, end, asks)?;
         let (from, to) = (made.from, made.to);
+        // An opened range can be much larger than the request. Check the whole range once, before publishing it.
+        made.first = left <= from && to <= right;
         let _ = cell.set(made);
         self.counts.shows.fetch_add(1, Relaxed);
         self.counts.shown.fetch_add(to - from, Relaxed);
@@ -1116,7 +1153,7 @@ impl Space {
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags })
+        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags, first: false })
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
@@ -1956,6 +1993,25 @@ mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
 
+    #[test]
+    fn a_disjoint_block_skips_the_scan_but_an_overlap_keeps_the_first_match() {
+        let blocks = [(0, 10, true), (10, 20, true), (20, 30, true), (30, 40, true), (40, 50, true), (32, 60, false)];
+        let find = |address, end, tag| covering(address, end, blocks.len(), || tag, |n| blocks[n]).ok();
+        assert_eq!(covering(42, 61, blocks.len(), || 0, |n| blocks[n]), Err((60, u64::MAX)));
+        assert_eq!(covering(19, 25, blocks.len(), || 0, |n| blocks[n]), Err((20, 20)));
+        for flags in [0, LOOSE, NAMED] {
+            assert_eq!(covering(41, 50, blocks.len(), || 5 | flags, |n| {
+                assert_eq!(n, 4, "unrelated block");
+                blocks[n]
+            }), Ok(4));
+            assert_eq!(find(42, 46, 6 | flags), Some(4));
+            assert_eq!(find(42, 51, 5 | flags), Some(5));
+            assert_eq!(find(42, 61, 5 | flags), None);
+            assert_eq!(find(50, 51, flags), Some(5));
+            assert_eq!(find(42, 43, 7 | flags), Some(4));
+        }
+    }
+
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
@@ -2653,6 +2709,10 @@ mod tests {
             assert!(show(over, 5000).expect("shown") && space.backed(over, 5000) && space.backed(a, 200_000));
             assert!(show(at + (20 << 20) - 8, 100).is_err());
             assert_eq!(space.counts.shows.load(Relaxed), 1 + n as u64);
+            assert!(space.shown[0].get().unwrap().first);
+            if n == 1 {
+                assert!(!space.shown[1].get().unwrap().first, "the run opened over the end overlaps the first");
+            }
             // What has memory of the card keeps it.
             let card = 70u64 << 30;
             space.hold(card, 100).expect("held");
