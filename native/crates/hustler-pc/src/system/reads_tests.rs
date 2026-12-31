@@ -63,6 +63,92 @@ fn what_is_late_is_not_unpacked_behind_the_game() {
 }
 
 #[test]
+fn file_and_cache_scratch_share_one_idle_allowance() {
+    const MIB: usize = 1 << 20;
+    for (file, probe, kept) in [
+        (8, 8, (8, 8)),
+        (16, 0, (16, 0)),
+        (0, 16, (0, 16)),
+        (12, 5, (0, 5)),
+        (5, 12, (5, 0)),
+        (17, 3, (0, 3)),
+        (3, 17, (3, 0)),
+        (17, 17, (0, 0)),
+    ] {
+        let mut room = Room { packed: Vec::with_capacity(file * MIB), other: Vec::with_capacity(probe * MIB), ..Room::default() };
+        room.tidy();
+        assert_eq!((room.packed.capacity(), room.other.capacity()), (kept.0 * MIB, kept.1 * MIB));
+    }
+}
+
+#[test]
+fn small_and_mixed_processors_limit_helper_decodes() {
+    let records = |classes: &[u8]| {
+        let mut all = Vec::new();
+        for &class in classes {
+            let size = 8 + size_of::<info::PROCESSOR_RELATIONSHIP>();
+            all.extend(info::RelationProcessorCore.to_ne_bytes());
+            all.extend((size as u32).to_ne_bytes());
+            let mut core = [0u8; size_of::<info::PROCESSOR_RELATIONSHIP>()];
+            core[0] = 1; // SMT does not add another physical core.
+            core[1] = class;
+            all.extend(core);
+        }
+        all
+    };
+    assert_eq!(limit_helpers(&records(&[0; 6])), Some(true));
+    assert_eq!(limit_helpers(&records(&[1; 7])), Some(false));
+    assert_eq!(limit_helpers(&records(&[1, 1, 1, 1, 1, 1, 0, 0])), Some(true));
+    assert_eq!(limit_helpers(&[]), None);
+    assert_eq!(limit_helpers(&records(&[1])[..10]), None);
+    assert_eq!(limit_helpers(&[0; 8]), None);
+}
+
+#[test]
+fn two_background_decodes_leave_callers_readers_and_urgent_work_alone() {
+    let mut ours = Reads::new(2, None);
+    ours.decoders = None;
+    assert!(ours.begin_unpack(Some((true, SOON)), Instant::now()).1.is_none());
+    ours.decoders = Some(Decoders::default());
+    let busy = || *lock(&ours.decoders.as_ref().unwrap().busy);
+    let bypass = [None, Some((false, SOON)), Some((true, URGENT))];
+    for worker in bypass {
+        assert!(ours.begin_unpack(worker, Instant::now()).1.is_none());
+    }
+    let first = ours.begin_unpack(Some((true, SOON)), Instant::now()).1.unwrap();
+    let second = ours.begin_unpack(Some((true, SOMETIME)), Instant::now()).1.unwrap();
+    assert_eq!(busy(), 2);
+    for worker in bypass {
+        let (priority, permit) = ours.begin_unpack(worker, Instant::now());
+        assert!(permit.is_none());
+        assert_eq!(priority, worker.map(|_| THREAD_PRIORITY_NORMAL));
+    }
+    // The deadline includes time spent queued and reading. A saturated helper must stop waiting at that deadline.
+    let since = Instant::now() - (LATE - Duration::from_millis(20));
+    let (priority, permit) = ours.begin_unpack(Some((true, SOMETIME)), since);
+    assert!(since.elapsed() >= LATE && permit.is_none());
+    assert_eq!(priority, Some(THREAD_PRIORITY_NORMAL));
+    assert_eq!(busy(), 2);
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let slots = ours.decoders.as_ref().unwrap();
+        let waiting = scope.spawn(move || {
+            send.send(()).unwrap();
+            slots.enter(Instant::now()).is_some()
+        });
+        receive.recv().unwrap();
+        drop(first);
+        assert!(waiting.join().unwrap());
+    });
+    assert_eq!(busy(), 1);
+    assert!(ours.begin_unpack(Some((true, SOON)), since).1.is_none());
+    let next = ours.begin_unpack(Some((true, SOON)), Instant::now()).1.unwrap();
+    assert_eq!(busy(), 2);
+    drop((second, next));
+    assert_eq!(busy(), 0);
+}
+
+#[test]
 fn it_knows_what_is_being_read_into() {
     let mut places = Places::default();
     places.add(0x10_0000, 1, 0x1000);
@@ -256,6 +342,24 @@ fn what_is_damaged_in_memory_alone_comes_from_the_drive() {
     let ask = |out: &mut Vec<u8>| now(vec![read_from(Source::File(file, 0), all.len(), Packing::Stream, out)]);
     assert!(ask(&mut out) && out == was);
     assert!(tell_of(&file.name), "nobody was told");
+
+    // A failed shared decode and a damaged buffered reread must each give the slot back before the direct retry.
+    let mut ours = Reads::new(1, None);
+    ours.decoders = Some(Decoders::default());
+    let slots = ours.decoders.as_ref().unwrap();
+    let _other = slots.enter(Instant::now()).unwrap();
+    out.fill(1);
+    let left = Arc::new(Left::default());
+    left.add(1);
+    let read = Underway::new(read_from(Source::File(file, 0), all.len(), Packing::Stream, &mut out), left.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut room = Room { worker: Some((true, SOON)), ..Room::default() };
+            ours.finish(read, Some(&cached), &mut room);
+        });
+    });
+    assert!(left.none() && left.failed.load(SeqCst) == 0 && out == was);
+    assert_eq!(*lock(&slots.busy), 1);
 }
 
 /// What cannot be read for a moment is read a moment later.

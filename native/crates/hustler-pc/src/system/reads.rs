@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
+use windows_sys::Win32::System::SystemInformation as info;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
     THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
@@ -254,6 +255,81 @@ fn stand(priority: THREAD_PRIORITY) {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
+/// Windows returns one variable-length record per physical core, including all its SMT siblings.
+fn limit_helpers(mut records: &[u8]) -> Option<bool> {
+    let mut first = None;
+    let mut hybrid = false;
+    let mut cores = 0;
+    while !records.is_empty() {
+        let header = records.first_chunk::<8>()?;
+        let size = u32::from_ne_bytes(header[4..].try_into().ok()?) as usize;
+        let (record, rest) = records.split_at_checked(size)?;
+        if i32::from_ne_bytes(header[..4].try_into().ok()?) != info::RelationProcessorCore {
+            return None;
+        }
+        let core = record.get(8..)?.first_chunk::<{ size_of::<info::PROCESSOR_RELATIONSHIP>() }>()?;
+        let class = core[std::mem::offset_of!(info::PROCESSOR_RELATIONSHIP, EfficiencyClass)];
+        hybrid |= *first.get_or_insert(class) != class;
+        cores += 1;
+        records = rest;
+    }
+    first.map(|_| cores <= 6 || hybrid)
+}
+
+fn limited_host() -> bool {
+    let mut len = 0;
+    // SAFETY: a null buffer asks only for the size.
+    unsafe { info::GetLogicalProcessorInformationEx(info::RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+    if len == 0 || len > 1 << 20 {
+        return false;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: the initialized storage is aligned and covers the requested byte count.
+    if unsafe { info::GetLogicalProcessorInformationEx(info::RelationProcessorCore, words.as_mut_ptr().cast(), &mut len) } == 0
+        || len as usize > size_of_val(&words[..])
+    {
+        return false;
+    }
+    // SAFETY: only the returned bytes are inspected. Keep the original policy if topology is unknown.
+    limit_helpers(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), len as usize) }).unwrap_or(false)
+}
+
+/// Only background helpers compete for these slots, and only while decoding.
+#[derive(Default)]
+struct Decoders {
+    busy: Mutex<usize>,
+    released: Condvar,
+}
+
+struct Permit<'a>(&'a Decoders);
+
+impl Decoders {
+    fn enter(&self, since: Instant) -> Option<Permit<'_>> {
+        if since.elapsed() >= LATE {
+            return None;
+        }
+        let mut busy = lock(&self.busy);
+        while *busy >= 2 {
+            let remaining = LATE.checked_sub(since.elapsed())?;
+            (busy, _) = self.released.wait_timeout(busy, remaining).unwrap_or_else(|e| e.into_inner());
+        }
+        if since.elapsed() >= LATE {
+            // Another waiter can use the slot that woke us.
+            self.released.notify_one();
+            return None;
+        }
+        *busy += 1;
+        Some(Permit(self))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.busy) -= 1;
+        self.0.released.notify_one();
+    }
+}
+
 /// The threads and what they have to do.
 struct Reads {
     lanes: Mutex<Lanes>,
@@ -261,6 +337,7 @@ struct Reads {
     help: Condvar,
     help_from: usize,
     enough: usize,
+    decoders: Option<Decoders>,
     places: Mutex<Places>,
     numbers: AtomicU64,
     store: Option<Store>,
@@ -280,18 +357,25 @@ struct Room {
     packed: Vec<u8>,
     other: Vec<u8>,
     together: Vec<u8>,
-    /// Caller threads keep their original priority.
-    unpacks_at: Option<THREAD_PRIORITY>,
+    /// Whether this is a helper and which lane it took. Caller threads keep their original priority.
+    worker: Option<(bool, usize)>,
     unpacker: Option<larp_deflate::Decompressor>,
 }
 
 impl Room {
-    /// What only one read in many has needed goes again.
+    /// Share one idle allowance between file input and the texture cache probe. Keep the smaller warm buffer.
     fn tidy(&mut self) {
         const KEPT: usize = 16 << 20;
         for buffer in [&mut self.packed, &mut self.other] {
             if buffer.capacity() > KEPT {
                 *buffer = Vec::new();
+            }
+        }
+        if self.packed.capacity() + self.other.capacity() > KEPT {
+            if self.packed.capacity() >= self.other.capacity() {
+                self.packed = Vec::new();
+            } else {
+                self.other = Vec::new();
             }
         }
     }
@@ -328,6 +412,7 @@ impl Reads {
             help: Condvar::new(),
             help_from: threads * 4,
             enough: threads,
+            decoders: limited_host().then(Decoders::default),
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
@@ -386,7 +471,7 @@ impl Reads {
             if helps {
                 self.counts.helped.fetch_add(1 + behind.len() as u64, Relaxed);
             }
-            room.unpacks_at = Some(unpacked_at(helps, lane, waited));
+            room.worker = Some((helps, lane));
             if behind.is_empty() {
                 self.finish(next, None, &mut room);
             } else {
@@ -421,9 +506,9 @@ impl Reads {
     }
 
     fn finish(&self, underway: Underway, had: Option<&[u8]>, room: &mut Room) {
-        let Underway { read, landing, left, number, .. } = underway;
+        let Underway { read, landing, left, number, since } = underway;
         let there = matches!(landing, Landing::There);
-        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room);
+        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room, since);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
@@ -436,7 +521,7 @@ impl Reads {
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
-    fn do_it(&self, read: &Read, had: Option<&[u8]>, room: &mut Room) -> bool {
+    fn do_it(&self, read: &Read, had: Option<&[u8]>, room: &mut Room, since: Instant) -> bool {
         if read.bytes == 0 {
             return true;
         }
@@ -447,16 +532,16 @@ impl Reads {
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
         // Retry damaged pieces individually before bypassing the Windows cache.
-        let mut done = self.unpacked(read, had, out, room);
+        let mut done = self.unpacked(read, had, out, room, since);
         if matches!(done, Err(Wrong::Damaged(_))) {
-            done = self.unpacked(read, None, out, room);
+            done = self.unpacked(read, None, out, room, since);
         }
         if let (Err(Wrong::Damaged(why)), Source::File(file, at)) = (&done, read.from) {
             let began = Instant::now();
             let direct = file.from_drive(at, read.stored as usize);
             self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             done = match direct {
-                Ok(bytes) => match self.unpacked(read, Some(&bytes), out, room) {
+                Ok(bytes) => match self.unpacked(read, Some(&bytes), out, room, since) {
                     Ok(n) => {
                         static SAID: AtomicU64 = AtomicU64::new(0);
                         if SAID.fetch_add(1, Relaxed) < 32 {
@@ -489,8 +574,17 @@ impl Reads {
         }
     }
 
+    fn begin_unpack(&self, worker: Option<(bool, usize)>, since: Instant) -> (Option<THREAD_PRIORITY>, Option<Permit<'_>>) {
+        let Some((helps, lane)) = worker else { return (None, None) };
+        let permit = match &self.decoders {
+            Some(slots) if helps && lane != URGENT => slots.enter(since),
+            _ => None,
+        };
+        (Some(unpacked_at(helps, lane, since.elapsed())), permit)
+    }
+
     /// Fills the destination from shared or uncached bytes when supplied, otherwise from the original source.
-    fn unpacked(&self, read: &Read, had: Option<&[u8]>, out: &mut [u8], room: &mut Room) -> Result<usize, Wrong> {
+    fn unpacked(&self, read: &Read, had: Option<&[u8]>, out: &mut [u8], room: &mut Room, since: Instant) -> Result<usize, Wrong> {
         let stored = read.stored as usize;
         if read.packing == Packing::None {
             let out = out.get_mut(..stored).ok_or("it is longer than its place")?;
@@ -501,7 +595,7 @@ impl Reads {
             }
             return Ok(stored);
         }
-        let Room { packed, other, unpacker, unpacks_at, .. } = room;
+        let Room { packed, other, unpacker, worker, .. } = room;
         let key = match (read.packing, read.from, &self.store, had) {
             (Packing::Blocks(format), Source::File(file, at), Some(store), None) => {
                 let key = Key::new(file, at, read.stored, read.bytes, format);
@@ -526,8 +620,10 @@ impl Reads {
                 &*packed
             }
         };
+        // Each attempt uses the piece's original deadline. No queue, destination or cache lock is held here.
+        let (priority, permit) = self.begin_unpack(*worker, since);
         let began = Instant::now();
-        if let Some(priority) = *unpacks_at {
+        if let Some(priority) = priority {
             stand(priority);
         }
         let decoded = (|| match read.packing {
@@ -542,7 +638,8 @@ impl Reads {
                 unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"))
             }
         })();
-        if unpacks_at.is_some() {
+        drop(permit);
+        if priority.is_some() {
             stand(THREAD_PRIORITY_ABOVE_NORMAL);
         }
         let n = decoded?;
