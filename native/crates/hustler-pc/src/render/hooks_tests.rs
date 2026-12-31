@@ -655,3 +655,135 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     assert_eq!(at_place!(SEGMENT_END, fn(usize) -> u64)(b), 0x101);
     calls();
 }
+
+// Adapted from relaymlg, TrustNo1/Darner #1331 (GPL-3.0-or-later).
+// https://git.gtahub.st/TrustNo1/Darner/pulls/1331
+#[test]
+fn idle_targets_keep_their_texels_and_views_through_both_transfers() {
+    let _guard = crate::d3d::tests::one_at_a_time();
+    Textures::enable_next_for_test();
+    let Some(mut d) = Desk::new("idle-targets", &[], &[]) else {
+        eprintln!("No D3D12 test device");
+        return;
+    };
+    let (picture, api, shape) = d.texture(28, TARGET | UNORDERED, 1, false, 0x9_0000_0000);
+    let (_, depth, deep) = d.texture(20, DEPTH | UNORDERED, 1, false, 0x9_1000_0000);
+    let (rows, ..) = d.texture(28, 0, 1, true, HIGH);
+    let onto = d.onto(picture, api, false, None);
+    d.set(at::TARGETS, [onto, 0]);
+    d.set(at::TARGET_COUNT, 1u32);
+    let tracker = d.m.take(0x200);
+    let trackers = d.m.of([tracker]);
+    put(d.r.engine.trackers, trackers);
+    let clear = |d: &mut Desk, value: [f32; 4]| {
+        put(tracker + 0x84, value);
+        // SAFETY: this test owns the context.
+        unsafe { d.rec.clear(1, false, false) };
+        d.rec.segment();
+    };
+    let read = |d: &mut Desk, expected| {
+        let to = d.end(0, rows, [0; 2], [0; 6], 0);
+        let from = d.end(0, picture, [0; 2], [0; 6], 0);
+        d.copy(to, from);
+        let said = d.memory(HIGH, 512);
+        assert!((0..8).all(|y| said[64 * y..64 * y + 8] == [expected; 8]));
+        d.rec.segment();
+    };
+    let record = |d: &mut Desk, frame, pressure, room| {
+        // SAFETY: this test owns the context.
+        unsafe { d.r.textures.test_idle(&mut d.rec, frame, pressure, room) };
+        d.rec.segment();
+    };
+    let publish = |d: &Desk| d.r.textures.publish_idle(&d.r);
+    // Inspect without signaling activity.
+    let get = |d: &Desk, object| d.r.textures.all().into_iter().find(|(o, _)| *o == object).unwrap().1;
+    let check = |d: &Desk, beside| {
+        let t = get(d, api);
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a plain query on a live texture.
+        unsafe { t.resource.GetHeapProperties(Some(&mut heap), None) }.unwrap();
+        assert_eq!(heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0, beside, "{}", d.r.textures.line());
+        for slot in [101, 102] {
+            assert_eq!(d.r.views.shown(slot), Some(format!("tex{}", t.id)));
+        }
+    };
+
+    clear(&mut d, [0., 1., 0., 1.]);
+    d.r.views.own(101, api, &shape, None, false);
+    d.r.views.own(102, api, &shape, None, true);
+    d.r.textures.of(depth, &deep).expect("a depth texture");
+    let before = Arc::downgrade(&get(&d, api));
+    for (now, pressure, room) in [(3599, true, true), (3600, false, true), (3600, true, false)] {
+        record(&mut d, now, pressure, room);
+        publish(&d);
+        check(&d, false);
+    }
+    record(&mut d, 3600, true, true);
+    let open = d.r.lists.open(false).expect("a list still recording");
+    publish(&d);
+    check(&d, false);
+    // SAFETY: empty test list.
+    unsafe { open.list.Close() }.unwrap();
+    d.r.lists.waste(open);
+    publish(&d);
+    check(&d, true);
+    assert!(get(&d, depth).twins.iter().all(Option::is_some));
+    assert!(d.r.textures.line().contains("2 moved out"));
+    for _ in 0..8 {
+        d.r.textures.frame();
+        d.r.views.frame();
+    }
+    assert_eq!(before.strong_count(), 0);
+    read(&mut d, 0xff00_ff00);
+    record(&mut d, 3609, false, false);
+    publish(&d);
+    check(&d, false);
+    assert!(d.r.textures.line().contains("1 returned"));
+
+    record(&mut d, 7209, true, true);
+    publish(&d);
+    check(&d, false);
+    record(&mut d, 10809, true, true);
+    // A later clear wins over an outdated copy, even when the copy itself completed.
+    clear(&mut d, [1., 0., 0., 1.]);
+    publish(&d);
+    check(&d, false);
+    read(&mut d, 0xff00_00ff);
+    record(&mut d, 18009, true, true);
+    publish(&d);
+    check(&d, true);
+    // A CPU upload is a new use of the host target, even if no render target was bound.
+    let data = [0xff77_0033u32; 64];
+    let from = d.end(1, data.as_ptr() as usize, [0, 32], [0; 6], 0);
+    let to = d.end(0, picture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+    d.copy(to, from);
+    d.rec.segment();
+    // The real worker also sees the copy destination and restores it without pressure.
+    // SAFETY: the test owns the context.
+    unsafe { d.r.textures.move_idle(&mut d.rec) };
+    let start = Instant::now();
+    while !d.r.textures.line().contains("2 returned") {
+        assert!(start.elapsed() < Duration::from_secs(5), "{}", d.r.textures.line());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The worker updates the object map before refreshing the views inside Lists::still.
+    d.r.lists.still(&mut || {}).unwrap();
+    check(&d, false);
+    read(&mut d, data[0]);
+
+    // A recorder retaining the old texture between two lists prevents a swap.
+    let held = get(&d, api);
+    record(&mut d, 32409, true, true);
+    publish(&d);
+    assert!(Arc::ptr_eq(&held, &get(&d, api)));
+    drop(held);
+    // Address reuse between recording and publication must not overwrite a new object.
+    record(&mut d, 32439, true, true);
+    d.r.textures.let_go(api, 0);
+    let replacement = d.r.textures.of(api, &shape).unwrap();
+    d.r.views.own(101, api, &shape, None, false);
+    publish(&d);
+    assert!(Arc::ptr_eq(&replacement, &get(&d, api)));
+    assert_eq!(d.r.views.shown(101), Some(format!("tex{}", replacement.id)));
+    d.quiet();
+}

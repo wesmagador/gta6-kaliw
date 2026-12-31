@@ -19,6 +19,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{HSTRING, Interface};
 
+#[path = "stale.rs"]
+mod stale;
+#[path = "strayed.rs"]
+mod strayed;
+
 use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
@@ -153,6 +158,7 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    idle: stale::Activity,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -437,6 +443,7 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    idle: Option<stale::Moves>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -487,6 +494,7 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            idle: stale::enabled().then(stale::Moves::default),
             born: OnceLock::new(),
             left: OnceLock::new(),
         })
@@ -541,7 +549,21 @@ impl Textures {
         if card::short() && self.waiting.load(Relaxed) != 0 {
             self.free_passed(self.frame.load(Relaxed));
         }
+        self.make_there(title, false)
+    }
+
+    fn make_there(&self, title: Shape, beside: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
+        let heap = if beside {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+        };
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -560,7 +582,7 @@ impl Textures {
             // SAFETY: a plain creation; the descriptions and the list live for the call.
             unsafe {
                 self.cards.device.CreateCommittedResource3(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
                     D3D12_BARRIER_LAYOUT_COMMON,
@@ -570,7 +592,7 @@ impl Textures {
                     &mut r,
                 )?;
             }
-            if title.drawn() && let Some(resource) = &r {
+            if !beside && title.drawn() && let Some(resource) = &r {
                 card::priority(&self.cards.device, resource, D3D12_RESIDENCY_PRIORITY_HIGH);
             }
             Ok(r)
@@ -615,7 +637,10 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex {
+            resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0,
+            idle: stale::Activity::new(self.frame.load(Relaxed), beside, 0),
+        })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -656,7 +681,7 @@ impl Textures {
     /// the same one at the same time, the one that is there first stays.
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
-        let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
+        let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).map(|t| self.touch(t));
         let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
         if known.is_some() {
             return known;
@@ -835,7 +860,7 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).map(|t| self.touch(t))
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -853,6 +878,9 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if now == 1 && let Some(card) = card::get() {
+            strayed::begin(&card.device);
+        }
         self.tell_of_many(self.free_passed(now));
     }
 
@@ -896,7 +924,7 @@ impl Textures {
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB",
+             reads, for which {} copies carried {} MiB{}{}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -907,7 +935,9 @@ impl Textures {
             c.bytes.load(Relaxed) >> 20,
             c.in_place.load(Relaxed),
             c.rows.load(Relaxed),
-            c.row_bytes.load(Relaxed) >> 20
+            c.row_bytes.load(Relaxed) >> 20,
+            self.idle_line(),
+            strayed::line(),
         )
     }
 }
