@@ -25,11 +25,42 @@ struct Twin {
 }
 
 /// A list of copies on its way, with what it reads and writes.
-struct Sent {
+struct Sent<C, R> {
     value: u64,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    _of: Vec<ID3D12Resource>,
+    commands: C,
+    of: Vec<R>,
+}
+
+struct Batches<C, R> {
+    sent: VecDeque<Sent<C, R>>,
+    /// The completed prefix keeps its commands for reuse, but no longer owns any buffers.
+    ready: usize,
+}
+
+fn completed(value: u64) -> Result<u64, String> {
+    // Device removal is not evidence that any copy completed.
+    if value == u64::MAX {
+        return Err("device removed while copying mirrored uploads".into());
+    }
+    Ok(value)
+}
+
+impl<C, R> Batches<C, R> {
+    fn visit(&mut self, done: u64, fresh: bool) -> Result<Option<C>, String> {
+        let done = completed(done)?;
+        while let Some(batch) = self.sent.get_mut(self.ready) {
+            if batch.value > done {
+                break;
+            }
+            batch.of.clear();
+            self.ready += 1;
+        }
+        if fresh && self.ready != 0 {
+            self.ready -= 1;
+            return Ok(self.sent.pop_front().map(|batch| batch.commands));
+        }
+        Ok(None)
+    }
 }
 
 pub(super) struct Twins {
@@ -41,7 +72,7 @@ pub(super) struct Twins {
     /// Bytes written since the last lists: the first one's place and the one behind the last.
     fresh: Mutex<Vec<(usize, usize)>>,
     /// (One batch after the other, and the fence's values go up.)
-    sent: Mutex<VecDeque<Sent>>,
+    batches: Mutex<Batches<(ID3D12CommandAllocator, ID3D12GraphicsCommandList), ID3D12Resource>>,
     told: AtomicU64,
     copies: AtomicU64,
     bytes: AtomicU64,
@@ -102,7 +133,7 @@ impl Twins {
             fence,
             all: Mutex::default(),
             fresh: Mutex::default(),
-            sent: Mutex::default(),
+            batches: Mutex::new(Batches { sent: VecDeque::new(), ready: 0 }),
             told: none(),
             copies: none(),
             bytes: none(),
@@ -143,18 +174,19 @@ impl Twins {
         }
     }
 
-    /// Sends the copies of all that was written so far.
-    fn tell(&self) -> Result<(), String> {
-        let mut sent = lock(&self.sent);
-        if lock(&self.fresh).is_empty() {
-            return Ok(());
-        }
+    /// Sends the copies of all that was written so far and returns the observed fence value.
+    fn tell(&self) -> Result<u64, String> {
+        let mut batches = lock(&self.batches);
+        let fresh = !lock(&self.fresh).is_empty();
         let done = self.done();
-        let old = sent.front().is_some_and(|s| s.value <= done).then(|| sent.pop_front()).flatten();
+        let old = batches.visit(done, fresh)?;
+        if !fresh {
+            return Ok(done);
+        }
         // SAFETY: plain creations; an old list and its allocator are begun anew only when the card is through with them.
         let (allocator, list) = unsafe {
             match old {
-                Some(Sent { allocator, list, .. }) => {
+                Some((allocator, list)) => {
                     allocator.Reset().map_err(err("the copies' memory"))?;
                     list.Reset(&allocator, None).map_err(err("the copies' list"))?;
                     (allocator, list)
@@ -202,13 +234,12 @@ impl Twins {
             self.queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("the copies' list"))?)]);
             self.queue.Signal(&self.fence, value).map_err(err("the copies' signal"))?;
         }
-        sent.push_back(Sent { value, allocator, list, _of: of });
-        // (What the card is through with keeps no heap alive, but for its memory for lists.)
-        sent.iter_mut().take_while(|s| s.value <= done).for_each(|s| s._of.clear());
+        batches.sent.push_back(Sent { value, commands: (allocator, list), of });
         self.told.store(value, Release);
         self.copies.fetch_add(copies, Relaxed);
         self.bytes.fetch_add(bytes, Relaxed);
-        Ok(())
+        drop(batches);
+        completed(self.done())
     }
 
     fn done(&self) -> u64 {
@@ -218,9 +249,9 @@ impl Twins {
 
     /// Lists sent to `queue` from now on find everything that was written before.
     pub(super) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.tell()?;
+        let done = self.tell()?;
         let n = self.told.load(Acquire);
-        if self.done() >= n {
+        if done >= n {
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
@@ -260,6 +291,7 @@ impl Drop for Twins {
 mod tests {
     use super::*;
     use crate::render::testgpu::{Gpu, committed};
+    use std::rc::Rc;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
     };
@@ -268,6 +300,54 @@ mod tests {
     fn only_what_was_written_is_copied_and_neighbours_go_together() {
         assert_eq!(joined(vec![(40, 50), (10, 20), (20, 30), (12, 15), (31, 35), (45, 60)]), [(10, 30), (31, 35), (40, 60)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn idle_visits_keep_both_destinations_and_the_shared_upload_until_completion() {
+        let (left, right, upload) = (Rc::new(()), Rc::new(()), Rc::new(()));
+        let owners = [&left, &right, &upload].map(Rc::downgrade);
+        let batch = Sent { value: 7, commands: 1, of: vec![left, upload.clone(), right, upload] };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        for done in [0, 6, 6] {
+            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [1, 1, 2]);
+        }
+        for done in [7, 7, 8] {
+            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [0, 0, 0]);
+        }
+        assert_eq!(batches.visit(8, true).unwrap(), Some(1));
+        assert_eq!(batches.visit(8, true).unwrap(), None);
+    }
+
+    #[test]
+    fn intervening_batch_keeps_its_own_references_after_prefix_retirement() {
+        let shared = Rc::new(());
+        let first = Sent { value: 1, commands: 10, of: vec![shared.clone()] };
+        let mut batches = Batches { sent: VecDeque::from([first]), ready: 0 };
+        assert_eq!(batches.visit(0, true).unwrap(), None);
+        batches.sent.push_back(Sent { value: 2, commands: 20, of: vec![shared.clone()] });
+        assert_eq!(batches.visit(1, false).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 2);
+        assert_eq!(batches.visit(1, true).unwrap(), Some(10));
+        batches.sent.push_back(Sent { value: 3, commands: 10, of: vec![shared.clone()] });
+        assert_eq!(batches.visit(1, true).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 3);
+        assert_eq!(batches.visit(3, false).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 1);
+        assert_eq!(batches.visit(3, true).unwrap(), Some(20));
+        assert_eq!(batches.visit(3, true).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn device_removal_neither_retires_buffers_nor_reuses_commands() {
+        let batch = Sent { value: 1, commands: 10, of: vec![42] };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        for fresh in [false, true] {
+            assert!(batches.visit(u64::MAX, fresh).is_err());
+            assert_eq!(batches.sent[0].of, [42]);
+            assert_eq!(batches.ready, 0);
+        }
     }
 
     #[test]
@@ -345,13 +425,18 @@ mod tests {
         twins.gone(at);
         twins.gone(at + 16);
         // Keep independent references through completion even on a failing build.
-        // Only another batch can reclaim the references held in the sent list.
+        // Completion alone does not reclaim the references until the next visit.
         twins.settle();
-        let sent = lock(&twins.sent);
-        let held = &sent.back().unwrap()._of;
-        for card in &cards {
-            assert!(held.iter().any(|r| r.as_raw() == card.as_raw()), "missing copy destination");
+        {
+            let batches = lock(&twins.batches);
+            let held = &batches.sent.back().unwrap().of;
+            for card in &cards {
+                assert!(held.iter().any(|r| r.as_raw() == card.as_raw()), "missing copy destination");
+            }
         }
+        twins.before(&gpu.queue).unwrap();
+        assert!(lock(&twins.batches).sent.back().unwrap().of.is_empty());
+        assert_eq!(twins.told.load(Relaxed), 1);
     }
 
     #[test]
