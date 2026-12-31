@@ -8,6 +8,8 @@
 - The mods are looked for in eight libraries at a time, and while the server is asked, not after it. Looking alone took 4.2 seconds in one measured session. The new time has not been measured yet.
 - Closing the screen no longer hides that the game is on its way: opened again it knows, and a second choice starts nothing. If the game cannot go, the reason is there.
 - The log says when a server was chosen and how long each step took.
+- When the story does not load on the way back from a server, the game begins anew after 20 seconds, not 45, and does begin. The new game waited for the old one, which waited for the new one, and it was closed with it after a minute.
+- The title's work goes first on the graphics card, before that of programs in the background. In one session on a server an animated wallpaper had 37 % of the card and the title 43 %. `LARP_PC_CARD_FIRST=0` in `kaliw.env` leaves the sharing to Windows. What it gains has not been measured yet.
 
 ## GTAKaliw - Where the processors' time goes
 

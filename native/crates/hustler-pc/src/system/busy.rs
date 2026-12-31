@@ -120,7 +120,7 @@ fn name(thread: HANDLE) -> String {
     // SAFETY: the system gives a text that ends with a nought, which is given back once.
     let said = unsafe {
         if GetThreadDescription(thread, &mut text) < 0 || text.is_null() {
-            return "no name".into();
+            return began(thread);
         }
         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
         let said = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
@@ -129,7 +129,16 @@ fn name(thread: HANDLE) -> String {
     };
     // (Those that differ by their number only are one group.)
     let said = said.trim_end_matches(|c: char| c.is_ascii_digit() || " _-#:.[]()".contains(c));
-    if said.is_empty() { "no name".into() } else { said.into() }
+    if said.is_empty() { began(thread) } else { said.into() }
+}
+
+/// A thread without a name is told from others by where it began.
+fn began(thread: HANDLE) -> String {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
+    let mut at = 0usize;
+    // SAFETY: writes one address.
+    unsafe { NtQueryInformationThread(thread, ThreadQuerySetWin32StartAddress, (&raw mut at).cast(), 8, std::ptr::null_mut()) };
+    format!("from {}", larp_loader::locate(at))
 }
 
 /// The threads of the program that are there, but this one.

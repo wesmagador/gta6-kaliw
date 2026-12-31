@@ -197,6 +197,7 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe {
         engine::threads::recording_threads(base);
         render::card()?;
+        system::card_first();
         wide::install(base, &at.program);
         scale::install(base)?;
         hustler_sound::install(base, hustler_sound::Host::from_env())?;

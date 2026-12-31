@@ -138,14 +138,20 @@ pub(super) fn end() {
 pub(crate) fn story_anew() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const NEW_GROUP: u32 = 0x200;
+    const BREAKAWAY: u32 = 0x0100_0000;
     let mut command = Command::new(layer().ok_or("Kaliw did not start this game")?);
     prepare(&mut command);
     for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().to_ascii_uppercase().starts_with("VIMP_")) {
         command.env_remove(name);
     }
     let nothing = std::process::Stdio::null;
-    command.env("GTA6_AFTER_PID", pid().to_string()).stdin(nothing()).stdout(nothing()).stderr(nothing()).creation_flags(CREATE_NO_WINDOW);
-    command.spawn().map_err(|e| e.to_string())?;
+    command.env("GTA6_AFTER_PID", pid().to_string()).stdin(nothing()).stdout(nothing()).stderr(nothing());
+    // (What this game starts belongs to the Kaliw that started it, which waits for all of it and has it end with itself: 2026-12-31, the new one waited for
+    // the old one and the old one for the new one, a minute long, and then the new one was gone. So it leaves the family.)
+    command.creation_flags(CREATE_NO_WINDOW | NEW_GROUP | BREAKAWAY);
+    let new = command.spawn().map_err(|e| e.to_string())?;
+    tracing::info!(pid = new.id(), "online: Kaliw begins anew");
     crate::system::end("the story begins anew");
     Ok(())
 }

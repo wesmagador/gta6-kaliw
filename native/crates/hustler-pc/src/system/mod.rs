@@ -3,6 +3,7 @@ mod absent;
 mod achievements;
 mod alone;
 pub(crate) mod busy;
+mod card_first;
 pub mod census;
 mod ending;
 mod files;
@@ -40,6 +41,7 @@ use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::core::HRESULT;
 
 pub use alone::alone;
+pub(crate) use card_first::card_first;
 pub use ending::{after_the_one_before, end};
 pub(crate) use ending::{gone, lost};
 pub(crate) use imports::Ours;

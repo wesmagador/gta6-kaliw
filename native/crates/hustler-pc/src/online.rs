@@ -210,7 +210,7 @@ fn is_done_with(since: (Instant, u64), now: (Instant, u64)) -> bool {
 }
 
 /// A story whose save is not read after so long will not come. (It took 7 and 8 seconds when it did.)
-const NOT_COMING: Duration = Duration::from_secs(45);
+const NOT_COMING: Duration = Duration::from_secs(20);
 
 /// Says in the log where the way back stands while the story is not there, and does not have the player wait for one that will not come: the game
 /// begins anew with it. (What was played on the server is the server's, and the story's saves are only read until the story is there.)
