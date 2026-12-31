@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Register waits with the fence lookup and guard late memory polling.
 // VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
 //! Our lists on the card's queues, in the engine's order (`docs/PC_RENDER.md`, "Submission").
 //!
@@ -639,6 +640,11 @@ struct Signal {
     asked: u64,
 }
 
+enum FenceUse {
+    Wait(u64),
+    Write(u64),
+}
+
 /// A word and its fence that do not say the same yet.
 struct Late {
     address: u64,
@@ -653,6 +659,8 @@ struct Signals {
     device: ID3D12Device,
     all: Mutex<HashMap<u64, Signal>>,
     late: Mutex<Vec<Late>>,
+    /// Number of words with a writer. The table never removes a word, so this cannot wrap.
+    first_writers: AtomicU64,
     any: AtomicBool,
     wake: Event,
     waits: AtomicU64,
@@ -672,6 +680,7 @@ impl Signals {
             device: device.clone(),
             all: Mutex::default(),
             late: Mutex::default(),
+            first_writers: AtomicU64::new(0),
             any: AtomicBool::new(false),
             wake,
             waits: AtomicU64::new(0),
@@ -683,8 +692,8 @@ impl Signals {
         })
     }
 
-    /// The word's fence, for one who writes `value` or waits (`None`); and whether anybody was seen to write it (now, or before).
-    fn fence(&self, address: u64, value: Option<u64>) -> Option<(ID3D12Fence, bool)> {
+    /// Record the wait or write while looking up the fence. The flag says whether a writer follows the word.
+    fn fence(&self, address: u64, use_of: FenceUse) -> Option<(ID3D12Fence, bool)> {
         let mut all = lock(&self.all);
         let s = match all.entry(address) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -694,14 +703,19 @@ impl Signals {
                 e.insert(Signal { fence, followed: false, last: 0, asked: 0 })
             }
         };
-        if let Some(value) = value {
-            if value < s.last {
-                self.fell.fetch_add(1, Relaxed);
-            }
-            s.last = value;
-            if !std::mem::replace(&mut s.followed, true) {
-                // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
-                lock(&self.late).retain(|l| l.by_card || l.address != address);
+        match use_of {
+            FenceUse::Wait(value) => s.asked = value,
+            FenceUse::Write(value) => {
+                if value < s.last {
+                    self.fell.fetch_add(1, Relaxed);
+                }
+                s.last = value;
+                if !std::mem::replace(&mut s.followed, true) {
+                    // Nothing may set the fence to what memory said before the first writer took over.
+                    let mut late = lock(&self.late);
+                    self.first_writers.fetch_add(1, Relaxed);
+                    late.retain(|l| l.by_card || l.address != address);
+                }
             }
         }
         Some((s.fence.clone(), s.followed))
@@ -709,39 +723,48 @@ impl Signals {
 
     fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
         self.writes.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let Some((fence, _)) = self.fence(address, FenceUse::Write(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true });
+        self.is_late(address, value, fence, None);
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
         self.waits.fetch_add(1, Relaxed);
-        let Some((fence, followed)) = self.fence(address, None) else { return };
-        if let Some(s) = lock(&self.all).get_mut(&address) {
-            s.asked = value;
-        }
-        // SAFETY: as above, and a plain query.
-        let there = unsafe {
-            let _ = queue.Wait(&fence, value);
-            fence.GetCompletedValue() >= value
-        };
-        // (One that was set once and for all is waited for again and again.)
-        if !followed && !there {
+        let before = self.first_writers.load(Relaxed);
+        let Some((fence, followed)) = self.fence(address, FenceUse::Wait(value)) else { return };
+        // SAFETY: the queue waits on a live fence even when a writer already signals it.
+        let _ = unsafe { queue.Wait(&fence, value) };
+        // SAFETY: only a word without a known writer needs a completion check for polling.
+        if !followed && unsafe { fence.GetCompletedValue() } < value {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(Late { address, value, fence, by_card: false });
+            self.is_late(address, value, fence, Some(before));
         }
     }
 
     fn told(&self, address: u64, value: u64) {
         self.told.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let Some((fence, _)) = self.fence(address, FenceUse::Write(value)) else { return };
         // SAFETY: as above.
         let _ = unsafe { fence.Signal(value) };
     }
 
-    fn is_late(&self, l: Late) {
-        lock(&self.late).push(l);
+    /// Only memory polls carry a count of first writers from before the wait.
+    fn is_late(&self, address: u64, value: u64, fence: ID3D12Fence, before: Option<u64>) {
+        let mut late = lock(&self.late);
+        // First writers change the count under both locks. The late lock orders the comparison
+        // with their cleanup. A writer that comes later will remove the poll itself.
+        if before.is_some_and(|n| n != self.first_writers.load(Relaxed)) {
+            // A writer appeared during the wait. Recheck this word in the writer's lock order.
+            drop(late);
+            let all = lock(&self.all);
+            if all.get(&address).is_none_or(|s| s.followed) {
+                return;
+            }
+            late = lock(&self.late);
+        }
+        late.push(Late { address, value, fence, by_card: before.is_none() });
+        drop(late);
         if !self.any.swap(true, Release) {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Register waits with the fence lookup and guard late memory polling.
 // VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 use super::super::rays::own_buffer;
@@ -144,6 +145,51 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.until("the second batch", || done[0].now() == 12);
     assert_eq!(words[0].load(Relaxed), 4 , "the whole word is written");
     b.quiet();
+}
+
+#[test]
+fn a_writer_that_arrives_during_a_wait_prevents_a_stale_poll() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s.signals;
+    let word = AtomicU64::new(0);
+    let address = word.as_ptr() as u64;
+    let before = s.first_writers.load(Relaxed);
+    let (fence, followed) = s.fence(address, FenceUse::Wait(2)).unwrap();
+    assert!(!followed);
+    // Between registering the wait and scheduling the poll, a writer starts signalling this fence.
+    word.store(1, Release);
+    s.told(address, 1);
+    s.is_late(address, 2, fence.clone(), Some(before));
+    assert!(!s.any_late());
+    assert!(lock(&s.late).is_empty());
+    // The next store alone must not advance the fence before the writer signals it.
+    word.store(2, Release);
+    s.look();
+    // SAFETY: the signal table owns the live fence.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 1);
+    s.told(address, 2);
+    // SAFETY: as above.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 2);
+    {
+        let all = lock(&s.all);
+        assert_eq!((all[&address].asked, all[&address].last), (2, 2));
+    }
+
+    // A first writer for a different word must not cancel this word's poll.
+    let polled = AtomicU64::new(0);
+    let other = AtomicU64::new(1);
+    let address = polled.as_ptr() as u64;
+    let before = s.first_writers.load(Relaxed);
+    let (fence, _) = s.fence(address, FenceUse::Wait(3)).unwrap();
+    s.told(other.as_ptr() as u64, 1);
+    s.is_late(address, 3, fence.clone(), Some(before));
+    assert!(s.any_late());
+    polled.store(3, Release);
+    s.look();
+    // SAFETY: as above.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 3);
+    assert!(!s.any_late());
 }
 
 #[test]
