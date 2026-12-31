@@ -157,6 +157,11 @@ fn leave_the_menu() {
 static WAY_BACK: AtomicU8 = AtomicU8::new(0);
 /// A menu that takes longer does not hold the player on the server. (The client asks for 20 seconds.)
 const CLOSES_WITHIN: Duration = Duration::from_secs(8);
+/// The menu is gone for the player some time before the game is done with it, and a story asked for in between never loads: 2026-12-31, asked for 0.4 s
+/// after the press, the game stood at its loading screen for 100 s and read no save, as on the 29th. So long, and so many frames, nothing of it is to be seen.
+const DONE_AFTER: (Duration, u64) = (Duration::from_millis(1500), 45);
+/// A story whose save is not read after so long is not on its way: the key for the menu goes to the game again.
+const STUCK_AFTER: u64 = 20;
 /// Between two presses: the menu fades out, and another press would open it again.
 const PRESSES_EVERY: Duration = Duration::from_millis(900);
 
@@ -174,12 +179,13 @@ fn menu_closed_for_the_story() -> bool {
     // (Not on the client's thread: the game may hold that while the menu is there.)
     let made = std::thread::Builder::new().name("pc-way-back".into()).spawn(|| {
         crate::panels::shut();
-        let (from, mut pressed, mut clear) = (Instant::now(), None::<Instant>, 0);
-        while clear < 3 && from.elapsed() < CLOSES_WITHIN {
+        let (from, mut pressed, mut clear) = (Instant::now(), None::<Instant>, None);
+        let frame = crate::render::frames::now;
+        while !clear.is_some_and(|since| is_done_with(since, (Instant::now(), frame()))) && from.elapsed() < CLOSES_WITHIN {
             match hustler_input::menu() {
-                None => clear += 1,
+                None => _ = clear.get_or_insert_with(|| (Instant::now(), frame())),
                 Some(which) => {
-                    clear = 0;
+                    clear = None;
                     if pressed.is_none_or(|last| last.elapsed() >= PRESSES_EVERY) {
                         tracing::info!(which, "online: closes the menu, for the story to load");
                         hustler_input::press_menu();
@@ -189,7 +195,7 @@ fn menu_closed_for_the_story() -> bool {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if clear < 3 {
+        if clear.is_none() {
             tracing::warn!(which = hustler_input::menu(), "online: the menu stays open; the story may not load behind it");
         }
         WAY_BACK.store(2, Release);
@@ -201,6 +207,11 @@ fn menu_closed_for_the_story() -> bool {
     made.is_err()
 }
 
+/// The menu was seen last at `since` (when, and which frame).
+fn is_done_with(since: (Instant, u64), now: (Instant, u64)) -> bool {
+    now.0.duration_since(since.0) >= DONE_AFTER.0 && now.1.saturating_sub(since.1) >= DONE_AFTER.1
+}
+
 /// Says in the log where the way back stands while the story is not there.
 fn watch_the_way_back() {
     let from = Instant::now();
@@ -210,6 +221,9 @@ fn watch_the_way_back() {
             return;
         }
         tracing::warn!(seconds = from.elapsed().as_secs(), menu = hustler_input::menu(), read = sessions::story_was_read(), "online: the story is not back yet");
+        if from.elapsed().as_secs() >= STUCK_AFTER && !sessions::story_was_read() {
+            hustler_input::press_menu();
+        }
     }
 }
 
@@ -275,6 +289,13 @@ fn load(_dir: &Path) -> Result<Client, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_menu_is_done_with_after_a_time_and_some_frames() {
+        let t = std::time::Instant::now();
+        let after = |ms, frames: u64| super::is_done_with((t, 100), (t + std::time::Duration::from_millis(ms), 100 + frames));
+        assert!(!after(400, 60) && !after(1600, 10) && after(1500, 45));
+    }
+
     #[test]
     fn what_came_is_what_was_not_there() {
         assert_eq!(super::names(&[1, 0x2c79_0e9c], &[1, 7]), "2c790e9c");

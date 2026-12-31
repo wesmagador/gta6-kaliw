@@ -8,7 +8,8 @@
 - The light of player 1 below the touchpad is on, as on the console, and the microphone's button mutes the pad's microphone and lights up.
 - The light bar no longer begins anew with every colour.
 - The start screen with "select account" is not seen: the picture is black for the moment the title takes to leave it. `LARP_SKIP_PLAYER_INPUTS=0` still shows it and waits for a key.
-- Not tested with a pad yet.
+- The way back from a server to the story waits until the game is done with its pause menu. Asked for while the menu was still closing, the story never loaded.
+- Not tested with a pad yet, nor on a server.
 
 ## GTAKaliw - Textures that come sooner from a slow drive
 
