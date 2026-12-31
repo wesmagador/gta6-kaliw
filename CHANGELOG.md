@@ -20,6 +20,7 @@
 
 - A game that starts on a server loads only the online client, with every renderer. Plugins (`.dll`, `.asi`), mod menus and replaced files of the `Mods` folder are left out, and the online client does not see them beside it. The folder is not changed: the story has its mods as before.
 - With the native renderer, a game with mods goes to a server without closing. No mod is known by name: VISE is told to stop, plugins of ViceHook's are unloaded, and for any other mod the game and Windows' libraries get back what their files have where they lead into it, and its threads stand still. Its code is then watched. They come back with the story.
+- A mod that runs again while the player is on a server is put to sleep again, and the log names it. The player stays on the server: until now the game went back to the story after the third time.
 - A mod that cannot be put to sleep keeps the game from joining, and the page Online names it. Nothing is restarted. Values a mod has already written, and changes to the game's code that do not lead into the mod, are not undone (the log lists the latter). Replaced files (`rpf`) stay in use until the game closes.
 - This is a rule of this program. A game started another way, or a program that puts itself into the running game, is for the server to refuse.
 - Tried with tests that put a library to sleep and wake it, not yet in the game.

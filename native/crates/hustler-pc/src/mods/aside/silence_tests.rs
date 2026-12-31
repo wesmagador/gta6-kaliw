@@ -80,12 +80,18 @@ fn a_mod_sleeps_and_wakes() {
 
     let mut asleep = all().map_err(|names| format!("{names:?} do not sleep")).unwrap();
     assert_eq!((bytes(game), turn()), (own, 0));
-    assert!(!asleep.stirs());
+    assert!(asleep.stirs().is_empty());
     // Whoever still goes into the mod is seen.
     // SAFETY: the function takes a number, and answers with one.
     let run = || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32) -> usize>(a_mod)(0) };
     run();
-    assert!(asleep.stirs());
+    assert_eq!(asleep.stirs(), ["Some Mod"]);
+    // Nothing goes into it any more: nothing is to be put back.
+    assert_eq!(asleep.again(), 0);
+    // It is hooked in anew while it sleeps: that is put back too, and comes back once.
+    assert_eq!(write(std::slice::from_ref(&edit)), Ok(0));
+    assert!(asleep.again() > 0);
+    assert_eq!((bytes(game), turn()), (own, 0));
 
     asleep.wake();
     assert_eq!(bytes(game), hooked);

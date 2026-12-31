@@ -147,16 +147,17 @@ pub(crate) fn back_with_the_story() {
     }
     let made = std::thread::Builder::new().name("pc-mods-aside".into()).spawn(|| {
         use crate::online::{ONLINE, STORY, phase};
-        /// A mod that ran so many seconds is no straggler.
-        const TOO_MANY: u32 = 3;
-        let (from, mut away, mut stirred) = (Instant::now(), false, 0);
+        let (from, mut away, mut stirred, mut online) = (Instant::now(), false, 0, 0u32);
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            if lock(&ASIDE).as_mut().and_then(|a| a.asleep.as_mut()).is_some_and(silence::Asleep::stirs) {
-                stirred += 1;
-                tracing::warn!(stirred, "mods: one runs though it is to sleep");
-                if stirred >= TOO_MANY && phase() == ONLINE && crate::online::leave() {
-                    stirred = 0;
+            if let Some(asleep) = lock(&ASIDE).as_mut().and_then(|a| a.asleep.as_mut()) {
+                let ran = asleep.stirs();
+                if !ran.is_empty() {
+                    stirred += 1;
+                    // (It is put to sleep again, and nobody leaves the server for it. Looking takes seconds of a processor's: more and more seldom.)
+                    online += u32::from(phase() == ONLINE);
+                    let put_back = if phase() == ONLINE && online.is_power_of_two() { asleep.again() } else { 0 };
+                    tracing::warn!(stirred, put_back, mods = ran.join(", "), "mods: one ran though it is to sleep");
                 }
             }
             away |= phase() != STORY;
