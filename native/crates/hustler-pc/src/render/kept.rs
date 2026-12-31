@@ -5,7 +5,7 @@
 //! 256 only. They lie in memory of the card, which the processor reads a thousand times slower than its own, and change seldom: a copy
 //! serves every list until the memory behind it is written again ([`Space::stamp`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,6 +23,7 @@ const LOOK: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Place {
+    block: Block,
     va: u64,
     short: u64,
     cpu: usize,
@@ -35,12 +36,68 @@ struct Copy {
     used: u64,
 }
 
+/// The mappings never move or retire. Even if two addresses happen to touch,
+/// a copy must fit in one mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Block {
+    chunk: u32,
+    offset: u32,
+}
+
+/// Index each free stretch by size for best fit and by location for joining
+/// neighbours. A stretch can include the unused tail of any chunk.
+#[derive(Default)]
+struct Free {
+    by_size: BTreeSet<(u32, Block)>,
+    by_start: BTreeMap<Block, u32>,
+}
+
+impl Free {
+    fn insert(&mut self, at: Block, len: u32) {
+        self.by_start.insert(at, len);
+        self.by_size.insert((len, at));
+    }
+
+    fn remove(&mut self, at: Block, len: u32) {
+        self.by_start.remove(&at);
+        self.by_size.remove(&(len, at));
+    }
+
+    fn take(&mut self, bytes: u32, grow: impl FnOnce() -> Option<u32>) -> Option<Block> {
+        debug_assert!(bytes.is_power_of_two() && bytes >= 256 && u64::from(bytes) <= CHUNK);
+        let (len, at) = if let Some(&(len, at)) = self.by_size.range((bytes, Block::default())..).next() {
+            self.remove(at, len);
+            (len, at)
+        } else {
+            (CHUNK as u32, Block { chunk: grow()?, offset: 0 })
+        };
+        if len > bytes {
+            self.insert(Block { offset: at.offset + bytes, ..at }, len - bytes);
+        }
+        Some(at)
+    }
+
+    fn give(&mut self, mut at: Block, mut bytes: u32) {
+        let end = Block { offset: at.offset + bytes, ..at };
+        if let Some((&left, &len)) = self.by_start.range(..at).next_back()
+            && left.chunk == at.chunk && left.offset + len == at.offset
+        {
+            self.remove(left, len);
+            at = left;
+            bytes += len;
+        }
+        if let Some(&len) = self.by_start.get(&end) {
+            self.remove(end, len);
+            bytes += len;
+        }
+        self.insert(at, bytes);
+    }
+}
+
 #[derive(Default)]
 struct Rooms {
-    free: HashMap<u32, Vec<Place>>,
+    free: Free,
     chunks: Vec<Mapped>,
-    /// Of the last chunk.
-    used: u64,
 }
 
 /// Keep each request counter alongside its own lock. Recording threads
@@ -113,20 +170,30 @@ impl Kept {
         ((address >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % SHARDS
     }
 
-    fn place(&self, room: u32) -> Option<Place> {
-        let mut r = locked(&self.rooms);
-        if let Some(p) = r.free.get_mut(&room).and_then(Vec::pop) {
-            return Some(p);
+    /// # Safety
+    /// As for `get`: nobody writes the source while it is being read.
+    unsafe fn make(&self, address: u64, size: u32, stamp: u64, used: u64) -> Option<Copy> {
+        if u64::from(size) > CHUNK {
+            return None;
         }
-        if r.chunks.last().is_none_or(|c| r.used + u64::from(room) > c.bytes) {
-            let chunk = self.space.near(CHUNK).ok()?;
-            r.chunks.push(chunk);
-            r.used = 0;
+        let room = room(size);
+        let at = {
+            let Rooms { free, chunks } = &mut *locked(&self.rooms);
+            let block = free.take(room, || {
+                let index = u32::try_from(chunks.len()).ok()?;
+                chunks.push(self.space.near(CHUNK).ok()?);
+                Some(index)
+            })?;
+            let chunk = &chunks[block.chunk as usize];
+            let offset = u64::from(block.offset);
+            Place { block, va: chunk.va + offset, short: chunk.short + offset, cpu: chunk.cpu + offset as usize }
+        };
+        // SAFETY: the caller's; the room is as long.
+        if !unsafe { self.space.read(address, at.cpu as *mut u8, u64::from(size)) } {
+            locked(&self.rooms).free.give(at.block, room);
+            return None;
         }
-        let (at, chunk) = (r.used, r.chunks.last()?);
-        let place = Place { va: chunk.va + at, short: chunk.short + at, cpu: chunk.cpu + at as usize };
-        r.used += u64::from(room);
-        Some(place)
+        Some(Copy { at, room, stamp, used })
     }
 
     /// The card's address of a copy of the constants at a title address, a multiple of 256, and its short one. `None`: nobody sees when their
@@ -152,14 +219,10 @@ impl Kept {
             }
             return Some((c.at.va, c.at.short));
         }
-        let room = room(size);
-        let at = self.place(room)?;
-        // SAFETY: as above.
-        if !unsafe { self.space.read(address, at.cpu as *mut u8, u64::from(size)) } {
-            locked(&self.rooms).free.entry(room).or_default().push(at);
-            return None;
-        }
-        shard.insert((address, size), Copy { at, room, stamp, used: now });
+        // SAFETY: the caller's.
+        let copy = unsafe { self.make(address, size, stamp, now) }?;
+        let at = copy.at;
+        shard.insert((address, size), copy);
         self.made.fetch_add(1, Relaxed);
         Some((at.va, at.short))
     }
@@ -172,7 +235,7 @@ impl Kept {
         shard.retain(|_, c| {
             let stays = c.used + IDLE > now;
             if !stays {
-                gone.push((c.room, c.at));
+                gone.push((c.room, c.at.block));
             }
             stays
         });
@@ -187,7 +250,7 @@ impl Kept {
             self.gone.fetch_add(gone.len() as u64, Relaxed);
             let mut r = locked(&self.rooms);
             for (room, at) in gone {
-                r.free.entry(room).or_default().push(at);
+                r.free.give(at, room);
             }
         }
     }
@@ -247,6 +310,74 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     #[test]
+    fn mixed_sizes_split_a_retired_room_without_growing() {
+        let mut free = Free::default();
+        let rooms: Vec<_> = (0..CHUNK / 65536).map(|_| free.take(65536, || Some(0)).unwrap()).collect();
+        let old = rooms[17];
+        free.give(old, 65536);
+        let mut offset = old.offset;
+        for size in [1, 192, 257, 768, 2048, 4096, 8192, 16384, 32768] {
+            let at = free.take(room(size), || None).expect("space in the old room");
+            assert_eq!(at, Block { chunk: 0, offset });
+            assert_eq!(at.offset % 256, 0);
+            offset += room(size);
+        }
+        assert_eq!(offset, rooms[18].offset);
+        assert!(free.take(256, || None).is_none());
+    }
+
+    #[test]
+    fn small_copies_leave_the_only_large_hole_intact() {
+        let mut free = Free::default();
+        let unit = CHUNK as u32 / 8;
+        let large = free.take(4 * unit, || Some(0)).unwrap();
+        free.take(unit, || None).unwrap();
+        let small = free.take(2 * unit, || None).unwrap();
+        free.take(unit, || None).unwrap();
+        free.give(large, 4 * unit);
+        free.give(small, 2 * unit);
+        assert_eq!(free.take(256, || None), Some(small));
+        assert_eq!(free.take(4 * unit, || None), Some(large));
+    }
+
+    #[test]
+    fn every_order_of_frees_reassembles_the_chunk() {
+        let sizes = [256, 512, 256, 1024];
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    if a == b || a == c || b == c {
+                        continue;
+                    }
+                    let mut free = Free::default();
+                    let blocks = sizes.map(|n| free.take(n, || Some(0)).unwrap());
+                    for i in [a, b, c, 6 - a - b - c] {
+                        free.give(blocks[i], sizes[i]);
+                    }
+                    assert_eq!(free.take(CHUNK as u32, || None), Some(blocks[0]));
+                    assert!(free.by_size.is_empty() && free.by_start.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_frees_rejoin_only_their_own_chunk() {
+        let mut free = Free::default();
+        let half = CHUNK as u32 / 2;
+        let first = free.take(half, || Some(0)).unwrap();
+        let last = free.take(half, || None).unwrap();
+        let next = free.take(half, || Some(1)).unwrap();
+        free.give(last, half);
+        assert!(free.take(half * 2, || None).is_none());
+        free.give(next, half);
+        assert_eq!(free.take(half * 2, || None), Some(next));
+        free.give(first, half);
+        assert_eq!(free.take(half * 2, || None), Some(first));
+        assert!(free.take(256, || None).is_none());
+    }
+
+    #[test]
     fn request_counts_include_shared_and_independent_shards() {
         let shards: [Shard; 5] = std::array::from_fn(|_| Shard::default());
         std::thread::scope(|scope| {
@@ -281,6 +412,11 @@ mod tests {
         write(address, 5, 48);
         // SAFETY: nobody else writes here.
         let get = |size: u32| unsafe { kept.get(address, size) };
+        // Simulate a source disappearing between stamp and read. A failed copy
+        // must restore the entire chunk before the next, smaller allocation.
+        // SAFETY: this address is unmapped, with no concurrent writers.
+        assert!(unsafe { kept.make(9 << 30, 65536, 0, 0) }.is_none());
+        assert_eq!(locked(&kept.rooms).free.by_size.first(), Some(&(CHUNK as u32, Block::default())));
         let first = get(192).expect("a copy");
         assert!(first.0 % 256 == 0 && first.1 % 256 == 0 && first.1 < super::super::space::SHORT);
         let chunk = |at: u64| {
@@ -302,7 +438,11 @@ mod tests {
         // Written in the second piece alone: the copy is made again, in its place. Another length is another copy.
         write(address + 188, 6, 1);
         assert_eq!((get(192), words(first.0), kept.numbers()), (Some(first), (5, 6), (1, 1, 0)));
-        assert!(get(64).is_some_and(|c| c.0 != first.0) && kept.numbers() == (2, 1, 0));
+        let second = get(64).expect("another copy");
+        assert_eq!(second, (first.0 + 256, first.1 + 256));
+        let (buffer, place) = chunk(second.0);
+        assert_eq!(gpu.read_buffer(&buffer, place, 4), 5u32.to_le_bytes());
+        assert_eq!(kept.numbers(), (2, 1, 0));
         // What changes behind the engine's back is found by looking, and put right.
         // SAFETY: mapped memory of the card's.
         unsafe { space.pointer(address).unwrap().cast::<u32>().write_unaligned(9) };
