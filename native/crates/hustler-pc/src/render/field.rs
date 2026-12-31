@@ -160,18 +160,31 @@ impl Field {
         self.lock().addresses(Self::whole(bytes))
     }
 
+    fn use_memory(&self, b: &mut Books, at: u64, bytes: u64) -> Result<(), String> {
+        let waking: Vec<usize> = blocks_of(at, bytes)
+            .filter(|&n| b.blocks.get(n).is_some_and(|block| block.heap.is_some() && block.pieces == 0))
+            .collect();
+        self.put_memory(b, at, bytes)?;
+        for n in waking {
+            if let Some(heap) = &b.blocks[n].heap {
+                card::stays(&self.device, heap, true);
+            }
+        }
+        Ok(())
+    }
+
     /// A piece with memory behind it.
     pub(super) fn take(&self, bytes: u64) -> Result<u64, String> {
         let bytes = Self::whole(bytes);
         let mut b = self.lock();
         let at = b.addresses(bytes).ok_or("a field has no piece that long")?;
-        self.put_memory(&mut b, at, bytes).inspect_err(|_| b.join(at, bytes))?;
+        self.use_memory(&mut b, at, bytes).inspect_err(|_| b.join(at, bytes))?;
         Ok(at)
     }
 
     /// Memory stands behind these bytes until it is given back ([`Self::leave_memory`], once for each time).
     pub(super) fn back(&self, at: u64, bytes: u64) -> Result<(), String> {
-        self.put_memory(&mut self.lock(), at, bytes)
+        self.use_memory(&mut self.lock(), at, bytes)
     }
 
     fn put_memory(&self, b: &mut Books, at: u64, bytes: u64) -> Result<(), String> {
@@ -255,6 +268,9 @@ impl Field {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
                     if b.blocks[n].pieces == 0 {
+                        if let Some(heap) = &b.blocks[n].heap {
+                            card::idle(&self.device, heap);
+                        }
                         b.empty.push_back((now, n as u32, Instant::now()));
                     }
                 }
@@ -315,6 +331,7 @@ mod tests {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let Some(gpu) = Gpu::get() else { return };
         let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false).expect("a field");
+        card::PRIORITIES.take();
         let a = f.take(100).unwrap();
         let b = f.take(TILE).unwrap();
         let c = f.take(BLOCK + 5).unwrap();
@@ -447,5 +464,46 @@ mod tests {
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn empty_blocks_lower_residency_priority_and_restore_it_when_reused() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        card::clear_priorities();
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 16 << 20, true).expect("a field");
+        let first = f.take(1024).expect("first piece");
+        let second = f.take(1024).expect("second piece in same block");
+        let heap = f.lock().blocks[0].heap.clone().expect("block zero heap");
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_MAXIMUM, 1)));
+
+        f.leave(first, 1024, 10);
+        f.frame(10 + FRAMES);
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_MAXIMUM, 1)), "block still holds a piece");
+
+        f.leave(second, 1024, 20);
+        f.frame(20 + FRAMES);
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_LOW, 2)), "empty block drops to low priority");
+
+        let reused = f.take(1024).expect("reused piece");
+        assert_eq!(reused, 0);
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_MAXIMUM, 3)), "reused block restores maximum priority");
+
+        let extra = f.take(1024).expect("another piece in active block");
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_MAXIMUM, 3)), "active block skips redundant priority calls");
+        f.leave(reused, 1024, 30);
+        f.leave(extra, 1024, 30);
+        f.frame(30 + FRAMES);
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_LOW, 4)));
+
+        let bare = f.take_bare(BLOCK).expect("bare range");
+        assert_eq!(bare, 0);
+        f.back(bare, 512).expect("backed again");
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_MAXIMUM, 5)));
+        f.leave_memory(bare, 512, 40);
+        f.leave_bare(bare, BLOCK, 40);
+        f.frame(40 + FRAMES);
+        assert_eq!(card::heap_priority(&heap), Some((D3D12_RESIDENCY_PRIORITY_LOW, 6)));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

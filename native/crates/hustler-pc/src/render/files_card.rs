@@ -659,16 +659,28 @@ impl Card {
         }
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let mut heaps = lock(&self.heaps);
-        for (n, h) in heaps[kind].iter_mut().enumerate() {
-            if let Some(h) = h
-                && h.closing.is_none()
-                && let Some(at) = h.stretches.take(bytes)
-            {
-                h.empty = None;
-                h.used += bytes;
-                h.of.insert(at, of.clone());
-                return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
-            }
+        let pick = heaps[kind]
+            .iter()
+            .enumerate()
+            .filter_map(|(n, h)| h.as_ref().filter(|h| h.closing.is_none() && h.stretches.longest >= bytes).map(|h| (n, h)))
+            .filter(|(_, h)| h.used > 0)
+            .max_by_key(|&(n, h)| (h.used, std::cmp::Reverse(h.bytes), std::cmp::Reverse(n)))
+            .or_else(|| {
+                heaps[kind]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, h)| h.as_ref().filter(|h| h.closing.is_none() && h.used == 0 && h.stretches.longest >= bytes).map(|h| (n, h)))
+                    .max_by_key(|&(n, h)| (h.empty.is_none(), h.empty, std::cmp::Reverse(h.bytes), std::cmp::Reverse(n)))
+            })
+            .map(|(n, _)| n);
+        if let Some(n) = pick
+            && let Some(h) = &mut heaps[kind][n]
+            && let Some(at) = h.stretches.take(bytes)
+        {
+            h.empty = None;
+            h.used += bytes;
+            h.of.insert(at, of.clone());
+            return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
         }
         if self.full.load(Relaxed) {
             return Err("no memory for another heap".into());
@@ -731,42 +743,87 @@ impl Card {
         self.full.load(Relaxed)
     }
 
-    /// Chooses the emptiest heap of either kind to become empty, if much of the heaps is free and the others have room for what is in it. Then all of
-    /// its textures are to move.
+    /// Chooses the emptiest heaps of either kind to become empty, if much of the heaps is free and the others have room for what is in them. Then all of
+    /// their textures are to move.
     fn choose(&self) {
+        const HIGH_SLACK: u64 = 256 << 20;
+        const BURST_CLOSING: usize = 4;
         let short = self.is_short();
         let mut moves = Vec::new();
-        for (kind, heaps) in lock(&self.heaps).iter_mut().enumerate() {
-            let (mut all, mut free, mut closing) = (0, 0, 0);
-            for h in heaps.iter_mut().flatten() {
-                if h.closing.is_some_and(|c| c.elapsed() >= STUBBORN) {
-                    (h.closing, h.rests) = (None, Some(Instant::now()));
-                    self.counts.stubborn.fetch_add(1, Relaxed);
-                }
-                all += h.bytes;
-                free += h.bytes - h.used;
-                closing += usize::from(h.closing.is_some());
+        let mut all_heaps = lock(&self.heaps);
+        let now = Instant::now();
+        let mut stranded = 0u64;
+        for h in all_heaps.iter_mut().flatten().flatten() {
+            if h.closing.is_some_and(|c| c.elapsed() >= STUBBORN) {
+                (h.closing, h.rests) = (None, Some(now));
+                self.counts.stubborn.fetch_add(1, Relaxed);
             }
-            if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
+            if h.used > 0 {
+                stranded += h.bytes.saturating_sub(h.used);
+            }
+        }
+        let burst = stranded > HIGH_SLACK;
+        let limit = if burst { BURST_CLOSING } else if short { 3 } else { 1 };
+        let mut budget = if burst { BURST_CLOSING } else { usize::MAX };
+        for kind in (0..all_heaps.len()).rev() {
+            if budget == 0 {
+                break;
+            }
+            let heaps = &mut all_heaps[kind];
+            let (mut all, mut open_free, mut moving, mut closing) = (0u64, 0u64, 0u64, 0usize);
+            for h in heaps.iter().flatten().filter(|h| h.used > 0) {
+                all += h.bytes;
+                if h.closing.is_some() {
+                    closing += 1;
+                    moving += h.used + h.used / 4;
+                } else {
+                    open_free += h.bytes.saturating_sub(h.used);
+                }
+            }
+            let mut room = open_free.saturating_sub(moving);
+            if closing >= limit || room < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
             let full = if short { 7 } else { 6 };
-            let fits = |h: &Heap| h.used <= h.bytes / 8 * full && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
             let open = |h: &Heap| h.closing.is_none();
-            let mut some: Vec<(u64, usize)> =
-                (heaps.iter().enumerate()).filter_map(|(n, h)| h.as_ref().filter(|h| open(h) && h.used > 0 && fits(h) && rested(h)).map(|h| (h.used, n))).collect();
-            some.sort_unstable();
-            let chosen = some.into_iter().map(|(_, n)| n).find(|&n| {
-                let others = heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
-                heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
-            });
-            if let Some(h) = chosen.and_then(|n| heaps[n].as_mut()) {
-                h.closing = Some(Instant::now());
+            let per_kind = if burst { budget.min(limit - closing) } else { 1 };
+            for _ in 0..per_kind {
+                let mut some: Vec<(u64, usize)> = heaps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, h)| {
+                        let h = h.as_ref()?;
+                        let own_free = h.bytes.saturating_sub(h.used);
+                        (open(h)
+                            && h.used > 0
+                            && h.used <= h.bytes / 8 * full
+                            && h.used + h.used / 4 <= room.saturating_sub(own_free)
+                            && rested(h))
+                        .then_some((h.used, n))
+                    })
+                    .collect();
+                some.sort_unstable();
+                let Some(n) = some.into_iter().map(|(_, n)| n).find(|&n| {
+                    let others = heaps
+                        .iter()
+                        .enumerate()
+                        .filter(|&(o, _)| o != n)
+                        .filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
+                    heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
+                }) else {
+                    break;
+                };
+                let h = heaps[n].as_mut().expect("just found");
+                let own_free = h.bytes.saturating_sub(h.used);
+                room = room.saturating_sub(own_free + h.used + h.used / 4);
+                h.closing = Some(now);
                 moves.extend(h.of.values().cloned());
+                budget -= 1;
             }
         }
+        drop(all_heaps);
         lock(&self.moves).extend(moves);
     }
 
@@ -1816,5 +1873,139 @@ mod tests {
             assert!(view(not).is_none(), "{format} as {not}");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn take_packs_fullest_partial_heaps_before_waking_recent_empty_heaps() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let kind = 1;
+        let unit = 2 << 20;
+        let weak = Weak::new();
+
+        // Fill four 16 MiB heaps completely (8 x 2 MiB each).
+        let mut slots: Vec<Vec<Place>> = (0..4).map(|_| Vec::new()).collect();
+        for _ in 0..4 * (HEAP[kind] / unit) {
+            let (_, p) = card.take(kind, unit, &weak).expect("initial placement");
+            slots[p.heap].push(p);
+        }
+        assert!(slots.iter().all(|s| s.len() == 8));
+
+        // Make heap 0 an older empty heap (0 MiB used), heap 1 sparse (2 MiB used),
+        // heap 2 fuller (10 MiB used), and heap 3 a more-recently-emptied heap (0 MiB used).
+        for p in slots[0].drain(..) {
+            card.give(p);
+        }
+        // Backdate heap 0's empty timestamp so it is unambiguously older than heap 3 and ready to expire.
+        let older = Instant::now() - KEPT - Duration::from_secs(1);
+        lock(&card.heaps)[kind][0].as_mut().unwrap().empty = Some(older);
+
+        for p in slots[1].drain(1..) {
+            card.give(p);
+        }
+        for p in slots[2].drain(5..) {
+            card.give(p);
+        }
+        for p in slots[3].drain(..) {
+            card.give(p);
+        }
+        {
+            let h = lock(&card.heaps);
+            assert!(h[kind][0].as_ref().unwrap().empty < h[kind][3].as_ref().unwrap().empty);
+        }
+
+        // Next three 2 MiB allocations must pack heap 2 (10 -> 12 -> 14 -> 16 MiB) before touching heap 1 (2 MiB) or empty heaps 0 and 3.
+        for expected_used in [12 << 20, 14 << 20, 16 << 20] {
+            let (_, p) = card.take(kind, unit, &weak).expect("packed into fullest heap");
+            assert_eq!(p.heap, 2);
+            slots[2].push(p);
+            assert_eq!(lock(&card.heaps)[kind][2].as_ref().unwrap().used, expected_used);
+        }
+        assert_eq!(lock(&card.heaps)[kind][1].as_ref().unwrap().used, 2 << 20);
+        assert!(lock(&card.heaps)[kind][0].as_ref().unwrap().empty.is_some());
+        assert!(lock(&card.heaps)[kind][3].as_ref().unwrap().empty.is_some());
+
+        // Next seven 2 MiB allocations fill heap 1 (2 -> 16 MiB) while both empty heaps remain asleep.
+        for _ in 0..7 {
+            let (_, p) = card.take(kind, unit, &weak).expect("packed into remaining partial heap");
+            assert_eq!(p.heap, 1);
+            slots[1].push(p);
+        }
+        assert_eq!(lock(&card.heaps)[kind][1].as_ref().unwrap().used, HEAP[kind]);
+        assert!(lock(&card.heaps)[kind][0].as_ref().unwrap().empty.is_some());
+        assert!(lock(&card.heaps)[kind][3].as_ref().unwrap().empty.is_some());
+
+        // Now all active partial heaps are full: waking an empty heap must pick heap 3 (most recently emptied)
+        // so older heap 0 stays empty and expires on the next tidy pass.
+        let (_, woken) = card.take(kind, unit, &weak).expect("woke most recently emptied heap");
+        assert_eq!(woken.heap, 3);
+        slots[3].push(woken);
+        assert_eq!(lock(&card.heaps)[kind][0].as_ref().unwrap().empty, Some(older));
+
+        Worker::tidy(&card);
+        assert!(lock(&card.heaps)[kind][0].is_none(), "older empty heap expired undisturbed");
+        assert!(lock(&card.heaps)[kind][3].is_some());
+
+        for p in slots.into_iter().flatten() {
+            card.give(p);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn choose_closes_up_to_four_sparse_heaps_per_tick_under_high_slack() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        lock(&card.spares).most = 0;
+
+        // 1024x1024 BC7 with full mips occupies ~1.375 MiB -> 1.375..1.5 MiB aligned to 64 KiB, ~11 textures per 16 MiB heap.
+        // Allocate 220 textures (~20 heaps = 320 MiB), then keep 1 texture per heap so ~290 MiB (> 256 MiB) of slack is stranded!
+        let k = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let mut by_heap: BTreeMap<usize, Vec<Arc<Tex>>> = BTreeMap::new();
+        for _ in 0..220 {
+            let t = Tex::new(&card, &k, &l, 0);
+            let heap_idx = t.there().expect("placed").place.heap;
+            by_heap.entry(heap_idx).or_default().push(t);
+        }
+        assert!(by_heap.len() >= 19, "expected at least 19 heaps, got {}", by_heap.len());
+
+        let mut survivors = Vec::new();
+        for (_, mut group) in by_heap {
+            survivors.push(group.pop().expect("at least one texture in heap"));
+            drop(group);
+        }
+        worker.turn(&card, &mut |_| ());
+
+        // Reset any initial closing state so we directly measure a single `choose()` pass under > 256 MiB stranded slack.
+        {
+            let mut heaps = lock(&card.heaps);
+            let mut stranded = 0u64;
+            for h in heaps[1].iter_mut().flatten() {
+                h.closing = None;
+                if h.used > 0 {
+                    stranded += h.bytes - h.used;
+                }
+            }
+            assert!(stranded > (256 << 20), "expected > 256 MiB stranded slack, got {} MiB", stranded >> 20);
+        }
+        lock(&card.moves).clear();
+
+        card.choose();
+        let closing_now = lock(&card.heaps)[1].iter().flatten().filter(|h| h.closing.is_some()).count();
+        assert_eq!(closing_now, 4, "expected 4 sparse heaps closed in one tick under > 256 MiB slack");
+        assert_eq!(lock(&card.moves).len(), 4);
+
+        // Let the worker move those 4 textures into the fullest active heaps and tidy away the 4 emptied heaps.
+        let before_heaps = lock(&card.heaps)[1].iter().flatten().count();
+        settle(&card, &mut worker);
+        Worker::tidy(&card);
+        let after_heaps = lock(&card.heaps)[1].iter().flatten().count();
+        assert!(after_heaps <= before_heaps - 4, "expected at least 4 heaps reclaimed ({before_heaps} -> {after_heaps})");
+        drop(survivors);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 }

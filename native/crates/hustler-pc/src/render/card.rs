@@ -84,6 +84,19 @@ pub(super) fn is_done_with(since: Instant) -> bool {
     short() || since.elapsed() >= KEPT
 }
 
+#[cfg(test)]
+static HEAP_PRIORITIES: Mutex<BTreeMap<usize, (D3D12_RESIDENCY_PRIORITY, u64)>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn clear_priorities() {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+#[cfg(test)]
+pub(super) fn heap_priority(heap: &ID3D12Heap) -> Option<(D3D12_RESIDENCY_PRIORITY, u64)> {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).get(&(heap.as_raw() as usize)).copied()
+}
+
 /// When the card's memory is short, ask Windows to put away the textures of the files first. The textures drawn to and the heaps of the space come
 /// above ordinary textures, and the fields above them all. A placed texture counts with its heap.
 pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D12_RESIDENCY_PRIORITY) {
@@ -93,6 +106,25 @@ pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D1
     #[cfg(test)]
     if _set.is_ok() {
         PRIORITIES.with_borrow_mut(|all| all.push(how));
+        let mut by_heap = HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = memory.as_raw() as usize;
+        let count = by_heap.get(&key).map_or(0, |&(_, n)| n) + 1;
+        by_heap.insert(key, (how, count));
+    }
+}
+
+/// Active card memory kept above ordinary file textures (`HIGH`), or above render targets too (`MAXIMUM` when `above` holds).
+pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
+    let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, how);
+    }
+}
+
+/// An empty heap kept only in reserve yields to live textures and active heaps when local memory is short.
+pub(super) fn idle(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, D3D12_RESIDENCY_PRIORITY_LOW);
     }
 }
 
