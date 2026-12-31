@@ -35,6 +35,8 @@ struct Batches<C, R> {
     sent: VecDeque<Sent<C, R>>,
     /// The completed prefix keeps its commands for reuse, but no longer owns any buffers.
     ready: usize,
+    /// If Signal fails after execution, no fence value can retire this batch.
+    unsignaled: Option<Sent<C, R>>,
 }
 
 fn completed(value: u64) -> Result<u64, String> {
@@ -46,7 +48,43 @@ fn completed(value: u64) -> Result<u64, String> {
 }
 
 impl<C, R> Batches<C, R> {
-    fn visit(&mut self, done: u64, fresh: bool) -> Result<Option<C>, String> {
+    fn check_signal(&self) -> Result<(), String> {
+        if self.unsignaled.is_some() {
+            return Err("a previous mirrored upload could not signal its fence".into());
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        batch: Sent<C, R>,
+        execute: impl FnOnce(),
+        mut signal: impl FnMut() -> Result<(), String>,
+        removed: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
+        self.check_signal()?;
+        self.unsignaled = Some(batch);
+        execute();
+        if let Err(error) = signal() {
+            if removed() {
+                return Err(error);
+            }
+            // One more signal on the same queue still covers the copies. Never execute them twice.
+            signal()?;
+        }
+        self.sent.push_back(self.unsignaled.take().unwrap());
+        Ok(())
+    }
+
+    fn shutdown(&mut self, removed: impl FnOnce() -> bool) {
+        // The device can outlive Twins. Without a signal or proof of device loss, keep this one batch for the process lifetime.
+        if self.unsignaled.is_some() && !removed() {
+            std::mem::forget(self.unsignaled.take());
+        }
+    }
+
+    fn visit(&mut self, done: u64, fresh: bool, short: bool) -> Result<Option<C>, String> {
+        self.check_signal()?;
         let done = completed(done)?;
         while let Some(batch) = self.sent.get_mut(self.ready) {
             if batch.value > done {
@@ -55,11 +93,41 @@ impl<C, R> Batches<C, R> {
             batch.of.clear();
             self.ready += 1;
         }
+        // Keep one spare pair under pressure, plus the one this visit will use.
+        let keep = 1 + usize::from(fresh);
+        if short && self.ready > keep {
+            self.sent.drain(..self.ready - keep);
+            self.ready = keep;
+        }
         if fresh && self.ready != 0 {
             self.ready -= 1;
             return Ok(self.sent.pop_front().map(|batch| batch.commands));
         }
         Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct Writes {
+    ranges: Vec<(usize, usize)>,
+    stopped: bool,
+}
+
+impl Writes {
+    fn record(&mut self, cpu: usize, len: usize) {
+        if self.stopped {
+            return;
+        }
+        match self.ranges.last_mut() {
+            Some(last) if last.1 == cpu => last.1 += len,
+            _ => self.ranges.push((cpu, cpu + len)),
+        }
+    }
+
+    fn stop(&mut self) {
+        // Under the writers' lock, discard even the writes that raced the failed signal.
+        self.stopped = true;
+        self.ranges = Vec::new();
     }
 }
 
@@ -70,7 +138,7 @@ pub(super) struct Twins {
     /// By where the processor finds the ordinary memory.
     all: Mutex<BTreeMap<usize, Twin>>,
     /// Bytes written since the last lists: the first one's place and the one behind the last.
-    fresh: Mutex<Vec<(usize, usize)>>,
+    fresh: Mutex<Writes>,
     /// (One batch after the other, and the fence's values go up.)
     batches: Mutex<Batches<(ID3D12CommandAllocator, ID3D12GraphicsCommandList), ID3D12Resource>>,
     told: AtomicU64,
@@ -133,7 +201,7 @@ impl Twins {
             fence,
             all: Mutex::default(),
             fresh: Mutex::default(),
-            batches: Mutex::new(Batches { sent: VecDeque::new(), ready: 0 }),
+            batches: Mutex::new(Batches { sent: VecDeque::new(), ready: 0, unsignaled: None }),
             told: none(),
             copies: none(),
             bytes: none(),
@@ -159,7 +227,7 @@ impl Twins {
         };
         let Some(old) = old else { return };
         // Address reuse must not transfer the old heap's unsent writes to the new one.
-        discard(&mut lock(&self.fresh), cpu, cpu + old.len);
+        discard(&mut lock(&self.fresh).ranges, cpu, cpu + old.len);
     }
 
     /// The processor wrote some bytes of a twin, all in one.
@@ -167,19 +235,15 @@ impl Twins {
         if len == 0 {
             return;
         }
-        let mut fresh = lock(&self.fresh);
-        match fresh.last_mut() {
-            Some(last) if last.1 == cpu => last.1 += len,
-            _ => fresh.push((cpu, cpu + len)),
-        }
+        lock(&self.fresh).record(cpu, len);
     }
 
     /// Sends the copies of all that was written so far and returns the observed fence value.
     fn tell(&self) -> Result<u64, String> {
         let mut batches = lock(&self.batches);
-        let fresh = !lock(&self.fresh).is_empty();
+        let fresh = !lock(&self.fresh).ranges.is_empty();
         let done = self.done();
-        let old = batches.visit(done, fresh)?;
+        let old = batches.visit(done, fresh, super::card::short())?;
         if !fresh {
             return Ok(done);
         }
@@ -204,7 +268,7 @@ impl Twins {
         {
             // Take the writes and find their buffers under the same lock as replacement.
             let all = lock(&self.all);
-            let fresh = std::mem::take(&mut *lock(&self.fresh));
+            let fresh = std::mem::take(&mut lock(&self.fresh).ranges);
             for (mut from, to) in joined(fresh) {
                 // (Two twins may lie side by side for the processor.)
                 while from < to {
@@ -228,13 +292,17 @@ impl Twins {
             }
         }
         let value = self.told.load(Relaxed) + 1;
-        // SAFETY: a closed list of ours on our queue.
-        unsafe {
-            list.Close().map_err(err("the copies' list"))?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("the copies' list"))?)]);
-            self.queue.Signal(&self.fence, value).map_err(err("the copies' signal"))?;
-        }
-        batches.sent.push_back(Sent { value, commands: (allocator, list), of });
+        // SAFETY: we have finished recording the copies.
+        unsafe { list.Close() }.map_err(err("the copies' list"))?;
+        let lists = [Some(list.cast().map_err(err("the copies' list"))?)];
+        batches.submit(
+            Sent { value, commands: (allocator, list), of },
+            // SAFETY: a closed list of ours on our queue. The batch already owns everything it uses.
+            || unsafe { self.queue.ExecuteCommandLists(&lists) },
+            // SAFETY: the same queue, fence and value on both attempts, serialized by the batches lock.
+            || unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the copies' signal")),
+            || self.removed(),
+        ).inspect_err(|_| lock(&self.fresh).stop())?;
         self.told.store(value, Release);
         self.copies.fetch_add(copies, Relaxed);
         self.bytes.fetch_add(bytes, Relaxed);
@@ -245,6 +313,11 @@ impl Twins {
     fn done(&self) -> u64 {
         // SAFETY: a plain query.
         unsafe { self.fence.GetCompletedValue() }
+    }
+
+    fn removed(&self) -> bool {
+        // SAFETY: querying the device that owns the copy queue.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     /// Lists sent to `queue` from now on find everything that was written before.
@@ -283,6 +356,8 @@ impl Twins {
 
 impl Drop for Twins {
     fn drop(&mut self) {
+        // Only successfully signaled values are ever published to settle.
+        lock(&self.batches).shutdown(|| self.removed());
         self.settle();
     }
 }
@@ -307,44 +382,143 @@ mod tests {
         let (left, right, upload) = (Rc::new(()), Rc::new(()), Rc::new(()));
         let owners = [&left, &right, &upload].map(Rc::downgrade);
         let batch = Sent { value: 7, commands: 1, of: vec![left, upload.clone(), right, upload] };
-        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0, unsignaled: None };
         for done in [0, 6, 6] {
-            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(batches.visit(done, false, false).unwrap(), None);
             assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [1, 1, 2]);
         }
         for done in [7, 7, 8] {
-            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(batches.visit(done, false, false).unwrap(), None);
             assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [0, 0, 0]);
         }
-        assert_eq!(batches.visit(8, true).unwrap(), Some(1));
-        assert_eq!(batches.visit(8, true).unwrap(), None);
+        assert_eq!(batches.visit(8, true, false).unwrap(), Some(1));
+        assert_eq!(batches.visit(8, true, false).unwrap(), None);
     }
 
     #[test]
     fn intervening_batch_keeps_its_own_references_after_prefix_retirement() {
         let shared = Rc::new(());
         let first = Sent { value: 1, commands: 10, of: vec![shared.clone()] };
-        let mut batches = Batches { sent: VecDeque::from([first]), ready: 0 };
-        assert_eq!(batches.visit(0, true).unwrap(), None);
+        let mut batches = Batches { sent: VecDeque::from([first]), ready: 0, unsignaled: None };
+        assert_eq!(batches.visit(0, true, false).unwrap(), None);
         batches.sent.push_back(Sent { value: 2, commands: 20, of: vec![shared.clone()] });
-        assert_eq!(batches.visit(1, false).unwrap(), None);
+        assert_eq!(batches.visit(1, false, false).unwrap(), None);
         assert_eq!(Rc::strong_count(&shared), 2);
-        assert_eq!(batches.visit(1, true).unwrap(), Some(10));
+        assert_eq!(batches.visit(1, true, false).unwrap(), Some(10));
         batches.sent.push_back(Sent { value: 3, commands: 10, of: vec![shared.clone()] });
-        assert_eq!(batches.visit(1, true).unwrap(), None);
+        assert_eq!(batches.visit(1, true, false).unwrap(), None);
         assert_eq!(Rc::strong_count(&shared), 3);
-        assert_eq!(batches.visit(3, false).unwrap(), None);
+        assert_eq!(batches.visit(3, false, false).unwrap(), None);
         assert_eq!(Rc::strong_count(&shared), 1);
-        assert_eq!(batches.visit(3, true).unwrap(), Some(20));
-        assert_eq!(batches.visit(3, true).unwrap(), Some(10));
+        assert_eq!(batches.visit(3, true, false).unwrap(), Some(20));
+        assert_eq!(batches.visit(3, true, false).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn stopping_writes_discards_racing_ranges_and_rejects_later_writes() {
+        let fresh = Mutex::new(Writes::default());
+        lock(&fresh).record(0, 4);
+        lock(&fresh).record(4, 4);
+        assert_eq!(lock(&fresh).ranges, [(0, 8)]);
+        lock(&fresh).stop();
+        for i in 0..4096 {
+            lock(&fresh).record(i * 8, 4);
+        }
+        assert_eq!(lock(&fresh).ranges.capacity(), 0);
+    }
+
+    #[test]
+    fn transient_signal_failure_retries_only_the_signal_then_waits_for_completion() {
+        let mut batches = Batches { sent: VecDeque::new(), ready: 0, unsignaled: None };
+        let batch = Sent { value: 7, commands: 10, of: vec![42] };
+        let mut executions = 0;
+        let mut results = [Err("signal failed".into()), Ok(())].into_iter();
+        batches.submit(batch, || executions += 1, || results.next().unwrap(), || false).unwrap();
+        assert_eq!(executions, 1);
+        assert_eq!(results.len(), 0);
+        assert_eq!(batches.visit(6, true, false).unwrap(), None);
+        assert_eq!(batches.sent[0].of, [42]);
+        assert_eq!(batches.visit(7, true, false).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn failed_signal_pins_commands_and_buffers_and_blocks_another_submission() {
+        let [allocator, list, card, upload] = std::array::from_fn(|_| Rc::new(()));
+        let owners = [&allocator, &list, &card, &upload].map(Rc::downgrade);
+        let batch = Sent { value: 2, commands: (allocator, list), of: vec![card, upload] };
+        let spare = || Sent { value: 1, commands: (Rc::new(()), Rc::new(())), of: vec![] };
+        let mut batches = Batches { sent: VecDeque::from([spare()]), ready: 1, unsignaled: None };
+        let mut signals = 0;
+        let failed = || {
+            signals += 1;
+            Err("signal failed".into())
+        };
+        assert_eq!(batches.submit(batch, || {}, failed, || false).unwrap_err(), "signal failed");
+        assert_eq!(signals, 2);
+        for done in [1, 2, u64::MAX] {
+            for fresh in [false, true] {
+                assert!(batches.visit(done, fresh, true).is_err());
+            }
+        }
+        assert!(batches.submit(spare(), || panic!("submitted after a failed signal"), || Ok(()), || false).is_err());
+        assert_eq!(batches.sent.len(), 1);
+        assert_eq!(batches.ready, 1);
+        assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [1; 4]);
+        batches.shutdown(|| true);
+        drop(batches);
+        assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [0; 4]);
+    }
+
+    #[test]
+    fn dropping_an_unsignaled_batch_requires_device_loss() {
+        struct Command<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Command<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        for removed in [false, true] {
+            let dropped = std::cell::Cell::new(false);
+            let mut batches = Batches { sent: VecDeque::new(), ready: 0, unsignaled: None };
+            let batch = Sent { value: 1, commands: Command(&dropped), of: Vec::<()>::new() };
+            let mut signals = 0;
+            let failed = || {
+                signals += 1;
+                Err("signal failed".into())
+            };
+            assert!(batches.submit(batch, || {}, failed, || removed).is_err());
+            assert_eq!(signals, if removed { 1 } else { 2 });
+            batches.shutdown(|| removed);
+            drop(batches);
+            assert_eq!(dropped.get(), removed);
+        }
+    }
+
+    #[test]
+    fn pressure_trims_only_completed_spares_even_when_idle() {
+        for fresh in [false, true] {
+            let mut batches = Batches { sent: VecDeque::new(), ready: 0, unsignaled: None };
+            for value in 1..=5 {
+                batches.submit(Sent { value, commands: value, of: vec![value] }, || {}, || Ok(()), || false).unwrap();
+            }
+            assert_eq!(batches.visit(4, false, false).unwrap(), None);
+            assert_eq!(batches.ready, 4);
+            assert_eq!(batches.visit(4, fresh, true).unwrap(), fresh.then_some(3));
+            assert_eq!(batches.ready, 1);
+            assert_eq!(batches.sent.len(), 2);
+            assert_eq!(batches.sent[1].of, [5]);
+            assert_eq!(batches.visit(4, true, true).unwrap(), Some(4));
+            assert_eq!(batches.visit(4, true, true).unwrap(), None);
+            assert_eq!(batches.visit(5, true, true).unwrap(), Some(5));
+        }
     }
 
     #[test]
     fn device_removal_neither_retires_buffers_nor_reuses_commands() {
         let batch = Sent { value: 1, commands: 10, of: vec![42] };
-        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0, unsignaled: None };
         for fresh in [false, true] {
-            assert!(batches.visit(u64::MAX, fresh).is_err());
+            assert!(batches.visit(u64::MAX, fresh, false).is_err());
             assert_eq!(batches.sent[0].of, [42]);
             assert_eq!(batches.ready, 0);
         }
@@ -395,10 +569,10 @@ mod tests {
             twins.written(at + offset, len);
         }
         twins.gone(at + 16);
-        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 8, at + 16), (at + 32, at + 40)]);
+        assert_eq!(joined(lock(&twins.fresh).ranges.clone()), [(at + 8, at + 16), (at + 32, at + 40)]);
         let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
         twins.add(at, card, own, 0, 16);
-        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 32, at + 40)]);
+        assert_eq!(joined(lock(&twins.fresh).ranges.clone()), [(at + 32, at + 40)]);
     }
 
     #[test]
