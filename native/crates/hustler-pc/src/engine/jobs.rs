@@ -153,11 +153,13 @@ struct Frames {
     took: [AtomicU32; 2048],
     micros: AtomicU64,
     jobs: AtomicU64,
+    /// What all of the program's threads ran meanwhile, in microseconds.
+    ran: AtomicU64,
 }
 
 impl Frames {
     const fn new() -> Frames {
-        Frames { took: [const { AtomicU32::new(0) }; 2048], micros: AtomicU64::new(0), jobs: AtomicU64::new(0) }
+        Frames { took: [const { AtomicU32::new(0) }; 2048], micros: AtomicU64::new(0), jobs: AtomicU64::new(0), ran: AtomicU64::new(0) }
     }
 
     fn one(&self, took: Duration) {
@@ -183,6 +185,21 @@ impl Frames {
 }
 
 static FRAMES: [Frames; MOST + 1] = [const { Frames::new() }; MOST + 1];
+
+/// What the program's threads have run so far, in microseconds.
+fn ran() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut times = [FILETIME::default(); 4];
+    let [born, gone, kernel, user] = &mut times;
+    // SAFETY: four places of our own.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), born, gone, kernel, user) } == 0 {
+        return 0;
+    }
+    times[2..].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10).sum()
+}
+/// ... and what of it is in a turn already.
+static RAN: AtomicU64 = AtomicU64::new(0);
 
 struct State {
     looks: Vec<Look>,
@@ -234,6 +251,8 @@ impl State {
 
     /// Puts the jobs since the last time down to the turn that is on.
     fn settle(&self, since: &mut (Instant, Vec<u32>)) {
+        let all = ran();
+        FRAMES[self.now.load(Relaxed)].ran.fetch_add(all.saturating_sub(RAN.swap(all, Relaxed)), Relaxed);
         let now = self.taken();
         if now.len() == since.1.len() {
             let jobs: u64 = now.iter().zip(&since.1).map(|(now, then)| u64::from(now.wrapping_sub(*then))).sum();
@@ -268,7 +287,7 @@ impl State {
         (frames > 0 && of(What::Slept) + of(What::Found) > 0).then(|| {
             format!(
                 "jobs: {} look on for {} us: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
-                 the call; {:.0} calls of {:.1} us, {:.2} ms",
+                 the call; {:.0} calls of {:.1} us, {:.2} ms; {:.1} ms of all processors",
                 if look.at_once >= ALL { "all".to_string() } else { look.at_once.to_string() },
                 look.micros,
                 if turn == LOADING {
@@ -286,6 +305,7 @@ impl State {
                 each(of(What::Woke)),
                 micros(of(What::Waking), of(What::Woke)),
                 micros(of(What::Waking), 1000 * frames),
+                f.ran.load(Relaxed) as f64 / 1000.0 / frames as f64,
             )
         })
     }

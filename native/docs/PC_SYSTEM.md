@@ -119,7 +119,7 @@ once, and whoever has a new one wakes it. On a PC both together cost as much as 
 the one the frame waits for. So a worker looks on for 30 microseconds before it sleeps, and counts as awake meanwhile, so that nobody wakes another one for
 what it will find. In a drive through the city 1,069 jobs a frame were found so, and the times asleep went from about 1,350 to 283.
 `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0` leaves it as the engine has it; several with commas between them take
-turns of ten seconds, and the log tells them apart.
+turns of ten seconds, and the log tells them apart, also by what the game's threads ran on all processors in a frame.
 
 ### The longest recording job first
 
