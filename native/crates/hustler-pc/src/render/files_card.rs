@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse the newest matching file texture without scanning its queue.
 // VODKA Continued, 2026-12-26. Drain spare textures in arrival order under memory pressure.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -158,8 +159,20 @@ impl Spares {
 
     /// The last that came of a kind, if its place is `good`.
     fn take(&mut self, like: &Like, good: impl FnOnce(&Place) -> bool) -> Option<(ID3D12Resource, Place)> {
-        let number = self.all.get(like)?.back()?.0;
-        good(&self.came.get(&number)?.1).then(|| self.remove(number)).flatten()
+        let queue = self.all.get_mut(like)?;
+        let number = queue.back()?.0;
+        let std::collections::btree_map::Entry::Occupied(entry) = self.came.entry(number) else { return None };
+        if !good(&entry.get().1) {
+            return None;
+        }
+        // Only this spare can be reused. Leave both indexes intact until its heap is accepted.
+        let (_, resource) = queue.pop_back()?;
+        let (_, place, _) = entry.remove();
+        self.bytes -= place.bytes;
+        if queue.is_empty() {
+            self.all.remove(like);
+        }
+        Some((resource, place))
     }
 
     /// The oldest, if there are more than there may be.
@@ -1494,8 +1507,16 @@ mod tests {
         let (b, second) = make(128);
         let (c, third) = make(64);
         let (d, fourth) = make(64);
+        let like = d.like();
         drop((a, b, c, d));
         Worker::default().turn(&card, &mut |_| ());
+        {
+            let mut spares = lock(&card.spares);
+            let bytes = spares.bytes;
+            // Rejecting the newest must not take an older match or lose the rejected one.
+            assert!(spares.take(&like, |p| *p != fourth.1).is_none());
+            assert_eq!((spares.bytes, spares.came.len(), spares.all[&like].len()), (bytes, 4, 3));
+        }
         let (live, reused) = make(64);
         assert_eq!(reused, fourth);
         let gone = lock(&card.spares).drain();
