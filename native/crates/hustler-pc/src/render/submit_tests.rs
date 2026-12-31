@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
@@ -379,6 +380,46 @@ fn it_is_known_when_all_lists_of_a_time_are_through() {
     b.s.waste(open);
     assert!(b.s.through(Instant::now()));
     b.quiet();
+}
+
+#[test]
+fn only_an_unconsumed_fence_notification_survives_a_poll() {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+
+    let mut pending = None;
+    let mut arms = Vec::new();
+    let mut step = |done: [u64; QUEUES], success, late, limit, result| {
+        wait_for_queues(
+            &mut pending,
+            done,
+            |next| {
+                arms.push(next);
+                success
+            },
+            || late,
+            |ms| {
+                assert_eq!(ms, limit);
+                result
+            },
+        );
+        arms.len()
+    };
+    let a = [0; QUEUES];
+    let mut b = a;
+    b[QUEUES - 1] = 17;
+    for _ in 0..64 {
+        assert_eq!(step(a, true, true, LOOK, WAIT_TIMEOUT), 1);
+    }
+    // A different queue advanced just after the timeout. A late word then clears while this watch remains armed.
+    assert_eq!(step(b, true, true, LOOK, WAIT_TIMEOUT), 2);
+    assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 2);
+    // A wake can come from a new late word even if no queue advanced.
+    assert_eq!(step(b, true, true, LOOK, WAIT_OBJECT_0), 3);
+    assert_eq!(step(b, false, false, LOOK, WAIT_TIMEOUT), 4);
+    assert_eq!(step(b, true, true, LOOK, WAIT_FAILED), 5);
+    assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 6);
+    assert_eq!(arms[0], [1; QUEUES]);
+    assert!(arms[1..].iter().all(|&next| next == b.map(|n| n + 1)));
 }
 
 /// With the thread that follows them.

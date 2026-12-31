@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
 //! Our lists on the card's queues, in the engine's order (`docs/PC_RENDER.md`, "Submission").
 //!
 //! The engine takes lists, closes them, publishes them in batches, and a thread of its own gives those to its queues. It still does, but the
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ord
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
@@ -217,6 +218,27 @@ pub(crate) struct Submission {
     pub(crate) counts: Counts,
 }
 
+/// A late word can take several polls while the five queues stand still. A timeout does not
+/// consume the auto-reset event, and this worker is its only waiter. Keep the registration
+/// only in that case. On any wake (including a new late word) or error, arm it afresh.
+fn wait_for_queues(
+    pending: &mut Option<[u64; QUEUES]>,
+    done: [u64; QUEUES],
+    arm: impl FnOnce([u64; QUEUES]) -> bool,
+    late: impl FnOnce() -> bool,
+    wait: impl FnOnce(u32) -> WAIT_EVENT,
+) {
+    let reuse = pending.as_ref() == Some(&done);
+    let armed = reuse || arm(done.map(|d| d + 1));
+    let limit = if armed && !late() { INFINITE } else { LOOK };
+    let result = wait(limit);
+    if result != WAIT_TIMEOUT || !armed {
+        *pending = None;
+    } else if !reuse {
+        *pending = Some(done);
+    }
+}
+
 impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
     pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
@@ -383,30 +405,37 @@ impl Submission {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let mut pending = None;
         let mut gone = false;
         loop {
             let done = self.land();
             if done.contains(&u64::MAX) {
+                pending = None;
                 if !std::mem::replace(&mut gone, true) {
                     tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back");
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let next = done.map(|d| d + 1);
-            // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
-            let asked = unsafe {
-                self.device.SetEventOnMultipleFenceCompletion(
-                    fences.as_ptr(),
-                    next.as_ptr(),
-                    QUEUES as u32,
-                    D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
-                    self.signals.wake.0,
-                )
-            };
-            let limit = if asked.is_err() || self.signals.any_late() { LOOK } else { INFINITE };
-            // SAFETY: as above.
-            unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
+            wait_for_queues(
+                &mut pending,
+                done,
+                // SAFETY: one target per fence. The fences and the event live as long as self.
+                |next| unsafe {
+                    self.device
+                        .SetEventOnMultipleFenceCompletion(
+                            fences.as_ptr(),
+                            next.as_ptr(),
+                            QUEUES as u32,
+                            D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
+                            self.signals.wake.0,
+                        )
+                        .is_ok()
+                },
+                || self.signals.any_late(),
+                // SAFETY: this worker's event, as above.
+                |limit| unsafe { WaitForSingleObject(self.signals.wake.0, limit) },
+            );
         }
     }
 
