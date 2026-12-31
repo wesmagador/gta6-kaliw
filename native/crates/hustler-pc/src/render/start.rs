@@ -29,6 +29,7 @@ use super::programs::Programs;
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
+use super::soon;
 use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;
@@ -156,6 +157,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let (met, folder) = (met.clone(), folder.clone());
             thread("pc-collects".into(), Box::new(move || collect::until_all_is_named(&met, &folder)))?;
         }
+        let met = met.clone();
         thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
     }
     {
@@ -184,6 +186,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
+    }
+    if soon::on() && !collect::only_collects() {
+        if soon::in_call() {
+            tracing::info!("PC renderer: the engine's call that creates a pipeline during play lasts until it is compiled (LARP_PC_PIPELINES_IN_CALL)");
+            let r = r.clone();
+            let _ = met.in_call.set(Box::new(move |words| r.programs.soon_and_wait(words)));
+        }
+        let r = r.clone();
+        thread("pc-soon".into(), Box::new(move || loop {
+            met.soon.next().iter().for_each(|words| drop(r.programs.soon(words)));
+        }))?;
     }
     {
         let (r, own) = (r.clone(), prepare::own_list(places));

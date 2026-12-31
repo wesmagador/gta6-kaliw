@@ -13,7 +13,7 @@ use super::ahead::{Drawn, Wanted};
 use super::{collect, created};
 use super::desc::Pipeline;
 use super::fast::Map;
-use super::pipelines::{Made, Pipelines};
+use super::pipelines::{LONG, Made, Pipelines};
 use super::slow::{self, On};
 use crate::system::window;
 
@@ -105,6 +105,9 @@ pub(crate) struct Counts {
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
+    /// Asked for when the engine created them during play, and those of them a draw had to wait for all the same.
+    soon: AtomicU64,
+    soon_late: AtomicU64,
 }
 
 impl Program {
@@ -132,6 +135,18 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    }
+
+    /// The engine created an object with these words during play: its pipeline is made at once, before a draw waits for it.
+    pub(crate) fn soon(&self, words: &[u8]) -> Option<Arc<Made>> {
+        let of = created::pipeline(words).ok()?;
+        self.counts.soon.fetch_add(1, Relaxed);
+        Some(self.pipelines.soon(&of, false))
+    }
+
+    /// The same, and it is there afterwards, or as long as a draw would have waited is over.
+    pub(crate) fn soon_and_wait(&self, words: &[u8]) {
+        self.soon(words).iter().for_each(|made| _ = made.wait(self.wait));
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -209,6 +224,14 @@ impl Programs {
         let there = self.comes(made);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
+        if let Some(asked) = made.asked_soon() {
+            self.counts.soon_late.fetch_add(1, Relaxed);
+            if began.elapsed() >= LONG {
+                let (before, waited) = (began.saturating_duration_since(asked), began.elapsed());
+                let [before, waited] = [before, waited].map(|t| t.as_secs_f64() * 1000.0);
+                tracing::info!("PC renderer: {}: created during play {before:.0} ms before its first draw, which waited {waited:.0} ms more", p.names());
+            }
+        }
         if !there {
             self.counts.late.fetch_add(1, Relaxed);
         }
@@ -253,7 +276,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again and {} of those wanted once more ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} created during play and made at once, {} draws waited for one of them; {} root signatures; {}; {} drawn with so far, in all runs",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -269,6 +292,8 @@ impl Programs {
             n(&c.late),
             n(&c.without),
             n(&c.waited_us) / 1000,
+            n(&c.soon),
+            n(&c.soon_late),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)

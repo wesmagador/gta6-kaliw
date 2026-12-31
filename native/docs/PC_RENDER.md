@@ -450,6 +450,11 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   (and the second kind with the quad mask besides). Of 231 this PC had met during play in all sessions so far, 117 were such forms. The first start with this
   finds them missing and takes some minutes, once. `LARP_PC_PIPELINES_KIN=0` leaves them out.
 
+  **What is created during play is made at once** (`soon.rs`). The engine leaves draws out until its own thread has created the object, and that call takes no
+  time here; then the draws came, and each stood still for its own pipeline, one behind the other. Now a pipeline created while the engine does not load (64 in a second at
+  the most) goes to the threads that make them when it is created: before what is made ahead, up to six at a time, below the game's threads until a draw waits for it.
+  So several take as long as the longest. The log says for each that still held a draw up how long before the draw it was created. `LARP_PC_PIPELINES_SOON=0`: as before.
+
   Making only what is likely to be drawn with is no way out: of 368 pipelines that a drive through the city met for the first time, 120 stood among the
   first 16,000 of that order and 139 among the first 64,000.
 
@@ -658,6 +663,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PC_PIPELINES_KIN=0` | the forms the engine is known to make only during play are not compiled before it (`kin.rs`) |
+| `LARP_PC_PIPELINES_SOON=0` | a pipeline the engine creates during play is made when a draw wants it, not when it is created (`soon.rs`) |
+| `LARP_PC_PIPELINES_IN_CALL=1` | to try: the engine's call that creates one during play lasts until it is compiled, so the engine leaves its draws out meanwhile and nothing stands still. What it draws once and keeps might be missing |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |

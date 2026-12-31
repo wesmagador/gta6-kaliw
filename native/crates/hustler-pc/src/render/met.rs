@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -17,6 +17,7 @@ use super::ahead::name_of;
 use super::compiled::Name;
 use super::created;
 use super::pack::Pack;
+use super::soon::Soon;
 
 /// This PC's own list, and the programs: behind a tag of eight bytes each one behind its length.
 pub(super) const PIPELINES: &str = "created.bin";
@@ -38,17 +39,35 @@ pub(super) struct Met {
     /// So many of them are looked through, and written down if they were new.
     looked: AtomicU64,
     unheard: AtomicU64,
+    /// Those created during play.
+    pub(super) soon: Soon,
+    /// What the engine's call does with one of those before it returns ([`super::soon::in_call`]).
+    pub(super) in_call: OnceLock<Box<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 impl Met {
     pub(super) fn new(pack: Arc<Pack>) -> Met {
-        Met { pack, new: Mutex::default(), without: Mutex::default(), created: AtomicU64::new(0), looked: AtomicU64::new(0), unheard: AtomicU64::new(0) }
+        Met {
+            pack,
+            new: Mutex::default(),
+            without: Mutex::default(),
+            created: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
+            unheard: AtomicU64::new(0),
+            soon: Soon::default(),
+            in_call: OnceLock::new(),
+        }
     }
 
     /// The engine created a pipeline. `words`: as it is written down ([`created`]).
     pub(super) fn pipeline(&self, words: &Arc<[u8]>) {
         self.created.fetch_add(1, Relaxed);
         self.new.lock().unwrap_or_else(PoisonError::into_inner).push(words.clone());
+        if self.soon.created(words)
+            && let Some(does) = self.in_call.get()
+        {
+            does(words);
+        }
     }
 
     /// One with this program.
