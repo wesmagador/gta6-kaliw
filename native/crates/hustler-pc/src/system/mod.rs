@@ -2,6 +2,7 @@
 mod absent;
 mod achievements;
 mod alone;
+pub(crate) mod busy;
 pub mod census;
 mod ending;
 mod files;

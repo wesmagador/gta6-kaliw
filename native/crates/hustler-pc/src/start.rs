@@ -212,6 +212,8 @@ fn set_up() -> Result<Option<usize>, String> {
         hustler_input::install(base, host)?;
     }
     let libraries = system::libraries();
+    // (Only with `LARP_PC_BUSY`.)
+    system::busy::begin(base);
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
     system::census::install(&programs)?;

@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - Where the processors' time goes
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- `LARP_PC_BUSY=1` in `kaliw.env`: the log says every half minute, and every five seconds in the first minute, in which functions the native renderer's process was found at work, by thread and by module. It is off without the switch, and it changes nothing of the title.
+
 ## GTAKaliw - The DualSense in a server's pages
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

@@ -121,6 +121,9 @@ what it will find. In a drive through the city 1,069 jobs a frame were found so,
 `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0` leaves it as the engine has it; several with commas between them take
 turns of ten seconds, and the log tells them apart, also by what the game's threads ran on all processors in a frame.
 
+`LARP_PC_BUSY=1` has a thread look some fifty times in a second where the program's busy threads are (`system/busy.rs`); the log names the functions
+they were found in the most. To be looked at a thread is held for some microseconds.
+
 ### The longest recording job first
 
 The render thread cuts a frame's draws and dispatches into some fifty jobs and queues them in a ring, in the frame's order; the recording threads take the
