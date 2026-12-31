@@ -63,6 +63,34 @@ struct Build {
     size: Option<(u64, usize)>,
 }
 
+impl Batch {
+    /// Instances can reference any bottom-level structure. Finish the
+    /// preceding level before reading it or rebuilding what it reads.
+    fn conflicts(&self, to: u64, top: bool) -> bool {
+        self.builds.first().is_some_and(|b| (b.of.kind == TOP) != top) || self.builds.iter().any(|b| b.to == to)
+    }
+}
+
+#[test]
+fn dependent_levels_need_separate_batches() {
+    for top in [false, true] {
+        let mut batch = Batch::default();
+        assert!(!batch.conflicts(256, top));
+        batch.builds.push(Build {
+            to: 256,
+            of: Inputs::new(if top { TOP } else { 1 }, 0, 1, 0),
+            again: false,
+            instances: 0,
+            geometries: Vec::new(),
+            notes: 0,
+            size: None,
+        });
+        assert!(batch.conflicts(256, top));
+        assert!(!batch.conflicts(512, top));
+        assert!(batch.conflicts(512, !top));
+    }
+}
+
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
 fn split(va: u64) -> (u64, u32) {
     (va & !15, (va & 15) as u32)
@@ -298,7 +326,7 @@ impl Recorder {
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
-        unsafe { self.make_room(batch, needs, job.to) }?;
+        unsafe { self.make_room(batch, needs, job.to, top) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
@@ -416,9 +444,9 @@ impl Recorder {
     }
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
-    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64, top: bool) -> Result<(), String> {
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.builds.iter().any(|b| b.to == to) {
+        if full || batch.conflicts(to, top) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
         }
@@ -444,6 +472,7 @@ impl Recorder {
         if batch.builds.is_empty() {
             return;
         }
+        debug_assert!(batch.builds.iter().all(|b| b.of.kind == batch.builds[0].of.kind), "mixed build levels without a barrier");
         let r = self.shared();
         let list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());

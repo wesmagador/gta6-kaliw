@@ -114,16 +114,20 @@ impl Scene {
 
     /// Instances (an identity moved along x, its number, its structure) and a structure of them, bound to the program.
     fn top(&mut self, instances: &[(f32, u32, u64)]) {
+        let (record, to) = self.instance_record(instances);
+        // SAFETY: records of the test's.
+        unsafe { self.d.rec.build(&[record], &[to], &[]) };
+        self.show(to);
+    }
+
+    fn instance_record(&mut self, instances: &[(f32, u32, u64)]) -> (usize, u64) {
         for (i, &(x, number, of)) in instances.iter().enumerate() {
             let rows = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
             let mut words = rows.to_vec();
             words.extend([number | 0xff << 24, 0, of as u32, (of >> 32) as u32]);
             self.d.write(INSTANCES + 64 * i as u64, &words);
         }
-        let (record, to) = self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0);
-        // SAFETY: records of the test's.
-        unsafe { self.d.rec.build(&[record], &[to], &[]) };
-        self.show(to);
+        self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0)
     }
 
     /// The record of a view of a structure.
@@ -157,6 +161,27 @@ fn corners(x: f32, z: f32) -> [[f32; 3]; 3] {
 }
 fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
     Hit { far: z + 10.0, what, all, corners: corners(x, z) }
+}
+
+#[test]
+#[ignore = "requires a D3D12 ray tracing device and shader compiler"]
+fn mixed_builds_trace_the_latest_geometry() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let mut s = Scene::new().expect("ray tracing fixture");
+    let at = HIGH + 0x100;
+    let geometry = s.geometry([0, 6], [0, 3], 0, 0, at, 12);
+    let (bottom, bottom_at) = s.record(ALLOW_UPDATE | 4, &[geometry], 0);
+    let (top, top_at) = s.instance_record(&[(0.0, 7, bottom_at)]);
+    for (again, z) in [(0, 5.0), (1, 7.5)] {
+        s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        // SAFETY: the instance refers to the preceding geometry in this call.
+        unsafe { s.d.rec.build(&[bottom, top], &[bottom_at, top_at], &[again, 0]) };
+        s.show(top_at);
+        let hits = s.hits();
+        assert_eq!(hits[0], hit(70000, z, 1, 0.0));
+        assert_eq!(hits[1..], [MISS; 7]);
+    }
+    s.d.quiet();
 }
 
 #[test]
