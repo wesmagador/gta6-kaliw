@@ -91,6 +91,8 @@ fn spare() -> usize {
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
+/// The first of them has a size that divides by this.
+const ROUND: u64 = 512 << 10;
 /// Frames after which no list reads what was let go any more.
 const FRAMES: u64 = 6;
 /// In [`Part::shown_at`]: nobody needs the title's own memory there (any more).
@@ -1671,9 +1673,11 @@ impl Space {
         if (from..to).any(|g| b.places.contains_key(&g)) || self.arena.get().is_some() {
             return Err("something lies in the arena already".into());
         }
-        // (The tile both kinds share is of the second.)
-        let card = (read / GRANULE).min(tiles);
+        // (The tile both kinds share is of the second. What is over a round size is ordinary memory that the card reads in place: behind a heap of
+        // an odd size no other ever lies in a row, and the engine need not say when it is done with what the processor only writes.)
+        let card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
         let own = tiles - card;
+        let over = (read / GRANULE).min(tiles) - card;
         let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
         let cpu = heaps[0].1.cpu;
         let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
@@ -1691,15 +1695,19 @@ impl Space {
             }
         });
         let first = b.heaps.len() as u32;
+        // (One heap for all of it is ordinary memory, and what would be the card's lies in front.)
+        let (ordinary, before) = if heaps.len() == 2 { (first + 1, 0) } else { (first, card) };
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+        // (From which heap, for which tile on, from which of the heap's on, how many.)
+        let parts = [(first, 0, 0, card), (ordinary, card, before, over), (second, card + over, over, own - over)];
+        for (heap, tile, at, count) in parts.into_iter().filter(|(.., count)| *count != 0) {
+            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: at as u32, tiles: count as u32 });
             for t in 0..count {
-                b.places.insert(from + tile + t, (heap, t as u32));
-                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
+                b.places.insert(from + tile + t, (heap, (at + t) as u32));
+                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: (at + t) as u32, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
@@ -1858,6 +1866,7 @@ impl Space {
             if let Some(found) = found {
                 return Ok(found);
             }
+            tracing::warn!("PC renderer: no two heaps of {} and {} KiB lie in a row: the frames' data stays in ordinary memory, which is slower", card >> 10, own >> 10);
         }
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
     }
@@ -2639,6 +2648,24 @@ mod tests {
             assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
+        }
+        // The engine's pools can end on any granule. The card sees what is over a round size at once, like the rest in front.
+        for (len, read) in [((124 << 20) + GRANULE + (104 << 20), (124 << 20) + GRANULE), (228 << 20, (124 << 20) + 7 * GRANULE + 5000)] {
+            let space = Space::new(&gpu.device).expect("the space");
+            let cpu = space.arena(address, len, 40 << 17, read).expect("the arena");
+            assert_eq!(space.arena.get().map(|b| b.on_card), Some(124 << 20), "the two heaps do not lie in a row");
+            let (own, seam) = (cpu + (124 << 20) - BEFORE, address + (124 << 20) - BEFORE as u64);
+            // SAFETY: inside the arena's mapping.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, 200_000) };
+            // SAFETY: as above, and nobody writes there.
+            assert!(unsafe { space.written_back(own, 200_000) });
+            let (window, at) = space.place(seam).expect("a window");
+            assert!(gpu.read_buffer(window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(bytes[9..].as_ptr(), own as *mut u8, 200_000) };
+            let at_once = BEFORE + (read / GRANULE * GRANULE - (124 << 20)) as usize;
+            let now = gpu.read_buffer(window, at, at_once.min(200_000) as u64);
+            assert!(now == bytes[9..9 + now.len()], "the card waits for a word about what the processor only writes");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
