@@ -1677,7 +1677,8 @@ impl Space {
         // an odd size no other ever lies in a row, and the engine need not say when it is done with what the processor only writes.)
         let card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
         let own = tiles - card;
-        let over = (read / GRANULE).min(tiles) - card;
+        // (None where all of it is the card's, whose last tile need not be full.)
+        let over = if read >= len { 0 } else { read / GRANULE - card };
         let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
         let cpu = heaps[0].1.cpu;
         let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
@@ -2648,6 +2649,16 @@ mod tests {
             assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
+        }
+        // The same where the last tile is not full: all of it is the card's still.
+        for len in [GRANULE + 1, 3 * GRANULE - 8] {
+            let space = Space::new(&gpu.device).expect("the space");
+            let cpu = space.arena(address, len, 1 << 16, len).expect("the arena");
+            assert_eq!(space.arena.get().map(|b| b.on_card), Some(len.div_ceil(GRANULE) * GRANULE));
+            // SAFETY: inside the arena's mapping, which is of whole tiles.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), cpu as *mut u8, len as usize) };
+            let (window, at) = space.place(address).expect("a window");
+            assert!(gpu.read_buffer(window, at, len) == bytes[..len as usize], "the card read something else");
         }
         // The engine's pools can end on any granule. The card sees what is over a round size at once, like the rest in front.
         for (len, read) in [((124 << 20) + GRANULE + (104 << 20), (124 << 20) + GRANULE), (228 << 20, (124 << 20) + 7 * GRANULE + 5000)] {
