@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The card's side of the files' textures (`docs/PC_RENDER.md`, "The files' textures"): memory for them, the textures ([`Tex`]), room in which the
 //! processor lays their rows out ([`Card::lay`]), and the queue that copies those ([`Worker`]).
@@ -222,6 +223,8 @@ enum Stand {
 
 /// A texture of the files' on the card, with the levels from one on.
 pub(super) struct Tex {
+    /// The original file name, even if its handle has gone by the time the copy finishes.
+    pub(super) name: Option<super::files::Name>,
     me: Weak<Tex>,
     card: Arc<Card>,
     desc: D3D12_RESOURCE_DESC1,
@@ -244,6 +247,10 @@ pub(super) struct Tex {
 impl Tex {
     /// For the levels of `key` from `first` on. The card is asked for it when somebody needs it.
     pub(super) fn new(card: &Arc<Card>, key: &Key, layout: &Layout, first: u32) -> Arc<Tex> {
+        Self::with_name(card, key, layout, first, None)
+    }
+
+    pub(super) fn with_name(card: &Arc<Card>, key: &Key, layout: &Layout, first: u32, name: Option<super::files::Name>) -> Arc<Tex> {
         let l = &layout.desc;
         let held = first.min(l.mips - 1);
         let top = |n: u32| (n >> held).max(1);
@@ -266,6 +273,7 @@ impl Tex {
         };
         let finest = Rows::of(layout, base, 1).bytes();
         Arc::new_cyclic(|me| Tex {
+            name,
             me: me.clone(),
             card: card.clone(),
             desc,

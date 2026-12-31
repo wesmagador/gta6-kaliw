@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -221,7 +222,7 @@ impl Landed {
 
 /// What a texture is called in the game's files, and its first level: the same name is the same picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Name {
+pub(super) struct Name {
     path: u32,
     index: u32,
     first: u32,
@@ -283,9 +284,20 @@ impl Store {
         }
     }
 
-    /// There is nothing in this one, whoever has it: nobody finds it any more. (That happens too seldom to keep its name with it.)
-    fn forget(&mut self, tex: &Arc<Tex>) {
-        let Some((&name, s)) = self.named.iter().find(|(_, s)| Arc::ptr_eq(&s.tex, tex)) else { return };
+    /// A copy or allocation retry can finish after the last handle left. Its name may
+    /// already belong to a replacement. Charge only the original idle entry, once.
+    fn placed(&mut self, name: Name, tex: &Arc<Tex>) {
+        if let Some(s) = self.named.get_mut(&name)
+            && s.users == 0 && s.bytes == 0 && Arc::ptr_eq(&s.tex, tex)
+        {
+            s.bytes = tex.bytes();
+            self.kept_bytes += s.bytes;
+        }
+    }
+
+    /// A failed texture cannot serve a later request, even if its handle has gone.
+    fn forget(&mut self, name: Name, tex: &Arc<Tex>) {
+        let Some(s) = self.named.get(&name).filter(|s| Arc::ptr_eq(&s.tex, tex)) else { return };
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
@@ -746,7 +758,7 @@ impl Files {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
         let found = name.and_then(|n| store.find(n, &r.key));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::with_name(&self.card, &r.key, l, first, name)));
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -1136,8 +1148,10 @@ impl Files {
         self.odd("a texture that came to nothing", || format!("{handle:#x} from {} on", tex.held));
         let mut books = self.books();
         let Books { all, store, .. } = &mut *books;
+        if let Some(name) = tex.name {
+            store.forget(name, tex);
+        }
         let Some(r) = record(all, handle) else { return };
-        store.forget(tex);
         if r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex)) {
             r.latest = r.shown.clone();
             r.name = None;
@@ -1154,6 +1168,9 @@ impl Files {
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
+                if let Some(name) = tex.name {
+                    books.store.placed(name, tex);
+                }
                 // (Those that show something else by now are forgotten from time to time.)
                 let mut by = lock(&tex.by);
                 if by.len() >= 16 && by.len().is_power_of_two() {
