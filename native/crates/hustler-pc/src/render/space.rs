@@ -1,5 +1,6 @@
 // VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
+// VODKA Continued, 2026-12-27. Heaps tried for the arena and dropped are not counted any more, after Darner ee2db096 by dude-VIctory-lmao (GPL-3.0-or-later).
 // VODKA Continued, 2026-12-26. Take the smallest free short range directly after the tail fills.
 // VODKA Continued, 2026-12-26. Record each short alias owner for direct retirement.
 // VODKA Continued, 2026-12-26. Adapted from tikD1337, Darner #1237, GPL-3.0-or-later.
@@ -1751,13 +1752,18 @@ impl Space {
         }
         if card != 0 {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            let mut others = Vec::new();
+            let (mut others, mut found) = (Vec::new(), None);
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
                 let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+                    found = Some(vec![(card, a), (own, b)]);
+                    break;
                 }
                 others.push((a, b));
+            }
+            self.counts.heaps.fetch_sub(others.len() as u64 * (card + own), Relaxed);
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
@@ -2496,6 +2502,8 @@ mod tests {
             assert_eq!(space.known_bytes(at + 4, 32), Some((space.va(at + 4), 0)));
         }
         assert_eq!(space.known_bytes(address, 0), Some((space.va(address), address)));
+        // The arena, and the card's copy of what the processor reads too. (What was tried until two heaps lay in a row is gone.)
+        assert_eq!(space.counts.heaps.load(Relaxed), len + (116 << 17));
         for (at, n) in [(address - 1, 1), (address + len - 16, 17), (0, 64), (u64::MAX - 31, 64)] {
             assert_eq!(space.known_bytes(at, n), None);
         }
