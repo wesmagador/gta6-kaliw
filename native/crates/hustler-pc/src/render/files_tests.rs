@@ -4,7 +4,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Resource};
 
 use super::super::files_tiles::tests::{described, painted};
 use super::super::testgpu::Gpu;
@@ -182,6 +182,19 @@ fn a_large_release_keeps_all_its_slots() {
     assert!(sizes.eq([Leaving::BATCH, 1, Leaving::BATCH + 1]));
     let gone = leaving.due(FRAMES).unwrap().flatten();
     assert!(gone.eq((1..=2).flat_map(|turn| (0..=limit).map(move |slot| (slot, turn)))));
+}
+
+#[test]
+fn files_have_low_priority_once_per_heap() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let card = Card::new(&gpu.device).expect("a card");
+    let key = described(3, 256, 256, 1, 1, 28);
+    let layout = tiles::layout(&key).unwrap();
+    let textures = [(); 2].map(|_| Tex::new(&card, &key, &layout, 0));
+    assert!(textures.iter().all(|t| t.there().is_some()));
+    assert_eq!(super::super::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_LOW]);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
 #[test]

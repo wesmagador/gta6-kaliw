@@ -189,7 +189,7 @@ impl Field {
         // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
         let heap = heap.ok_or("no memory for a field")?;
-        card::stays(&self.device, &heap, true);
+        card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
         Ok(heap)
     }
 
@@ -318,6 +318,7 @@ mod tests {
         let a = f.take(100).unwrap();
         let b = f.take(TILE).unwrap();
         let c = f.take(BLOCK + 5).unwrap();
+        assert_eq!(card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM; 2]);
         assert_eq!((a, b, c), (0, 256, 256 + TILE), "one behind the other");
         assert_eq!(f.bytes(), (256 + TILE + BLOCK + 256, 2 * BLOCK));
         assert_eq!(f.end(), 256 + TILE + BLOCK + 256);

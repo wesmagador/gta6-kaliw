@@ -55,6 +55,12 @@ pub(super) fn pretended(room: u64) -> u64 {
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PRETEND_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PRIORITIES: std::cell::RefCell<Vec<D3D12_RESIDENCY_PRIORITY>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
@@ -62,6 +68,10 @@ pub(super) fn look() {
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
+    #[cfg(test)]
+    if PRETEND_SHORT.get() {
+        return true;
+    }
     IS_SHORT.load(Relaxed)
 }
 
@@ -74,13 +84,16 @@ pub(super) fn is_done_with(since: Instant) -> bool {
     short() || since.elapsed() >= KEPT
 }
 
-/// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
-/// in ordinary memory then, which the card reads fifty times slower, long after there is room again. By itself it holds textures that are drawn to
-/// above all the rest; what a frame cannot do without comes to them or above them (`above`), and the textures of the files are the first to go.
-pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
-    let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
-    // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
-    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
+/// When the card's memory is short, ask Windows to put away the textures of the files first. The textures drawn to and the heaps of the space come
+/// above ordinary textures, and the fields above them all. A placed texture counts with its heap.
+pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D12_RESIDENCY_PRIORITY) {
+    let Ok(device) = device.cast::<ID3D12Device1>() else { return };
+    // SAFETY: a live heap or committed resource. Both lists live for the call. On failure the default priority stands.
+    let _set = unsafe { device.SetResidencyPriority(1, &Some(memory.clone()), &how) };
+    #[cfg(test)]
+    if _set.is_ok() {
+        PRIORITIES.with_borrow_mut(|all| all.push(how));
+    }
 }
 
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on

@@ -194,8 +194,10 @@ fn the_engines_memory_and_the_records_of_it_are_the_ones_we_draw_with() {
     let words = [28u32, 4, 0, 0, 0, 0];
     call!(device, 0xa0, target => usize, &words => *const [u32; 6], record => u64);
     let mut ours = Targets::new(&d.gpu.device).unwrap();
+    crate::render::card::PRIORITIES.take();
     // SAFETY: a view as the engine has it.
     let tex = unsafe { ours.get(&d.r.textures, view, false) }.map(|(tex, _)| tex.id).unwrap();
+    assert_eq!(crate::render::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH]);
     // SAFETY: as above.
     assert!(unsafe { ours.get(&d.r.textures, view, true) }.is_err(), "it is none for depth");
     // Its views for programs: one of all of it, one of its only level, and one for programs that write.

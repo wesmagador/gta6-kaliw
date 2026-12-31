@@ -1804,7 +1804,7 @@ impl Space {
         unsafe {
             self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
             let heap = heap.ok_or("no heap")?;
-            card::stays(&self.device, &heap, false);
+            card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_HIGH);
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
                 .map_err(err("a heap's buffer"))?;
@@ -1842,7 +1842,7 @@ impl Space {
             self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
             let heap = heap.ok_or("no heap")?;
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                card::stays(&self.device, &heap, false);
+                card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_HIGH);
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
@@ -2331,6 +2331,20 @@ mod tests {
             (0..32).for_each(|n| drop(textures.of(0x1000 * (n + 1), &shape).expect("a texture")));
             println!("{name}: {:.0} us each; {}", began.elapsed().as_secs_f64() * 1e6 / 32.0, textures.line().chars().take(40).collect::<String>());
         }
+    }
+
+    #[test]
+    fn heaps_on_the_card_have_high_priority() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        card::PRIORITIES.take();
+        let _heap = space.on_card(HEAP, D3D12_HEAP_FLAG_NONE).expect("a heap");
+        assert_eq!(card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH]);
+        let _mapped = space.heap(HEAP).expect("a mapped heap");
+        let priorities = if in_place(&gpu.device) { vec![D3D12_RESIDENCY_PRIORITY_HIGH] } else { Vec::new() };
+        assert_eq!(card::PRIORITIES.take(), priorities);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

@@ -666,6 +666,7 @@ impl Card {
         // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.inspect_err(|_| self.full.store(true, Relaxed)).map_err(err("a heap for textures"))?;
         let heap = heap.ok_or("no heap for textures")?;
+        super::card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_LOW);
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
@@ -1309,8 +1310,11 @@ impl Worker {
         over.into_iter().for_each(|one| card.free(one));
         let chunks = {
             let mut room = lock(&card.room);
-            if room.used.is_some_and(|u| u.elapsed() >= KEPT) && room.all.len() > CHUNKS_KEPT {
-                room.now = None;
+            if room.all.len() > CHUNKS_KEPT && (short || super::card::short() || room.used.is_some_and(|u| u.elapsed() >= KEPT)) {
+                // Keep laying rows in a buffer that still has uploads in flight.
+                if room.now.as_ref().is_some_and(|(c, _)| Arc::strong_count(c) == 2) {
+                    room.now = None;
+                }
                 let (free, held): (Vec<_>, Vec<_>) = room.all.drain(..).partition(|c| Arc::strong_count(c) == 1);
                 let mut free = free.into_iter();
                 room.all = held;
@@ -1356,6 +1360,34 @@ mod tests {
         assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
         assert_eq!((s.longest, s.take(1)), (0, None));
+    }
+
+    #[test]
+    fn a_short_card_gives_back_only_idle_buffers_for_rows() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        // Fill each buffer in two halves and hold the last as an upload in flight would.
+        let mut uploads: Vec<_> = (0..2 * (CHUNKS_KEPT + 2)).map(|_| card.room(CHUNK / 2, false).unwrap().0).collect();
+        let busy = uploads.pop().unwrap();
+        drop(uploads);
+        Worker::tidy(&card);
+        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT + 2);
+        super::super::card::PRETEND_SHORT.set(true);
+        Worker::tidy(&card);
+        super::super::card::PRETEND_SHORT.set(false);
+        {
+            let room = lock(&card.room);
+            assert_eq!(room.all.len(), CHUNKS_KEPT + 1);
+            assert!(room.all.iter().any(|c| Arc::ptr_eq(c, &busy)));
+        }
+        drop(busy);
+        card.short.store(true, Relaxed);
+        Worker::tidy(&card);
+        let room = lock(&card.room);
+        assert!(room.now.is_none());
+        assert_eq!(room.all.len(), CHUNKS_KEPT);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
