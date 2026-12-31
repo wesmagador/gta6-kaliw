@@ -65,6 +65,7 @@ jobs:
           if (-not $dxc) { throw 'No dxc.exe in the Windows Kits.' }
           "DXC=$($dxc.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: cargo test --locked -p vodka-native -p hustler-packtool -p larp-game
+      - run: 'cargo test --locked -p hustler-input --lib -- page:: frame:: keys::'
       - run: 'cargo test --locked -p hustler-pc --lib -- mods:: settings:: render::pack::tests system::files system::replaced system::program system::icon system::achievements achievements:: online:: system::services preparation_uses_only render::hdr render::fsr render::streamline panels:: pause:: wide:: engine::budget'
       - run: cargo test --locked -p larp-ultrawide
         working-directory: .
