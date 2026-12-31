@@ -339,6 +339,8 @@ pub(super) mod watch {
     /// Where Windows begins and ends a thread, for which it calls every library.
     static LOADER: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
     static HITS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    /// Who called what ran, at the same place as in `HITS`.
+    static FROM: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +349,8 @@ pub(super) mod watch {
         pub which: usize,
         /// The thread belongs to the mod itself.
         pub own: bool,
+        /// Where the call came from.
+        pub from: usize,
     }
 
     const GUARD: u32 = 0x8000_0001;
@@ -365,31 +369,52 @@ pub(super) mod watch {
             };
             // (Windows has taken the guard off the page already.)
             if record.ExceptionInformation[0] == EXECUTES
-                && let Some(own) = whose(which)
+                && let Some((own, from)) = whose(which)
             {
+                let next = NEXT.fetch_add(1, Relaxed) as usize % HITS.len();
+                FROM[next].store(from, Relaxed);
                 let hit = 1 << 63 | u64::from(own) << 62 | (which as u64) << 32 | u64::from(GetCurrentThreadId());
-                HITS[NEXT.fetch_add(1, Relaxed) as usize % HITS.len()].store(hit, Release);
+                HITS[next].store(hit, Release);
             }
         }
         EXCEPTION_CONTINUE_EXECUTION
     }
 
-    /// Whether this thread is the mod's; nothing: Windows only tells the library that a thread begins or ends.
-    unsafe fn whose(which: usize) -> Option<bool> {
+    /// Whether this thread is the mod's, and who called; nothing: Windows only tells the library that a thread begins or ends, or of an exception that
+    /// something else had.
+    unsafe fn whose(which: usize) -> Option<(bool, usize)> {
         let mut callers = [std::ptr::null_mut::<c_void>(); 62];
         // SAFETY: room for so many. The function table's entries stay with their libraries.
         unsafe {
             let n = RtlCaptureStackBackTrace(0, callers.len() as u32, callers.as_mut_ptr(), std::ptr::null_mut()) as usize;
+            // Windows goes round all who asked to be told of exceptions, this one among them, and calls each from the same place: where it called this one
+            // from. That place once more, further out: it was telling the mod of another exception, and the mod only looks at it.
+            let (mut ours, mut tells) = (0, std::ptr::null_mut());
             for &caller in &callers[..n] {
                 let mut image = 0;
                 let entry = RtlLookupFunctionEntry(caller as u64, &mut image, std::ptr::null_mut());
-                if !entry.is_null() && LOADER.iter().any(|f| f.load(Relaxed) as u64 == image + u64::from((*entry).BeginAddress)) {
+                if caller == tells {
+                    return None;
+                }
+                if entry.is_null() {
+                    continue;
+                }
+                if ours == 0 {
+                    ours = image;
+                } else if tells.is_null() && image != ours {
+                    tells = caller;
+                }
+                let begins = (image + u64::from((*entry).BeginAddress)) as usize;
+                if LOADER.iter().any(|f| f.load(Relaxed) == begins) {
                     return None;
                 }
             }
             let systems = |at: usize| SYSTEM.iter().any(|(low, high)| at.wrapping_sub(low.load(Relaxed)) < high.load(Relaxed).wrapping_sub(low.load(Relaxed)));
             let outermost = callers[..n].iter().rev().map(|&at| at as usize).find(|&at| !systems(at));
-            Some(outermost.is_some_and(|at| (LOW[which].load(Relaxed)..HIGH[which].load(Relaxed)).contains(&at)))
+            let theirs = |at: usize| (LOW[which].load(Relaxed)..HIGH[which].load(Relaxed)).contains(&at);
+            // (The first in the mod is what ran, and behind the last of those that follow it is who called.)
+            let from = callers[..n].iter().map(|&at| at as usize).skip_while(|&at| !theirs(at)).find(|&at| !theirs(at)).unwrap_or(0);
+            Some((outermost.is_some_and(theirs), from))
         }
     }
 
@@ -434,8 +459,8 @@ pub(super) mod watch {
     }
 
     pub(super) fn hits() -> Vec<Hit> {
-        let of = |hit: u64| Hit { thread: hit as u32, which: (hit >> 32 & 0xFFFF) as usize, own: hit >> 62 & 1 != 0 };
-        HITS.iter().map(|hit| hit.swap(0, AcqRel)).filter(|&hit| hit != 0).map(of).collect()
+        let of = |(hit, from): (u64, usize)| Hit { thread: hit as u32, which: (hit >> 32 & 0xFFFF) as usize, own: hit >> 62 & 1 != 0, from };
+        HITS.iter().zip(&FROM).map(|(hit, from)| (hit.swap(0, AcqRel), from.load(Relaxed))).filter(|&(hit, _)| hit != 0).map(of).collect()
     }
 }
 
@@ -644,10 +669,22 @@ impl Asleep {
     /// The mods that ran since the last time, though they sleep.
     pub(super) fn stirs(&mut self) -> Vec<String> {
         let mut runs = Vec::new();
+        let mut from = Vec::new();
         for hit in watch::hits() {
+            from.push(hit.from);
             self.take(hit, &mut runs);
         }
         watch::look(&self.process.mods, true);
+        if !runs.is_empty() {
+            from.sort_unstable();
+            from.dedup();
+            let all = system::libraries();
+            let said: Vec<_> = from.into_iter().map(|at| match all.iter().find(|l| extent(l.base).contains(&at)) {
+                Some(l) => format!("{}+{:x}", l.name(), at - l.base),
+                None => format!("{at:x}"),
+            }).collect();
+            tracing::info!(from = said.join(" "), "mods: what called into one that is to sleep");
+        }
         named(&self.names, runs)
     }
 

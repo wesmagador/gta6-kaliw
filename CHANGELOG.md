@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - A mod that only hears of exceptions is asleep
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- Windows tells every library that once asked about each exception in the program. A mod that sleeps on a server was then taken for one that runs, and the title was looked through again for nothing, seconds at a time. That no longer counts. For any other call into such a mod the log says where it came from.
+
 ## GTAKaliw - One screen all the way into a server, and one way to quit
 
 **Keep your shader cache.** No shader changes.

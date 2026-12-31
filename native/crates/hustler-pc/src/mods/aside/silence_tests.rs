@@ -86,6 +86,17 @@ fn a_mod_sleeps_and_wakes() {
     let run = || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32) -> usize>(a_mod)(0) };
     run();
     assert_eq!(asleep.stirs(), ["Some Mod"]);
+    // Windows tells it of an exception of somebody else's, as it asked before it slept: that is not the mod at work.
+    // SAFETY: a handler that is there until it is taken off; the function answers 0 whatever it is given: it goes on to the next.
+    unsafe {
+        let told = AddVectoredExceptionHandler(0, Some(std::mem::transmute::<usize, unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32>(a_mod)));
+        assert!(!told.is_null());
+        windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringA(c"kaliw".as_ptr().cast());
+        let hits = watch::hits();
+        assert!(hits.is_empty(), "{hits:x?}, the mod at {a_mod:x}");
+        assert!(asleep.stirs().is_empty());
+        windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(told);
+    }
     // Nothing goes into it any more: nothing is to be put back.
     assert_eq!(asleep.again(), 0);
     // It is hooked in anew while it sleeps: that is put back too, and comes back once.
