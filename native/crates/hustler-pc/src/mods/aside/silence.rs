@@ -441,6 +441,8 @@ pub(super) mod watch {
 /// Mods that sleep, and all that wakes them.
 pub(super) struct Asleep {
     process: Process,
+    /// The mods', in the order of the process'.
+    names: Vec<String>,
     edits: Vec<Edit>,
     procedures: Vec<Procedure>,
     threads: Vec<Thread>,
@@ -457,24 +459,32 @@ fn known() -> (Process, Vec<Library>) {
     (process, all)
 }
 
-/// All mods sleep, or none and the names of those that cannot.
-pub(super) fn all() -> Result<Asleep, Vec<String>> {
+fn names_of(libraries: &[Library]) -> Vec<String> {
+    libraries.iter().filter(|l| l.is_mod).map(Library::name).collect()
+}
+
+fn named(names: &[String], mut which: Vec<usize>) -> Vec<String> {
+    which.sort_unstable();
+    which.dedup();
+    which.into_iter().filter_map(|i| names.get(i).cloned()).collect()
+}
+
+/// What goes into the mods, and those that something goes into which cannot be put back. `first`: not only looked through again.
+fn look_through(process: &Process, libraries: &[Library], first: bool) -> (Vec<Edit>, Vec<usize>) {
     let began = Instant::now();
-    let (process, libraries) = known();
-    let names: Vec<String> = libraries.iter().filter(|l| l.is_mod).map(Library::name).collect();
-    let kept = reach::kept(&process, &process.loose);
+    let kept = reach::kept(process, &process.loose);
     let (mut edits, mut stuck, mut other, mut noted) = (Vec::new(), Vec::new(), 0, 0);
     for library in libraries.iter().filter(|l| !l.is_mod) {
         let Some(image) = std::fs::read(&library.path).ok().and_then(|file| Image::laid_out(&file, library.base)) else {
             tracing::debug!(path = %library.path.display(), "mods: this library's file cannot be read, so it is not looked through");
             continue;
         };
-        let plan = reach::plan(&process, &image, &kept, &finds, &mut puts);
+        let plan = reach::plan(process, &image, &kept, &finds, &mut puts);
         if !plan.edits.is_empty() || !plan.stuck.is_empty() {
             tracing::info!(library = library.name(), places = plan.edits.len(), stuck = plan.stuck.len(), noted = plan.noted, "mods: they are in here");
         }
         // (What else is changed is Kaliw's own, or a mod's that changes the game without going into itself. Said, to tell them apart.)
-        if library.is_game {
+        if library.is_game && first {
             let at: Vec<_> = plan.other.iter().take(400).map(|r| format!("{:x}+{}", r.start - library.base, r.len())).collect();
             tracing::info!("mods: other changes in the game's code ({}): {}", plan.other.len(), at.join(" "));
         }
@@ -483,23 +493,28 @@ pub(super) fn all() -> Result<Asleep, Vec<String>> {
         other += plan.other.len();
         noted += plan.noted;
     }
+    tracing::info!(places = edits.len(), kept = kept.len(), other, noted, ms = began.elapsed().as_millis() as u64, "mods: what goes into them is found");
+    (edits, stuck)
+}
+
+/// All mods sleep, or none and the names of those that cannot.
+pub(super) fn all() -> Result<Asleep, Vec<String>> {
+    let (process, libraries) = known();
+    let names = names_of(&libraries);
+    let (edits, mut stuck) = look_through(&process, &libraries, true);
     let (procedures, more) = procedures(&process);
     stuck.extend(more);
-    let named = |mut which: Vec<usize>| -> Vec<String> {
-        which.sort_unstable();
-        which.dedup();
-        which.into_iter().filter_map(|i| names.get(i).cloned()).collect()
-    };
     if !stuck.is_empty() {
-        return Err(named(stuck));
+        return Err(named(&names, stuck));
     }
-    tracing::info!(mods = names.len(), places = edits.len(), windows = procedures.len(), kept = kept.len(), other, noted, ms = began.elapsed().as_millis() as u64, "mods: what goes into them is found");
-    let mut asleep = Asleep { process, edits, procedures, threads: Vec::new(), hidden: Vec::new() };
+    tracing::info!(mods = names.len(), windows = procedures.len(), "mods: they are put to sleep");
+    let mut asleep = Asleep { process, names, edits, procedures, threads: Vec::new(), hidden: Vec::new() };
     match asleep.fall() {
         Ok(()) => Ok(asleep),
         Err(which) => {
+            let names = asleep.names.clone();
             asleep.wake();
-            Err(if which.is_empty() { names } else { named(which) })
+            Err(if which.is_empty() { names } else { named(&names, which) })
         }
     }
 }
@@ -595,14 +610,54 @@ impl Asleep {
         }
     }
 
-    /// What of the mods ran since the last time, though they sleep.
-    pub(super) fn stirs(&mut self) -> bool {
+    /// The mods that ran since the last time, though they sleep.
+    pub(super) fn stirs(&mut self) -> Vec<String> {
         let mut runs = Vec::new();
         for hit in watch::hits() {
             self.take(hit, &mut runs);
         }
         watch::look(&self.process.mods, true);
-        !runs.is_empty()
+        named(&self.names, runs)
+    }
+
+    /// Something goes into a mod again: what has come since is put back too, and new threads of theirs stop. How many places that were; one that
+    /// cannot be put back is left, for the player stays where they are.
+    pub(super) fn again(&mut self) -> usize {
+        let (process, libraries) = known();
+        let (edits, stuck) = look_through(&process, &libraries, false);
+        let (windows, more) = procedures(&process);
+        self.names = names_of(&libraries);
+        if process.mods != self.process.mods && !watch::begin(&process.mods) {
+            tracing::warn!("mods: they are not watched any more");
+        }
+        self.process = process;
+        if !(stuck.is_empty() && more.is_empty()) {
+            tracing::warn!(mods = named(&self.names, stuck.into_iter().chain(more).collect()).join(", "), "mods: something goes into these that cannot be put back");
+        }
+        for thread in Thread::others() {
+            // (Those that stand still already began in one too.)
+            if reach::leads(&self.process, thread.began()).is_some() && !self.threads.iter().any(|t| t.id == thread.id) {
+                let _ = self.stop(thread);
+            }
+        }
+        let mut put_back = 0;
+        for edit in edits {
+            // (One by one: another may change meanwhile, and only what was written comes back later.)
+            if write(std::slice::from_ref(&edit)) == Ok(0) {
+                // (The mod's last change of a place is the one that comes back.)
+                self.edits.retain(|e| e.at != edit.at);
+                self.edits.push(edit);
+                put_back += 1;
+            }
+        }
+        for p in windows {
+            // SAFETY: the procedure of the window's own class.
+            unsafe { SetWindowLongPtrW(p.window as HWND, GWLP_WNDPROC, p.own) };
+            self.procedures.retain(|q| q.window != p.window);
+            self.procedures.push(p);
+            put_back += 1;
+        }
+        put_back
     }
 
     pub(super) fn wake(self) {
