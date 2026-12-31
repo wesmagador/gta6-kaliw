@@ -106,7 +106,10 @@ pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// How much of them we ask for, the first that is to be had.
-const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
+const SECOND: [u64; 8] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20, 96 << 20, 80 << 20, MIN_SECOND];
+/// Startup needs 64 MiB for tables and 8 MiB for view copies. Kept grows on demand.
+const MIN_SECOND: u64 = 72 << 20;
+const SECOND_FLOOR: u64 = 64 << 20;
 
 /// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware), unless the
 /// player turned it off (`LARP_RESIZABLE_BAR=off`). Else the card reads what the processor writes over the bus.
@@ -627,21 +630,76 @@ pub(super) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESO
 
 /// Takes a stretch of low addresses out of the process: nobody else is given them as long as it lives.
 fn second() -> Option<Second> {
-    for bytes in SECOND {
-        let mut within =
-            MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (256 << 20) as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
-        let mut parameter = MEM_EXTENDED_PARAMETER::default();
-        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
-        parameter.Anonymous2.Pointer = (&raw mut within).cast();
-        // SAFETY: a plain reservation; the parameters live for the call.
-        let at = unsafe { VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(MEM_TOP_DOWN), PAGE_NOACCESS.0, Some(&mut [parameter])) } as u64;
-        if at != 0 {
-            // (Reservations begin on granules.)
-            let granules = (bytes / GRANULE) as u32;
-            return Some(Second::new(at, granules));
+    // Leave the lowest addresses for the title's 32-bit requests when possible.
+    for (floor, flags) in [(256 << 20, MEM_TOP_DOWN), (SECOND_FLOOR, MEM_TOP_DOWN), (SECOND_FLOOR, 0)] {
+        for bytes in SECOND {
+            let mut within =
+                MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: floor as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+            parameter.Anonymous2.Pointer = (&raw mut within).cast();
+            // SAFETY: a plain reservation. The parameters live for the call.
+            let at = unsafe {
+                VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(flags), PAGE_NOACCESS.0, Some(&mut [parameter]))
+            } as u64;
+            if at != 0 {
+                return Some(reserved_second(at, bytes));
+            }
         }
     }
+
+    // Try an exact address without extended allocation parameters.
+    let mut cursor = SECOND_FLOOR;
+    let regions = std::iter::from_fn(|| {
+        if cursor >= SHORT {
+            return None;
+        }
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: only queries the mapping. The output buffer holds one full record.
+        if unsafe { VirtualQuery(Some(cursor as *const _), &mut m, size_of_val(&m)) } == 0 {
+            return None;
+        }
+        let base = m.BaseAddress as u64;
+        let end = base.checked_add(m.RegionSize as u64)?;
+        if end <= cursor {
+            return None;
+        }
+        cursor = end;
+        Some((base, end, m.State))
+    });
+    let (from, bytes) = largest_second_gap(regions);
+    if bytes >= MIN_SECOND {
+        // SAFETY: reserve only. If another thread took the gap, the reservation fails.
+        let at = unsafe { VirtualAlloc(Some(from as *const _), bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        if at != 0 {
+            return Some(reserved_second(at, bytes));
+        }
+    }
+    tracing::warn!("space: no low addresses reserved, largest aligned free gap below 2 GiB was {} MiB", bytes >> 20);
     None
+}
+
+fn reserved_second(at: u64, bytes: u64) -> Second {
+    if bytes < 128 << 20 || at < 256 << 20 {
+        tracing::warn!("space: reserved {} MiB of low addresses at {at:#x} using the fallback", bytes >> 20);
+    }
+    Second::new(at, (bytes / GRANULE) as u32)
+}
+
+/// Keep the largest aligned gap even when too small, so the failure reports what was available.
+fn largest_second_gap(regions: impl IntoIterator<Item = (u64, u64, VIRTUAL_ALLOCATION_TYPE)>) -> (u64, u64) {
+    let mut best = (0, 0);
+    for (base, end, state) in regions {
+        if state != MEM_FREE || base >= SHORT {
+            continue;
+        }
+        let from = base.max(SECOND_FLOOR).next_multiple_of(GRANULE);
+        let bytes = (end.min(SHORT) / GRANULE * GRANULE).saturating_sub(from);
+        if bytes > best.1 {
+            best = (from, bytes);
+        }
+    }
+    best
 }
 
 impl Drop for Space {
@@ -3379,5 +3437,48 @@ mod tests {
             assert_eq!(card::heap_priority(&raw_heap).map(|(p, _)| p), Some(D3D12_RESIDENCY_PRIORITY_HIGH));
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn second_gaps_are_clipped_and_aligned_inwards() {
+        let floor = SECOND_FLOOR;
+        assert_eq!(largest_second_gap([(0, floor + GRANULE + 1, MEM_FREE)]), (floor, GRANULE));
+        assert_eq!(largest_second_gap([(SHORT - GRANULE - 1, SHORT + GRANULE, MEM_FREE)]), (SHORT - GRANULE, GRANULE));
+        assert_eq!(largest_second_gap([(floor + 1, floor + 2 * GRANULE - 1, MEM_FREE)]), (0, 0));
+        assert_eq!(largest_second_gap([(SHORT, u64::MAX, MEM_FREE)]), (0, 0));
+    }
+
+    #[test]
+    fn second_uses_the_largest_free_gap_without_combining_fragments() {
+        let regions = [
+            (64 << 20, 112 << 20, MEM_FREE),
+            (112 << 20, 256 << 20, MEM_RESERVE),
+            (256 << 20, 328 << 20, MEM_FREE),
+            (328 << 20, 512 << 20, MEM_COMMIT),
+            (512 << 20, 576 << 20, MEM_FREE),
+        ];
+        assert_eq!(largest_second_gap(regions), (256 << 20, MIN_SECOND));
+        assert_eq!(largest_second_gap([(SECOND_FLOOR + 1, SECOND_FLOOR + MIN_SECOND, MEM_FREE)]).1, MIN_SECOND - GRANULE);
+    }
+
+    #[test]
+    fn smallest_second_has_room_for_both_startup_allocations() {
+        // These sizes are private to start and views.
+        const TABLES: u64 = 64 << 20;
+        const COPIES: u64 = 8 << 20;
+        const { assert!(MIN_SECOND >= TABLES + COPIES) };
+        assert_eq!(SECOND.last(), Some(&MIN_SECOND));
+        let mut smallest = Second::new(0, (MIN_SECOND / GRANULE) as u32);
+        assert_eq!(smallest.permanent(TABLES / GRANULE), Some(0));
+        assert_eq!(smallest.permanent(COPIES / GRANULE), Some((TABLES / GRANULE) as u32));
+    }
+
+    #[test]
+    fn second_reserves_whole_granules_below_short() {
+        let reserved = second().expect("a low address reservation");
+        let bytes = u64::from(reserved.granules) * GRANULE;
+        assert!(bytes >= MIN_SECOND);
+        assert_eq!(reserved.from % GRANULE, 0);
+        assert!(reserved.from >= SECOND_FLOOR && reserved.from + bytes <= SHORT);
     }
 }
