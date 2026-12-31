@@ -4,14 +4,14 @@
 //! Cold render targets stay readable in system memory. Keep the old texture authoritative until
 //! the copy has run, the engine has left it alone and no list can be using the descriptor heaps.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Release};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::*;
 use crate::render::recorder::{Recorder, Renderer};
-use crate::render::views::Mapped;
-use crate::render::{screen, sheet};
 
 const OLD: u64 = 3_600;
 const LOOK: u64 = 30;
@@ -24,7 +24,10 @@ pub(super) struct Activity {
     last: AtomicU64,
     beside: bool,
     back: u32,
-    // Every access to a host copy counts, even a second access in the same frame.
+    // Promotion failures belong to this allocation. A replacement starts fresh.
+    retry_at: AtomicU64,
+    failures: AtomicU8,
+    // A frame number cannot distinguish two accesses in the same frame.
     accesses: AtomicU64,
 }
 
@@ -34,28 +37,102 @@ impl Activity {
             last: AtomicU64::new(now),
             beside,
             back,
+            retry_at: AtomicU64::new(0),
+            failures: AtomicU8::new(0),
             accesses: AtomicU64::new(0),
         }
     }
 
     fn stamp(&self) -> u64 {
-        if self.beside {
-            self.accesses.load(Relaxed)
-        } else {
-            self.last.load(Relaxed)
-        }
+        self.accesses.load(Relaxed)
     }
 }
 
 #[derive(Default)]
 pub(super) struct Moves {
-    pending: Mutex<Option<Batch>>,
+    schedule: Mutex<Schedule>,
     worker: OnceLock<Option<SyncSender<()>>>,
-    retry: AtomicU64,
-    beside: AtomicBool,
+    promote: AtomicBool,
+    queue: OnceLock<ID3D12CommandQueue>,
     out: AtomicU64,
     back: AtomicU64,
     skipped: AtomicU64,
+}
+
+// Planning and publication hold the same lock. Touches only need the atomic hint.
+#[derive(Default)]
+struct Schedule {
+    pending: Option<Batch>,
+    // Earliest deferred scan. This never gates a pressure poll or a fresh touch.
+    wake: Option<u64>,
+    prefer_out: bool,
+}
+
+impl Schedule {
+    fn begin(&mut self, now: u64, pressure: bool, promote: &AtomicBool) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        if !pressure && self.wake.is_none_or(|at| now < at) && !promote.load(Acquire) {
+            return false;
+        }
+        // Consume the hint before scanning so a concurrent touch schedules another pass.
+        promote.swap(false, AcqRel);
+        self.wake = None;
+        true
+    }
+
+    fn wake_at(&mut self, at: u64) {
+        self.wake = Some(self.wake.map_or(at, |earlier| earlier.min(at)));
+    }
+
+    fn failed(&mut self, idle: &Activity, now: u64) {
+        if idle.beside {
+            let failures = idle.failures.load(Relaxed);
+            let at = now.saturating_add(LOOK << failures);
+            idle.failures.store((failures + 1).min(3), Relaxed);
+            idle.retry_at.store(at, Relaxed);
+            self.wake_at(at);
+            self.prefer_out = true;
+        }
+    }
+
+    fn ready(&mut self, idle: &Activity, now: u64) -> bool {
+        let at = idle.retry_at.load(Relaxed);
+        if now < at {
+            self.wake_at(at);
+            return false;
+        }
+        true
+    }
+
+    fn select<T>(
+        &mut self,
+        now: u64,
+        mut out: Vec<T>,
+        mut back: Vec<T>,
+        size: impl Fn(&T) -> u64,
+        room: impl Fn() -> u64,
+    ) -> Vec<T> {
+        // Only pressure scans collect cold targets. Give them one batch after a failed
+        // promotion, falling through to ready promotions if the host budget shrinks.
+        if !out.is_empty() && (back.is_empty() || self.prefer_out) {
+            self.prefer_out = false;
+            limit_out(&mut out, &size, room);
+            if !out.is_empty() {
+                if !back.is_empty() {
+                    self.wake_at(now + 1);
+                }
+                return out;
+            }
+        }
+        let found = back.len();
+        limit(&mut back, size, u64::MAX);
+        if back.len() < found {
+            self.wake_at(now + 1);
+        }
+        back
+    }
 }
 
 struct Move {
@@ -67,9 +144,72 @@ struct Move {
 
 struct Batch {
     moves: Vec<Move>,
-    // Lists can be discarded. Seeing no outstanding lists alone does not prove the copy ran.
-    marker: Mapped,
-    receipt: ID3D12Resource,
+}
+
+impl Batch {
+    // Called only inside Lists::still. Opening a recorder list here would re-enter the
+    // submission lock. Use a private direct queue with no waits on the engine instead.
+    fn copy(&self, device: &ID3D12Device10, state: &Moves) -> windows::core::Result<bool> {
+        // SAFETY: textures are in COMMON between lists. No engine list can begin until
+        // the fence completes, and the batch holds every source, destination and twin.
+        unsafe {
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if state.queue.get().is_none() {
+                let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
+                let _ = state.queue.set(device.CreateCommandQueue(&desc)?);
+            }
+            let queue = state.queue.get().unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let mut recorded = false;
+            for m in &self.moves {
+                if m.old.idle.stamp() != m.stamp {
+                    continue;
+                }
+                recorded = true;
+                list.CopyResource(&m.new.resource, &m.old.resource);
+                for (to, from) in m.new.twins.iter().zip(&m.old.twins) {
+                    if let (Some(to), Some(from)) = (to, from) {
+                        list.CopyResource(to, from);
+                    }
+                }
+            }
+            list.Close()?;
+            if !recorded {
+                return Ok(false);
+            }
+            let commands = [Some(list.cast()?)];
+            let event = CreateEventW(None, false, false, None)?;
+            queue.ExecuteCommandLists(&commands);
+            // Fence errors after submission cannot release the sources back to the engine.
+            // A real event keeps the wait bounded even when the queue never signals.
+            let start = Instant::now();
+            let mut signalled = false;
+            while fence.GetCompletedValue() == 0 && device.GetDeviceRemovedReason().is_ok() {
+                if start.elapsed() >= std::time::Duration::from_secs(5) {
+                    if fence.GetCompletedValue() == 0 {
+                        // Without completion or device loss, dropping this batch would let
+                        // the engine overwrite a source still in use by the private queue.
+                        tracing::error!("idle target copy did not settle, marking the device lost");
+                        device.RemoveDevice();
+                    }
+                    break;
+                }
+                if !signalled && queue.Signal(&fence, 1).is_ok() {
+                    signalled = true;
+                    if fence.SetEventOnCompletion(1, event).is_ok() {
+                        let _ = WaitForSingleObject(event, 5000);
+                        continue;
+                    }
+                }
+                // Retry a failed signal, or poll if the event could not be registered.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = CloseHandle(event);
+            Ok(fence.GetCompletedValue() == 1 && device.GetDeviceRemovedReason().is_ok())
+        }
+    }
 }
 
 // A busy engine can have lists in flight at every frame boundary. Wait for a gap off the
@@ -89,27 +229,31 @@ fn worker(recorder: &Recorder) -> Option<SyncSender<()>> {
     Some(send)
 }
 
+fn pressure_at(now: u64, usage: impl FnOnce() -> Option<[u64; 2]>) -> bool {
+    now.is_multiple_of(LOOK) && usage().is_some_and(full)
+}
+
 fn full([used, room]: [u64; 2]) -> bool {
     room != 0 && room.saturating_sub(used) < LEFT
 }
 
-fn ordinary_has(bytes: u64) -> bool {
+fn ordinary_has() -> u64 {
     let mut memory = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: a Windows memory status structure with its size set.
     if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
-        return false;
+        return 0;
     }
     let Some([shared, budget]) = card::shared_usage() else {
-        return false;
+        return 0;
     };
-    room_for(bytes, memory.ullAvailPhys, memory.ullAvailPageFile, budget.saturating_sub(shared))
+    available(memory.ullAvailPhys, memory.ullAvailPageFile, budget.saturating_sub(shared))
 }
 
-fn room_for(bytes: u64, physical: u64, commit: u64, shared: u64) -> bool {
-    bytes <= shared && bytes.saturating_add(RESERVE) <= physical.min(commit)
+fn available(physical: u64, commit: u64, shared: u64) -> u64 {
+    physical.min(commit).saturating_sub(RESERVE).min(shared)
 }
 
 fn eligible(shape: &Shape, in_place: bool) -> bool {
@@ -120,13 +264,13 @@ fn cold(now: u64, last: u64, back: u32) -> bool {
     now.saturating_sub(last) >= OLD << back.min(8)
 }
 
-/// Take smaller candidates that fit the remaining space. One oversized target can go alone.
-fn limit<T>(items: &mut Vec<T>, size: impl Fn(&T) -> u64) -> u64 {
+/// One target may exceed the per-batch cap, but never the available memory.
+fn limit<T>(items: &mut Vec<T>, size: impl Fn(&T) -> u64, free: u64) -> u64 {
     items.sort_by_key(|t| std::cmp::Reverse(size(t)));
     let (mut bytes, mut count) = (0u64, 0);
     items.retain(|t| {
-        let next = bytes.saturating_add(size(t));
-        if count == FEW || count != 0 && next > AT_A_TIME {
+        let Some(next) = bytes.checked_add(size(t)) else { return false };
+        if count == FEW || next > free || count != 0 && next > AT_A_TIME {
             return false;
         }
         count += 1;
@@ -136,14 +280,28 @@ fn limit<T>(items: &mut Vec<T>, size: impl Fn(&T) -> u64) -> u64 {
     bytes
 }
 
+fn limit_out<T>(items: &mut Vec<T>, size: impl Fn(&T) -> u64, room: impl Fn() -> u64) {
+    if items.is_empty() {
+        return;
+    }
+    // Pack against one snapshot, then recheck the total in case host memory got tighter.
+    let bytes = limit(items, size, room());
+    if !items.is_empty() && bytes > room() {
+        items.clear();
+    }
+}
+
 impl Textures {
     /// Both ends of a copy, item readbacks and shader barriers use get. Target binds and
     /// clears use of. Mark these under the object lock so publication cannot miss a lookup.
     #[inline]
     pub(super) fn touch(&self, tex: &Arc<Tex>) -> Arc<Tex> {
-        if self.idle.is_some() {
+        if let Some(state) = &self.idle {
+            tex.idle.accesses.fetch_add(1, Relaxed);
             if tex.idle.beside {
-                tex.idle.accesses.fetch_add(1, Relaxed);
+                if self.frame.load(Relaxed) >= tex.idle.retry_at.load(Relaxed) {
+                    state.promote.store(true, Release);
+                }
             } else {
                 tex.idle.last.fetch_max(self.frame.load(Relaxed), Relaxed);
             }
@@ -151,97 +309,81 @@ impl Textures {
         tex.clone()
     }
 
-    fn candidates(&self, state: &Moves, now: u64, pressure: bool, room: impl FnOnce(u64) -> bool) -> Vec<(usize, Arc<Tex>, u64)> {
-        if !pressure && !state.beside.load(Relaxed) {
-            return Vec::new();
-        }
+    fn candidates(
+        &self,
+        schedule: &mut Schedule,
+        now: u64,
+        pressure: bool,
+        room: impl Fn() -> u64,
+    ) -> Vec<(usize, Arc<Tex>, u64)> {
         let (mut out, mut back) = (Vec::new(), Vec::new());
-        let mut beside = false;
         {
             let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
             for (&object, t) in all.iter() {
                 let stamp = t.idle.stamp();
                 if t.idle.beside {
-                    beside = true;
-                    if stamp != 0 {
+                    if stamp != 0 && schedule.ready(&t.idle, now) {
                         back.push((object, t.clone(), stamp));
                     }
-                } else if pressure && eligible(&t.title, t.in_place.is_some()) && cold(now, stamp, t.idle.back) {
+                } else if pressure && eligible(&t.title, t.in_place.is_some()) && cold(now, t.idle.last.load(Relaxed), t.idle.back) {
                     out.push((object, t.clone(), stamp));
                 }
             }
         }
-        state.beside.store(beside, Relaxed);
-        if !back.is_empty() {
-            limit(&mut back, |(_, t, _)| t.bytes);
-            return back;
-        }
-        if !out.is_empty() && !room(limit(&mut out, |(_, t, _)| t.bytes)) {
-            out.clear();
-        }
-        out
+        schedule.select(now, out, back, |(_, t, _)| t.bytes, room)
     }
 
     /// # Safety
-    /// The thread recording the engine's frame-end context, as for Recorder::aside.
+    /// The thread recording the engine's frame-end context, as for Recorder::barriers.
     pub(in crate::render) unsafe fn move_idle(&self, recorder: &mut Recorder) {
         let Some(state) = &self.idle else { return };
         let now = self.frame.load(Relaxed);
         if now < OLD {
             return;
         }
-        let Ok(pending) = state.pending.try_lock() else { return };
-        let waiting = pending.is_some();
-        drop(pending);
-        if !waiting && now < state.retry.load(Relaxed) {
-            return;
-        }
-        let pressure = !waiting && now.is_multiple_of(LOOK) && card::memory_used().is_some_and(full);
-        if !waiting && !pressure && !state.beside.load(Relaxed) {
+        let pressure = pressure_at(now, card::memory_used);
+        let Ok(mut schedule) = state.schedule.try_lock() else { return };
+        let plan = schedule.begin(now, pressure, &state.promote);
+        if !plan && schedule.pending.is_none() {
             return;
         }
         let Some(send) = state.worker.get_or_init(|| worker(recorder)) else {
             return;
         };
-        if !waiting {
+        if plan {
             // SAFETY: the caller owns this context.
-            unsafe { self.record_moves(recorder, state, now, pressure, ordinary_has) };
+            unsafe { self.plan_moves(recorder, state, &mut schedule, now, pressure, ordinary_has) };
         }
-        if waiting || state.pending.try_lock().is_ok_and(|pending| pending.is_some()) {
+        if schedule.pending.is_some() {
+            drop(schedule);
             let _ = send.try_send(());
         }
     }
 
-    unsafe fn record_moves(&self, recorder: &mut Recorder, state: &Moves, now: u64, pressure: bool, room: impl FnOnce(u64) -> bool) {
-        let Ok(mut pending) = state.pending.try_lock() else { return };
-        if pending.is_some() {
-            return;
-        }
-        let these = self.candidates(state, now, pressure, room);
+    unsafe fn plan_moves(
+        &self,
+        recorder: &mut Recorder,
+        state: &Moves,
+        schedule: &mut Schedule,
+        now: u64,
+        pressure: bool,
+        room: impl Fn() -> u64,
+    ) {
+        let these = self.candidates(schedule, now, pressure, room);
         if these.is_empty() {
             return;
         }
-        // A failed allocation or a hot target must not trigger an unbounded retry every frame.
-        state.retry.store(now + LOOK, Relaxed);
         // SAFETY: drain this context's outstanding barriers before checking the sources again.
         unsafe { recorder.barriers() };
-        let device = &self.cards.device;
-        let (Ok(marker), Ok(receipt)) = (Mapped::new(device, 4), sheet::buffer(device, 4, D3D12_HEAP_TYPE_READBACK)) else {
-            state.skipped.fetch_add(1, Relaxed);
-            return;
-        };
-        marker.put(0, 1);
-        let mut batch = Batch {
-            moves: Vec::new(),
-            marker,
-            receipt,
-        };
+        let mut batch = Batch { moves: Vec::new() };
         for (object, old, stamp) in these {
             if old.idle.stamp() != stamp {
+                schedule.failed(&old.idle, now);
                 continue;
             }
             let beside = !old.idle.beside;
             let Ok(mut new) = self.make_there(old.title, beside) else {
+                schedule.failed(&old.idle, now);
                 state.skipped.fetch_add(1, Relaxed);
                 continue;
             };
@@ -250,6 +392,7 @@ impl Textures {
                 || new.casts != old.casts
                 || new.twins.each_ref().map(Option::is_some) != old.twins.each_ref().map(Option::is_some)
             {
+                schedule.failed(&old.idle, now);
                 self.counts.given_up.fetch_add(new.bytes, Relaxed);
                 state.skipped.fetch_add(1, Relaxed);
                 continue;
@@ -263,45 +406,28 @@ impl Textures {
                 new: Arc::new(new),
             });
         }
-        if batch.moves.is_empty() {
-            return;
-        }
-        let sources: Vec<_> = batch.moves.iter().map(|m| m.old.clone()).collect();
-        // SAFETY: aside places each source in COMMON in the engine's list order. New resources
-        // start there too. Keep both sides and the four-byte completion marker until retirement.
-        let recorded = unsafe {
-            recorder.aside(&sources, |list| {
-                for m in &batch.moves {
-                    list.CopyResource(&m.new.resource, &m.old.resource);
-                    for (to, from) in m.new.twins.iter().zip(&m.old.twins) {
-                        if let (Some(to), Some(from)) = (to, from) {
-                            list.CopyResource(to, from);
-                        }
-                    }
-                }
-                list.CopyBufferRegion(&batch.receipt, 0, &batch.marker.resource, 0, 4);
-            })
-        };
-        if recorded {
-            *pending = Some(batch);
-        } else {
-            for m in batch.moves {
-                self.counts.given_up.fetch_add(m.new.bytes, Relaxed);
-                state.skipped.fetch_add(1, Relaxed);
-            }
+        if !batch.moves.is_empty() {
+            schedule.pending = Some(batch);
         }
     }
 
     pub(in crate::render) fn publish_idle(&self, r: &Renderer) {
+        self.publish_with(r, || {});
+    }
+
+    fn publish_with(&self, r: &Renderer, mut after_copy: impl FnMut()) {
         let Some(state) = &self.idle else { return };
-        let Ok(mut pending) = state.pending.try_lock() else { return };
+        let Ok(mut schedule) = state.schedule.try_lock() else { return };
         // If the engine stays busy, the next frame can ask us to try this same batch again.
-        if pending.is_none() {
+        if schedule.pending.is_none() {
             return;
         }
         let _ = r.lists.still(&mut || {
-            let Some(batch) = pending.take() else { return };
-            let ran = screen::mapped(&batch.receipt).is_ok_and(|v| v == 1u32.to_ne_bytes());
+            let Some(batch) = schedule.pending.take() else { return };
+            let ran = batch.copy(&self.cards.device, state).unwrap_or(false);
+            if ran {
+                after_copy();
+            }
             let holders = r.views.persistent_refs(batch.moves.iter().map(|m| m.old.id));
             let mut moved = Map::default();
             for m in batch.moves {
@@ -318,7 +444,6 @@ impl Textures {
                 drop(all);
                 if took {
                     if m.new.idle.beside {
-                        state.beside.store(true, Relaxed);
                         state.out.fetch_add(1, Relaxed);
                     } else {
                         state.back.fetch_add(1, Relaxed);
@@ -327,11 +452,13 @@ impl Textures {
                     self.retire(m.old);
                 } else {
                     state.skipped.fetch_add(1, Relaxed);
-                    self.retire(m.new);
+                    schedule.failed(&m.old.idle, self.frame.load(Relaxed));
+                    // Never published, and the private list has finished with it.
+                    self.counts.given_up.fetch_add(m.new.bytes, Relaxed);
+                    drop(m.new);
                 }
             }
             if !moved.is_empty() {
-                state.retry.store(0, Relaxed);
                 r.views.took_places(&moved);
             }
         });
@@ -376,12 +503,20 @@ impl Textures {
         ENABLE_NEXT.set(true);
     }
 
+    pub(in crate::render) fn test_after_copy(&self, r: &Renderer, after_copy: impl FnMut()) {
+        self.publish_with(r, after_copy);
+    }
+
     /// # Safety
     /// The test owns the recorder's context.
     pub(in crate::render) unsafe fn test_idle(&self, recorder: &mut Recorder, now: u64, pressure: bool, room: bool) {
         self.frame.store(now, Relaxed);
-        // SAFETY: the test owns the recorder's context.
-        unsafe { self.record_moves(recorder, self.idle.as_ref().unwrap(), now, pressure, |_| room) };
+        let state = self.idle.as_ref().unwrap();
+        let mut schedule = state.schedule.lock().unwrap();
+        if schedule.begin(now, pressure, &state.promote) {
+            // SAFETY: the test owns the recorder's context.
+            unsafe { self.plan_moves(recorder, state, &mut schedule, now, pressure, || if room { u64::MAX } else { 0 }) };
+        }
     }
 }
 
@@ -390,15 +525,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_large_promotion_does_not_starve_pressure_polls_or_smaller_transfers() {
+        for (start, shrink) in [(3600, false), (3601, false), (3600, true), (3601, true)] {
+            let mut schedule = Schedule::default();
+            let hint = AtomicBool::new(true);
+            let large = Activity::new(0, true, 0);
+            let small = Activity::new(0, true, 0);
+            let (mut polls, mut attempts) = (Vec::new(), Vec::new());
+            let (mut returned, mut evicted) = (None, None);
+            for now in start..start + 300 {
+                let pressure = pressure_at(now, || {
+                    polls.push(now);
+                    Some([LEFT, LEFT])
+                });
+                if !schedule.begin(now, pressure, &hint) {
+                    continue;
+                }
+                let mut back = Vec::new();
+                if schedule.ready(&large, now) {
+                    back.push(64);
+                }
+                if returned.is_none() && schedule.ready(&small, now) {
+                    back.push(8);
+                }
+                let out = if pressure && evicted.is_none() { vec![16, 16] } else { vec![] };
+                let room = std::cell::Cell::new(48u64);
+                let batch = schedule.select(now, out, back, |mib| mib << 20, || {
+                    if shrink && now == 3630 {
+                        room.replace(31) << 20
+                    } else {
+                        48 << 20
+                    }
+                });
+                match batch.as_slice() {
+                    [64] => {
+                        attempts.push(now);
+                        schedule.failed(&large, now);
+                    }
+                    [8] => returned = Some(now),
+                    [16, 16] => evicted = Some(now),
+                    [] => {}
+                    _ => panic!("unexpected batch at {now}: {batch:?}"),
+                }
+            }
+            assert_eq!(polls, (start..start + 300).filter(|n| n % 30 == 0).collect::<Vec<_>>());
+            assert_eq!(returned, Some(start + 1));
+            assert_eq!(evicted, Some(if shrink { 3660 } else { 3630 }));
+            // A successful eviction on the first retry frame delays it by one frame.
+            let retry = if shrink && start == 3600 { 3630 } else { 3631 };
+            assert_eq!(attempts, [start, retry, retry + 60, retry + 180]);
+            assert_eq!(schedule.wake, Some(retry + 420));
+        }
+    }
+
+    #[test]
+    fn a_deferred_promotion_wakes_without_pressure_or_another_touch() {
+        let mut schedule = Schedule::default();
+        let hint = AtomicBool::new(false);
+        let idle = Activity::new(0, true, 0);
+        let mut now = OLD;
+        for delay in [30, 60, 120, 240, 240] {
+            schedule.failed(&idle, now);
+            if delay == 60 {
+                // An unrelated scan must preserve this target's wake-up.
+                hint.store(true, Release);
+                assert!(schedule.begin(now + 1, false, &hint));
+                assert!(!schedule.ready(&idle, now + 1));
+                assert!(schedule.ready(&Activity::new(now + 1, true, 0), now + 1));
+            }
+            now += delay;
+            assert!(!schedule.begin(now - 1, false, &hint));
+            assert!(schedule.begin(now, false, &hint));
+            assert!(schedule.ready(&idle, now));
+            let batch = schedule.select(now, vec![], vec![64u64], |mib| mib << 20, || 0);
+            assert_eq!(batch, [64]);
+        }
+        // Successful publication installs a fresh allocation and leaves no scheduled work.
+        assert!(!schedule.begin(now + 1, false, &hint));
+        let replacement = Activity::new(now, true, 0);
+        schedule.failed(&replacement, now);
+        assert_eq!(schedule.wake, Some(now + 30));
+    }
+
+    #[test]
+    fn one_failed_promotion_yields_at_most_one_batch_and_rechecks_host_room() {
+        let mut schedule = Schedule::default();
+        let large = Activity::new(0, true, 0);
+        schedule.failed(&large, OLD);
+        let size = |mib: &u64| mib << 20;
+        let room = || 48 << 20;
+        let batch = schedule.select(3630, vec![16, 16], vec![8], size, room);
+        assert_eq!(batch, [16, 16]);
+        assert_eq!(schedule.select(3660, vec![16, 16], vec![8], size, room), [8]);
+
+        schedule.failed(&large, 3660);
+        let free = std::cell::Cell::new(48u64);
+        let batch = schedule.select(3690, vec![16, 16], vec![8], size, || free.replace(31) << 20);
+        assert_eq!(batch, [8]);
+        assert_eq!(free.get(), 31);
+    }
+
+    #[test]
     fn pressure_respects_the_effective_budget_and_host_reserves() {
         assert!(!full([1, 0]));
         assert!(!full([LEFT, 2 * LEFT]));
         assert!(full([LEFT + 1, 2 * LEFT]));
         assert!(full([u64::MAX, LEFT]));
-        assert!(room_for(1, RESERVE + 1, RESERVE + 1, 1));
-        assert!(!room_for(1, RESERVE, RESERVE + 1, 1));
-        assert!(!room_for(1, RESERVE + 1, RESERVE, 1));
-        assert!(!room_for(1, RESERVE + 1, RESERVE + 1, 0));
+        assert_eq!(available(RESERVE + 1, RESERVE + 1, 1), 1);
+        assert_eq!(available(RESERVE, RESERVE + 1, 1), 0);
+        assert_eq!(available(RESERVE + 1, RESERVE, 1), 0);
+        assert_eq!(available(RESERVE + 1, RESERVE + 1, 0), 0);
+    }
+
+    #[test]
+    fn oversized_cold_targets_do_not_block_smaller_moves() {
+        let mut sizes = vec![127, 16, 8];
+        limit_out(&mut sizes, |mib| mib << 20, || 23 << 20);
+        assert_eq!(sizes, [16]);
+        let mut sizes = vec![8, 127, 16, 25, 7];
+        limit_out(&mut sizes, |mib| mib << 20, || 23 << 20);
+        assert_eq!(sizes, [16, 7]);
+        let mut sizes = vec![127, 8];
+        limit_out(&mut sizes, |mib| mib << 20, || 127 << 20);
+        assert_eq!(sizes, [127]);
+    }
+
+    #[test]
+    fn the_whole_batch_must_still_fit_before_allocation() {
+        let mut sizes = vec![16, 8];
+        let free = std::cell::Cell::new(24u64);
+        limit_out(&mut sizes, |mib| mib << 20, || free.replace(23) << 20);
+        assert!(sizes.is_empty());
     }
 
     #[test]
@@ -427,13 +684,13 @@ mod tests {
     #[test]
     fn the_largest_old_ones_go_beside_the_card_a_few_at_a_time() {
         let mut sizes = vec![8, 16, 12, 1];
-        assert_eq!(limit(&mut sizes, |mib| mib << 20), 29 << 20);
+        assert_eq!(limit(&mut sizes, |mib| mib << 20, u64::MAX), 29 << 20);
         assert_eq!(sizes, [16, 12, 1]);
         let mut huge = vec![1, 127];
-        limit(&mut huge, |mib| mib << 20);
+        limit(&mut huge, |mib| mib << 20, u64::MAX);
         assert_eq!(huge, [127]);
         let mut small = vec![1; 40];
-        limit(&mut small, |mib| mib << 20);
+        limit(&mut small, |mib| mib << 20, u64::MAX);
         assert_eq!(small.len(), FEW);
     }
 }

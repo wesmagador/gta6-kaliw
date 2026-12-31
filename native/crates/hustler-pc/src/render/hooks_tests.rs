@@ -787,3 +787,93 @@ fn idle_targets_keep_their_texels_and_views_through_both_transfers() {
     assert_eq!(d.r.views.shown(101), Some(format!("tex{}", replacement.id)));
     d.quiet();
 }
+
+#[test]
+fn idle_promotion_waits_for_compute_and_rechecks_same_frame_touches() {
+    let _guard = crate::d3d::tests::one_at_a_time();
+    Textures::enable_next_for_test();
+    let Some(mut d) = Desk::new("idle-compute", &[], &[]) else {
+        eprintln!("No D3D12 test device");
+        return;
+    };
+    let (picture, api, shape) = d.texture(28, TARGET | UNORDERED, 1, false, 0x9_0000_0000);
+    let (rows, ..) = d.texture(28, 0, 1, true, HIGH);
+    let r = d.r.clone();
+    let plan = |d: &mut Desk, frame, pressure| {
+        // SAFETY: the test owns the frame-end context.
+        unsafe { r.textures.test_idle(&mut d.rec, frame, pressure, true) };
+        d.rec.segment();
+    };
+    let upload = |d: &mut Desk, object, value: u32| {
+        let data = [value; 64];
+        let from = d.end(1, data.as_ptr() as usize, [0, 32], [0; 6], 0);
+        let to = d.end(0, object, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+        d.copy(to, from);
+        d.rec.segment();
+    };
+    r.textures.of(api, &shape).unwrap();
+    upload(&mut d, picture, 0xff00_0000);
+    plan(&mut d, 3600, true);
+    r.textures.publish_idle(&r);
+    assert!(r.textures.line().contains("1 moved out"));
+    let host = r.textures.get(api).unwrap().id;
+    let (other, other_api, _) = d.texture(28, TARGET | UNORDERED, 1, false, 0x9_2000_0000);
+    r.textures.of(other_api, &shape).unwrap();
+    upload(&mut d, other, 0xff77_0033);
+    let before = r.textures.given_up();
+    let open = r.lists.open(true).expect("an unsent compute list");
+    let sent = d.ran.lock().unwrap().tokens.len();
+    plan(&mut d, 3630, false);
+    assert_eq!(d.ran.lock().unwrap().tokens.len(), sent, "frame end must not record a promotion");
+    r.textures.test_after_copy(&r, || panic!("compute is still recording"));
+    // A worker uses the old allocation after selection, in the same frame.
+    // Keep the list registered with the fixture until its actual compute fence settles.
+    std::thread::scope(|scope| {
+        let r = r.clone();
+        scope.spawn(move || {
+            let to = r.textures.get(api).unwrap();
+            assert_eq!(to.id, host);
+            let from = r.textures.get(other_api).unwrap();
+            // SAFETY: matching COMMON textures, held until completion on the test queue.
+            unsafe {
+                let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+                let queue: ID3D12CommandQueue = r.device.CreateCommandQueue(&desc).unwrap();
+                let fence: ID3D12Fence = r.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                open.list.CopyResource(&to.resource, &from.resource);
+                open.list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(open.list.cast().unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, Default::default()).unwrap();
+                assert_eq!(fence.GetCompletedValue(), 1);
+            }
+            r.lists.waste(open);
+        });
+    });
+    r.textures.test_after_copy(&r, || panic!("the selected stamp is stale"));
+    assert_eq!(r.textures.given_up(), before);
+    // Even after a successful copy, a lookup before publication must invalidate it.
+    plan(&mut d, 3660, false);
+    let mut copied = false;
+    r.textures.test_after_copy(&r, || {
+        copied = true;
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(r.textures.get(api).unwrap().id, host));
+        });
+    });
+    assert!(copied);
+    assert_eq!(r.textures.given_up(), before);
+    assert!(r.textures.line().contains("0 returned"));
+    // Two failed publications back off for 30 then 60 frames. No further touch is needed.
+    plan(&mut d, 3719, false);
+    r.textures.test_after_copy(&r, || panic!("promotion retried during cooldown"));
+    plan(&mut d, 3720, false);
+    r.textures.publish_idle(&r);
+    assert!(r.textures.line().contains("1 returned"));
+    assert_ne!(r.textures.get(api).unwrap().id, host);
+    let to = d.end(0, rows, [0; 2], [0; 6], 0);
+    let from = d.end(0, picture, [0; 2], [0; 6], 0);
+    d.copy(to, from);
+    let said = d.memory(HIGH, 512);
+    assert!((0..8).all(|y| said[64 * y..64 * y + 8] == [0xff77_0033; 8]));
+    d.quiet();
+}
