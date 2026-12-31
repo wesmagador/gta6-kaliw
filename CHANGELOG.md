@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - One screen all the way into a server, and one way to quit
+
+**Keep your shader cache.** No shader changes.
+
+- A server's own loading page no longer flashes up in place of the screen of joining. It only came once most resources had started, and gave way again at once.
+- On a server the pause menu has one entry that quits the game, not two, and the one that leaves the server says **Desconectar**.
+- Not tested on a server yet. The client is a new build ([patches 0012 and 0013](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online)).
+
 ## GTAKaliw - A server answers the choice at once
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
