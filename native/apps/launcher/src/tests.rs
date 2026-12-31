@@ -253,7 +253,7 @@ fn the_game_folder_is_named_the_usual_way() {
 
 #[test]
 fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
-    for kept in ["LARP_RESOLUTION", "larp_console", "LARP_DATA_DIR", "LARP_MNK_BINDINGS", "LARP_OWNED"] {
+    for kept in ["LARP_RESOLUTION", "larp_console", "LARP_DATA_DIR", "LARP_MNK_BINDINGS", "LARP_OWNED", "LARP_PC_RENDER_TIMES", "larp_pc_idle_targets"] {
         assert!(is_launchers(kept.as_ref()), "{kept}");
     }
     for ours in ["LARP_PC_DLSS", "LARP_D3D12_BG_MODE", "LARP_CACHE_DIR", "LARP_GAME_DIR", "LARP_MODS_DIR", "HUSTLER_COLLECTS", "VODKA_NATIVE_ADAPTER", "PATH"] {

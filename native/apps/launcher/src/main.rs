@@ -100,10 +100,13 @@ fn with_mods(hosted: bool, check: bool, folders: Option<&OsStr>) -> bool {
     hosted && !check && folders.is_some_and(|f| !f.is_empty())
 }
 
+/// Switches of the renderer a player may set in `kaliw.env`: its clock, and what is to try out or to leave out.
+const TOLD: [&str; 4] = ["LARP_PC_RENDER_TIMES", "LARP_PC_RENDER_TIMES_NAMED", "LARP_PC_IDLE_TARGETS", "LARP_PC_PIPELINES_KIN"];
+
 /// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
 fn is_launchers(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    key.starts_with("LARP_") && !["LARP_PC_", "LARP_D3D12_", "LARP_CACHE_DIR", "LARP_GAME_DIR", "LARP_MODS_DIR"].iter().any(|p| key.starts_with(p))
+    TOLD.contains(&key.as_str()) || key.starts_with("LARP_") && !["LARP_PC_", "LARP_D3D12_", "LARP_CACHE_DIR", "LARP_GAME_DIR", "LARP_MODS_DIR"].iter().any(|p| key.starts_with(p))
 }
 
 fn isolated(key: &OsStr) -> bool {

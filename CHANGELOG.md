@@ -11,6 +11,7 @@ From [VODKA Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) after `
 - **Files and sound:** neighbouring reads are done together, damaged ones are read again, and decoding sound takes less processor time (**Sinkleberg**, **Ibn_razzi**).
 - **Frame generation** keeps its count when Streamline warns that the card's memory is full (**Shorty**, after TrustNo1).
 - To try out, off by default: `LARP_PC_IDLE_TARGETS=1` moves pictures the game has not drawn to for a minute into the PC's memory when the card is full (**Sinkleberg**, from relaymlg and trustno1-coder, with a hint from awwab12).
+- `LARP_PC_RENDER_TIMES`, `LARP_PC_RENDER_TIMES_NAMED`, `LARP_PC_IDLE_TARGETS` and `LARP_PC_PIPELINES_KIN` in `kaliw.env` reach the native renderer. Before, all `LARP_PC_` switches were taken away on the way.
 - Not measured in the title yet.
 
 ## GTAKaliw - One money on a server, no prologue on the way in, and the mods of the game's folder
