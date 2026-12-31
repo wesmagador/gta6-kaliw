@@ -56,6 +56,7 @@ pub mod frames;
 pub(crate) mod handles;
 mod hooks;
 pub(crate) mod kept;
+mod kin;
 pub(crate) mod labels;
 mod layouts;
 pub(crate) mod libraries;

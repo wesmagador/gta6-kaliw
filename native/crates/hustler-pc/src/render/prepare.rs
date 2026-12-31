@@ -39,6 +39,7 @@ use super::costs::{Costs, Kind, Turn, some_first};
 use super::desc::Pipeline;
 use super::driver::Place;
 use super::finished::Finished;
+use super::kin;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
@@ -99,7 +100,7 @@ impl Ready {
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
-        let of = compiled::name(of, &fading_in(folder).to_le_bytes());
+        let of = kin::word(compiled::name(of, &fading_in(folder).to_le_bytes()));
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 

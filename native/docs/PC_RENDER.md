@@ -444,6 +444,12 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   Six cannot be made: a pixel program without a plain form. Where the blobs are there and only Windows' half is missing (the program lies somewhere else
   now, or the folder was emptied), 111,426 took 2.9 minutes and 1.0 GB in Windows' folder.
 
+  **What no list has is foretold** (`kin.rs`). In a session of 16 minutes (12-27) the engine made 24 that no list had, and 17 of them held a draw up for 0.05 to
+  0.7 s, six in one frame: 2.7 s. All 24 were other forms of pipelines the lists do have: a material of the world drawn into its first target alone with
+  16 bits of depth (20), and one mixed by alpha mixed by a second output instead (4). So these forms of every such material are compiled before play, too: 4,845 for that list
+  (and the second kind with the quad mask besides). Of 231 this PC had met during play in all sessions so far, 117 were such forms. The first start with this
+  finds them missing and takes some minutes, once. `LARP_PC_PIPELINES_KIN=0` leaves them out.
+
   Making only what is likely to be drawn with is no way out: of 368 pipelines that a drive through the city met for the first time, 120 stood among the
   first 16,000 of that order and 139 among the first 64,000.
 
@@ -651,6 +657,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
+| `LARP_PC_PIPELINES_KIN=0` | the forms the engine is known to make only during play are not compiled before it (`kin.rs`) |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |

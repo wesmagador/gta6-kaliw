@@ -15,6 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
+use super::kin;
 use super::required::{BEFORE, FILE, NAMES, TAG, USED, one, record};
 use super::pipelines::key;
 
@@ -185,7 +186,8 @@ pub(super) fn fading_in(folder: &Path) -> Name {
 }
 
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
-/// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that fades.
+/// made of programs something was drawn with, what has one of them, the rest; then the forms the engine makes only during play ([`kin`]) and, with the
+/// quad mask, all of a kind that fades.
 pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
     let programs = |p: &Pipeline| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>();
     let seen: HashSet<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
@@ -200,6 +202,11 @@ pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wante
         })
         .collect();
     rest.sort_by_key(|r| r.0);
+    if kin::on() {
+        let plain = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
+        let more: Vec<_> = plain.filter_map(kin::of).filter(|p| known.insert(name_of(p, false))).map(|p| (4, p)).collect();
+        rest.extend(more);
+    }
     let fading = all_fading(&drawn);
     let whole = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
     let fades = whole.filter(|p| kind(p).is_some_and(|k| fading.contains(&k)) && known.insert(name_of(p, true)));
@@ -434,6 +441,21 @@ mod tests {
         let g = like.graphics.as_mut().expect("it draws");
         (g.targets.NumRenderTargets, g.targets.RTFormats[0].0, g.depth_format.0) = (1, 3, 20);
         assert_eq!(hashes(&in_order(vec![like, of(&pair(3, 4))], Vec::new()).into_iter().map(|(_, w)| w).collect::<Vec<_>>()), [(1, 2, false), (3, 4, false), (1, 2, true)]);
+    }
+
+    /// The form the engine makes only during play stands behind all that is listed, once, and not where a list has it.
+    #[test]
+    fn what_no_list_has_is_foretold() {
+        let mut world = of(&pair(1, 2));
+        (world.mesh, world.vertex) = (world.vertex, None);
+        let g = world.graphics.as_mut().expect("it draws");
+        (g.targets.NumRenderTargets, g.depth_format.0, g.depth.StencilEnable) = (6, 20, true.into());
+        [29, 28, 28, 28, 34, 28].into_iter().enumerate().for_each(|(i, f)| g.targets.RTFormats[i].0 = f);
+        let small = kin::of(&world).expect("a form");
+        let names = |all: Vec<Pipeline>| in_order(all, Vec::new()).iter().map(|(when, (p, quad))| (*when, name_of(p, *quad))).collect::<Vec<_>>();
+        let (whole, form, masked) = (name_of(&world, false), name_of(&small, false), name_of(&world, true));
+        assert_eq!(names(vec![world.clone()]), [(3, whole), (4, form), (4, masked)]);
+        assert_eq!(names(vec![world, small]), [(3, whole), (3, form), (4, masked)]);
     }
 
     #[test]
