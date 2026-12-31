@@ -1,4 +1,4 @@
-// VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
+// VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters. Stage field heaps before mapping.
 //! A stretch of the card's addresses that is dealt out in pieces, with memory behind those that are used ([`Field`]): the structures rays
 //! are traced through, and what is kept beside them.
 //!
@@ -63,6 +63,9 @@ struct Books {
     empty: VecDeque<(u64, u32, Instant)>,
     /// Memory nothing leads to any more once the mapper has come so far.
     gone: VecDeque<(u64, ID3D12Heap)>,
+    /// Never mapped. A failed request can retry with these, or another piece can use them.
+    spare: Vec<ID3D12Heap>,
+    refused: bool,
     /// Bytes of addresses dealt out, and blocks with memory.
     taken: u64,
     backed: u64,
@@ -135,6 +138,8 @@ impl Field {
                 blocks: (0..span.div_ceil(BLOCK)).map(|_| Block::default()).collect(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
+                spare: Vec::new(),
+                refused: false,
                 taken: 0,
                 backed: 0,
             };
@@ -170,30 +175,52 @@ impl Field {
     }
 
     fn put_memory(&self, b: &mut Books, at: u64, bytes: u64) -> Result<(), String> {
-        let blocks = blocks_of(at, bytes);
+        self.put_blocks(b, blocks_of(at, bytes), || self.heap())
+    }
+
+    fn heap(&self) -> Result<ID3D12Heap, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
+        let heap = heap.ok_or("no memory for a field")?;
+        card::stays(&self.device, &heap, true);
+        Ok(heap)
+    }
+
+    fn put_blocks(&self, b: &mut Books, blocks: std::ops::Range<usize>, mut make: impl FnMut() -> Result<ID3D12Heap, String>) -> Result<(), String> {
         if blocks.end > b.blocks.len() {
             return Err("past the end of a field".into());
         }
-        for n in blocks.clone() {
-            if b.blocks[n].heap.is_some() {
-                continue;
-            }
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-                ..Default::default()
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain creation.
-            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
-            let heap = heap.ok_or("no memory for a field")?;
-            card::stays(&self.device, &heap, true);
-            self.map(n, Some(&heap));
-            b.blocks[n].heap = Some(heap);
-            b.backed += 1;
+        // A failed piece never leaves, so no frame would free heaps mapped for it.
+        // Get them all first. Keep the last one off the vector for single-block misses.
+        let needed = blocks.clone().filter(|&n| b.blocks[n].heap.is_none()).count();
+        if needed == 0 {
+            blocks.for_each(|n| b.blocks[n].pieces += 1);
+            return Ok(());
         }
-        blocks.for_each(|n| b.blocks[n].pieces += 1);
+        let mut create = || make().inspect_err(|_| b.refused = true);
+        while b.spare.len() + 1 < needed {
+            b.spare.push(create()?);
+        }
+        let last = if b.spare.len() < needed { create()? } else { b.spare.pop().expect("enough heaps") };
+        let start = b.spare.len() - (needed - 1);
+        let mut heaps = b.spare.drain(start..).chain([last]);
+        for n in blocks {
+            let block = &mut b.blocks[n];
+            if block.heap.is_none() {
+                let heap = heaps.next().expect("one heap per missing block");
+                self.map(n, Some(&heap));
+                block.heap = Some(heap);
+                b.backed += 1;
+            }
+            block.pieces += 1;
+        }
         Ok(())
     }
 
@@ -219,6 +246,9 @@ impl Field {
 
     pub(super) fn frame(&self, now: u64) {
         let mut b = self.lock();
+        // Reuse the batch across consecutive refusals. Give back one heap per idle
+        // frame so a brief gap between retries only costs one new heap per idle frame.
+        let unused = if std::mem::take(&mut b.refused) { None } else { b.spare.pop() };
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
             if of.memory {
@@ -254,12 +284,14 @@ impl Field {
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
             b.gone.pop_front();
         }
+        drop(b);
+        drop(unused);
     }
 
     /// Bytes dealt out, and bytes of memory.
     pub(super) fn bytes(&self) -> (u64, u64) {
         let b = self.lock();
-        (b.taken, b.backed * BLOCK)
+        (b.taken, (b.backed + b.spare.len() as u64) * BLOCK)
     }
 
     /// The buffer itself, for copies.
@@ -310,6 +342,56 @@ mod tests {
         assert_eq!(gpu.read_buffer(f.resource(), rest + (20 << 20), 16), [7; 16]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn a_failed_piece_maps_nothing_and_its_heaps_expire() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 8 * BLOCK, false).unwrap();
+        let at = f.take_bare(4 * BLOCK).unwrap();
+        f.back(at + BLOCK, 256).unwrap();
+        f.mapper.settle();
+        let sent = f.mapper.sent();
+        let mut b = f.lock();
+        let mut calls = 0;
+        let result = f.put_blocks(&mut b, 0..4, || {
+            calls += 1;
+            if calls == 3 { Err("no more memory".into()) } else { f.heap() }
+        });
+        assert_eq!(result.unwrap_err(), "no more memory");
+        assert_eq!(f.mapper.sent(), sent);
+        assert_eq!(b.backed, 1);
+        assert_eq!(b.spare.len(), 2);
+        for (n, block) in b.blocks.iter().enumerate() {
+            assert_eq!(block.heap.is_some(), n == 1);
+            assert_eq!(block.pieces, u32::from(n == 1));
+        }
+        drop(b);
+        assert_eq!(f.bytes(), (4 * BLOCK, 3 * BLOCK));
+        f.frame(1);
+        let mut b = f.lock();
+        let mut tries = 0;
+        assert!(f.put_blocks(&mut b, 0..4, || {
+            tries += 1;
+            Err("still full".into())
+        }).is_err());
+        assert_eq!(tries, 1);
+        assert_eq!(f.mapper.sent(), sent);
+        f.put_blocks(&mut b, 2..3, || panic!("a spare heap should serve")).unwrap();
+        assert_eq!(b.spare.len(), 1);
+        drop(b);
+        f.frame(2);
+        assert_eq!(f.bytes().1, 3 * BLOCK);
+        f.frame(3);
+        assert_eq!(f.bytes().1, 2 * BLOCK);
+        f.leave_memory(at + 2 * BLOCK, 256, 3);
+        f.back(at, 4 * BLOCK).unwrap();
+        assert_eq!(f.bytes(), (4 * BLOCK, 4 * BLOCK));
+        f.leave_memory(at, 4 * BLOCK, 3);
+        f.frame(3 + FRAMES);
+        f.frame(3 + FRAMES + KEPT);
+        assert_eq!(f.bytes(), (4 * BLOCK, BLOCK));
     }
 
     #[test]
