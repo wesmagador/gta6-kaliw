@@ -50,7 +50,10 @@ mod pause_host {
 /// `base` is where the program of [`crate::title::BUILD`] is mapped, and nothing of it runs yet.
 pub(crate) unsafe fn install(base: usize) {
     // SAFETY: by contract.
-    unsafe { skip_start::install(crate::title::BUILD, base) };
+    unsafe {
+        skip_start::install(crate::title::BUILD, base);
+        crate::worlds::install(base);
+    }
     // (Without Kaliw there are no such pages.)
     if std::env::var_os("KALIW_EXE").is_some_and(|exe| !exe.is_empty()) {
         pause_sidebar::install_for(crate::title::BUILD, base);

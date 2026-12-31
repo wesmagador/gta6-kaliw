@@ -8,7 +8,7 @@
 - The light of player 1 below the touchpad is on, as on the console, and the microphone's button mutes the pad's microphone and lights up.
 - The light bar no longer begins anew with every colour.
 - The start screen with "select account" is not seen: the picture is black for the moment the title takes to leave it. `LARP_SKIP_PLAYER_INPUTS=0` still shows it and waits for a key.
-- The way back from a server to the story waits until the game is done with its pause menu. Asked for while the menu was still closing, the story never loaded.
+- **The way back from a server no longer loads for ever.** The game refuses a request for another world, and says so to nobody, while the last one still stands. That is taken back first now, and the way back waits for the pause menu to be gone. Should the story's save still not be read after 45 seconds, the game begins anew in the story by itself. The log says how the requests stand.
 - **Status no Steam** no longer opens Steam. The game shows there only if Steam runs already when the game starts.
 - Not tested with a pad yet, nor on a server.
 

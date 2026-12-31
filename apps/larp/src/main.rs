@@ -305,7 +305,27 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Begun by a game that ends (`native/crates/hustler-pc/src/panels/online_host.rs`): the two must not run at once.
+fn after_the_one_before() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    const AFTER: &str = "GTA6_AFTER_PID";
+    let Ok(pid) = std::env::var(AFTER) else { return };
+    // SAFETY: nothing ran before this, so no thread of ours is there yet.
+    unsafe { std::env::remove_var(AFTER) };
+    let Ok(pid) = pid.trim().parse() else { return };
+    // SAFETY: a process that is only waited for, and its handle is closed once.
+    unsafe {
+        let before = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !before.is_null() {
+            WaitForSingleObject(before, 60_000);
+            CloseHandle(before);
+        }
+    }
+}
+
 fn run_whole() -> Result<()> {
+    after_the_one_before();
     if steam::waited() {
         return Ok(());
     }

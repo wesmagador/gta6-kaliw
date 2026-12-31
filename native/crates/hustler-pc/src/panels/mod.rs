@@ -15,6 +15,7 @@ pub(crate) mod mods;
 #[path = "../../../../../crates/larp-hle/src/settings/menu/online.rs"]
 mod online;
 mod online_host;
+pub(crate) use online_host::story_anew;
 mod paint;
 pub(crate) mod waiting;
 
