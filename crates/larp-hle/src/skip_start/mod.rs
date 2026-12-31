@@ -33,6 +33,8 @@ const UPDATE_CODE: [u8; 16] = [0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0
 
 /// Only for the log: a screen still up this long after its transition began.
 const LATE_MS: u64 = 5000;
+/// A screen that takes no transition for so long is shown: somebody may have to press a key.
+const HIDDEN_MS: u64 = 10_000;
 /// How long after the transition a pad is waited for.
 const PAD_WITHIN_MS: u64 = 30_000;
 
@@ -43,8 +45,11 @@ const WAITING: u8 = 0;
 const LEAVING: u8 = 1;
 const DONE: u8 = 2;
 static SCREEN: AtomicU8 = AtomicU8::new(WAITING);
+static UP_AT: AtomicU64 = AtomicU64::new(0);
 static LEFT_AT: AtomicU64 = AtomicU64::new(0);
 static BOOT_SEEN: AtomicBool = AtomicBool::new(false);
+/// The screen is up, and nobody has to see it.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// A pad is waited for.
 static PAD: AtomicBool = AtomicBool::new(false);
 
@@ -141,6 +146,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether the picture is that screen, which goes by itself: whoever shows the picture leaves it black. (It takes no transition before its own opening
+/// one is over, so it was there to be read for a moment.)
+pub fn hides() -> bool {
+    HIDDEN.load(Relaxed)
+}
+
 /// Once a frame on the title's main thread, before its update.
 unsafe extern "system" fn frame() {
     let (screen, pad) = (SCREEN.load(Acquire), PAD.load(Acquire));
@@ -155,11 +166,19 @@ unsafe extern "system" fn frame() {
             BOOT_SEEN.store(true, Release);
         }
         let up = current == Some(Some(boot_flow::INITIAL_INTERACTION));
+        if up && UP_AT.load(Relaxed) == 0 {
+            UP_AT.store(now.max(1), Relaxed);
+        }
         if screen == LEAVING { leaving(up, now) } else { waiting(base, up, current.is_none(), now) }
+        HIDDEN.store(hidden(up, SCREEN.load(Acquire), now.saturating_sub(UP_AT.load(Relaxed))), Relaxed);
     }
     if PAD.load(Acquire) {
         first_pad(base, now);
     }
+}
+
+fn hidden(up: bool, screen: u8, since: u64) -> bool {
+    up && (screen == LEAVING || screen == WAITING && since < HIDDEN_MS)
 }
 
 fn leaving(up: bool, now: u64) {
@@ -238,6 +257,12 @@ mod tests {
         let far = i32::from_le_bytes(CALL_CODE[1..].try_into().unwrap());
         assert_eq!((CALL + 5).wrapping_add_signed(far as isize), UPDATE);
         assert!(wanted(None) && wanted(Some("1")) && !wanted(Some(" 0 ")));
+    }
+
+    #[test]
+    fn it_is_hidden_unless_a_key_is_wanted() {
+        assert!(hidden(true, WAITING, 0) && hidden(true, LEAVING, 12_000));
+        assert!(!hidden(false, WAITING, 0) && !hidden(false, LEAVING, 0) && !hidden(true, WAITING, HIDDEN_MS) && !hidden(true, DONE, 100));
     }
 
     #[test]

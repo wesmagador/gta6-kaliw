@@ -622,6 +622,19 @@ fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
     (bytes[1] & 0x10 != 0, bytes[2] & 0x02 != 0)
 }
 
+/// Whether the microphone's button is down.
+fn mute_button(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
+    // (The short report Bluetooth begins with does not have it.)
+    pad == Sony::DualSense
+        && report.len() > 16
+        && report_offsets(pad, report[0], bluetooth).is_some_and(|(_, triggers, buttons)| buttons > triggers && report[buttons + 2] & 0x04 != 0)
+}
+
+/// The firmware in feature report 0x20 has the second kind of motors. A pad that does not say is taken for one that does.
+fn second_motors(firmware: Option<&[u8]>) -> bool {
+    firmware.and_then(|report| report.get(44..46)).is_none_or(|version| u16::from_le_bytes([version[0], version[1]]) >= 0x0215)
+}
+
 /// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
 /// `VIEW` set if Create/Share is held simultaneously.
 fn apply_split_click(state: &mut PadState, create_held: bool) {
@@ -731,6 +744,26 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+/// What a report to a DualSense says beside motors, triggers and colour (the places are those of Linux's `hid-playstation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Extras {
+    /// The motors are set, also to rest. A DualSense plays either motors or the sound of its haptics, and any report that sets motors silences the
+    /// sound until one comes that does not. So only motors that run and the one report that stops them say this.
+    motors: bool,
+    /// The pad's firmware (2.21 and later) has the second kind of motors.
+    second: bool,
+    /// Ends the pad's own glow, before its first colour.
+    begins: bool,
+    /// The five lights below the touchpad, a bit each.
+    lights: Option<u8>,
+    /// The microphone and the light of its button.
+    muted: Option<bool>,
+}
+
+/// The light of player 1, as the console shows it: the one in the middle.
+const PLAYER_1: u8 = 0x04;
+
+/// As it was before there were [`Extras`]: motors always, in the first way.
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -740,8 +773,24 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    let extras = Extras { motors: true, begins: true, ..Extras::default() };
+    report_with(pad, bluetooth, length, low, high, triggers, lightbar, extras)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn report_with(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    extras: Extras,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
+    let more = lightbar.is_some() || extras.second || extras.lights.is_some() || extras.muted.is_some();
+    let min_usb = if pad == Sony::DualSense && more {
         48
     } else {
         32
@@ -769,9 +818,11 @@ pub(super) fn rumble_report_with_lightbar(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: motors, plus RGB light bar when set.
+    // DualSense: compatible vibration and haptics select if the motors are
+    // set, plus the triggers that carry an effect. DualShock 4: motors, plus RGB light bar when set.
     r[common] = match pad {
+        Sony::DualSense if !extras.motors => 0,
+        Sony::DualSense if extras.second => 0x02,
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
     };
@@ -791,13 +842,27 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
+            if extras.motors && extras.second {
+                r[common + 38] |= 0x04;
+            }
+            if let Some(lights) = extras.lights {
+                r[common + 1] |= 0x10;
+                r[common + 43] = lights;
+            }
+            if let Some(muted) = extras.muted {
+                r[common + 1] |= 0x01 | 0x02;
+                r[common + 8] = u8::from(muted);
+                r[common + 9] = if muted { 0x10 } else { 0 };
+            }
             if let Some([red, green, blue]) = lightbar
                 && r.len() > common + 46
             {
                 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
                 r[common + 1] |= 0x04;
-                r[common + 38] |= 0x02; // lightbar setup enable
-                r[common + 41] = 0x02; // enable LEDs immediately
+                if extras.begins {
+                    r[common + 38] |= 0x02; // lightbar setup enable
+                    r[common + 41] = 0x02; // the pad's own glow ends
+                }
                 r[common + 44] = red;
                 r[common + 45] = green;
                 r[common + 46] = blue;
@@ -833,7 +898,7 @@ pub(super) fn release_report(
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    report_with(
         pad,
         bluetooth,
         length,
@@ -844,6 +909,7 @@ pub(super) fn release_report(
             right: effect_off(),
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+        Extras { motors: true, second: false, begins: false, lights: Some(0), muted: Some(false) },
     )
 }
 
@@ -955,7 +1021,8 @@ mod host {
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        Extras, PLAYER_1, mute_button, release_report, report_with, resolve_trigger_transition,
+        rumble_report_with_lightbar, second_motors, serial_mac,
         sync_active_hooks, triggers,
     };
 
@@ -1356,10 +1423,14 @@ mod host {
             // The Bluetooth HID service in the path; reports longer than USB's
             // 64 bytes are Bluetooth's too.
             let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
+            // (Every Edge has them, whatever its version says.)
+            let second = pad == Sony::DualSense
+                && (lower.contains("0df2") || second_motors(feature(handle, 0x20, &mut reports.feature).then_some(&reports.feature[..])));
             let link = Link {
                 pad,
                 dongle,
                 bluetooth,
+                second,
             };
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
@@ -1445,6 +1516,8 @@ mod host {
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         bluetooth: bool,
+        /// [`Extras::second`].
+        second: bool,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -1456,6 +1529,7 @@ mod host {
             pad: kind,
             dongle,
             bluetooth,
+            second,
         } = link;
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
@@ -1489,6 +1563,8 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        // The microphone: the button's last state, what it chose, and what the pad was told.
+        let (mut mute_down, mut muted, mut sent_muted) = (false, false, false);
         let mut write_failed = false;
         let (mut not_before, mut pause) = (Instant::now(), AGAIN);
         // Clear any leftover adaptive-trigger resistance from a previous
@@ -1505,23 +1581,28 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar || muted != sent_muted)
                 && reports.output > 0
                 && !wrote.is_null()
                 && Instant::now() >= not_before
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                let report = rumble_report_with_lightbar(
-                    kind,
-                    bluetooth,
-                    reports.output,
-                    wanted.0,
-                    wanted.1,
-                    outgoing_triggers,
-                    lightbar,
-                );
-                if write(handle, wrote, &report) {
-                    (sent, sent_triggers, sent_lightbar) = (wanted, wanted_triggers, lightbar);
+                let runs = wanted != (0, 0);
+                let extras = Extras {
+                    motors: runs || sent != (0, 0),
+                    second,
+                    begins: sent_lightbar.is_none(),
+                    lights: Some(PLAYER_1),
+                    muted: (muted != sent_muted).then_some(muted),
+                };
+                let report = |extras| report_with(kind, bluetooth, reports.output, wanted.0, wanted.1, outgoing_triggers, lightbar, extras);
+                let mut out = write(handle, wrote, &report(extras));
+                if out && extras.motors && !runs {
+                    // They stand still. The sound of the haptics is heard again only after a report without them.
+                    out = write(handle, wrote, &report(Extras { motors: false, muted: None, begins: false, ..extras }));
+                }
+                if out {
+                    (sent, sent_triggers, sent_lightbar, sent_muted) = (wanted, wanted_triggers, lightbar, muted);
                     pause = AGAIN;
                 } else {
                     not_before = Instant::now() + pause;
@@ -1603,6 +1684,9 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            let down = mute_button(kind, report, bluetooth);
+            muted ^= down && !mute_down;
+            mute_down = down;
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -2208,6 +2292,43 @@ mod tests {
 
         let ds4 = release_report(Sony::DualShock4, false, 32, false);
         assert_eq!(&ds4[..6], &[0x05, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn motors_at_rest_leave_the_sound_of_the_haptics_alone() {
+        let triggers = Triggers { right: [0x21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], left: [0; 11] };
+        let report = |low, extras| report_with(Sony::DualSense, false, 48, low, 0, triggers, None, extras);
+        let still = report(0, Extras { second: true, lights: Some(PLAYER_1), ..Extras::default() });
+        assert_eq!((still[1], still[2], still[39], still[44]), (0x04, 0x10, 0, 0x04), "the trigger and the light, and nothing of motors");
+        let second = report(0xFF00, Extras { motors: true, second: true, ..Extras::default() });
+        assert_eq!((second[1], second[39], second[4]), (0x02 | 0x04, 0x04, 0xFF));
+        let first = report(0xFF00, Extras { motors: true, ..Extras::default() });
+        assert_eq!((first[1], first[39]), (0x03 | 0x04, 0));
+        let muted = report(0, Extras { muted: Some(true), ..Extras::default() });
+        assert_eq!((muted[2], muted[9], muted[10]), (0x03, 1, 0x10));
+        // The same three bytes further in over Bluetooth, within what the CRC is of.
+        let far = report_with(Sony::DualSense, true, 547, 0, 0, triggers, Some([1, 2, 3]), Extras { lights: Some(PLAYER_1), ..Extras::default() });
+        assert_eq!((far[3], far[4], far[41], far[46], &far[47..50]), (0x04, 0x14, 0, 0x04, &[1, 2, 3][..]));
+        assert_eq!(&far[74..78], &crc32(&[&[0xA2], &far[..74]]).to_le_bytes());
+    }
+
+    #[test]
+    fn the_microphones_button_and_the_firmware_are_read() {
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        assert!(!mute_button(Sony::DualSense, &usb, false));
+        usb[10] = 0x04;
+        assert!(mute_button(Sony::DualSense, &usb, false) && !mute_button(Sony::DualShock4, &usb, false));
+        let mut bluetooth = [0u8; 78];
+        (bluetooth[0], bluetooth[11]) = (0x31, 0x04);
+        assert!(mute_button(Sony::DualSense, &bluetooth, true));
+        assert!(!mute_button(Sony::DualSense, &[0x01, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0], true), "the short report has none");
+        let firmware = |version: u16| {
+            let mut report = [0u8; 64];
+            report[44..46].copy_from_slice(&version.to_le_bytes());
+            second_motors(Some(&report))
+        };
+        assert!(!firmware(0x0214) && firmware(0x0215) && firmware(0x0630) && second_motors(None));
     }
 
     fn pads() -> Vec<(u64, PadState)> {

@@ -1,5 +1,6 @@
 // Kaliw, 2026-12-30: GPL-3.0-or-later.
-//! The picture is black while the client of a server asks for it: it has the game begin a story of its own, and the story begins with its prologue.
+//! The picture is black while the client of a server asks for it: it has the game begin a story of its own, and the story begins with its prologue. So it is while the
+//! start screen is up, which goes by itself.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ impl Curtain {
             if now.duration_since(*self.since.get_or_insert(now)) < MOST {
                 return 255;
             }
-            tracing::warn!("online: the client keeps the picture black for too long; it is shown");
+            tracing::warn!("the picture is kept black for too long; it is shown");
             self.given_up = true;
         }
         if self.since.take().is_some() {

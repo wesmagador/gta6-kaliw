@@ -59,6 +59,11 @@ pub(crate) unsafe fn install(base: usize) {
     }
 }
 
+/// The start screen is on its way out, and the picture stays black meanwhile.
+pub(crate) fn start_screen() -> bool {
+    skip_start::hides()
+}
+
 /// What a frame's input is, as the game gets it: it confirms, it goes back or belongs to a panel, it opens the pause menu.
 pub(crate) fn pressed(confirms: bool, not_for_it: bool, pauses: bool) {
     pause_sidebar::maybe_chain(pauses);

@@ -1,5 +1,15 @@
 # Changelog
 
+## GTAKaliw - A DualSense as on the PS5, and no "select account"
+
+**Keep your shader cache.** No shader changes.
+
+- **The fine haptics on a DualSense (USB) no longer go silent.** The pad plays either its classic motors or the sound the title makes for its actuators, and every report we sent, also one for a trigger or the light bar, chose the motors. Now only motors that run do, as in SDL. Pads with firmware 2.21 or later get the newer kind of motors.
+- The light of player 1 below the touchpad is on, as on the console, and the microphone's button mutes the pad's microphone and lights up.
+- The light bar no longer begins anew with every colour.
+- The start screen with "select account" is not seen: the picture is black for the moment the title takes to leave it. `LARP_SKIP_PLAYER_INPUTS=0` still shows it and waits for a key.
+- Not tested with a pad yet.
+
 ## GTAKaliw - Textures that come sooner from a slow drive
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
