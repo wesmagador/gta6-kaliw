@@ -29,6 +29,31 @@ impl Drop for Folder {
     }
 }
 
+/// Keep the original handle busy so buffered reads use the damaged spare. Direct reads reopen the clean original.
+pub(in crate::system) fn went_bad(kept: &Path, drive: &Path) -> (&'static File, Arc<OwnedHandle>) {
+    let wide: Vec<u16> = drive.as_os_str().encode_wide().chain([0]).collect();
+    let file = File::open(&wide, &kept.file_name().unwrap().to_string_lossy()).unwrap();
+    let mut readers = file.readers.lock().unwrap();
+    let source = readers.source.clone();
+    readers.spare.push(Arc::new(std::fs::File::open(kept).unwrap().into()));
+    drop(readers);
+    (Box::leak(Box::new(file)), source)
+}
+
+/// Any part of a file is had from the drive as it is from memory, and what is behind its end is not.
+#[test]
+fn the_drive_gives_the_same_bytes() {
+    let folder = Folder::new("drive");
+    let all = bytes(20_000, 3);
+    let file = folder.file("a.bin", &all).file();
+    for (at, n) in [(0, 20_000), (0, 1), (4096, 4096), (4095, 2), (5000, 9001), (19_999, 1)] {
+        assert_eq!(file.from_drive(at, n).unwrap(), all[at as usize..][..n], "{at} {n}");
+    }
+    for (at, n) in [(19_999, 2), (20_000, 1), (16_384, 4096), (40_960, 10)] {
+        assert!(file.from_drive(at, n).is_err(), "{at} {n}");
+    }
+}
+
 pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
     let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let name = format!("g:\\{}", path.file_name().unwrap().to_string_lossy());
@@ -178,6 +203,7 @@ fn simultaneous_reads_keep_their_offsets_and_file() {
     std::fs::rename(&path, folder.0.join("moved.bin")).unwrap();
     std::fs::write(&path, [0; 1024]).unwrap();
     file.anew();
+    assert_eq!(file.from_drive(127, out.len()).unwrap(), data[127..146]);
     let start = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         for i in 0..8 {
@@ -316,4 +342,39 @@ fn the_games_own_files_can_be_read() {
     }
     println!("{files} files, blocks by kind {blocks:?}, {} MiB", bytes >> 20);
     assert!(files > 100 && blocks[8] > 1000 && blocks[1] > 100 && blocks[7] > 10);
+}
+
+/// Blocks of the game's files that lie one behind the other are the same whether many are asked for at once or each by itself.
+#[test]
+#[ignore = "needs the game's folder (HUSTLER_TEST_GAME)"]
+fn the_games_own_files_are_the_same_read_together() {
+    const LINE: usize = 64;
+    threads();
+    let mut folders = vec![PathBuf::from(std::env::var("HUSTLER_TEST_GAME").unwrap())];
+    let (mut lines, mut blocks, before) = (0, 0, reads::together());
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap()) {
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+                continue;
+            }
+            let file = open_at(&entry.path());
+            let table = file.table();
+            let count = table.len().saturating_sub(1);
+            for first in (0..count.saturating_sub(LINE)).step_by((count / 4).max(LINE)) {
+                let line: Vec<Block> = (first..first + LINE).map(|i| Block::between(table[i], table[i + 1])).collect();
+                let read = |out: &mut [Vec<u8>], at_once: bool| {
+                    let all = line.iter().zip(out).flat_map(|(block, out)| file.reads(block.first, out.as_mut_ptr() as usize, block.bytes).unwrap());
+                    if at_once { reads::now(all.collect()) } else { all.collect::<Vec<_>>().into_iter().all(|one| reads::now(vec![one])) }
+                };
+                let mut out = [(); 2].map(|()| line.iter().map(|block| vec![1; block.bytes as usize]).collect::<Vec<_>>());
+                assert!(read(&mut out[0], false) && read(&mut out[1], true), "{} from block {first} on", file.file.name);
+                assert!(out[0] == out[1], "{} from block {first} on", file.file.name);
+                (lines, blocks) = (lines + 1, blocks + LINE);
+            }
+        }
+    }
+    let together = reads::together() - before;
+    println!("{lines} lines of {LINE} blocks, {together} of {blocks} blocks read together with the one before");
+    assert!(lines > 50 && together > 0);
 }

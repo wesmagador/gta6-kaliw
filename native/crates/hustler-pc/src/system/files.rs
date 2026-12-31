@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
     GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReOpenFile, ReadFile,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -112,7 +112,7 @@ pub(super) struct File {
 }
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-/// As many idle handles as the maximum number of reading threads.
+/// Keep a bounded pool even when helpers join the regular readers.
 const SPARES: usize = 6;
 
 struct Readers {
@@ -188,6 +188,33 @@ impl File {
         Ok(())
     }
 
+    /// Retry a damaged block without the Windows file cache. Reopen the same file even if its path was replaced.
+    pub(super) fn from_drive(&self, at: u64, bytes: usize) -> io::Result<Vec<u8>> {
+        const SECTOR: usize = 4096;
+        if bytes as u64 > self.bytes.saturating_sub(at) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let before = (at % SECTOR as u64) as usize;
+        let len = (before + bytes).next_multiple_of(SECTOR);
+        let source = self.readers.lock().unwrap_or_else(|e| e.into_inner()).source.clone();
+        let handle = another(&source, FILE_FLAG_NO_BUFFERING)?;
+        // Unbuffered reads require an aligned offset, length and destination.
+        let mut buffer = vec![0u8; len + SECTOR - 1];
+        let start = buffer.as_ptr().align_offset(SECTOR);
+        let aligned = &mut buffer[start..start + len];
+        let mut done = 0;
+        while done < before + bytes {
+            let n = read_at(&handle, at - before as u64 + done as u64, &mut aligned[done..])?;
+            done += n;
+            if done < before + bytes && (n == 0 || !n.is_multiple_of(SECTOR)) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        buffer.copy_within(start + before..start + before + bytes, 0);
+        buffer.truncate(bytes);
+        Ok(buffer)
+    }
+
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         // Reader clones are issued only under this lock. Use a free handle
@@ -211,7 +238,7 @@ impl File {
 
         // Concurrent synchronous reads on one handle serialize. Reopen
         // the original file even if it has since been renamed.
-        let Some(handle) = another(&source) else {
+        let Ok(handle) = another(&source, 0) else {
             // A filesystem may refuse a second handle. Each read still supplies its own offset.
             return read_at(&source, at, out);
         };
@@ -224,11 +251,14 @@ impl File {
     }
 }
 
-fn another(source: &OwnedHandle) -> Option<OwnedHandle> {
+fn another(source: &OwnedHandle, flags: u32) -> io::Result<OwnedHandle> {
     // SAFETY: the source is a live CreateFileW handle with the same access and sharing mode.
-    let raw = unsafe { ReOpenFile(source.as_raw_handle(), GENERIC_READ, SHARE, 0) };
+    let raw = unsafe { ReOpenFile(source.as_raw_handle(), GENERIC_READ, SHARE, flags) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: only a new, successful handle is adopted.
-    (raw != INVALID_HANDLE_VALUE).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 fn read_at(handle: &OwnedHandle, at: u64, out: &mut [u8]) -> io::Result<usize> {
