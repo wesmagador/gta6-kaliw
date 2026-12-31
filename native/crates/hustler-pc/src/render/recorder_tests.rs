@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -1721,6 +1722,29 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     d.r.space.let_go(beside, 64);
     d.r.textures.let_go(api, place);
     assert_eq!(d.r.space.hold(beside, 64), Ok(true));
+    // A new texture needs its rows while the previous card mapping waits for old lists.
+    let old = d.r.space.va(place);
+    assert!(d.r.space.retiring_rows(place, 2048).is_none(), "the buffer is still live");
+    d.r.space.let_go(beside, 64);
+    assert!(!d.r.space.is_shown(place));
+    assert!(d.r.space.retiring_rows(place, 65537).is_none(), "the host block is too short");
+    let next: Vec<u32> = (0..64).map(|i| 0xffee_0000 | i).collect();
+    let (to, from) = (d.end(0, plain, [0; 2], [0, 0, 0, 8, 8, 1], 0), d.end(1, next.as_ptr() as usize, [0, 32], [0; 6], 0));
+    d.copy(to, from);
+    frame(&mut d);
+    assert_eq!((rows(place, 256), copied(&d)), (next.clone(), 4));
+    assert_eq!(d.r.space.va(place), old);
+    assert!(!d.r.space.is_shown(place));
+    assert_eq!(d.r.space.hold(beside, 64), Ok(false));
+    assert!(d.r.space.retiring_rows(place, 2048).is_none(), "a new holder supersedes retirement");
+    d.r.space.let_go(beside, 64);
+    (0..6).for_each(|_| d.r.space.frame());
+    assert!(d.r.space.retiring_rows(place, 2048).is_none());
+    assert!(!d.r.space.backed(place, 2048));
+    d.copy(to, from);
+    frame(&mut d);
+    assert!(d.r.space.is_shown(place));
+    assert_eq!(copied(&d), 5);
     d.rec.segment();
     d.quiet();
     drop(d);

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
 // VODKA Continued, 2026-12-26. Take the smallest free short range directly after the tail fills.
 // VODKA Continued, 2026-12-26. Record each short alias owner for direct retirement.
@@ -756,6 +757,38 @@ impl Space {
             return Some((&s.resource, address - s.from));
         }
         Some((&self.window_at(address)?.resource, address % STEP))
+    }
+
+    /// A texture can reuse the title's bytes before the previous buffer's last lists finish.
+    /// Those lists still use the card's tile. Only copy to an already open, writable block
+    /// of the title's own memory. Never redirect the window or shorten the tile's lifetime.
+    pub(super) fn retiring_rows(&self, address: u64, bytes: u64) -> Option<(&ID3D12Resource, u64)> {
+        if bytes == 0 || bytes > STEP || !Self::holds(address, bytes) {
+            return None;
+        }
+        let blocks = {
+            let b = self.lock();
+            let mut retiring = false;
+            for (g, _) in Self::touched(address, bytes) {
+                if b.held.contains_key(&g) {
+                    return None;
+                }
+                if b.places.contains_key(&g) {
+                    if !b.left.contains_key(&g) {
+                        return None;
+                    }
+                    retiring = true;
+                }
+            }
+            if !retiring {
+                return None;
+            }
+            self.counts.shows.load(Relaxed) as usize
+        };
+        // These blocks stay for the life of the space. Do not open memory by address here.
+        let s = self.shown[..blocks].iter().filter_map(OnceLock::get).find(|s| s.from <= address && address + bytes <= s.to)?;
+        let at = address - s.from;
+        (s.first && s.flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && at + bytes <= 1 << 32).then_some((&s.resource, at))
     }
 
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
