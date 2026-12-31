@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Drain spare textures in arrival order under memory pressure.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The card's side of the files' textures (`docs/PC_RENDER.md`, "The files' textures"): memory for them, the textures ([`Tex`]), room in which the
@@ -165,6 +166,27 @@ impl Spares {
     fn too_many(&mut self) -> Option<(ID3D12Resource, Place)> {
         let number = *self.came.first_key_value().filter(|_| self.bytes > self.most)?.0;
         self.remove(number)
+    }
+
+    /// All spares in arrival order. Each description's queue has the same order as its entries
+    /// in `came`, even after individual removals. Release the resources outside the lock.
+    fn drain(&mut self) -> Vec<(ID3D12Resource, Place)> {
+        // An empty map can still have storage for the next spare.
+        if self.came.is_empty() {
+            return Vec::new();
+        }
+        let mut over = Vec::with_capacity(self.came.len());
+        for (number, (like, place, _)) in std::mem::take(&mut self.came) {
+            let queue = self.all.get_mut(&like).expect("a queue for every spare");
+            let (n, resource) = queue.pop_front().expect("a queued spare");
+            if queue.is_empty() {
+                self.all.remove(&like);
+            }
+            debug_assert_eq!(n, number);
+            over.push((resource, place));
+        }
+        self.bytes = 0;
+        over
     }
 
     /// Those that have been here for so long, and those whose place is not `good`.
@@ -1263,9 +1285,13 @@ impl Worker {
         card.choose();
         let over = {
             let mut spares = lock(&card.spares);
-            let heaps = lock(&card.heaps);
-            let good = |p: &Place| heaps[p.kind].get(p.heap).is_some_and(|h| h.as_ref().is_some_and(|h| h.closing.is_none()));
-            spares.over(if short { Duration::ZERO } else { SPARE_FOR }, good)
+            if short {
+                spares.drain()
+            } else {
+                let heaps = lock(&card.heaps);
+                let good = |p: &Place| heaps[p.kind].get(p.heap).is_some_and(|h| h.as_ref().is_some_and(|h| h.closing.is_none()));
+                spares.over(SPARE_FOR, good)
+            }
         };
         over.into_iter().for_each(|one| card.free(one));
         let chunks = {
@@ -1449,6 +1475,46 @@ mod tests {
         let gone = lock(&card.spares).over(Duration::ZERO, |_| true);
         assert_eq!((gone.len(), there(), lock(&card.spares).bytes), (2, 0, 0));
         gone.into_iter().for_each(|one| card.free(one));
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn draining_spares_keeps_each_resource_with_its_place() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let make = |width| {
+            let k = described(3, width, 64, 1, 1, 28);
+            let l = tiles::layout(&k).expect("a layout");
+            let t = Tex::new(&card, &k, &l, 0);
+            let m = t.there().expect("a texture");
+            (t, (m.resource.as_raw(), m.place))
+        };
+        let (a, first) = make(64);
+        let (b, second) = make(128);
+        let (c, third) = make(64);
+        let (d, fourth) = make(64);
+        drop((a, b, c, d));
+        Worker::default().turn(&card, &mut |_| ());
+        let (live, reused) = make(64);
+        assert_eq!(reused, fourth);
+        let gone = lock(&card.spares).drain();
+        let places: Vec<_> = gone.iter().map(|(r, p)| (r.as_raw(), *p)).collect();
+        assert_eq!(places, [first, second, third]);
+        gone.into_iter().for_each(|one| card.free(one));
+        assert_eq!(lock(&card.spares).bytes, 0);
+        let (all, free) = card.memory();
+        assert_eq!(all - free, live.bytes());
+        drop(live);
+        card.short.store(true, Relaxed);
+        Worker::default().turn(&card, &mut |_| ());
+        {
+            let spares = lock(&card.spares);
+            assert!(spares.came.is_empty() && spares.all.is_empty());
+            assert_eq!(spares.bytes, 0);
+        }
+        let (all, free) = card.memory();
+        assert_eq!(all, free);
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 
