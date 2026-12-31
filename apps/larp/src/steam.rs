@@ -3,7 +3,7 @@
 //!
 //! Steam shows a game from outside its shop while a program it started itself runs. So the copy in the title's folder is
 //! in the player's Steam library, with the argument `steam`, and every start asks Steam to start that: it finds the game
-//! running and only waits for its end. Started from the library with no game there, it is the game.
+//! running and only waits for its end. A Steam that is closed stays closed. Started from the library with no game there, it is the game.
 //!
 //! Steam reads its list of such games when it starts, and writes it itself while it runs. So it is closed once to add
 //! ours, and the player is asked before.
@@ -195,7 +195,7 @@ fn add(list: &Path, program: &str, folder: &str) -> Result<u32, String> {
 }
 
 const QUESTION: &str = "Mostrar no Steam que você está jogando Grand Theft Auto VI?\n\n\
-    O jogo entra na sua biblioteca do Steam. Se o Steam estiver aberto, ele fecha e abre de novo, só desta vez: \
+    O jogo entra na sua biblioteca do Steam. O Steam fecha e abre de novo, só desta vez: \
     termine antes o que estiver fazendo nele.\n\n\
     Dá para mudar depois em Configurações Avançadas, na opção Status no Steam.";
 
@@ -247,10 +247,15 @@ pub fn playing(settings: &Path, game: &Path) -> Option<Playing> {
     if shown || owned(unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_some() {
         return Some(playing);
     }
+    // (To ask it would open it.)
+    if Steam::runs().is_none() {
+        tracing::info!("Steam: is closed, and stays closed");
+        return Some(playing);
+    }
     match listed(settings, game) {
         Ok(Some(id)) => {
-            // By the desktop's own program: Steam may have to be started, and is then neither in a launcher's group of
-            // processes nor has its log open.
+            // By the desktop's own program: Steam may have ended meanwhile, and is then started neither in a launcher's
+            // group of processes nor with its log open.
             let asked = Command::new("explorer.exe").arg(shortcuts::address(id)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
             match asked {
                 Ok(_) => tracing::info!("Steam: asked to show the game"),

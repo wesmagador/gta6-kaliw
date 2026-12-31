@@ -9,11 +9,23 @@
 - This is a rule of this program. A game started another way, or a program that puts itself into the running game, is for the server to refuse.
 - Tried with the unit tests only, not on a server yet.
 
+## GTAKaliw - A DualSense as on the PS5, and no "select account"
+
+**Keep your shader cache.** No shader changes.
+
+- **The fine haptics on a DualSense (USB) no longer go silent.** The pad plays either its classic motors or the sound the title makes for its actuators, and every report we sent, also one for a trigger or the light bar, chose the motors. Now only motors that run do, as in SDL. Pads with firmware 2.21 or later get the newer kind of motors.
+- The light of player 1 below the touchpad is on, as on the console, and the microphone's button mutes the pad's microphone and lights up.
+- The light bar no longer begins anew with every colour.
+- The start screen with "select account" is not seen: the picture is black for the moment the title takes to leave it. `LARP_SKIP_PLAYER_INPUTS=0` still shows it and waits for a key.
+- **The way back from a server no longer loads for ever.** The game refuses a request for another world, and says so to nobody, while the last one still stands. That is taken back first now, and the way back waits for the pause menu to be gone. Should the story's save still not be read after 45 seconds, the game begins anew in the story by itself. The log says how the requests stand.
+- **Status no Steam** no longer opens Steam. The game shows there only if Steam runs already when the game starts.
+- Not tested with a pad yet, nor on a server.
+
 ## GTAKaliw - Textures that come sooner from a slow drive
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
 
-- Some SATA drives give no more than 1,000 small reads a second, however many wait, but eight times the bytes in larger pieces. A car at speed asks for three times as many, and textures came late. While small reads take long (0.7 ms on average), the native renderer now reads the whole 256 KiB around each, so that Windows has what is asked for next to it. On a fast drive nothing changes, and it stops by itself where the rest of the blocks is not wanted. `LARP_PC_WIDE_READS=0` turns it off. The log says how often it helped. The gain in the title has not been measured.
+- Some SATA drives give no more than 1,000 small reads a second, however many wait, but eight times the bytes in larger pieces. A car at speed asks for three times as many, and textures came late. While small reads take long (0.7 ms on average), the native renderer now reads the whole 256 KiB around each, so that Windows has what is asked for next to it. On a fast drive nothing changes, and it rests for a while where the rest of the blocks is not wanted. (The first version stopped for good, and did so before the world had loaded.) `LARP_PC_WIDE_READS=0` turns it off. The log says how often it helped. The gain in the title has not been measured.
 
 ## GTAKaliw - The native renderer follows the choice about Reflex's wait
 

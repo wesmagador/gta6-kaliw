@@ -101,7 +101,7 @@ fn with_mods(hosted: bool, check: bool, folders: Option<&OsStr>) -> bool {
 }
 
 /// Switches of the renderer a player may set in `kaliw.env`: its clock, and what is to try out or to leave out.
-const TOLD: [&str; 5] = ["LARP_PC_RENDER_TIMES", "LARP_PC_RENDER_TIMES_NAMED", "LARP_PC_IDLE_TARGETS", "LARP_PC_PIPELINES_KIN", "LARP_PC_WIDE_READS"];
+const TOLD: [&str; 6] = ["LARP_PC_RENDER_TIMES", "LARP_PC_RENDER_TIMES_NAMED", "LARP_PC_IDLE_TARGETS", "LARP_PC_PIPELINES_KIN", "LARP_PC_WIDE_READS", "LARP_PC_JOB_LOOK"];
 
 /// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
 fn is_launchers(key: &OsStr) -> bool {

@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 
 use crate::system::sessions::{self, Saves};
 use crate::mods::vimp;
+use crate::worlds::{self, Requests};
 
 /// What the client says it is doing (`gta6_online_state`).
 pub(crate) const STORY: i32 = 0;
 pub(crate) const ONLINE: i32 = 2;
 const LEAVING: i32 = 3;
+/// It has given up waiting for the story.
+const STUCK: i32 = 4;
 
 type State = unsafe extern "C" fn() -> i32;
 type Ask = unsafe extern "C" fn();
@@ -157,6 +160,9 @@ fn leave_the_menu() {
 static WAY_BACK: AtomicU8 = AtomicU8::new(0);
 /// A menu that takes longer does not hold the player on the server. (The client asks for 20 seconds.)
 const CLOSES_WITHIN: Duration = Duration::from_secs(8);
+/// The menu is gone for the player some time before the game is done with it, and a story asked for in between never loads: 2026-12-31, asked for 0.4 s
+/// after the press, the game stood at its loading screen for 100 s and read no save, as on the 29th. So long, and so many frames, nothing of it is to be seen.
+const DONE_AFTER: (Duration, u64) = (Duration::from_millis(1500), 45);
 /// Between two presses: the menu fades out, and another press would open it again.
 const PRESSES_EVERY: Duration = Duration::from_millis(900);
 
@@ -165,21 +171,18 @@ const PRESSES_EVERY: Duration = Duration::from_millis(900);
 fn menu_closed_for_the_story() -> bool {
     match WAY_BACK.compare_exchange(0, 1, AcqRel, Acquire) {
         Err(at) => return at == 2,
-        Ok(_) if hustler_input::menu().is_none() => {
-            WAY_BACK.store(2, Release);
-            return true;
-        }
         Ok(_) => {}
     }
     // (Not on the client's thread: the game may hold that while the menu is there.)
     let made = std::thread::Builder::new().name("pc-way-back".into()).spawn(|| {
         crate::panels::shut();
-        let (from, mut pressed, mut clear) = (Instant::now(), None::<Instant>, 0);
-        while clear < 3 && from.elapsed() < CLOSES_WITHIN {
+        let (from, mut pressed, mut clear) = (Instant::now(), None::<Instant>, None);
+        let frame = crate::render::frames::now;
+        while !clear.is_some_and(|since| is_done_with(since, (Instant::now(), frame()))) && from.elapsed() < CLOSES_WITHIN {
             match hustler_input::menu() {
-                None => clear += 1,
+                None => _ = clear.get_or_insert_with(|| (Instant::now(), frame())),
                 Some(which) => {
-                    clear = 0;
+                    clear = None;
                     if pressed.is_none_or(|last| last.elapsed() >= PRESSES_EVERY) {
                         tracing::info!(which, "online: closes the menu, for the story to load");
                         hustler_input::press_menu();
@@ -189,7 +192,7 @@ fn menu_closed_for_the_story() -> bool {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if clear < 3 {
+        if clear.is_none() {
             tracing::warn!(which = hustler_input::menu(), "online: the menu stays open; the story may not load behind it");
         }
         WAY_BACK.store(2, Release);
@@ -201,15 +204,36 @@ fn menu_closed_for_the_story() -> bool {
     made.is_err()
 }
 
-/// Says in the log where the way back stands while the story is not there.
+/// The menu was seen last at `since` (when, and which frame).
+fn is_done_with(since: (Instant, u64), now: (Instant, u64)) -> bool {
+    now.0.duration_since(since.0) >= DONE_AFTER.0 && now.1.saturating_sub(since.1) >= DONE_AFTER.1
+}
+
+/// A story whose save is not read after so long will not come. (It took 7 and 8 seconds when it did.)
+const NOT_COMING: Duration = Duration::from_secs(45);
+
+/// Says in the log where the way back stands while the story is not there, and does not have the player wait for one that will not come: the game
+/// begins anew with it. (What was played on the server is the server's, and the story's saves are only read until the story is there.)
 fn watch_the_way_back() {
-    let from = Instant::now();
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_secs(10));
-        if phase() != LEAVING {
+    let (from, mut before, mut said) = (Instant::now(), None, 0);
+    while matches!(phase(), LEAVING | STUCK) && from.elapsed() < Duration::from_secs(180) {
+        let (now, seconds, read) = (Requests::now(), from.elapsed().as_secs(), sessions::story_was_read());
+        if now != before {
+            tracing::info!(seconds, read, "worlds: {}", now.map_or("nothing is there".to_owned(), |now| now.to_string()));
+            before = now;
+        }
+        if seconds / 10 > said {
+            said = seconds / 10;
+            tracing::warn!(seconds, menu = hustler_input::menu(), read, "online: the story is not back yet");
+        }
+        if !read && from.elapsed() >= NOT_COMING {
+            tracing::warn!("online: the story does not load; the game begins anew");
+            if let Err(why) = crate::panels::story_anew() {
+                tracing::warn!(why, "online: it could not");
+            }
             return;
         }
-        tracing::warn!(seconds = from.elapsed().as_secs(), menu = hustler_input::menu(), read = sessions::story_was_read(), "online: the story is not back yet");
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -217,13 +241,25 @@ fn watch_the_way_back() {
 unsafe extern "C" fn host(what: i32) -> i32 {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     match what {
-        1 => sessions::change(Saves::Server, &ASKED),
+        // (The client asks for the other world next, on this thread, which runs its script.)
+        1 => {
+            let answer = sessions::change(Saves::Server, &ASKED);
+            if answer > 0 {
+                // SAFETY: a script of the game's runs on this thread, and the client's functions with it.
+                unsafe { worlds::free() };
+            }
+            answer
+        }
         2 if !menu_closed_for_the_story() => 0,
         2 => {
             let answer = sessions::change(Saves::Returning, &ASKED);
             if answer != 0 {
                 // (For the next time.)
                 WAY_BACK.store(0, Release);
+            }
+            if answer > 0 {
+                // SAFETY: as above.
+                unsafe { worlds::free() };
             }
             answer
         }
@@ -275,6 +311,13 @@ fn load(_dir: &Path) -> Result<Client, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_menu_is_done_with_after_a_time_and_some_frames() {
+        let t = std::time::Instant::now();
+        let after = |ms, frames: u64| super::is_done_with((t, 100), (t + std::time::Duration::from_millis(ms), 100 + frames));
+        assert!(!after(400, 60) && !after(1600, 10) && after(1500, 45));
+    }
+
     #[test]
     fn what_came_is_what_was_not_there() {
         assert_eq!(super::names(&[1, 0x2c79_0e9c], &[1, 7]), "2c790e9c");

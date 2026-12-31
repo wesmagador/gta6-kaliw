@@ -15,6 +15,7 @@ pub(crate) mod mods;
 #[path = "../../../../../crates/larp-hle/src/settings/menu/online.rs"]
 mod online;
 mod online_host;
+pub(crate) use online_host::story_anew;
 mod paint;
 pub(crate) mod waiting;
 
@@ -195,7 +196,7 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         tell(Event::Changed);
     }
     let panes = if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() };
-    match curtain::over(size, crate::online::covered(), Instant::now()) {
+    match curtain::over(size, crate::online::covered() || crate::pause::start_screen(), Instant::now()) {
         // (The panels stay on it.)
         Some(curtain) => std::iter::once(curtain).chain(panes).collect(),
         None => panes,

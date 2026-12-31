@@ -105,6 +105,22 @@ pub(super) fn end() {
     crate::system::end("another server");
 }
 
+/// Ends this game and has Kaliw start it anew, in the story: nothing of the server is said to the new one.
+pub(crate) fn story_anew() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new(layer().ok_or("Kaliw did not start this game")?);
+    prepare(&mut command);
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().to_ascii_uppercase().starts_with("VIMP_")) {
+        command.env_remove(name);
+    }
+    let nothing = std::process::Stdio::null;
+    command.env("GTA6_AFTER_PID", pid().to_string()).stdin(nothing()).stdout(nothing()).stderr(nothing()).creation_flags(CREATE_NO_WINDOW);
+    command.spawn().map_err(|e| e.to_string())?;
+    crate::system::end("the story begins anew");
+    Ok(())
+}
+
 /// Variables that Kaliw or its starter may have set.
 fn told_us(name: &str) -> bool {
     let name = name.to_ascii_uppercase();

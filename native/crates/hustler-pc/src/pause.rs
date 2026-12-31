@@ -50,13 +50,21 @@ mod pause_host {
 /// `base` is where the program of [`crate::title::BUILD`] is mapped, and nothing of it runs yet.
 pub(crate) unsafe fn install(base: usize) {
     // SAFETY: by contract.
-    unsafe { skip_start::install(crate::title::BUILD, base) };
+    unsafe {
+        skip_start::install(crate::title::BUILD, base);
+        crate::worlds::install(base);
+    }
     // (Without Kaliw there are no such pages.)
     if std::env::var_os("KALIW_EXE").is_some_and(|exe| !exe.is_empty()) {
         pause_sidebar::install_for(crate::title::BUILD, base);
         // SAFETY: by contract.
         unsafe { exit_game::install(crate::title::BUILD, base) };
     }
+}
+
+/// The start screen is on its way out, and the picture stays black meanwhile.
+pub(crate) fn start_screen() -> bool {
+    skip_start::hides()
 }
 
 /// What a frame's input is, as the game gets it: it confirms, it goes back or belongs to a panel, it opens the pause menu.
