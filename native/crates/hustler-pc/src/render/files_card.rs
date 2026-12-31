@@ -8,7 +8,7 @@
 //!
 //! Nobody writes to such a texture once it can be seen. So it lies in the layout COMMON for good: the copying queue writes it there and every
 //! program reads it there, without a barrier. Its memory is a stretch of a heap, in steps of 4 KiB for small textures and of 64 KiB for all
-//! others. A stretch is looked for from the first heap on, so that the last ones run empty and can go. When much of the heaps is free and none is
+//! others. The fullest heap with a long enough stretch gets the texture, so that the emptier ones can go. When much of the heaps is free and none is
 //! empty, the textures of the emptiest move into the others ([`Card::choose`]): a texture is the same one wherever it lies ([`Tex`], [`Made`]).
 //!
 //! To make a texture takes the driver a twentieth of a millisecond, and play makes up to a thousand in a second: whenever levels come or go, and at
@@ -116,10 +116,31 @@ impl Stretches {
     }
 }
 
+/// Of the heaps that fit, prefer the fullest, then the most recently emptied. Break ties by size and index.
+fn destination(available: impl Iterator<Item = (usize, u64, u64, Option<Instant>)>) -> Option<usize> {
+    use std::cmp::Reverse;
+    available.max_by_key(|&(n, used, bytes, empty)| (used, empty.is_none(), empty, Reverse(bytes), Reverse(n))).map(|(n, ..)| n)
+}
+
+/// Only the placement state is needed when trying a move.
+#[derive(Clone)]
+struct TrialHeap {
+    bytes: u64,
+    used: u64,
+    empty: Option<Instant>,
+    stretches: Stretches,
+}
+
+impl TrialHeap {
+    fn of(h: &Heap) -> Self {
+        Self { bytes: h.bytes, used: h.used, empty: h.empty, stretches: h.stretches.clone() }
+    }
+}
+
 /// Whether there is a stretch for each of these in the heaps `others`, dealt out as [`Card::take`] does. (That enough is free in all says little: it
 /// may lie in short stretches. What finds none gets a new heap, which is the emptiest then and is chosen next, and so on for good.)
-fn all_fit(sizes: &[u64], mut others: Vec<Stretches>) -> bool {
-    sizes.iter().all(|&bytes| others.iter_mut().any(|s| s.take(bytes).is_some()))
+fn all_fit(sizes: &[u64], mut others: Vec<Option<TrialHeap>>) -> bool {
+    Card::reserve(&mut others, sizes)
 }
 
 /// What a texture is made by. One object is as good as another made by the same.
@@ -659,20 +680,10 @@ impl Card {
         }
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let mut heaps = lock(&self.heaps);
-        let pick = heaps[kind]
-            .iter()
-            .enumerate()
-            .filter_map(|(n, h)| h.as_ref().filter(|h| h.closing.is_none() && h.stretches.longest >= bytes).map(|h| (n, h)))
-            .filter(|(_, h)| h.used > 0)
-            .max_by_key(|&(n, h)| (h.used, std::cmp::Reverse(h.bytes), std::cmp::Reverse(n)))
-            .or_else(|| {
-                heaps[kind]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, h)| h.as_ref().filter(|h| h.closing.is_none() && h.used == 0 && h.stretches.longest >= bytes).map(|h| (n, h)))
-                    .max_by_key(|&(n, h)| (h.empty.is_none(), h.empty, std::cmp::Reverse(h.bytes), std::cmp::Reverse(n)))
-            })
-            .map(|(n, _)| n);
+        let pick = destination(heaps[kind].iter().enumerate().filter_map(|(n, h)| {
+            let h = h.as_ref()?;
+            (h.closing.is_none() && h.stretches.longest >= bytes).then_some((n, h.used, h.bytes, h.empty))
+        }));
         if let Some(n) = pick
             && let Some(h) = &mut heaps[kind][n]
             && let Some(at) = h.stretches.take(bytes)
@@ -743,6 +754,46 @@ impl Card {
         self.full.load(Relaxed)
     }
 
+    fn reserve(open: &mut [Option<TrialHeap>], sizes: &[u64]) -> bool {
+        sizes.iter().all(|&bytes| {
+            let pick = destination(open.iter().enumerate().filter_map(|(n, h)| {
+                let h = h.as_ref()?;
+                (h.stretches.longest >= bytes).then_some((n, h.used, h.bytes, h.empty))
+            }));
+            let Some(h) = pick.and_then(|n| open[n].as_mut()) else { return false };
+            if h.stretches.take(bytes).is_none() {
+                return false;
+            }
+            h.used += bytes;
+            h.empty = None;
+            true
+        })
+    }
+
+    /// Repack earlier moves only when their destination would itself close. A failed trial leaves every reservation intact.
+    fn try_close(
+        open: &mut Vec<Option<TrialHeap>>,
+        outgoing: &mut Vec<u64>,
+        n: usize,
+        taken: Vec<u64>,
+        original: impl Fn(usize) -> Option<TrialHeap>,
+    ) -> bool {
+        let Some((remaining, before)) = open[n].as_ref().zip(original(n)) else { return false };
+        let repack = remaining.used != before.used;
+        let mut trial = if repack {
+            open.iter().enumerate().map(|(i, s)| s.as_ref().and_then(|_| original(i))).collect()
+        } else {
+            open.clone()
+        };
+        trial[n] = None;
+        if (repack && !Self::reserve(&mut trial, outgoing)) || !Self::reserve(&mut trial, &taken) {
+            return false;
+        }
+        *open = trial;
+        outgoing.extend(taken);
+        true
+    }
+
     /// Chooses the emptiest heaps of either kind to become empty, if much of the heaps is free and the others have room for what is in them. Then all of
     /// their textures are to move.
     fn choose(&self) {
@@ -789,6 +840,15 @@ impl Card {
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
             let open = |h: &Heap| h.closing.is_none();
             let per_kind = if burst { budget.min(limit - closing) } else { 1 };
+            let mut outgoing: Vec<_> = heaps.iter().flatten().filter(|h| h.closing.is_some()).flat_map(Heap::taken).collect();
+            let mut remaining = (per_kind > 1 || closing > 0).then(|| {
+                heaps.iter().map(|h| h.as_ref().filter(|h| open(h)).map(TrialHeap::of)).collect::<Vec<_>>()
+            });
+            if let Some(remaining) = &mut remaining
+                && !Self::reserve(remaining, &outgoing)
+            {
+                continue;
+            }
             for _ in 0..per_kind {
                 let mut some: Vec<(u64, usize)> = heaps
                     .iter()
@@ -806,12 +866,14 @@ impl Card {
                     .collect();
                 some.sort_unstable();
                 let Some(n) = some.into_iter().map(|(_, n)| n).find(|&n| {
-                    let others = heaps
-                        .iter()
-                        .enumerate()
-                        .filter(|&(o, _)| o != n)
-                        .filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
-                    heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
+                    let taken = heaps[n].as_ref().expect("an open heap").taken();
+                    let original = |i: usize| heaps[i].as_ref().filter(|h| open(h)).map(TrialHeap::of);
+                    if let Some(remaining) = &mut remaining {
+                        Self::try_close(remaining, &mut outgoing, n, taken, original)
+                    } else {
+                        let others = (0..heaps.len()).filter(|&i| i != n).map(original);
+                        all_fit(&taken, others.collect())
+                    }
                 }) else {
                     break;
                 };
@@ -1481,7 +1543,7 @@ mod tests {
             assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
             s.give(0, 3);
             s.give(8, 3);
-            s
+            Some(TrialHeap { bytes: 16, used: 10, empty: None, stretches: s })
         };
         assert!(!all_fit(&[4], vec![torn(), torn()]));
         assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
@@ -2007,5 +2069,162 @@ mod tests {
         assert!(after_heaps <= before_heaps - 4, "expected at least 4 heaps reclaimed ({before_heaps} -> {after_heaps})");
         drop(survivors);
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    fn partial(used: u64, free: u64) -> Option<TrialHeap> {
+        let mut stretches = Stretches::of(used + free);
+        stretches.take(used).unwrap();
+        Some(TrialHeap { bytes: used + free, used, empty: None, stretches })
+    }
+
+    #[test]
+    fn a_burst_cannot_use_the_same_stretch_twice() {
+        // Ten free, but only one stretch can take four.
+        let mut torn = Stretches::of(16);
+        assert_eq!(torn.take(13), Some(0));
+        torn.give(0, 3);
+        torn.give(5, 4);
+        let heaps = vec![partial(4, 3), partial(4, 3), Some(TrialHeap { bytes: 16, used: 6, empty: None, stretches: torn })];
+        let original = |i: usize| heaps[i].clone();
+        let mut open = heaps.clone();
+        let mut outgoing = Vec::new();
+        assert!(Card::try_close(&mut open, &mut outgoing, 0, vec![4], original));
+        assert!(!Card::try_close(&mut open, &mut outgoing, 1, vec![4], original));
+        assert!(open[0].is_none() && open[1].is_some());
+        assert_eq!(open[2].as_ref().unwrap().stretches.longest, 3);
+        assert_eq!(outgoing, [4]);
+    }
+
+    #[test]
+    fn a_burst_can_use_two_separate_stretches() {
+        let heaps = vec![partial(4, 4); 4];
+        let original = |i: usize| heaps[i].clone();
+        let mut open = heaps.clone();
+        let mut outgoing = Vec::new();
+        assert!(Card::try_close(&mut open, &mut outgoing, 0, vec![4], original));
+        // The second source was the first destination. Both moves fit on the two heaps left open.
+        assert!(Card::try_close(&mut open, &mut outgoing, 1, vec![4], original));
+        assert!(open[0].is_none() && open[1].is_none());
+        assert!(open.iter().flatten().all(|h| h.stretches.free.is_empty()));
+        assert_eq!(outgoing, [4, 4]);
+    }
+
+    #[test]
+    fn a_heap_already_closing_gets_room_before_new_moves() {
+        let heaps = vec![None, partial(4, 4), partial(3, 3), partial(4, 2)];
+        let original = |i: usize| heaps[i].clone();
+        let mut open = heaps.clone();
+        let mut outgoing = vec![4];
+        assert!(Card::reserve(&mut open, &outgoing));
+        assert!(!Card::try_close(&mut open, &mut outgoing, 3, vec![3, 1], original));
+        assert_eq!(outgoing, [4]);
+        assert!(Card::try_close(&mut open, &mut outgoing, 3, vec![3], original));
+        assert_eq!(outgoing, [4, 3]);
+    }
+
+    #[test]
+    fn closing_an_earlier_destination_requires_room_elsewhere() {
+        let heaps = vec![partial(4, 4), partial(3, 4), partial(2, 3)];
+        let original = |i: usize| heaps[i].clone();
+        let mut open = heaps.clone();
+        let mut outgoing = Vec::new();
+        assert!(Card::try_close(&mut open, &mut outgoing, 0, vec![4], original));
+        // The heap with four free is now the candidate. Its own three fit, but the earlier four no longer do.
+        assert!(!Card::try_close(&mut open, &mut outgoing, 1, vec![3], original));
+        assert!(open[1].as_ref().unwrap().stretches.free.is_empty());
+        assert_eq!(outgoing, [4]);
+    }
+
+    #[test]
+    fn each_reservation_changes_which_heap_is_fullest() {
+        let mut open = [partial(9, 7), partial(11, 5)];
+        // Six only fits on the first heap. Now it is the fuller one and gets the last byte too.
+        assert!(Card::reserve(&mut open, &[6, 1]));
+        assert_eq!(open[0].as_ref().unwrap().used, 16);
+        assert_eq!(open[1].as_ref().unwrap().used, 11);
+
+        let empty = |at| Some(TrialHeap { bytes: 16, used: 0, empty: Some(at), stretches: Stretches::of(16) });
+        let now = Instant::now();
+        let mut open = [empty(now - KEPT), empty(now)];
+        assert!(Card::reserve(&mut open, &[6, 1]));
+        let recent = open[1].as_ref().unwrap();
+        assert_eq!((recent.used, recent.empty), (7, None));
+    }
+
+    #[test]
+    fn the_fullest_heap_takes_the_first_move_even_when_an_earlier_stretch_fits() {
+        const MIB: u64 = 1 << 20;
+        // A has 4 + 3 free, B has 6. First fit puts C in A and wrongly promises B to D.
+        let mut a = partial(13 * MIB, 3 * MIB).unwrap();
+        a.stretches.give(0, 4 * MIB);
+        a.used -= 4 * MIB;
+        let heaps = vec![Some(a), partial(10 * MIB, 6 * MIB), partial(4 * MIB, 12 * MIB), partial(6 * MIB, 10 * MIB)];
+        let original = |i: usize| heaps[i].clone();
+        let mut open = heaps.clone();
+        let mut outgoing = Vec::new();
+        assert!(Card::try_close(&mut open, &mut outgoing, 2, vec![4 * MIB], original));
+        assert!(!Card::try_close(&mut open, &mut outgoing, 3, vec![6 * MIB], original));
+        assert!(open[2].is_none() && open[3].is_some());
+        assert_eq!(outgoing, [4 * MIB]);
+        assert!(!all_fit(&[4 * MIB, 6 * MIB], heaps[..2].to_vec()));
+        let b = open[1].as_ref().unwrap();
+        assert_eq!((b.used, b.stretches.longest), (14 * MIB, 2 * MIB));
+        assert_eq!(open[0].as_ref().unwrap().stretches.free, heaps[0].as_ref().unwrap().stretches.free);
+    }
+
+    #[test]
+    fn a_burst_moves_only_what_fits_in_placement_order() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let block = |mib: u64| card.take(1, mib << 20, &Weak::new()).expect("a stretch").1;
+        let texture = |height| {
+            let key = described(3, 1024, height, 1, 1, 28);
+            Tex::new(&card, &key, &tiles::layout(&key).expect("a layout"), 0)
+        };
+
+        // Fill A through D before opening the holes. Only C and D are up for relocation.
+        let mut free = vec![block(4)];
+        block(9);
+        free.push(block(3));
+        block(10);
+        free.push(block(6));
+        let c = texture(1024);
+        let d = texture(1536);
+        let from_c = c.there().expect("C").place;
+        free.push(block(12));
+        let from_d = d.there().expect("D").place;
+        free.push(block(10));
+        assert_eq!((from_c.heap, from_c.bytes, from_d.heap, from_d.bytes), (2, 4 << 20, 3, 6 << 20));
+
+        // Another 240 MiB of slack puts choose in burst mode without providing any 4 MiB stretch.
+        for _ in 0..20 * 4 {
+            free.push(block(3));
+            block(1);
+        }
+        for p in free {
+            card.give(p);
+        }
+        for (i, h) in lock(&card.heaps)[1].iter_mut().enumerate() {
+            if i != 2 && i != 3 {
+                h.as_mut().unwrap().rests = Some(Instant::now());
+            }
+        }
+        let (before, slack) = card.memory();
+        assert!(slack > 256 << 20);
+        card.choose();
+        let closing: Vec<_> = lock(&card.heaps)[1].iter().enumerate().filter_map(|(i, h)| h.as_ref()?.closing.map(|_| i)).collect();
+        assert_eq!(closing, [2]);
+        assert_eq!(lock(&card.moves).len(), 1);
+
+        let mut worker = Worker::default();
+        worker.moves(&card);
+        worker.land(&card, u64::MAX, &mut |_| ());
+        assert_eq!(c.there().unwrap().place.heap, 1);
+        assert_eq!(d.there().unwrap().place, from_d);
+        assert_eq!(card.counts.moved.load(Relaxed), 1);
+        assert_eq!(card.memory().0, before);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+        eprintln!("Burst verified with {} MiB slack, C moved to B, D stayed, no new heap", slack >> 20);
     }
 }
