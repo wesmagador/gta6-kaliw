@@ -27,6 +27,7 @@ mod tasks;
 mod threads;
 mod title;
 mod user;
+mod wide;
 pub(crate) mod window;
 
 use std::ffi::{CStr, c_char};

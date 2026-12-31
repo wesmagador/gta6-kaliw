@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - Textures that come sooner from a slow drive
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- Some SATA drives give no more than 1,000 small reads a second, however many wait, but eight times the bytes in larger pieces. A car at speed asks for three times as many, and textures came late. While small reads take long (0.7 ms on average), the native renderer now reads the whole 256 KiB around each, so that Windows has what is asked for next to it. On a fast drive nothing changes, and it stops by itself where the rest of the blocks is not wanted. `LARP_PC_WIDE_READS=0` turns it off. The log says how often it helped. The gain in the title has not been measured.
+
 ## GTAKaliw - The native renderer follows the choice about Reflex's wait
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

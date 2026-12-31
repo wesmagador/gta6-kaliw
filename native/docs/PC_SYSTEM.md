@@ -342,6 +342,9 @@ never asked for.
 - **Files** stay open once opened. Each reader waits directly for its bytes. Concurrent readers reuse synchronous handles to the same file,
   with at most six spare handles retained per file. When Windows refuses another handle the readers share the original with explicit offsets.
   VODKA Continued, 2026-12-26. Adapted from [relaymlg's Darner PR #1207](https://git.gtahub.st/TrustNo1/Darner/pulls/1207) at [4fa35c61f298b21fb2f7bee75aee009f78431f94](https://git.gtahub.st/TrustNo1/Darner/src/commit/4fa35c61f298b21fb2f7bee75aee009f78431f94).
+- **On a slow drive** a read of 128 KiB or less takes the 256 KiB around it along (`wide.rs`, Kaliw). It begins when small reads that did not come out of
+  Windows' memory take more than 0.7 ms on average, and ends for good when fewer than six small reads find their bytes there for ten blocks.
+  `LARP_PC_WIDE_READS=0` leaves it out.
 - **A packed file** (`RDS5`) is a table and blocks. A word of the table says where a block lies, how it is packed, and which bytes of the
   whole it has: not at all, as zlib, or as a texture packed the console's own way, by format. A packed block can only be had whole, and
   the engine never asks for less.

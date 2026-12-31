@@ -13,7 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Threading::SetEvent;
 
 use super::imports::Ours;
 use super::reads::{self, Packing, Read, Source};
+use super::wide;
 
 /// What the engine calls a drive, and the folder in its place.
 pub(super) struct Drive {
@@ -109,6 +110,8 @@ pub(super) struct File {
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
+    /// What of it was read by the block ([`wide`]).
+    blocks: wide::Blocks,
 }
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -145,6 +148,7 @@ impl File {
             name: name.to_lowercase().into(),
             bytes: long(about.nFileSizeHigh, about.nFileSizeLow),
             time: long(about.ftLastWriteTime.dwHighDateTime, about.ftLastWriteTime.dwLowDateTime),
+            blocks: wide::Blocks::of(long(about.nFileSizeHigh, about.nFileSizeLow)),
         })
     }
 
@@ -186,6 +190,12 @@ impl File {
             }
         }
         Ok(())
+    }
+
+    /// The same, with what lies around it if the drive is slow ([`wide`]).
+    pub(super) fn read_near(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        let micros = |began: Instant| began.elapsed().as_micros().min(u32::MAX.into()) as u32;
+        wide::ours().read(&self.blocks, self.bytes, at, out, |at, out| self.read(at, out), micros)
     }
 
     /// Retry a damaged block without the Windows file cache. Reopen the same file even if its path was replaced.

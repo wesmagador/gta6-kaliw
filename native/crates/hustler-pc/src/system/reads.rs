@@ -492,7 +492,7 @@ impl Reads {
         let mut together = std::mem::take(&mut room.together);
         let bytes = part(&mut together, (end - from) as usize);
         let began = Instant::now();
-        let read = file.read(from, bytes).is_ok();
+        let read = file.read_near(from, bytes).is_ok();
         self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         if read {
             self.counts.together.fetch_add(behind.len() as u64, Relaxed);
@@ -655,7 +655,7 @@ impl Reads {
         match read.from {
             Source::File(file, at) => {
                 let began = Instant::now();
-                file.read(at, out).map_err(|e| Wrong::Gone(e.to_string()))?;
+                file.read_near(at, out).map_err(|e| Wrong::Gone(e.to_string()))?;
                 self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             }
             // SAFETY: the engine's memory, which has as many bytes until the read has landed.
@@ -741,7 +741,7 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting = lock(&reads.lanes).waiting();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}; {}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -754,6 +754,7 @@ pub(super) fn line() -> String {
         take(&counts.failed),
         take(&counts.together),
         take(&counts.late),
+        super::wide::ours().line(),
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
     )
 }

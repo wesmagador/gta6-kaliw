@@ -28,6 +28,8 @@ This folder is `native/` of [VODKA Continued](https://git.gtahub.st/ClemEsBot1/v
 * `crates/larp-hle/src/vimp.rs`: without a server VI:MP's client is not loaded, neither here nor by ViceHook.
 * `KALIW_SKIP_INTRO=0` has the starter play the opening videos. Upstream always leaves them out. The program it makes is `GTA6.exe`.
 * `apps/launcher` (`inherit`) and `apps/shadermaker`: a new version takes the last `render.pack` over when its note names the same programs, card and translator. What was drawn has a line of its own in the note, and only the joined halves are made again for it. Raise `vodka-native-v2` when `packmake.rs` makes other packs; a test there reminds of it.
+* `hustler-pc/src/system/wide.rs`: small reads take what lies around them along on a slow drive.
+* `hustler-pc/src/render/reflex.rs`: `LARP_SL_REFLEX_SLEEP=0` leaves Reflex's wait out.
 
 ## Taken from newer versions, 2026-12-31
 
