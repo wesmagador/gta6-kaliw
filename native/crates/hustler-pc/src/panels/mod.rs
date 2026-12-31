@@ -9,6 +9,7 @@ mod controls;
 mod figures;
 mod achievements;
 mod curtain;
+pub(crate) mod entering;
 mod load;
 mod menu;
 pub(crate) mod mods;
@@ -213,11 +214,13 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         tell(Event::Changed);
     }
     let panes = if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() };
-    match curtain::over(size, crate::online::covered() || crate::pause::start_screen(), Instant::now()) {
-        // (The panels stay on it.)
-        Some(curtain) => std::iter::once(curtain).chain(panes).collect(),
-        None => panes,
+    let now = Instant::now();
+    let curtain = curtain::over(size, crate::online::covered() || crate::pause::start_screen(), now);
+    if let Some(entering) = entering::covers(size, now) {
+        return vec![entering];
     }
+    // (The panels stay on it.)
+    curtain.into_iter().chain(panes).collect()
 }
 
 /// Whom a message for the game's window is for.

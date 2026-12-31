@@ -131,7 +131,7 @@ fn back(out: Aside) {
 }
 
 /// The story has its mods again.
-fn bring_back() {
+pub(crate) fn bring_back() {
     let mut aside = lock(&ASIDE);
     if let Some(out) = aside.take() {
         back(out);

@@ -25,6 +25,8 @@ struct Inner {
     /// How long ago the story was last saved, when the list was read.
     story: Option<Duration>,
     error: Option<String>,
+    /// The screen was closed when that came: the next one says it.
+    unsaid: bool,
 }
 
 #[derive(Default)]
@@ -47,8 +49,23 @@ impl Shared {
 }
 
 /// The panel's side of the worker threads.
-#[derive(Default)]
 pub(super) struct Link(Arc<Shared>);
+
+/// The last switch to a server. It goes on when the screen is closed, and a screen opened meanwhile has to know of it.
+static SWITCH: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+
+impl Default for Link {
+    fn default() -> Self {
+        let last = SWITCH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match last.filter(|shared| { let inner = shared.lock(); inner.joining || inner.unsaid }) {
+            Some(shared) => {
+                shared.closed.store(false, Ordering::Release);
+                Self(shared)
+            }
+            None => Self(Arc::default()),
+        }
+    }
+}
 
 impl Drop for Link {
     fn drop(&mut self) {
@@ -112,7 +129,9 @@ impl Link {
             if inner.loading || inner.joining {
                 return;
             }
-            inner.error = None;
+            if !std::mem::take(&mut inner.unsaid) {
+                inner.error = None;
+            }
             inner.missing = program.is_none();
             inner.loading = program.is_some();
         }
@@ -145,7 +164,7 @@ impl Link {
     /// for real, then closes this game. It waits for this process to end.
     /// Where the game can go there as it is, the check says what the client
     /// needs, and nothing is closed.
-    pub(super) fn join(&self, addr: &str, ini: &str) {
+    pub(super) fn join(&self, addr: &str, title: &str, ini: &str) {
         let Some(program) = program(ini) else {
             self.0.update(|inner| inner.error = Some("O vimp.exe não foi encontrado.".into()));
             return;
@@ -167,8 +186,13 @@ impl Link {
             inner.joining = true;
             inner.anew = !host::in_place();
         });
-        let shared = self.0.clone();
+        *SWITCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.0.clone());
+        let (shared, title) = (self.0.clone(), title.to_owned());
         worker(&self.0, move || {
+            let (in_place, clicked) = (host::in_place(), Instant::now());
+            tracing::info!(in_place, "online: a server was chosen");
+            // (The mods are put aside while the server is asked: each takes seconds.)
+            let ready = in_place.then(|| host::enter(&title));
             let mut check = args.clone();
             check.push("--dry-run".into());
             let result = run(&program, check).and_then(|(ok, text)| {
@@ -176,11 +200,15 @@ impl Link {
                     Err(complaint(&text).unwrap_or("O VI:MP não conseguiu preparar o jogo para este servidor.").to_owned())
                 }
             });
-            // Backing out of the screen while it checks keeps the player here.
-            let result = if shared.closed.load(Ordering::Acquire) { Ok(false) } else {
+            tracing::info!(ms = clicked.elapsed().as_millis() as u64, "online: the server was asked");
+            // Where the game closes for it, backing out of the screen while it checks keeps the player here.
+            let result = if !in_place && shared.closed.load(Ordering::Acquire) { Ok(false) } else {
                 result.and_then(|vars| {
-                    if host::in_place() && no_files(&program, &vars) {
-                        if shared.closed.load(Ordering::Acquire) || host::join_here(&vars)? {
+                    if let Some(ready) = ready && no_files(&program, &vars) {
+                        tracing::info!(ms = clicked.elapsed().as_millis() as u64, "online: it has no files of its own for the game");
+                        ready()?;
+                        tracing::info!(ms = clicked.elapsed().as_millis() as u64, "online: the game is ready for it");
+                        if host::join_here(&vars)? {
                             return Ok(false);
                         }
                     }
@@ -196,7 +224,12 @@ impl Link {
                 Ok(false) => shared.update(|inner| inner.joining = false),
                 Err(why) => {
                     tracing::warn!(%why, "online: could not switch servers");
+                    if in_place {
+                        host::stay();
+                    }
+                    let closed = shared.closed.load(Ordering::Acquire);
                     shared.update(|inner| {
+                        inner.unsaid = closed;
                         inner.joining = false;
                         inner.error = Some(why);
                     });

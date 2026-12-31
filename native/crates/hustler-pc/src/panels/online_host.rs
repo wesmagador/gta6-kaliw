@@ -70,6 +70,27 @@ pub(super) fn with_mods() -> bool {
     crate::mods::with_mods()
 }
 
+/// The player chose this server: a screen says so until the game loads, and the mods are put aside while the server is asked. What is given back waits
+/// for that. Not on a thread the game waits for.
+pub(super) fn enter(server: &str) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
+    super::entering::begin(server);
+    if !with_mods() {
+        return Box::new(|| Ok(()));
+    }
+    match std::thread::Builder::new().name("pc-mods-out".into()).spawn(crate::mods::aside::put_aside) {
+        Ok(out) => Box::new(|| out.join().unwrap_or_else(|_| Err("Os mods não puderam ser desativados.".into()))),
+        Err(_) => Box::new(crate::mods::aside::put_aside),
+    }
+}
+
+/// Nobody goes there: all is as it was.
+pub(super) fn stay() {
+    if online::phase() == online::STORY {
+        crate::mods::aside::bring_back();
+    }
+    super::entering::over();
+}
+
 /// Goes there with what `vimp play` would have set. Ok(false): it takes another start after all.
 pub(super) fn join_here(vars: &[(String, String)]) -> Result<bool, String> {
     if !online::ready() {
@@ -77,6 +98,7 @@ pub(super) fn join_here(vars: &[(String, String)]) -> Result<bool, String> {
     }
     crate::mods::aside::put_aside()?;
     let joined = online::join(vars);
+    super::entering::asked();
     // (Not gone there: they come back too.)
     crate::mods::aside::back_with_the_story();
     joined

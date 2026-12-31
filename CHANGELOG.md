@@ -1,5 +1,14 @@
 # Changelog
 
+## GTAKaliw - A server answers the choice at once
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- With the native renderer a screen says that the game goes to the server from the moment it is chosen until the game's own loading begins. The list of servers stood there for six seconds or more, and looked as if nothing had been pressed.
+- The mods are looked for in eight libraries at a time, and while the server is asked, not after it. Looking alone took 4.2 seconds in one measured session. The new time has not been measured yet.
+- Closing the screen no longer hides that the game is on its way: opened again it knows, and a second choice starts nothing. If the game cannot go, the reason is there.
+- The log says when a server was chosen and how long each step took.
+
 ## GTAKaliw - Where the processors' time goes
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

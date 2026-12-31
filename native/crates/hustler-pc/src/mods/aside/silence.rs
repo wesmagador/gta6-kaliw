@@ -6,6 +6,7 @@
 //! Then its code is watched: each page says once when it is run ([`watch`]). A mod that something still reaches is not asleep, and is named.
 use std::ffi::c_void;
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -471,15 +472,45 @@ fn named(names: &[String], mut which: Vec<usize>) -> Vec<String> {
 
 /// What goes into the mods, and those that something goes into which cannot be put back. `first`: not only looked through again.
 fn look_through(process: &Process, libraries: &[Library], first: bool) -> (Vec<Edit>, Vec<usize>) {
+    /// The player waits for the first time (a library after the other took four seconds); after that he plays, and it is to be out of the game's way.
+    const AT_ONCE: usize = 8;
     let began = Instant::now();
     let kept = reach::kept(process, &process.loose);
-    let (mut edits, mut stuck, mut other, mut noted) = (Vec::new(), Vec::new(), 0, 0);
-    for library in libraries.iter().filter(|l| !l.is_mod) {
+    // (The largest first, or one of them would be begun when the others are done.)
+    let mut order: Vec<_> = libraries.iter().enumerate().filter(|(_, l)| !l.is_mod).map(|(i, l)| (extent(l.base).len(), i)).collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    let (next, placing) = (AtomicUsize::new(0), Mutex::new(()));
+    let one = |i: usize| -> Option<reach::Plan> {
+        let library = &libraries[i];
         let Some(image) = std::fs::read(&library.path).ok().and_then(|file| Image::laid_out(&file, library.base)) else {
             tracing::debug!(path = %library.path.display(), "mods: this library's file cannot be read, so it is not looked through");
-            continue;
+            return None;
         };
-        let plan = reach::plan(process, &image, &kept, &finds, &mut puts);
+        let mut puts = |site: usize, make: &dyn Fn(usize) -> Option<Vec<u8>>| {
+            let _one = placing.lock().unwrap_or_else(PoisonError::into_inner);
+            puts(site, make)
+        };
+        Some(reach::plan(process, &image, &kept, &finds, &mut puts))
+    };
+    let works = || {
+        let mut plans = Vec::new();
+        while let Some(&(_, i)) = order.get(next.fetch_add(1, Relaxed)) {
+            plans.extend(one(i).map(|plan| (i, plan)));
+        }
+        plans
+    };
+    let mut plans = std::thread::scope(|s| {
+        let others: Vec<_> = (1..if first { AT_ONCE } else { 1 }).filter_map(|_| std::thread::Builder::new().name("pc-mods-look".into()).spawn_scoped(s, works).ok()).collect();
+        let mut plans = works();
+        for other in others {
+            plans.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        plans
+    });
+    plans.sort_unstable_by_key(|(i, _)| *i);
+    let (mut edits, mut stuck, mut other, mut noted) = (Vec::new(), Vec::new(), 0, 0);
+    for (i, plan) in plans {
+        let library = &libraries[i];
         if !plan.edits.is_empty() || !plan.stuck.is_empty() {
             tracing::info!(library = library.name(), places = plan.edits.len(), stuck = plan.stuck.len(), noted = plan.noted, "mods: they are in here");
         }

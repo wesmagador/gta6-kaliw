@@ -195,7 +195,7 @@ impl Panel {
                     self.link.leave();
                     return Ok(None);
                 }
-                self.link.join(&server.addr, &self.text);
+                self.link.join(&server.addr, server.title(), &self.text);
             }
             _ => {}
         }

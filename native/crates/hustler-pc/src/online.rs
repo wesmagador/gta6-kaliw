@@ -244,6 +244,9 @@ unsafe extern "C" fn host(what: i32) -> i32 {
         // (The client asks for the other world next, on this thread, which runs its script.)
         1 => {
             let answer = sessions::change(Saves::Server, &ASKED);
+            if answer != 0 {
+                crate::panels::entering::over();
+            }
             if answer > 0 {
                 // SAFETY: a script of the game's runs on this thread, and the client's functions with it.
                 unsafe { worlds::free() };

@@ -45,6 +45,13 @@ pub(super) fn with_mods() -> bool {
     false
 }
 
+/// Nothing is done ahead here.
+pub(super) fn enter(_: &str) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
+    Box::new(|| Ok(()))
+}
+
+pub(super) fn stay() {}
+
 pub(super) fn join_here(_: &[(String, String)]) -> Result<bool, String> {
     Ok(false)
 }
