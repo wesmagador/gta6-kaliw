@@ -103,14 +103,17 @@ pub(super) fn of(words: &[u32; 14]) -> Option<Size> {
 pub(super) fn in_a_row<'a>(all: impl Iterator<Item = &'a [u32; 14]>, mut each: impl FnMut(usize, u64, Size)) -> Size {
     let mut total = Size { bytes: 0, step: PAGE };
     for (i, words) in all.enumerate() {
-        let Some(one) = of(words) else {
-            tracing::warn!("PC renderer: nobody knows how large this is: {words:x?}");
+        let placement = of(words).and_then(|one| {
+            let at = total.bytes.checked_next_multiple_of(one.step)?;
+            Some((one, at, at.checked_add(one.bytes)?))
+        });
+        let Some((one, at, end)) = placement else {
+            tracing::warn!("PC renderer: cannot size or place resource {i}: {words:x?}");
             each(i, u64::MAX, UNKNOWN);
             return UNKNOWN;
         };
-        let at = total.bytes.next_multiple_of(one.step);
         each(i, at, one);
-        total = Size { bytes: at + one.bytes, step: total.step.max(one.step) };
+        total = Size { bytes: end, step: total.step.max(one.step) };
     }
     total
 }
@@ -149,6 +152,39 @@ mod tests {
         // A format without a layout: packed. Twelve bytes a texel, two levels, six slices.
         assert_eq!(of(&texture(3, [100, 100, 6], 2, 6, 1, 0, 0)), size(((10_000 + 2_500) * 12 * 6u64).next_multiple_of(64 << 10), 64 << 10));
         assert_eq!(of(&texture(3, [64, 64, 1], 1, 28, 1, 7, 0)), size(64 << 10, 64 << 10), "a layout nobody has");
+    }
+
+    fn buffer(bytes: u64, alignment: u32) -> [u32; 14] {
+        [BUFFER, 0, alignment, 0, bytes as u32, (bytes >> 32) as u32, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn batch_addition_overflow_stops_at_the_failing_buffer() {
+        let huge = buffer(1 << 63, 0);
+        let mut seen = Vec::new();
+        let total = in_a_row([huge, huge, buffer(1, 0)].iter(), |i, at, size| seen.push((i, at, size)));
+        assert_eq!(total, UNKNOWN);
+        assert_eq!(seen, [(0, 0, Size { bytes: 1 << 63, step: PAGE }), (1, u64::MAX, UNKNOWN)]);
+    }
+
+    #[test]
+    fn batch_alignment_overflow_reports_only_an_unknown_placement() {
+        let bytes = u64::MAX - 65_535;
+        let aligned = buffer(1, 131_072);
+        assert_eq!(of(&aligned), Some(Size { bytes: PAGE, step: 131_072 }));
+        let mut seen = Vec::new();
+        let total = in_a_row([buffer(bytes, 0), aligned].iter(), |i, at, size| seen.push((i, at, size)));
+        assert_eq!(total, UNKNOWN);
+        assert_eq!(seen, [(0, 0, Size { bytes, step: PAGE }), (1, u64::MAX, UNKNOWN)]);
+    }
+
+    #[test]
+    fn mixed_batch_preserves_exact_offsets_and_total() {
+        let small = texture(3, [64, 64, 1], 1, 28, 1, 0, 0);
+        let mut seen = Vec::new();
+        let total = in_a_row([small, buffer(100_000, 131_072), small].iter(), |i, at, size| seen.push((i, at, size.bytes)));
+        assert_eq!(seen, [(0, 0, 16_384), (1, 131_072, 131_072), (2, 262_144, 16_384)]);
+        assert_eq!(total, Size { bytes: 278_528, step: 131_072 });
     }
 
     #[test]
