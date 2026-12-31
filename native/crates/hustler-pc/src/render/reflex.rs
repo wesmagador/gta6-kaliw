@@ -125,6 +125,23 @@ fn on() -> bool {
     true
 }
 
+/// `LARP_SL_REFLEX_SLEEP=0`: Reflex's wait before a tick is left out, as in the normal renderer. The mode and the markers, which frame generation needs,
+/// are given all the same. (After skuzadev's policy in VODKA Continued, c23b4de2. Here every other word waits, as it was.)
+fn wants_sleep(said: Option<&str>) -> bool {
+    !said.is_some_and(|v| ["0", "off", "false"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+fn sleeps() -> bool {
+    static WANTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTS.get_or_init(|| {
+        let wants = wants_sleep(std::env::var("LARP_SL_REFLEX_SLEEP").ok().as_deref());
+        if !wants {
+            tracing::info!("Reflex: no wait before a frame (LARP_SL_REFLEX_SLEEP); its markers are given");
+        }
+        wants
+    })
+}
+
 fn mark(kind: u32, frame: u64) {
     COUNTS[4].fetch_add((streamline::reflex_marker(kind, frame) != 0).into(), Relaxed);
 }
@@ -152,10 +169,12 @@ pub(crate) extern "system" fn tick(state: usize) -> usize {
         return engine(state);
     }
     let frame = number();
-    let began = Instant::now();
-    COUNTS[4].fetch_add((streamline::reflex_sleep(frame) != 0).into(), Relaxed);
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    if sleeps() {
+        let began = Instant::now();
+        COUNTS[4].fetch_add((streamline::reflex_sleep(frame) != 0).into(), Relaxed);
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
     TICK.store(frame, Relaxed);
     mark(SIMULATION[0], frame);
     let result = engine(state);
@@ -243,4 +262,15 @@ pub(super) fn line() -> Option<String> {
             slept as f64 / 1000.0 / sleeps.max(1) as f64
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_sleep;
+
+    #[test]
+    fn only_a_clear_no_leaves_the_wait_out() {
+        assert!([Some("0"), Some(" off "), Some("False")].into_iter().all(|v| !wants_sleep(v)));
+        assert!([None, Some(""), Some("auto"), Some("1"), Some("2")].into_iter().all(wants_sleep));
+    }
 }

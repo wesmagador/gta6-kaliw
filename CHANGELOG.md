@@ -1,5 +1,11 @@
 # Changelog
 
+## GTAKaliw - The native renderer follows the choice about Reflex's wait
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- `LARP_SL_REFLEX_SLEEP=0` in `kaliw.env` works in the native renderer, too: Reflex does not wait before each frame, while its mode and markers go on for DLSS frame generation. Until now only the normal renderer followed it. In one session the wait was 10 ms of a frame of 50. What it brings has not been measured, and input may lag more. Without the line nothing changes. After skuzadev's policy in VODKA Continued (`c23b4de2`).
+
 ## GTAKaliw - A new version after a restart of the PC keeps the converted shaders
 
 **Keep your shader cache.** No shader changes.
