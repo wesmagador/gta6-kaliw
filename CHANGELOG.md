@@ -9,6 +9,7 @@
 - The light bar no longer begins anew with every colour.
 - The start screen with "select account" is not seen: the picture is black for the moment the title takes to leave it. `LARP_SKIP_PLAYER_INPUTS=0` still shows it and waits for a key.
 - The way back from a server to the story waits until the game is done with its pause menu. Asked for while the menu was still closing, the story never loaded.
+- **Status no Steam** no longer opens Steam. The game shows there only if Steam runs already when the game starts.
 - Not tested with a pad yet, nor on a server.
 
 ## GTAKaliw - Textures that come sooner from a slow drive
