@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
 //! Structures rays are traced through (`docs/PC_RENDER.md`, "Structures").
 //!
 //! The engine describes geometry, asks how big a structure of it gets, takes memory for it, and has it built, updated and made smaller by the
@@ -92,18 +93,24 @@ impl Inputs {
         if self.kind == TOP && flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
     }
 
+    fn geometry_indices(&self) -> std::ops::Range<usize> {
+        0..if self.kind == TOP || self.at == 0 { 0 } else { self.count as usize }
+    }
+
+    /// # Safety
+    /// `i` is in `geometry_indices()` and the description and any pointers are alive for the call.
+    unsafe fn geometry(&self, i: usize) -> Geometry {
+        // SAFETY: the caller's, in a flat array or behind an array of addresses.
+        unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) }
+    }
+
     /// The geometries of a structure (none of one of instances).
     ///
     /// # Safety
     /// The engine's own, alive for the call.
     pub(super) unsafe fn geometries(&self) -> Vec<Geometry> {
-        if self.kind == TOP || self.at == 0 {
-            return Vec::new();
-        }
-        // SAFETY: the caller's: so many descriptions, or addresses of them, of seven words each.
-        (0..self.count as usize)
-            .map(|i| unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) })
-            .collect()
+        // SAFETY: the caller's, exactly the entries in the description.
+        self.geometry_indices().map(|i| unsafe { self.geometry(i) }).collect()
     }
 
     /// A number for all that must be the same for a structure to be brought up to date and not built anew.
@@ -367,6 +374,28 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
     }
 }
 
+/// The builder needs to know which addresses are present. Keep the descriptions alive through the query.
+fn with_prebuild<T>(geometries: impl ExactSizeIterator<Item = Geometry>, query: impl FnOnce(&[D3D12_RAYTRACING_GEOMETRY_DESC]) -> T) -> T {
+    let n = geometries.len();
+    if n == 0 {
+        return query(&[]);
+    }
+    let there = |present| if present { ALIGN } else { 0 };
+    let mut descriptions = geometries.map(|g| g.for_card([there(g.transform() != 0), there(g.counts().0 != 0), ALIGN]));
+    if n == 1 {
+        return query(&[descriptions.next().expect("one geometry")]);
+    }
+    const INLINE: usize = 4;
+    if n <= INLINE {
+        let mut local = [D3D12_RAYTRACING_GEOMETRY_DESC::default(); INLINE];
+        for (slot, description) in local.iter_mut().zip(descriptions) {
+            *slot = description;
+        }
+        return query(&local[..n]);
+    }
+    query(&descriptions.collect::<Vec<_>>())
+}
+
 /// How much a structure takes, a build's own notes, and an update's.
 fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -495,22 +524,26 @@ impl Rays {
 
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
-        self.counts.asked.fetch_add(1, Relaxed);
-        // (The builder looks whether an address is there, not where it is.)
-        let there = |address: u64| if address != 0 { ALIGN } else { 0 };
-        let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        self.query(of, geometries.iter().copied())
     }
 
-    /// The same for a description of the engine's.
+    fn query(&self, of: &Inputs, geometries: impl ExactSizeIterator<Item = Geometry>) -> [u64; 3] {
+        self.counts.asked.fetch_add(1, Relaxed);
+        with_prebuild(geometries, |all| {
+            let count = if of.kind == TOP { of.count } else { all.len() as u32 };
+            ask(&self.device, &inputs(of.kind, of.wanted(), count, ALIGN, all))
+        })
+    }
+
+    /// The same for a description of the engine's. Convert it directly, without saving a copy for a later build.
     ///
     /// # Safety
     /// It and its geometries are alive for the call.
     pub(crate) unsafe fn sizes_of(&self, description: usize) -> [u64; 3] {
-        // SAFETY: the caller's.
+        // SAFETY: the caller's. The query consumes the descriptions before returning.
         unsafe {
             let of = get::<Inputs>(description);
-            self.sizes(&of, &of.geometries())
+            self.query(&of, of.geometry_indices().map(|i| of.geometry(i)))
         }
     }
 
