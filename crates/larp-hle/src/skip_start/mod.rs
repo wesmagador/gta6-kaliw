@@ -168,6 +168,7 @@ unsafe extern "system" fn frame() {
         let up = current == Some(Some(boot_flow::INITIAL_INTERACTION));
         if up && UP_AT.load(Relaxed) == 0 {
             UP_AT.store(now.max(1), Relaxed);
+            tracing::info!("start screen: up, and not shown");
         }
         if screen == LEAVING { leaving(up, now) } else { waiting(base, up, current.is_none(), now) }
         HIDDEN.store(hidden(up, SCREEN.load(Acquire), now.saturating_sub(UP_AT.load(Relaxed))), Relaxed);
@@ -209,7 +210,7 @@ fn waiting(base: usize, up: bool, no_boot: bool, now: u64) {
         tracing::warn!("start screen: it has no way into the game; a key goes on as usual");
         return SCREEN.store(DONE, Release);
     }
-    tracing::info!("start screen: on to the game");
+    tracing::info!(ms = now.saturating_sub(UP_AT.load(Relaxed)), "start screen: on to the game");
     LEFT_AT.store(now, Release);
     SCREEN.store(LEAVING, Release);
     PAD.store(true, Release);
