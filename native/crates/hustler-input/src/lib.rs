@@ -19,6 +19,7 @@ pub mod mnk;
 mod mouselook;
 mod native_actions;
 pub mod pad;
+pub mod page;
 mod playstation;
 #[cfg(test)]
 mod program_tests;

@@ -52,6 +52,30 @@ pub extern "C" fn gta6_hud_asked() -> i32 {
     hustler_pc::panels::hud_asked()
 }
 
+/// What all pads together read, for a page of a server's (`hud-kaliw/0011-controle-nas-paginas.patch` of github.com/wesmagador/gta6-mp). The answer: 0
+/// none is there or it is not for the page (`to` is not written), 1 a pad, 2 a PlayStation pad.
+///
+/// # Safety
+/// `to` is null, or has room for a pad's state in XInput's layout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_online_pad(to: *mut hustler_pc::panels::Told) -> i32 {
+    let Some((pad, kind)) = hustler_pc::panels::online_pad() else {
+        return 0;
+    };
+    if to.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { to.write(pad) };
+    kind
+}
+
+/// What of the pads a page keeps from the game for the next half second: 1 what moves through a menu, 2 all, 0 nothing any more.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_online_keeps_pad(what: i32) {
+    hustler_pc::panels::online_keeps_pad(what);
+}
+
 extern "system" fn begin() -> usize {
     /// After how many milliseconds memory given back goes back to Windows, and that a page of it only counts once it is used.
     const GOES_BACK_AFTER: i32 = 15;

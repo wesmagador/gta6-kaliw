@@ -45,6 +45,11 @@ const BUTTONS: [(u16, u32); 14] = [
     (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
 ];
 
+/// Our buttons as this library tells them.
+pub(crate) fn buttons(ours: u32) -> u16 {
+    BUTTONS.iter().filter(|(_, bit)| ours & bit != 0).fold(0, |all, (host, _)| all | host)
+}
+
 /// Raw values, no dead zone: the game applies its own.
 fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
     let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);

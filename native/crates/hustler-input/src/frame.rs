@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
 use crate::keys::{self, Kept, Keys};
 use crate::pad::{LastInput, PADS, PadState, fallback, merged, note_input, with_keys};
+use crate::page::{Keeps, MOVES};
 use crate::script::Scripted;
-use crate::{menumouse, mnk, playstation, rumble, xinput};
+use crate::{menumouse, mnk, page, playstation, rumble, xinput};
 
 /// The game's window is in front. Until a frame has looked it counts as if it were.
 static FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -45,7 +46,7 @@ pub(crate) fn is_the_games() -> bool {
     THE_GAMES.load(Relaxed)
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -93,6 +94,8 @@ struct Reader {
     /// A pad was used: from then on a keyboard without bindings is a keyboard, and no stand-in for a pad.
     pad_used: bool,
     buttons: Kept,
+    /// Those that move through a menu, for a page of a server's.
+    moves: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
     out: bool,
@@ -117,6 +120,7 @@ impl Reader {
             motors: Vec::new(),
             pad_used: false,
             buttons: Kept::default(),
+            moves: Kept::default(),
             keys: Kept::default(),
             out: false,
             every_press: false,
@@ -146,9 +150,11 @@ impl Reader {
         Pads { all: joined_input(mode, &pads, hid), used }
     }
 
-    /// The game's part of what the pads read, nothing while something of ours has the input (`out`).
-    fn game_pad(&mut self, out: bool, all: PadState) -> PadState {
+    /// The game's part of what the pads read, nothing while something of ours has the input (`out`), and without what a page of a server's keeps.
+    fn game_pad(&mut self, out: bool, page: Option<Keeps>, all: PadState) -> PadState {
+        let out = out || page == Some(Keeps::All);
         let buttons = self.buttons.pass_buttons(out, all.buttons);
+        let buttons = (buttons & !MOVES) | self.moves.pass_buttons(page.is_some(), buttons & MOVES);
         if out { PadState::REST } else { PadState { buttons, ..all } }
     }
 }
@@ -185,7 +191,7 @@ pub(crate) fn next() -> Keys {
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
-    let mut pad = reader.game_pad(out, all);
+    let mut pad = reader.game_pad(out, page::kept(), all);
     crate::shortcuts(&mut pad, focused);
 
     let down = if focused { keys::down() } else { Keys::default() };
@@ -337,13 +343,26 @@ mod tests {
         let mut reader = Reader::new(None);
         let stick = PadState { left_x: 0.5, ..PadState::REST };
         let with = |buttons| PadState { buttons, ..stick };
-        assert_eq!(reader.game_pad(false, with(A)), with(A));
-        assert_eq!(reader.game_pad(true, with(A)), PadState::REST);
+        assert_eq!(reader.game_pad(false, None, with(A)), with(A));
+        assert_eq!(reader.game_pad(true, None, with(A)), PadState::REST);
         // B closes the panel, and stays down for a while.
-        assert_eq!(reader.game_pad(false, with(A | B)), with(A));
-        assert_eq!(reader.game_pad(false, with(B)), stick);
-        assert_eq!(reader.game_pad(false, stick), stick);
-        assert_eq!(reader.game_pad(false, with(B)), with(B));
+        assert_eq!(reader.game_pad(false, None, with(A | B)), with(A));
+        assert_eq!(reader.game_pad(false, None, with(B)), stick);
+        assert_eq!(reader.game_pad(false, None, stick), stick);
+        assert_eq!(reader.game_pad(false, None, with(B)), with(B));
+    }
+
+    #[test]
+    fn a_page_of_a_servers_has_the_pad_or_what_moves_through_a_menu() {
+        let mut reader = Reader::new(None);
+        let stick = PadState { left_x: 0.5, ..PadState::REST };
+        let with = |buttons| PadState { buttons, ..stick };
+        assert_eq!(reader.game_pad(false, Some(Keeps::Moves), with(A | X)), with(X));
+        // A is still down as the page closes.
+        assert_eq!(reader.game_pad(false, None, with(A | X)), with(X));
+        assert_eq!(reader.game_pad(false, None, stick), stick);
+        assert_eq!(reader.game_pad(false, None, with(A)), with(A));
+        assert_eq!(reader.game_pad(false, Some(Keeps::All), with(A | X)), PadState::REST);
     }
 
     #[test]

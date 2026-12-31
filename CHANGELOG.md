@@ -1,5 +1,13 @@
 # Changelog
 
+## GTAKaliw - The DualSense in a server's pages
+
+**Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.
+
+- A server's menus, such as the one where a character is made, get every pad the native renderer reads, a DualSense or DualShock 4 on USB or Bluetooth too. Until now they saw only pads of the Xbox kind.
+- While such a page has the keyboard it has the pad as well: nothing pressed there reaches the title. A page that falls silent for half a second gives it back.
+- Needs the online client with [patch 0011](https://github.com/wesmagador/gta6-mp/tree/claude/cliente-online). Not tested with a pad on a server yet.
+
 ## GTAKaliw - No mods on a server
 
 **Keep your shader cache.** No shader changes. The native renderer checks its prepared pipelines again once.

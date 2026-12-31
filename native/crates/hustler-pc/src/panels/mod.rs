@@ -160,6 +160,23 @@ pub fn hud_asked() -> i32 {
     hustler_input::hud_asked().map_or(-1, |ago| ago.as_millis().min(i32::MAX as u128) as i32)
 }
 
+pub use hustler_input::page::Told;
+
+/// What all pads together read, for a page of a server's, and the kind: 1 a pad, 2 a PlayStation pad. `None`: none is there, or it is not for the page.
+pub fn online_pad() -> Option<(Told, i32)> {
+    hustler_input::page::pads().map(|(pad, playstation)| (pad, if playstation { 2 } else { 1 }))
+}
+
+/// What of the pads a page of a server's keeps from the game: 1 what moves through a menu, 2 all, anything else nothing.
+pub fn online_keeps_pad(what: i32) {
+    use hustler_input::page::{Keeps, keep};
+    keep(match what {
+        1 => Some(Keeps::Moves),
+        2 => Some(Keeps::All),
+        _ => None,
+    });
+}
+
 /// The corner the figures are in ([`Corner`]); -1: there are none.
 pub fn figures_place() -> i32 {
     FIGURES_PLACE.load(Relaxed)
