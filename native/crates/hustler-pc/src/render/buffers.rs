@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The engine's buffers: which bytes of the title's memory have a copy on the card (`docs/PC_RENDER.md`, "Memory").
 //!
@@ -177,7 +178,7 @@ impl Buffers {
     fn may_be_shown(&self, s: &Seen) -> bool {
         /// How many are told of.
         const TOLD: u64 = 8;
-        let yes = pieces::around(s.address as usize).is_some();
+        let yes = pieces::end_at(s.address as usize).is_some();
         if !yes && self.counts.streamed.fetch_add(1, Relaxed) < TOLD {
             tracing::info!("PC renderer: a buffer the processor and the card both use lies in streamed memory, and gets copies: {s:x?}");
         }

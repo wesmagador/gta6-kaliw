@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 //! Memory of the game's that the card can be shown where it lies ("Memory" in docs/PC_SYSTEM.md).
 //!
 //! The console's processors see the same memory. Here the card sees of the game's what the renderer opens for it (`render::space`), and
@@ -41,8 +42,18 @@ pub(crate) fn open_with(device: &ID3D12Device) -> Result<(), String> {
 
 /// The piece an address lies in. (None: nothing is there, or it came from somewhere else.)
 pub(crate) fn around(address: usize) -> Option<Piece> {
+    lookup(address, Piece::clone)
+}
+
+/// Exclusive end of the piece containing this address. Checking the range needs no reference to its D3D12 heap.
+pub(crate) fn end_at(address: usize) -> Option<usize> {
+    lookup(address, |piece| piece.to)
+}
+
+fn lookup<T>(address: usize, select: impl FnOnce(&Piece) -> T) -> Option<T> {
     let pieces = PIECES.read().unwrap_or_else(PoisonError::into_inner);
-    pieces.range(..=address).next_back().map(|(_, piece)| piece).filter(|piece| address < piece.to).cloned()
+    let (_, piece) = pieces.range(..=address).next_back()?;
+    (address < piece.to).then(|| select(piece))
 }
 
 /// New memory in one piece, whole pages of 64 KiB. Its addresses begin on `align` (0: on such a page).
@@ -95,6 +106,23 @@ mod tests {
             let last = (at + 4 * PAGE - 1) as *mut u8;
             assert_eq!(last.read(), 0);
             last.write(5);
+        }
+    }
+
+    #[test]
+    fn extent_checks_distinguish_adjacent_pieces_and_gaps() {
+        let at = range(6 * PAGE, 0, false).unwrap();
+        assert!(fill(at + PAGE, PAGE));
+        assert!(fill(at + 2 * PAGE, 2 * PAGE));
+        assert_eq!(end_at(at + PAGE - 1), None);
+        assert_eq!(end_at(at + PAGE), Some(at + 2 * PAGE));
+        assert_eq!(end_at(at + 2 * PAGE - 1), Some(at + 2 * PAGE));
+        assert_eq!(end_at(at + 2 * PAGE), Some(at + 4 * PAGE));
+        assert_eq!(end_at(at + 4 * PAGE), None);
+        assert!(fill(at + 4 * PAGE, PAGE));
+        assert_eq!(end_at(at + 4 * PAGE), Some(at + 5 * PAGE));
+        for offset in [0, PAGE, 2 * PAGE, 4 * PAGE - 1, 4 * PAGE, 5 * PAGE] {
+            assert_eq!(end_at(at + offset), around(at + offset).map(|piece| piece.to));
         }
     }
 

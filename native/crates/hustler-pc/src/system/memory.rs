@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 //! The game's memory ("Memory" in docs/PC_SYSTEM.md): ranges of addresses from Windows, with memory behind what is in use.
 //!
 //! The console's program puts its ranges together from pages of 64 KiB by hand, some of them at two addresses, one for each processor. Here a
@@ -140,7 +141,7 @@ impl Heap {
                 n = end + 1;
             }
         }
-        if first != last && pieces::around(at).is_none_or(|piece| piece.to < self.at + to) {
+        if first != last && pieces::end_at(at).is_none_or(|end| end < self.at + to) {
             self.across.fetch_add(1, Relaxed);
         }
         true
