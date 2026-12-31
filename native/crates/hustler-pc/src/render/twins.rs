@@ -70,6 +70,23 @@ fn joined(mut all: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     whole
 }
 
+/// A pending write may span adjacent heaps. Keep the bytes on either side of the retired heap.
+fn discard(fresh: &mut Vec<(usize, usize)>, cpu: usize, end: usize) {
+    for i in (0..fresh.len()).rev() {
+        let (from, to) = fresh[i];
+        if to <= cpu || end <= from {
+            continue;
+        }
+        fresh.swap_remove(i);
+        if from < cpu {
+            fresh.push((from, cpu));
+        }
+        if end < to {
+            fresh.push((end, to));
+        }
+    }
+}
+
 impl Twins {
     pub(super) fn new(device: &ID3D12Device) -> Result<Twins, String> {
         // SAFETY: plain creations.
@@ -95,12 +112,23 @@ impl Twins {
 
     /// `cpu` is where the processor finds the byte `skip` of `own`, for as long as the twin is known here.
     pub(super) fn add(&self, cpu: usize, card: ID3D12Resource, own: ID3D12Resource, skip: usize, len: usize) {
-        lock(&self.all).insert(cpu, Twin { card, own, skip, len });
+        self.replace(cpu, Some(Twin { card, own, skip, len }));
     }
 
     /// The heap goes. (What is still copied for it keeps its memory until that is done.)
     pub(super) fn gone(&self, cpu: usize) {
-        lock(&self.all).remove(&cpu);
+        self.replace(cpu, None);
+    }
+
+    fn replace(&self, cpu: usize, twin: Option<Twin>) {
+        let mut all = lock(&self.all);
+        let old = match twin {
+            Some(twin) => all.insert(cpu, twin),
+            None => all.remove(&cpu),
+        };
+        let Some(old) = old else { return };
+        // Address reuse must not transfer the old heap's unsent writes to the new one.
+        discard(&mut lock(&self.fresh), cpu, cpu + old.len);
     }
 
     /// The processor wrote some bytes of a twin, all in one.
@@ -118,8 +146,7 @@ impl Twins {
     /// Sends the copies of all that was written so far.
     fn tell(&self) -> Result<(), String> {
         let mut sent = lock(&self.sent);
-        let fresh = std::mem::take(&mut *lock(&self.fresh));
-        if fresh.is_empty() {
+        if lock(&self.fresh).is_empty() {
             return Ok(());
         }
         let done = self.done();
@@ -143,7 +170,9 @@ impl Twins {
         };
         let (mut of, mut bytes, mut copies) = (Vec::<ID3D12Resource>::new(), 0, 0);
         {
+            // Take the writes and find their buffers under the same lock as replacement.
             let all = lock(&self.all);
+            let fresh = std::mem::take(&mut *lock(&self.fresh));
             for (mut from, to) in joined(fresh) {
                 // (Two twins may lie side by side for the processor.)
                 while from < to {
@@ -156,7 +185,10 @@ impl Twins {
                     let (at, n) = (from - base, to.min(base + twin.len) - from);
                     // SAFETY: inside both buffers, which `of` keeps until the card is through.
                     unsafe { list.CopyBufferRegion(&twin.card, at as u64, &twin.own, (twin.skip + at) as u64, n as u64) };
-                    if of.last().is_none_or(|last| last.as_raw() != twin.own.as_raw()) {
+                    // Adjacent destinations can share one upload buffer.
+                    if !matches!(of.as_slice(), [.., card, own]
+                        if card.as_raw() == twin.card.as_raw() && own.as_raw() == twin.own.as_raw())
+                    {
                         of.extend([twin.card.clone(), twin.own.clone()]);
                     }
                     (bytes, copies, from) = (bytes + n as u64, copies + 1, from + n);
@@ -227,10 +259,132 @@ impl Drop for Twins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::testgpu::{Gpu, committed};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
 
     #[test]
     fn only_what_was_written_is_copied_and_neighbours_go_together() {
         assert_eq!(joined(vec![(40, 50), (10, 20), (20, 30), (12, 15), (31, 35), (45, 60)]), [(10, 30), (31, 35), (40, 60)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn pending_writes_exclude_only_the_retired_bytes() {
+        for left in 0..8 {
+            for right in left + 1..=8 {
+                let mut pending = vec![(0, 3), (2, 5), (6, 8), (1, 2)];
+                discard(&mut pending, left, right);
+                let bytes: Vec<_> = joined(pending).into_iter().flat_map(|(a, b)| a..b).collect();
+                let expected: Vec<_> = (0..8).filter(|&i| i != 5 && !(left..right).contains(&i)).collect();
+                assert_eq!(bytes, expected, "retiring {left}..{right}");
+            }
+        }
+    }
+
+    fn hardware() -> Gpu {
+        let gpu = Gpu::get().expect("a D3D12 device");
+        // SAFETY: query the adapter that owns this device.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).expect("the adapter");
+            let desc = adapter.GetDesc1().expect("the adapter description");
+            assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0, "a hardware adapter is required");
+        }
+        gpu
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn retiring_a_twin_preserves_pending_writes_on_both_sides() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 48, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: the upload buffer stays mapped for the lifetime of the twins.
+        unsafe { own.Map(0, None, Some(&mut p)).unwrap() };
+        let at = p as usize;
+        for offset in [0, 16, 32] {
+            let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+            twins.add(at + offset, card, own.clone(), offset, 16);
+        }
+        // One continuous pending range and several overlapping writes to the middle heap.
+        for (offset, len) in [(8, 8), (16, 16), (32, 8), (12, 4), (16, 4), (24, 8), (32, 4), (20, 4)] {
+            twins.written(at + offset, len);
+        }
+        twins.gone(at + 16);
+        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 8, at + 16), (at + 32, at + 40)]);
+        let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        twins.add(at, card, own, 0, 16);
+        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 32, at + 40)]);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn submitted_copies_keep_both_destinations_after_retirement() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 32, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: both halves stay mapped until the copies finish.
+        unsafe {
+            own.Map(0, None, Some(&mut p)).unwrap();
+            p.cast::<u8>().write_bytes(0x53, 32);
+        }
+        let at = p as usize;
+        let cards = [0, 16].map(|offset| {
+            let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+            twins.add(at + offset, card.clone(), own.clone(), offset, 16);
+            twins.written(at + offset, 16);
+            card
+        });
+        twins.before(&gpu.queue).unwrap();
+        twins.gone(at);
+        twins.gone(at + 16);
+        // Keep independent references through completion even on a failing build.
+        // Only another batch can reclaim the references held in the sent list.
+        twins.settle();
+        let sent = lock(&twins.sent);
+        let held = &sent.back().unwrap()._of;
+        for card in &cards {
+            assert!(held.iter().any(|r| r.as_raw() == card.as_raw()), "missing copy destination");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn a_reused_address_does_not_upload_the_previous_twins_writes() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 32, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: all 32 bytes belong to the upload buffer and stay mapped through the copy.
+        unsafe {
+            own.Map(0, None, Some(&mut p)).unwrap();
+            p.cast::<u8>().write_bytes(0xA5, 32);
+        }
+        let at = p as usize;
+        let buffer = || committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let (control, replacement) = (buffer(), buffer());
+        gpu.write_buffer(&replacement, 0, &[0x37; 16]);
+        twins.add(at, control.clone(), own.clone(), 0, 16);
+        twins.add(at + 16, buffer(), own.clone(), 16, 16);
+        twins.written(at, 16);
+        twins.written(at + 16, 16);
+        twins.gone(at + 16);
+        twins.add(at + 16, replacement.clone(), own, 16, 16);
+        // The new heap has its own data on the card. Only four bytes came from the processor.
+        twins.written(at + 20, 4);
+        twins.before(&gpu.queue).unwrap();
+        assert_eq!(gpu.read_buffer(&control, 0, 16), [0xA5; 16]);
+        let mut expected = [0x37; 16];
+        expected[4..8].fill(0xA5);
+        assert_eq!(gpu.read_buffer(&replacement, 0, 16), expected);
+        assert_eq!(twins.bytes.load(Relaxed), 20);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
