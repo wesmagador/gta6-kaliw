@@ -103,6 +103,9 @@ pub enum Target {
     ServerCorner,
     /// How much of the F9 panel there is: 0 none, 1 how fast the game runs, 2 all of it.
     PerfOverlay,
+    /// Optional shortcuts in the pause menu, independent of whether mods are loaded or a server is joined.
+    SidebarMods,
+    SidebarOnline,
 }
 
 impl Target {
@@ -137,7 +140,7 @@ impl Target {
             Target::PanelSide => Some("right"),
             Target::PlayersCorner => Some("top right"),
             Target::ServerCorner => Some("top left"),
-            Target::PerfOverlay => Some("off"),
+            Target::PerfOverlay | Target::SidebarMods | Target::SidebarOnline => Some("off"),
         }
     }
 
@@ -174,7 +177,9 @@ impl Target {
             | Target::PanelSide
             | Target::PlayersCorner
             | Target::ServerCorner
-            | Target::PerfOverlay => false,
+            | Target::PerfOverlay
+            | Target::SidebarMods
+            | Target::SidebarOnline => false,
         }
     }
 }
@@ -1007,6 +1012,26 @@ pub const SETTINGS: &[Setting] = &[
         about: "The corner of the screen the panel about the server is in. Panels in one corner stand below each other.",
         target: Target::ServerCorner,
         choices: CORNERS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sidebar_mods",
+        page: Page::Picture,
+        label: "Show Mods in the pause menu",
+        about: "Show the shortcut to the mod manager in the pause menu.",
+        target: Target::SidebarMods,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sidebar_online",
+        page: Page::Picture,
+        label: "Show Online in the pause menu",
+        about: "Show the shortcut to the server browser in the pause menu.",
+        target: Target::SidebarOnline,
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

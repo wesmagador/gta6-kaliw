@@ -43,7 +43,7 @@ use windows::core::HRESULT;
 pub use alone::alone;
 pub(crate) use card_first::card_first;
 pub use ending::{after_the_one_before, end};
-pub(crate) use ending::{gone, lost};
+pub(crate) use ending::{gone, lost, return_to_story};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;

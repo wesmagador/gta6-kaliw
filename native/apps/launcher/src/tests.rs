@@ -32,6 +32,31 @@ impl Drop for Folder {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_stalled_return_reuses_the_starter_for_a_clean_story_process() {
+    const FIXTURE: &str = "KALIW_STORY_TEST_DIR";
+    let test = std::thread::current().name().unwrap().to_owned();
+    if let Some(path) = env::var_os(FIXTURE) {
+        let dir = PathBuf::from(path);
+        let first = dir.join("first");
+        if !first.exists() {
+            fs::write(first, std::process::id().to_string()).unwrap();
+            std::process::exit(env::var("KALIW_STORY_EXIT").unwrap().parse().unwrap());
+        }
+        assert_ne!(fs::read_to_string(first).unwrap(), std::process::id().to_string());
+        assert!(!dir.join("story").exists());
+        assert!(env::vars_os().all(|(name, _)| !name.to_string_lossy().to_ascii_uppercase().starts_with("VIMP_")));
+        fs::write(dir.join("story"), b"ready").unwrap();
+        return;
+    }
+    let dir = Folder::new("story-recovery");
+    let mut game = Command::new(env::current_exe().unwrap());
+    game.args(["--exact", &test]).env(FIXTURE, &dir.0);
+    play_session(&mut game, true).unwrap();
+    assert_eq!(fs::read(dir.0.join("story")).unwrap(), b"ready");
+}
+
 #[test]
 fn a_part_of_the_processor_stays_free() {
     assert_eq!([1, 2, 4, 12, 16, 1024].map(threads), [1, 2, 3, 9, 12, 256]);

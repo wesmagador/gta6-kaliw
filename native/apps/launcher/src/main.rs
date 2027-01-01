@@ -116,6 +116,40 @@ fn isolated(key: &OsStr) -> bool {
         .any(|prefix| key.starts_with(prefix))
 }
 
+// Keep the original launcher, offline environment and job alive across recovery.
+const STORY_EXIT: i32 = 0x4b535452;
+
+fn story_requested(hosted: bool, code: Option<i32>) -> bool {
+    hosted && code == Some(STORY_EXIT)
+}
+
+fn play_session(game: &mut Command, hosted: bool) -> Result<()> {
+    if hosted {
+        game.env("KALIW_STORY_EXIT", STORY_EXIT.to_string());
+    }
+    loop {
+        let status = game.status().map_err(|err| format!("Cannot start {:?}: {err}", game.get_program()))?;
+        if !story_requested(hosted, status.code()) {
+            return if status.success() { Ok(()) } else { Err(format!("{:?} exited with {status}", game.get_program()).into()) };
+        }
+        println!("Online: returning to the story in the same launcher.");
+        for (name, _) in env::vars_os() {
+            if name.to_string_lossy().to_ascii_uppercase().starts_with("VIMP_") {
+                game.env_remove(name);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_explicit_hosted_story_requests_restart() {
+    assert!(story_requested(true, Some(STORY_EXIT)));
+    assert!(!story_requested(false, Some(STORY_EXIT)));
+    for code in [None, Some(0), Some(1), Some(-1)] {
+        assert!(!story_requested(true, code));
+    }
+}
+
 fn run(cmd: &mut Command) -> Result<()> {
     let status = cmd
         .status()
@@ -536,7 +570,7 @@ impl Session {
             let log = File::create(self.root.join(format!("play-{}.log", std::process::id())))?;
             game.stdout(log.try_clone()?).stderr(log);
         }
-        let played = run(&mut game);
+        let played = play_session(&mut game, self.hosted);
         #[cfg(windows)]
         if let Some(family) = family::ours() {
             family.until_alone();

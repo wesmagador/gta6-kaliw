@@ -86,7 +86,7 @@ pub(super) fn groups(tab: Tab) -> &'static [Group] {
         Tab::Upscaling => &[IMAGE, EXPERIMENTAL],
         Tab::Frames => &[SMOOTHNESS, PACING],
         Tab::Quality => &[DETAIL, EFFECTS, RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
-        Tab::Startup => &[RENDERER, STARTUP_SCREEN, WORLD_FIXES],
+        Tab::Startup => &[PAUSE_MENU, RENDERER, STARTUP_SCREEN, WORLD_FIXES],
     }
 }
 
@@ -245,6 +245,12 @@ options! {
         "frame_warp_reach" => row("Alcance do Frame Warp",
             "Ângulo máximo de rotação em um único quadro. Acima de 1,9° as bordas podem desfocar.")
             .when(|v| v("frame_warp") > 0.0),
+    }
+    PAUSE_MENU("MENU DE PAUSA") {
+        "sidebar_mods" => row("Mostrar Mods",
+            "Exibe o atalho para gerenciar mods na barra lateral da próxima vez que você abrir o menu de pausa. Ocultar o atalho mantém os mods ativos."),
+        "sidebar_online" => row("Mostrar Online",
+            "Exibe o atalho para a lista de servidores na barra lateral da próxima vez que você abrir o menu de pausa. Ocultar o atalho mantém a sessão atual."),
     }
     RENDERER("RENDERIZADOR") {
         "ray_tracing" => row("Ray tracing por hardware",

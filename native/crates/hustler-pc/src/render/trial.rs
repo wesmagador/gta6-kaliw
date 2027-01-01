@@ -39,7 +39,7 @@ const LIST: &str = "trial.csv";
 /// Each: its name (16 bytes), its length (8) and what the driver has of it.
 const KEPT: &str = "trial.kept";
 /// What this process has in ordinary memory of its own, and all that is mapped for it now, in MiB.
-fn memory() -> (u64, u64) {
+pub(super) fn memory() -> (u64, u64) {
     let mut of = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: a plain question into our own structure.

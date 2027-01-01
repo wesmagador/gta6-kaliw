@@ -279,6 +279,14 @@ pub(crate) fn trouble() -> Option<String> {
 
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
 
+// The game's pause thread can query both switches without taking the settings lock.
+static SIDEBAR_MODS: AtomicBool = AtomicBool::new(false);
+static SIDEBAR_ONLINE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn sidebar_visible() -> (bool, bool) {
+    (SIDEBAR_MODS.load(Relaxed), SIDEBAR_ONLINE.load(Relaxed))
+}
+
 /// Tells who has to know of an option that is not only a field of the engine's settings.
 fn tell(o: &Opt) {
     let value = o.value();
@@ -310,6 +318,8 @@ fn tell(o: &Opt) {
         Target::Hdr => crate::render::hdr::choose(value),
         Target::HdrPaperWhite => crate::render::hdr::choose_white(value),
         Target::PerfOverlay => crate::panels::show_figures(value),
+        Target::SidebarMods => SIDEBAR_MODS.store(value == Some(1.0), Relaxed),
+        Target::SidebarOnline => SIDEBAR_ONLINE.store(value == Some(1.0), Relaxed),
         _ => {}
     }
 }
@@ -808,6 +818,32 @@ mod tests {
 
     fn setting(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn pause_shortcuts_are_independent_and_default_to_hidden() {
+        let mut file = file::File::parse("[picture]\nvignette = off\n");
+        let apply = |file: &file::File| {
+            let mut all = opts(&file.text());
+            for key in ["sidebar_mods", "sidebar_online"] {
+                let option = opt(&mut all, key);
+                assert_eq!(option.def.target.layer_default(), Some("off"));
+                assert_eq!(option.def.when, When::Now);
+                tell(option);
+            }
+            sidebar_visible()
+        };
+        assert_eq!(apply(&file), (false, false));
+        let page = larp_game::settings::Page::Picture;
+        file.set("sidebar_mods", "on", page);
+        assert_eq!(apply(&file), (true, false));
+        file.set("sidebar_online", "on", page);
+        assert_eq!(apply(&file), (true, true));
+        file.set("sidebar_mods", "default", page);
+        assert_eq!(apply(&file), (false, true));
+        file.set("sidebar_online", "off", page);
+        assert_eq!(apply(&file), (false, false));
+        assert!(file.text().contains("vignette = off"));
     }
 
     #[test]

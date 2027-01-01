@@ -19,7 +19,7 @@ pub mod native_actions;
 mod pause_host {
     pub(crate) use crate::modules::gameinput::f10_open;
     pub(crate) use crate::settings::{
-        has_applied as ready, open_from_pause as open_settings, open_mods_from_pause as open_mods,
+        sidebar_visible, has_applied as ready, open_from_pause as open_settings, open_mods_from_pause as open_mods,
         open_exit_from_pause as open_exit, open_online_from_pause as open_online,
     };
     pub(crate) const MODS_RUN_BEFORE: bool = false;

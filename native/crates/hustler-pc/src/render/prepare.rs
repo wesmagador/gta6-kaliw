@@ -33,6 +33,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
 use super::ahead::{Wanted, fading_in, in_order};
 use super::compiled::{self, NAMELESS, Name};
 use super::costs::{Costs, Kind, Turn, some_first};
@@ -562,7 +564,10 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let (finished, tracked) = completion_index(device, folder(places).as_deref(), card::is_amd());
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
-    pack.read_ahead();
+    // The mapped pack can fault in on demand when the driver needs the room.
+    if memory_room().is_some_and(|(ram, commit)| ram.min(commit) >= 3 << 30) {
+        pack.read_ahead();
+    }
     let pipelines = Pipelines::with(device, Arc::new(pack), 0, Some(compiled))?.finishing(finished);
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
@@ -669,14 +674,14 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
         at = made;
         if last.elapsed() >= SAID {
             last = Instant::now();
-            tracing::info!("PC renderer: compiling before play: {}", said(made));
+            tracing::info!(room = ?memory_room(), "PC renderer: compiling before play: {}", said(made));
         }
         let (done, left) = costs.far();
         let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work: done + left, done };
         look(far) && pipelines.not_kept() < LOST
     };
     let whole = looked
-        && each(turn.len(), threads, &mut looks, &|k| {
+        && with_budget(turn.len(), threads, &mut looks, memory_room, &|k| {
             let (_, (of, quad)) = &wanted[turn[k].i];
             let began = Instant::now();
             if let Err(why) = pipelines.keep(of, *quad) {
@@ -722,13 +727,50 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Physical RAM and Windows commit headroom are independent limits.
+/// A page file can have plenty of room while physical pages are thrashing.
+fn memory_room() -> Option<(u64, u64)> {
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: Windows fills the caller-owned structure of the indicated size.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some((status.ullAvailPhys, status.ullAvailPageFile))
+}
+
+/// Leave a GiB for the system. A compiler thread can also enlist the
+/// driver's own workers, so add parallelism only with room for a burst.
+fn worker_limit(threads: usize, room: Option<(u64, u64)>) -> usize {
+    let Some((ram, commit)) = room else { return threads.min(2) };
+    let free = ram.min(commit);
+    if free < 1 << 30 {
+        return 0;
+    }
+    threads.min(1 + ((free - (1 << 30)) / (768 << 20)) as usize)
+}
+
 /// Does something for every number below `n`, on so many threads. Meanwhile `look` gets how many are done and says whether to go on; if not, what
 /// is begun is brought to its end. Whether all were done.
 fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
+    // Checking the disk cache does not start driver compilers.
+    with_budget(n, threads, look, || Some((u64::MAX, u64::MAX)), does)
+}
+
+fn with_budget(
+    n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool,
+    room: impl Fn() -> Option<(u64, u64)>, does: &(dyn Fn(usize) + Sync),
+) -> bool {
+    let threads = threads.clamp(1, n.max(1));
     let (next, done, goes_on) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(true));
+    let initial = room();
+    let slots = AtomicUsize::new(worker_limit(threads, initial));
+    if slots.load(Relaxed) < threads {
+        tracing::info!(threads, active = slots.load(Relaxed), ?initial, "pipeline preparation: limited by available RAM or commit (bytes)");
+    }
     std::thread::scope(|s| {
-        let work = || {
-            while goes_on.load(Relaxed) {
+        let work = |rank: usize| {
+            while goes_on.load(Acquire) && next.load(Relaxed) < n {
+                if rank >= slots.load(Acquire) {
+                    std::thread::sleep(LOOK);
+                    continue;
+                }
                 let i = next.fetch_add(1, Relaxed);
                 if i >= n {
                     break;
@@ -737,10 +779,28 @@ fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(d
                 done.fetch_add(1, Relaxed);
             }
         };
-        let all: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
+        let all: Vec<_> = (0..threads).map(|rank| s.spawn(move || work(rank))).collect();
+        let mut changed = Instant::now();
         while all.iter().any(|t| !t.is_finished()) {
             if !look(done.load(Relaxed)) {
-                goes_on.store(false, Relaxed);
+                goes_on.store(false, Release);
+                break;
+            }
+            let available = room();
+            let limit = worker_limit(threads, available);
+            let active = slots.load(Relaxed);
+            // Shed load immediately, but bring back one thread at a time.
+            if limit < active || (limit > active && changed.elapsed() >= Duration::from_secs(2)) {
+                let running = limit.min(active + 1);
+                slots.store(running, Release);
+                changed = Instant::now();
+                tracing::info!(running, ?available, "pipeline preparation: available RAM and commit (bytes)");
+            } else if limit == 0 && changed.elapsed() >= Duration::from_secs(10) {
+                // Returning incomplete leaves Ready unset. Exiting the worker
+                // releases the driver's memory and the disk cache survives.
+                tracing::warn!(?available, "pipeline preparation: low memory persists, deferring remaining work");
+                goes_on.store(false, Release);
+                break;
             }
             std::thread::sleep(LOOK);
         }

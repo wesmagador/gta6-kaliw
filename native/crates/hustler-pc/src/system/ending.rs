@@ -112,6 +112,11 @@ pub fn end(why: &str) {
     end_then(why, || {});
 }
 
+/// Return to the waiting starter after ordinary save and controller cleanup.
+pub(crate) fn return_to_story(code: u32) {
+    end_then("player chose to reopen the story", move || gone(code));
+}
+
 /// The same, and `then` right before the process is gone.
 fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
     static ENDS: AtomicBool = AtomicBool::new(false);

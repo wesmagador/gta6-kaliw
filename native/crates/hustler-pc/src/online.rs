@@ -241,13 +241,26 @@ fn is_done_with(since: (Instant, u64), now: (Instant, u64)) -> bool {
     now.0.duration_since(since.0) >= DONE_AFTER.0 && now.1.saturating_sub(since.1) >= DONE_AFTER.1
 }
 
-// A busy world can take longer than 20s to load. Allow a minute after
-// the save handoff, and keep the fallback for a genuinely stalled load.
-const NOT_COMING: Duration = Duration::from_secs(60);
+// A timeout is never permission to close the player's window.
+const OFFER_RECOVERY: Duration = Duration::from_secs(60);
 
-fn needs_restart(elapsed: Duration, phase: i32, same_session: bool, read: bool) -> bool {
-    same_session && matches!(phase, LEAVING | STUCK) && !read && elapsed >= NOT_COMING
+fn can_recover(elapsed: Duration, phase: i32, same_session: bool, read: bool) -> bool {
+    same_session && matches!(phase, LEAVING | STUCK) && !read && elapsed >= OFFER_RECOVERY
 }
+
+#[cfg(windows)]
+fn player_wants_story() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+    };
+    let title = windows_sys::w!("Kaliw - Voltar ao modo história");
+    let question = windows_sys::w!("O jogo ainda não leu o save da história. Deseja reabrir o modo história agora?\n\nEscolha Sim para reabrir a história pelo launcher ou Não para continuar aguardando com o jogo aberto.");
+    // SAFETY: static, terminated UTF-16 on the watcher thread.
+    unsafe { MessageBoxW(std::ptr::null_mut(), question, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
+}
+
+#[cfg(not(windows))]
+fn player_wants_story() -> bool { false }
 
 fn watch_the_way_back(session: usize) {
     let (from, mut before, mut said) = (Instant::now(), None, 0);
@@ -264,10 +277,13 @@ fn watch_the_way_back(session: usize) {
             said = seconds / 10;
             tracing::warn!(seconds, menu = hustler_input::menu(), read, "online: the story is not back yet");
         }
-        if needs_restart(from.elapsed(), phase(), SESSION.load(Acquire) == session, sessions::story_was_read()) {
-            tracing::warn!("online: the story does not load; the game begins anew");
-            if let Err(why) = crate::panels::story_anew() {
-                tracing::warn!(why, "online: it could not");
+        let stalled = || can_recover(from.elapsed(), phase(), SESSION.load(Acquire) == session, sessions::story_was_read());
+        if stalled() {
+            tracing::warn!("online: stalled while returning to the story; keeping the game open");
+            if let Some(code) = std::env::var("KALIW_STORY_EXIT").ok().and_then(|s| s.parse::<u32>().ok())
+                && player_wants_story() && stalled()
+            {
+                crate::system::return_to_story(code);
             }
             return;
         }
@@ -381,11 +397,11 @@ mod tests {
         for menu in [None, Some("sys_pause"), Some("no_local_player"), Some("modal")] {
             assert!(!can_dismiss(menu));
         }
-        assert!(!needs_restart(Duration::from_secs(27), LEAVING, true, false));
-        assert!(!needs_restart(NOT_COMING, LEAVING, false, false));
-        assert!(!needs_restart(NOT_COMING, LEAVING, true, true));
-        assert!(!needs_restart(NOT_COMING, STORY, true, false));
-        assert!(needs_restart(NOT_COMING, STUCK, true, false));
+        assert!(!can_recover(Duration::from_secs(27), LEAVING, true, false));
+        assert!(!can_recover(OFFER_RECOVERY, LEAVING, false, false));
+        assert!(!can_recover(OFFER_RECOVERY, LEAVING, true, true));
+        assert!(!can_recover(OFFER_RECOVERY, STORY, true, false));
+        assert!(can_recover(OFFER_RECOVERY, STUCK, true, false));
     }
 
     #[test]

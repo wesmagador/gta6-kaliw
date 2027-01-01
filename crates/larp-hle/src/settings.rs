@@ -181,6 +181,20 @@ pub(crate) fn has_applied() -> bool {
     APPLIED.load(Ordering::Acquire)
 }
 
+pub(crate) fn sidebar_visible() -> (bool, bool) {
+    let mut visible = (false, false);
+    if let Some(s) = state().as_ref() {
+        for entry in s.file.entries() {
+            match entry.key {
+                "sidebar_mods" => visible.0 = entry.value.eq_ignore_ascii_case("on"),
+                "sidebar_online" => visible.1 = entry.value.eq_ignore_ascii_case("on"),
+                _ => {}
+            }
+        }
+    }
+    visible
+}
+
 /// Search paths selected by the runner's mod loader.
 pub fn configure_mods(native: Vec<PathBuf>, vise: Option<PathBuf>) {
     menu::mods::configure(native, vise);
@@ -669,6 +683,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         );
     }
     for e in file.entries() {
+        if matches!(e.key, "sidebar_mods" | "sidebar_online") {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",

@@ -202,6 +202,19 @@ fn how_long_it_takes_follows_the_last_half_minute() {
 }
 
 #[test]
+fn memory_pressure_limits_either_kind_of_headroom_and_allows_cancellation() {
+    let gib = 1u64 << 30;
+    for (free, expected) in [(gib - 1, 0), (gib, 1), (2 * gib, 2), (8 * gib, 4)] {
+        assert_eq!(worker_limit(4, Some((free, 8 * gib))), expected);
+        assert_eq!(worker_limit(4, Some((8 * gib, free))), expected);
+    }
+    assert_eq!(worker_limit(4, None), 2);
+    assert_eq!(worker_limit(1, None), 1);
+    let blocked = || Some((0, 8 * gib));
+    assert!(!with_budget(12, 4, &mut |_| false, blocked, &|_| panic!("started under pressure")));
+}
+
+#[test]
 fn work_is_shared_and_can_be_broken_off() {
     let done = Mutex::new(Vec::new());
     let mut looked = 0;

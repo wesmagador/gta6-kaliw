@@ -129,6 +129,8 @@ pub(super) fn shown() {
     }
     if let Some(past) = past {
         let memory = super::card::memory();
+        let (private_mib, resident_mib) = super::trial::memory();
+        tracing::info!(private_mib, resident_mib, "process memory");
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();

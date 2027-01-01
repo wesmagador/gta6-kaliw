@@ -16,7 +16,6 @@ pub(crate) mod mods;
 #[path = "../../../../../crates/larp-hle/src/settings/menu/online.rs"]
 mod online;
 mod online_host;
-pub(crate) use online_host::story_anew;
 mod paint;
 pub(crate) mod waiting;
 
@@ -51,6 +50,7 @@ use figures::Figures;
 use load::Load;
 use menu::{Action, Do, Menu, Mouse, Options};
 use settings::Corner;
+pub(crate) use settings::sidebar_visible;
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {

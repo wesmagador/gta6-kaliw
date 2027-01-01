@@ -988,6 +988,18 @@ unsafe fn clone_settings_button(
     cloned
 }
 
+fn sidebar_rows((mods, online): (bool, bool)) -> [bool; 4] {
+    [true, mods, online, true]
+}
+
+#[test]
+fn sidebar_switches_only_affect_the_requested_shortcuts() {
+    assert_eq!(sidebar_rows((false, false)), [true, false, false, true]);
+    assert_eq!(sidebar_rows((true, false)), [true, true, false, true]);
+    assert_eq!(sidebar_rows((false, true)), [true, false, true, true]);
+    assert_eq!(sidebar_rows((true, true)), [true; 4]);
+}
+
 unsafe fn bind_sidebar(base: usize) -> bool {
     let view = unsafe { lookup_live_pause_view(base) };
     if view.is_null() {
@@ -1036,6 +1048,7 @@ unsafe fn bind_sidebar(base: usize) -> bool {
     if stock == 0 {
         return false;
     }
+    let visible = sidebar_rows(host::sidebar_visible());
     let mut bound = Vec::with_capacity(buttons.len());
     let first = after_providers(settings_idx, last_provider);
     let entries = [
@@ -1046,6 +1059,21 @@ unsafe fn bind_sidebar(base: usize) -> bool {
     ];
     for (idx, (label, widget, accept)) in entries.into_iter().enumerate() {
         let mut button = buttons[idx];
+        // Never create disabled rows. The game can reuse a landing page:
+        // update only our own previously cloned widgets on its UI thread.
+        if !button.is_null() && matches!(label, HASH_MODS | HASH_ONLINE) {
+            // SAFETY: the vtable and private label were checked above. The
+            // visibility bit is the one read by mouselook::widget_visible.
+            let flags = unsafe { &mut *((button as usize + 0x148) as *mut u32) };
+            if visible[idx] {
+                *flags &= !0x400;
+            } else {
+                *flags |= 0x400;
+            }
+        }
+        if !visible[idx] {
+            continue;
+        }
         if button.is_null() && !INJECT_DISABLED.load(Ordering::Acquire) {
             button = unsafe {
                 clone_settings_button(base, stack_panel, settings_btn, settings_text, first + bound.len() as u32, label, widget)

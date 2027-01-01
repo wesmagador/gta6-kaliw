@@ -13,6 +13,7 @@ mod skip_start;
 
 mod pause_host {
     use crate::panels;
+    pub(super) use crate::panels::sidebar_visible;
 
     /// Mods are done with their first look at the menu. (Nobody pauses before the world is there.)
     pub(super) fn ready() -> bool {
