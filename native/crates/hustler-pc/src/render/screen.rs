@@ -36,6 +36,7 @@ const BUFFERS: u32 = 3;
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
 const TEXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_texel.dxil"));
+const PAIR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pair.dxil"));
 const PANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pane.dxil"));
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -244,11 +245,8 @@ impl State {
         };
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
-            if let Some((bare, view)) = &bare {
+            if let Some((bare, _)) = &bare {
                 framegen::Bare::begins(&list, bare);
-                let under = Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT };
-                self.pass.draw(&self.device, &list, n as u32, *view, size, format, &Laid { under, over: None, white })?;
-                framegen::Bare::ends(&list, bare);
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
@@ -256,7 +254,10 @@ impl State {
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
                 white,
             };
-            self.pass.draw(&self.device, &list, n as u32, *view, size, format, &laid)?;
+            self.pass.draw(&self.device, &list, n as u32, *view, bare.as_ref().map(|(_, v)| *v), size, format, &laid)?;
+            if let Some((bare, _)) = &bare {
+                framegen::Bare::ends(&list, bare);
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, white));
@@ -764,12 +765,20 @@ struct Laid<'a> {
     white: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Picture,
+    Pair,
+    Pane,
+}
+
 struct Pass {
     signature: ID3D12RootSignature,
     /// Two views for each list.
     views: ID3D12DescriptorHeap,
-    /// The pipelines for each format of a window: for the pictures, for a panel (true).
-    made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
+    made: Vec<((DXGI_FORMAT, Output), ID3D12PipelineState)>,
+    /// Formats for which the driver refused two simultaneous render targets.
+    separate: Vec<DXGI_FORMAT>,
 }
 
 impl Pass {
@@ -824,19 +833,24 @@ impl Pass {
                 signature: device.CreateRootSignature(0, bytes).map_err(err("the present's root signature"))?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
+                separate: Vec::new(),
             })
         }
     }
 
-    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, pane: bool) -> Result<ID3D12PipelineState, String> {
-        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
+    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, output: Output) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, output)) {
             return Ok(p.clone());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(match output {
+                Output::Picture => TEXEL,
+                Output::Pair => PAIR,
+                Output::Pane => PANE,
+            }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -845,9 +859,13 @@ impl Pass {
             ..Default::default()
         };
         desc.RTVFormats[0] = format;
+        if output == Output::Pair {
+            desc.NumRenderTargets = 2;
+            desc.RTVFormats[1] = format;
+        }
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        if pane {
+        if output == Output::Pane {
             // (Its colours are multiplied by how much it covers.)
             blend.BlendEnable = true.into();
             (blend.SrcBlend, blend.DestBlend, blend.BlendOp) = (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
@@ -858,7 +876,7 @@ impl Pass {
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         let made = made.map_err(err("the present's pipeline"))?;
-        self.made.push(((format, pane), made.clone()));
+        self.made.push(((format, output), made.clone()));
         Ok(made)
     }
 
@@ -875,7 +893,7 @@ impl Pass {
         sheet: u64,
         white: f32,
     ) -> Result<(), String> {
-        let pipeline = self.pipeline(device, format, true)?;
+        let pipeline = self.pipeline(device, format, Output::Pane)?;
         // (Beyond its size the program takes its last column and row.)
         let ([x, y], [width, height]) = (pane.at, pane.covers);
         let constants = [x, y, pane.size[0], pane.size[1], white.to_bits()];
@@ -902,6 +920,7 @@ impl Pass {
         list: &ID3D12GraphicsCommandList7,
         n: u32,
         target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        bare: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
         size: [u32; 2],
         format: DXGI_FORMAT,
         laid: &Laid,
@@ -909,7 +928,20 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let pipeline = self.pipeline(device, format, false)?;
+        let pair = bare.filter(|_| !self.separate.contains(&format)).and_then(|view| {
+            match self.pipeline(device, format, Output::Pair) {
+                Ok(pipeline) => Some((pipeline, view)),
+                Err(why) => {
+                    tracing::warn!("Drawing the scene and the interface separately for {format:?}: {why}");
+                    self.separate.push(format);
+                    None
+                }
+            }
+        });
+        let (pipeline, second) = match pair {
+            Some((p, view)) => (p, Some(view)),
+            None => (self.pipeline(device, format, Output::Picture)?, None),
+        };
         let slot = 2 * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
@@ -942,8 +974,24 @@ impl Pass {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { right: size[0] as i32, bottom: size[1] as i32, ..Default::default() }]);
-            list.OMSetRenderTargets(1, Some(&target), false, None);
+            if let Some(view) = second {
+                let targets = [target, view];
+                list.OMSetRenderTargets(2, Some(targets.as_ptr()), false, None);
+            } else {
+                if let Some(view) = bare {
+                    let plain = what & UNDER_IS_PLAIN;
+                    list.SetGraphicsRoot32BitConstants(0, 1, (&raw const plain).cast(), 2);
+                    list.OMSetRenderTargets(1, Some(&view), false, None);
+                    list.DrawInstanced(3, 1, 0, 0);
+                    list.SetGraphicsRoot32BitConstants(0, 1, (&raw const what).cast(), 2);
+                }
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+            }
             list.DrawInstanced(3, 1, 0, 0);
+            if second.is_some() {
+                // Our own panels must never be drawn into Streamline's HUD-less image.
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+            }
         }
         Ok(())
     }

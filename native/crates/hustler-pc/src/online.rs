@@ -6,7 +6,7 @@
 //! online never has it. It has the game make a world of its own, and on the way back the story from its last save. Meanwhile the saves are set aside
 //! ([`crate::system::sessions`]): what the game saves on a server never reaches the story's.
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,7 @@ pub(crate) fn join(vars: &[(String, String)]) -> Result<bool, String> {
     if std::env::var("KALIW_TRACE_HUD").is_ok_and(|v| v.trim() == "1") {
         note_the_hud();
     }
-    leave_the_menu(false);
+    leave_the_menu();
     Ok(true)
 }
 
@@ -135,31 +135,54 @@ fn names(these: &[u32], others: &[u32]) -> String {
 
 /// Back to the story. False: the game is on no server it joined itself.
 pub(crate) fn leave() -> bool {
-    let Some(client) = CLIENT.get().filter(|_| phase() == ONLINE) else { return false };
-    // SAFETY: the client's function.
-    unsafe { (client.leave)() };
-    tracing::info!("online: back to the story");
-    // Once the client takes over, only its return worker may dismiss pause.
-    leave_the_menu(true);
-    true
+    static REQUEST: Mutex<()> = Mutex::new(());
+    let Ok(_request) = REQUEST.try_lock() else { return true };
+    let Some(client) = CLIENT.get() else { return false };
+    if phase() != ONLINE {
+        // A second click during the transition is already handled.
+        return matches!(phase(), LEAVING | STUCK);
+    }
+    let session = SESSION.load(Acquire);
+    crate::panels::shut();
+    // Keep VI:MP ticking under the menu until the title actually releases pause.
+    // This runs on the panel worker, never on a script or rendering thread.
+    let from = Instant::now();
+    let mut clear = None;
+    while from.elapsed() < CLOSES_WITHIN {
+        if SESSION.load(Acquire) != session || phase() != ONLINE {
+            return true;
+        }
+        dismiss_pause();
+        if settled(&mut clear) {
+            if SESSION.load(Acquire) == session && phase() == ONLINE {
+                tracing::info!(elapsed = ?from.elapsed(), "online: leaving for the story");
+                // SAFETY: the client's function. Host::Back checks pause again after cleanup.
+                unsafe { (client.leave)() };
+            }
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::warn!(menu = hustler_input::menu(), requests = worlds::pause_requests(), "online: still paused, staying online");
+    false
 }
 
-/// The pause menu has the world stand still, and with it the scripts the client runs in.
-fn leave_the_menu(leaving: bool) {
+/// VI:MP's own Disconnect button bypasses leave(). Close its pause during
+/// part(), before undo() relinquishes the script and calls Host::Back.
+/// Keep doing this even if the script stops ticking. Stop before switching saves.
+pub(crate) fn close_on_disconnect() {
+    if !LOADING.load(Acquire) && phase() == LEAVING {
+        crate::panels::shut();
+        dismiss_pause();
+    }
+}
+
+fn leave_the_menu() {
     crate::panels::shut();
     let before = phase();
     for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(500));
-        // Leaving still needs script frames for cleanup before Host::Back.
-        // Hand off only once the return worker actually owns the menu.
-        if leaving {
-            if WAY_BACK.load(Acquire) != 0 || !matches!(phase(), ONLINE | LEAVING) {
-                return;
-            }
-        } else if phase() != before {
-            return;
-        }
-        if !dismiss_pause() {
+        if phase() != before || !dismiss_pause() {
             return;
         }
     }
@@ -188,9 +211,9 @@ fn dismiss_pause() -> bool {
 
 static SESSION: AtomicUsize = AtomicUsize::new(0);
 
-/// The way back to the story: not begun, the pause menu closes, it is closed.
-static WAY_BACK: AtomicU8 = AtomicU8::new(0);
-/// A menu that takes longer does not hold the player on the server. (The client asks for 20 seconds.)
+static LOADING: AtomicBool = AtomicBool::new(false);
+static CLEAR: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// Cancel before disconnecting if the game still has a pause request.
 const CLOSES_WITHIN: Duration = Duration::from_secs(14);
 /// The menu is gone for the player some time before the game is done with it, and a story asked for in between never loads: 2026-12-31, asked for 0.4 s
 /// after the press, the game stood at its loading screen for 100 s and read no save, as on the 29th. So long, and so many frames, nothing of it is to be seen.
@@ -198,42 +221,31 @@ const DONE_AFTER: (Duration, u64) = (Duration::from_millis(1500), 45);
 /// Between two presses: the menu fades out, and another press would open it again.
 const PRESSES_EVERY: Duration = Duration::from_millis(900);
 
-/// The client's own "Disconnect" stands in the pause menu, and the story does not load behind that: 2026-12-29, the game stood at its loading screen
-/// for 200 s and read no save. So the menu closes before the client has the story loaded, whichever way the player left. True: it is closed.
+/// Host::Back polls every 50 ms on the script thread. The frame path closes
+/// pause even if the script is suspended. Only a real clear window counts:
+/// elapsed time alone must never grant permission to load behind a menu.
 fn menu_closed_for_the_story() -> bool {
-    match WAY_BACK.compare_exchange(0, 1, AcqRel, Acquire) {
-        Err(at) => return at == 2,
-        Ok(_) => {}
+    if LOADING.load(Acquire) {
+        return true;
     }
-    // (Not on the client's thread: the game may hold that while the menu is there.)
-    let session = SESSION.load(Acquire);
-    let made = std::thread::Builder::new().name("pc-way-back".into()).spawn(move || {
-        crate::panels::shut();
-        let from = Instant::now();
-        let mut clear = None;
-        while from.elapsed() < CLOSES_WITHIN {
-            if SESSION.load(Acquire) != session {
-                return;
-            }
-            if !dismiss_pause() && hustler_input::menu().is_none() {
-                let now = (Instant::now(), crate::render::frames::now());
-                if is_done_with(*clear.get_or_insert(now), now) {
-                    break;
-                }
-            } else {
-                clear = None;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if SESSION.load(Acquire) == session {
-            tracing::info!(menu = hustler_input::menu(), elapsed = ?from.elapsed(), "online: finished waiting for pause");
-            WAY_BACK.store(2, Release);
-        }
-    });
-    if made.is_err() {
-        WAY_BACK.store(2, Release);
+    if !settled(&mut CLEAR.lock().unwrap_or_else(PoisonError::into_inner)) {
+        return false;
     }
-    made.is_err()
+    LOADING.store(true, Release);
+    tracing::info!("online: pause released, returning to the story");
+    true
+}
+
+fn settled(clear: &mut Option<(Instant, u64)>) -> bool {
+    stable(clear, hustler_input::menu(), worlds::pause_requests(), (Instant::now(), crate::render::frames::now()))
+}
+
+fn stable(clear: &mut Option<(Instant, u64)>, menu: Option<&str>, requests: u32, now: (Instant, u64)) -> bool {
+    if menu.is_some() || requests != 0 {
+        *clear = None;
+        return false;
+    }
+    is_done_with(*clear.get_or_insert(now), now)
 }
 
 /// The menu was seen last at `since` (when, and which frame).
@@ -299,7 +311,8 @@ unsafe extern "C" fn host(what: i32) -> i32 {
         1 => {
             if ASKED.load(Acquire) == 0 {
                 SESSION.fetch_add(1, AcqRel);
-                WAY_BACK.store(0, Release);
+                *CLEAR.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                LOADING.store(false, Release);
             }
             let answer = sessions::change(Saves::Server, &ASKED);
             if answer != 0 {
@@ -314,10 +327,6 @@ unsafe extern "C" fn host(what: i32) -> i32 {
         2 if !menu_closed_for_the_story() => 0,
         2 => {
             let answer = sessions::change(Saves::Returning, &ASKED);
-            if answer != 0 {
-                // (For the next time.)
-                WAY_BACK.store(0, Release);
-            }
             if answer > 0 {
                 // SAFETY: as above.
                 unsafe { worlds::free() };
@@ -383,6 +392,21 @@ fn load(_dir: &Path) -> Result<Client, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pending_pause_or_reopened_menu_resets_the_clear_window() {
+        use super::*;
+        let start = Instant::now();
+        let mut clear = None;
+        let mut check = |s, menu, count| stable(&mut clear, menu, count, (start + Duration::from_secs(s), s * 50));
+        assert!(!check(0, None, 0));
+        assert!(!check(2, None, 1));
+        assert!(!check(3, None, 0));
+        assert!(!check(5, Some("pause_menu"), 0));
+        assert!(!check(6, None, 0));
+        assert!(check(8, None, 0));
+        assert!(!can_dismiss(Some("extra_pause")));
+    }
+
     #[test]
     fn the_menu_is_done_with_after_a_time_and_some_frames() {
         let t = std::time::Instant::now();

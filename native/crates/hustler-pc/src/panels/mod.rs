@@ -215,6 +215,7 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     }
     let panes = if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() };
     let now = Instant::now();
+    crate::online::close_on_disconnect();
     let curtain = curtain::over(size, crate::online::covered() || crate::pause::start_screen(), now);
     if let Some(entering) = entering::covers(size, now) {
         return vec![entering];

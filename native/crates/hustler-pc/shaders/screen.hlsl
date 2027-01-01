@@ -2,6 +2,7 @@
 //
 //   dxc -T vs_6_6 -E corner -Fo screen_corner.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -Fo screen_texel.dxil screen.hlsl
+//   dxc -T ps_6_6 -E pair -Fo screen_pair.dxil screen.hlsl
 //   dxc -T ps_6_6 -E pane -Fo screen_pane.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
@@ -34,11 +35,12 @@ float4 brought(float4 c, float white) {
     return float4(pq(wide * white) * covers, covers);
 }
 
-float4 texel(float4 at : SV_Position) : SV_Target {
+float4 compose(float4 at, out float4 bare) {
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
     float4 c = float4(picture.Load(int3(at.xy, 0)).rgb, 1.0);
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
+    bare = float4(c.rgb, 1.0);
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         float4 i = laid.SampleLevel(stretch, at.xy / size, 0.0);
@@ -47,6 +49,16 @@ float4 texel(float4 at : SV_Position) : SV_Target {
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
     }
     return float4(c.rgb, 1.0);
+}
+
+float4 texel(float4 at : SV_Position) : SV_Target {
+    float4 unused;
+    return compose(at, unused);
+}
+
+// Share the scene read and HDR conversion with frame generation.
+void pair(float4 at : SV_Position, out float4 shown : SV_Target0, out float4 bare : SV_Target1) {
+    shown = compose(at, bare);
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

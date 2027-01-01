@@ -39,6 +39,7 @@ const SHADERS: &[(&str, &str, &str)] = &[
     ),
     ("screen.hlsl", "screen_corner.dxil", "-T vs_6_6 -E corner"),
     ("screen.hlsl", "screen_texel.dxil", "-T ps_6_6 -E texel"),
+    ("screen.hlsl", "screen_pair.dxil", "-T ps_6_6 -E pair"),
     ("screen.hlsl", "screen_pane.dxil", "-T ps_6_6 -E pane"),
     ("sheet.hlsl", "sheet_range.dxil", "-T cs_6_6 -E range"),
     ("sheet.hlsl", "sheet_tile.dxil", "-T cs_6_6 -E tile"),

@@ -20,6 +20,17 @@ pub(crate) unsafe fn install(base: usize) {
     BASE.store(base, Release);
 }
 
+/// The title's kind-1 pause requests, also observed by VI:MP's pausekeep.
+/// The visible menu can go away before the game releases its request.
+pub(crate) fn pause_requests() -> u32 {
+    let base = BASE.load(Acquire);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: aligned frame counter in the mapped image of title::BUILD.
+    unsafe { ((base + 0x0744_62f0) as *const u32).read_volatile() }
+}
+
 /// The object. (Requests are addresses of the engine's; only whether they are there is of interest.)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

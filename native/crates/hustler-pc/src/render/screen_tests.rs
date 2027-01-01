@@ -317,7 +317,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| *colours.get(x as usize).unwrap_or(&0));
     let mut pass = Pass::new(&gpu.device).unwrap();
     // SAFETY: a target of the test's with its view; lists run before anything goes.
-    let mut drawn = |white: f32, under: &Tex, bright: bool, over: Option<&Tex>| unsafe {
+    let mut drawn = |white: f32, under: &Tex, bright: bool, over: Option<&Tex>, pair: bool, separate: bool| unsafe {
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: SIZE[0].into(),
@@ -330,31 +330,62 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
             ..Default::default()
         };
         let device: ID3D12Device10 = gpu.device.cast().unwrap();
-        let mut target: Option<ID3D12Resource> = None;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        device
-            .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, None, None, None, &mut target)
-            .unwrap();
-        let target = target.unwrap();
-        let views = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+        let views = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default() };
         let views: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&views).unwrap();
-        let view = views.GetCPUDescriptorHandleForHeapStart();
-        gpu.device.CreateRenderTargetView(&target, None, view);
-        let mut read = None;
+        let make = |i: usize| {
+            let mut target: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, None, None, None, &mut target)
+                .unwrap();
+            let target = target.unwrap();
+            let mut view = views.GetCPUDescriptorHandleForHeapStart();
+            view.ptr += i * gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            gpu.device.CreateRenderTargetView(&target, None, view);
+            (target, view)
+        };
+        let (target, view) = make(0);
+        let bare = pair.then(|| make(1));
+        pass.separate.clear();
+        if separate {
+            pass.separate.push(FORMAT);
+        }
+        let mut read = Vec::new();
         gpu.run(|l| {
             let part = |t: &'static ID3D12Resource, format: u32, bright| Part { texture: t, format: DXGI_FORMAT(format as i32), bright };
             // (They outlive the call.)
             let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
             let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white };
-            pass.draw(&gpu.device, l, 0, view, SIZE, FORMAT, &laid).unwrap();
-            barrier(l, &target, Use::Target, Use::CopiedFrom);
-            read = Some(read_back(&gpu.device, l, &target).unwrap());
+            pass.draw(&gpu.device, l, 0, view, bare.as_ref().map(|(_, v)| *v), SIZE, FORMAT, &laid).unwrap();
+            for t in std::iter::once(&target).chain(bare.as_ref().map(|(t, _)| t)) {
+                barrier(l, t, Use::Target, Use::CopiedFrom);
+                read.push(read_back(&gpu.device, l, t).unwrap());
+            }
         });
-        let (bytes, rows) = read.unwrap();
-        Shot { size: SIZE, format: FORMAT, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white }
+        assert_eq!(pass.separate.contains(&FORMAT), separate);
+        let mut shots = read.into_iter().map(|(bytes, rows)| Shot {
+            size: SIZE, format: FORMAT, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white
+        });
+        (shots.next().unwrap(), shots.next())
     };
+    // Both the dual-target pass and the compatibility path must give exactly the same
+    // visible picture and HUD-less scene as two independent single-target passes.
+    for (white, bright) in [(100.0, true), (100.0, false), (0.0, false)] {
+        let shown = drawn(white, &under, bright, Some(&over), false, false).0;
+        let scene_only = drawn(white, &under, bright, None, false, false).0;
+        for separate in [false, true] {
+            let (composed, bare) = drawn(white, &under, bright, Some(&over), true, separate);
+            let bare = bare.unwrap();
+            for y in 0..SIZE[1] {
+                for x in 0..SIZE[0] {
+                    assert_eq!(at(&composed, x, y), at(&shown, x, y));
+                    assert_eq!(at(&bare, x, y), at(&scene_only, x, y));
+                }
+            }
+        }
+    }
     // 100 nits are 0.50808 of the scale, in every colour.
-    let shot = drawn(100.0, &under, true, Some(&over));
+    let shot = drawn(100.0, &under, true, Some(&over), false, false).0;
     assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
     let seen = plain(&shot).unwrap();
@@ -380,10 +411,10 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
         std::array::from_fn(|i| (nits(wide[i] * 100.0) * covers * 1023.0 + f64::from(under_it[i]) * (1.0 - covers)).round() as i32);
     assert!(near(ten(at(&shot, 4, 2)), want, 2), "{:?} for {want:?}", ten(at(&shot, 4, 2)));
     // A picture that is not made for such a screen (its menus while it starts) is brought there as well.
-    let shot = drawn(100.0, &over, false, None);
+    let shot = drawn(100.0, &over, false, None, false, false).0;
     assert_eq!(ten(at(&shot, 0, 0)), [520; 3]);
     // And on an ordinary screen nothing is done to anything.
-    let shot = drawn(0.0, &under, false, None);
+    let shot = drawn(0.0, &under, false, None, false, false).0;
     assert_eq!(at(&shot, 7, 3), scene(7, 3));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
