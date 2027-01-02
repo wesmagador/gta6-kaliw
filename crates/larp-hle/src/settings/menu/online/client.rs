@@ -204,16 +204,17 @@ impl Link {
             // Where the game closes for it, backing out of the screen while it checks keeps the player here.
             let result = if !in_place && shared.closed.load(Ordering::Acquire) { Ok(false) } else {
                 result.and_then(|vars| {
+                    let mut clean = false;
                     if let Some(ready) = ready && no_files(&program, &vars) {
                         tracing::info!(ms = clicked.elapsed().as_millis() as u64, "online: it has no files of its own for the game");
-                        ready()?;
-                        tracing::info!(ms = clicked.elapsed().as_millis() as u64, "online: the game is ready for it");
-                        if host::join_here(&vars)? {
-                            return Ok(false);
+                        match after_check(ready(), || host::join_here(&vars))? {
+                            Route::Joined => return Ok(false),
+                            Route::Clean => clean = true,
+                            Route::Restart => {}
                         }
                     }
                     shared.update(|inner| inner.anew = true);
-                    start(&program, &args).map(|()| true)
+                    start(&program, &args, clean).map(|()| true)
                 })
             };
             match result {
@@ -419,11 +420,35 @@ fn answer(mut command: Command) -> Result<(bool, String), String> {
     Ok((status.success(), text))
 }
 
+#[derive(Debug, PartialEq)]
+enum Route {
+    Joined,
+    Restart,
+    Clean,
+}
+
+// A failed suspension has already rolled back. Never connect this process
+// or turn an unrelated connection failure into a restart.
+fn after_check(suspended: Result<(), String>, join: impl FnOnce() -> Result<bool, String>) -> Result<Route, String> {
+    if let Err(why) = suspended {
+        tracing::warn!(why, "online: mods still active, switching to a clean game");
+        return Ok(Route::Clean);
+    }
+    join().map(|joined| if joined { Route::Joined } else { Route::Restart })
+}
+
 /// Starts the program apart from this process, which is about to end.
-fn start(program: &Path, args: &[OsString]) -> Result<(), String> {
+fn start(program: &Path, args: &[OsString], clean: bool) -> Result<(), String> {
     const NEW_GROUP: u32 = 0x200;
     const BREAKAWAY: u32 = 0x0100_0000;
-    let spawn = |flags| command(program, args, flags).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let spawn = |flags| {
+        let mut child = command(program, args, flags);
+        child.env_remove("KALIW_CLEAN_JOIN");
+        if clean {
+            child.env("KALIW_CLEAN_JOIN", "1");
+        }
+        child.stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    };
     // A launcher's job object may forbid leaving it.
     let mut child = spawn(NEW_GROUP | BREAKAWAY).or_else(|_| spawn(NEW_GROUP))
         .map_err(|e| format!("O vimp.exe não iniciou: {e}"))?;
@@ -464,6 +489,14 @@ fn mark_current(list: &mut [Server], current: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_mod_requires_a_clean_process_and_never_calls_join() {
+        assert_eq!(after_check(Err("VIronMan".into()), || panic!("unsafe join")), Ok(Route::Clean));
+        assert_eq!(after_check(Ok(()), || Ok(true)), Ok(Route::Joined));
+        assert_eq!(after_check(Ok(()), || Ok(false)), Ok(Route::Restart));
+        assert_eq!(after_check(Ok(()), || Err("offline".into())), Err("offline".into()));
+    }
 
     #[test]
     fn switch_passes_what_vimp_needs() {

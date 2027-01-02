@@ -74,7 +74,11 @@ pub(super) fn with_mods() -> bool {
 /// otherwise finish after a failed check had already restored the story.
 pub(super) fn enter(server: &str) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
     super::entering::begin(server);
-    Box::new(crate::mods::aside::put_aside)
+    Box::new(|| {
+        crate::mods::aside::put_aside().inspect_err(|_| {
+            super::entering::begin("Reabrindo sem mods para entrar no servidor…");
+        })
+    })
 }
 
 /// Nobody goes there: all is as it was.
@@ -90,7 +94,7 @@ pub(super) fn join_here(vars: &[(String, String)]) -> Result<bool, String> {
     if !online::ready() {
         return Ok(false);
     }
-    crate::mods::aside::put_aside()?;
+    // The caller has already verified the suspension before choosing this route.
     let joined = online::join(vars);
     super::entering::asked();
     // (Not gone there: they come back too.)

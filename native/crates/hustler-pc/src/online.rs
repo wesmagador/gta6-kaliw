@@ -45,7 +45,53 @@ pub(crate) fn ready() -> bool {
     // (Joining sets the variable: asked for the first time, it is still the start's.)
     let started = *STARTED_ON_ONE.get_or_init(|| CLIENT.get().is_none() && std::env::var("VIMP_SERVER").is_ok_and(|v| !v.is_empty()));
     let off = std::env::var("KALIW_ONLINE_RESTART").is_ok_and(|v| v.trim() == "1");
-    !started && !off && vimp::own().is_some()
+    (!started || CLIENT.get().is_some()) && !off && vimp::own().is_some()
+}
+
+/// Only for a verified server without streamed files. The launcher supplied
+/// VIMP_SERVER, so no story plugins or replacement files were loaded. Wait
+/// for the world before starting a managed session so Leave can read the save.
+pub(crate) fn clean_start() -> bool {
+    if std::env::var("KALIW_CLEAN_JOIN").as_deref() != Ok("1") {
+        return false;
+    }
+    let (Some(dir), Ok(server)) = (vimp::own(), std::env::var("VIMP_SERVER")) else { return false };
+    // SAFETY: the game is starting on Windows, before loading the client.
+    unsafe {
+        std::env::remove_var("KALIW_CLEAN_JOIN");
+        std::env::set_var("VIMP_SESSION", "1");
+    }
+    let made = std::thread::Builder::new().name("pc-clean-join".into()).spawn(move || {
+        tracing::info!("online: clean start, waiting for the story world");
+        let mut clear = None;
+        let began = Instant::now();
+        while !crate::render::frames::world_drawn() || !settled(&mut clear) {
+            if began.elapsed() > Duration::from_secs(300) {
+                tracing::warn!("online: the world was not ready for the clean session");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        crate::panels::entering::begin(&server);
+        *SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+        match load(&dir) {
+            Ok(client) => {
+                let _ = CLIENT.set(client);
+                tracing::info!("online: joining from a clean game");
+            }
+            Err(why) => {
+                crate::panels::entering::over();
+                tracing::warn!(why, "online: clean session could not start");
+            }
+        }
+    });
+    if let Err(error) = made {
+        tracing::warn!(%error, "online: using the standalone server client");
+        // SAFETY: no session worker was started.
+        unsafe { std::env::remove_var("VIMP_SESSION") };
+        return false;
+    }
+    true
 }
 
 pub(crate) fn phase() -> i32 {

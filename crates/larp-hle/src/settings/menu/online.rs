@@ -288,7 +288,7 @@ impl Panel {
             } else if !current.online {
                 "O servidor não respondeu. Atualize a lista para tentar novamente."
             } else if host::in_place() && host::with_mods() {
-                "Entrar não fecha o jogo. Mods e menus de mods são desativados enquanto você estiver no servidor e voltam no modo história."
+                "Salve a história antes de entrar. Se algum mod continuar ativo, o Kaliw reabre o jogo sem mods e entra no servidor. Nesse caso, os mods voltam na próxima abertura normal."
             } else if host::in_place() {
                 "Entrar não fecha o jogo. O que você faz no servidor não altera o save da história, que continua do último salvamento quando você voltar."
             } else {

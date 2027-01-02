@@ -31,7 +31,7 @@ fn view(server: &str) -> Loading {
 }
 
 /// It is there from now on. Not on a thread the game waits for: it is painted here.
-pub(super) fn begin(server: &str) {
+pub(crate) fn begin(server: &str) {
     let packed = PICTURE.load(Relaxed);
     let picture = [(packed >> 32) as u32, packed as u32];
     if picture.contains(&0) {

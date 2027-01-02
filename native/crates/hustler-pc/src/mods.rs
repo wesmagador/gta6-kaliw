@@ -199,7 +199,9 @@ fn load_for_a_server() {
         }
         Ok(())
     }, |event| tracing::info!(?event, "online: a part of VI:MP among the mods"));
-    vimp::load_client(load_library);
+    if !crate::online::clean_start() {
+        vimp::load_client(load_library);
+    }
 }
 
 /// Some mod is in this process, or stands in for the game's files. For a server the first are taken out ([`aside`]); the files stay until the next start.
