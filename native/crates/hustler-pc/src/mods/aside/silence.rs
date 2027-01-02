@@ -551,6 +551,10 @@ pub(super) fn all() -> Result<Asleep, Vec<String>> {
 }
 
 impl Asleep {
+    pub(super) fn bases(&self) -> impl Iterator<Item = usize> + '_ {
+        self.process.mods.iter().map(|span| span.start)
+    }
+
     fn fall(&mut self) -> Result<(), Vec<usize>> {
         for thread in Thread::others() {
             if let Some(which) = reach::leads(&self.process, thread.began()) {

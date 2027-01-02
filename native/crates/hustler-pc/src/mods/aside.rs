@@ -1,12 +1,9 @@
 // Kaliw, 2026-12-31: GPL-3.0-or-later.
-//! The mods taken out of the running game for a server, and brought back for the story. None is known by name:
-//!
-//! 1. What has a way to stop is told to ([`system::stops`]): VISE unloads its plugins itself.
-//! 2. A plugin of ViceHook's is made to be unloaded while the game runs. A script of ours does that between the plugins' own, on the thread they all
-//!    run on, as ViceHook does when it loads a changed one again. Scripts and key handlers of any other mod are taken from it there too.
-//! 3. Everything else is put to sleep ([`silence`]).
-//!
-//! If one mod cannot be, all come back and nobody goes to the server: the player reads which it is.
+//! Suspend story mods in place. A plugin can still own a window procedure, a
+//! queued callback or a return address after its scripts stop. Neither asking
+//! VISE to unload its plugins nor freeing a ViceHook DLL is safe mid-game.
+//! Detach registered callbacks on the host thread, then require the entire
+//! set (including VISE) to pass the same silence check before joining.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Mutex, PoisonError};
@@ -19,20 +16,14 @@ mod silence;
 
 /// The script runs with the world: not in a menu, and not until ViceHook has found a thread to run it on.
 const RUNS_WITHIN: Duration = Duration::from_secs(25);
-/// A plugin's own threads hold it until they end. One that stays is put to sleep instead.
-const GONE_WITHIN: Duration = Duration::from_secs(5);
 /// What the online client may know of these files: they are in the process, but asleep (`client/integrity.h`).
 const SAID: &str = "KALIW_MODS_ASIDE";
 
 /// What is needed to bring them back.
 struct Aside {
-    /// ViceHook's plugins that were unloaded, in the order they were loaded in.
-    plugins: Vec<PathBuf>,
-    /// The scripts and key handlers of the others.
+    /// ViceHook callbacks detached for this session.
     scripts: Vec<(usize, usize)>,
     keys: Vec<usize>,
-    /// Those that were told to stop.
-    stopped: Vec<system::Stops>,
     asleep: Option<silence::Asleep>,
 }
 
@@ -65,69 +56,72 @@ pub(crate) fn put_aside() -> Result<(), String> {
     }
     // (Also from the host's own command that loads them again.)
     vimp::hide_every_plugin(true);
-    let mut out = Aside { plugins: Vec::new(), scripts: Vec::new(), keys: Vec::new(), stopped: Vec::new(), asleep: None };
-    if let Err(why) = take_out(&mut out) {
-        tracing::warn!(why, "mods: they cannot all be taken out of the running game");
-        back(out);
-        return Err(why);
-    }
-    let names: Vec<_> = system::libraries().iter().filter(|l| l.is_mod).filter_map(|l| Some(l.path.file_name()?.to_string_lossy().to_lowercase())).collect();
-    tracing::info!(unloaded = out.plugins.len(), asleep = names.len(), "mods: none runs in the game now");
+    let mut out = Aside { scripts: Vec::new(), keys: Vec::new(), asleep: None };
+    let names = take_out(&mut out).inspect_err(|why| {
+        tracing::warn!(%why, "mods: suspension failed");
+    });
+    let names = match names {
+        Ok(names) => names,
+        Err(why) => {
+            back(out);
+            return Err(why);
+        }
+    };
+    tracing::info!(scripts = out.scripts.len(), keys = out.keys.len(), asleep = names.len(), "mods: none runs in the game now");
     // SAFETY: on Windows other threads may read the variables meanwhile.
     unsafe { std::env::set_var(SAID, names.join(";")) };
     *aside = Some(out);
     Ok(())
 }
 
-fn take_out(out: &mut Aside) -> Result<(), String> {
-    let mods = || system::libraries().into_iter().filter(|l| l.is_mod).collect::<Vec<_>>();
-    let mut all = mods();
-    for one in all.iter().filter_map(system::stops) {
-        let name = one.name.clone();
-        let stopped = one.stop();
-        out.stopped.push(one);
-        if !stopped {
-            return Err(cannot(&[name]));
-        }
+/// A late-loaded DLL has not passed the check. Never report it as dormant.
+fn verified_names(mods: &[system::Library], bases: impl Iterator<Item = usize>, now: &[system::Library]) -> Result<Vec<String>, String> {
+    let before = mods.iter().map(|m| (m.base, &m.path));
+    let after = now.iter().filter(|m| m.is_mod).map(|m| (m.base, &m.path));
+    if !before.eq(after) || !bases.eq(mods.iter().map(|m| m.base)) {
+        return Err("Os mods mudaram durante a verificação. Tente entrar novamente.".into());
     }
-    if !out.stopped.is_empty() {
-        all = mods();
+    Ok(mods.iter().filter_map(|m| Some(m.path.file_name()?.to_string_lossy().to_lowercase())).collect())
+}
+
+fn take_out(out: &mut Aside) -> Result<Vec<String>, String> {
+    let libraries = system::libraries();
+    if libraries.is_empty() {
+        return Err("Não foi possível verificar os mods antes de entrar no servidor.".into());
+    }
+    let mods: Vec<_> = libraries.into_iter().filter(|l| l.is_mod).collect();
+    if mods.is_empty() {
+        return Ok(Vec::new());
     }
     if !system::host_is_ours() {
-        // (The online client would go by the plugin host of what was just stopped.)
-        return Err(cannot(&out.stopped.iter().map(|s| s.name.clone()).collect::<Vec<_>>()));
+        return Err(cannot(&["ViceHook".into()]));
     }
-    let (plugins, others): (Vec<_>, Vec<_>) = all.into_iter().partition(system::is_plugin);
-    (out.scripts, out.keys) = system::registered(&others);
-    if !(plugins.is_empty() && out.scripts.is_empty() && out.keys.is_empty()) {
-        // (The last first: one may use another that was there before it.)
-        let bases = plugins.iter().rev().map(|l| l.base).collect();
-        system::on_the_plugins_thread(system::Work::Out { plugins: bases, scripts: out.scripts.clone(), keys: out.keys.clone() })?;
-        out.plugins = plugins.into_iter().map(|l| l.path).collect();
-        let from = Instant::now();
-        while from.elapsed() < GONE_WITHIN && mods().iter().any(|l| out.plugins.contains(&l.path)) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    let (scripts, keys) = system::registered(&mods);
+    tracing::info!(modules = mods.len(), scripts = scripts.len(), keys = keys.len(), "mods: suspending without unloading");
+    if !scripts.is_empty() || !keys.is_empty() {
+        system::on_the_plugins_thread(system::Work::Out { scripts: scripts.clone(), keys: keys.clone() })?;
+        // Only restore registrations if detachment actually completed.
+        out.scripts = scripts;
+        out.keys = keys;
     }
-    if !mods().is_empty() {
-        out.asleep = Some(silence::all().map_err(|names: Vec<String>| cannot(&names))?);
-    }
-    Ok(())
+    let asleep = silence::all().map_err(|names| cannot(&names))?;
+    let result = verified_names(&mods, asleep.bases(), &system::libraries());
+    out.asleep = Some(asleep);
+    result
 }
 
 fn back(out: Aside) {
-    vimp::hide_every_plugin(false);
     // SAFETY: as in `put_aside`.
     unsafe { std::env::remove_var(SAID) };
     if let Some(asleep) = out.asleep {
         asleep.wake();
     }
-    if !(out.plugins.is_empty() && out.scripts.is_empty() && out.keys.is_empty())
-        && let Err(why) = system::on_the_plugins_thread(system::Work::In { plugins: out.plugins, scripts: out.scripts, keys: out.keys })
+    if !(out.scripts.is_empty() && out.keys.is_empty())
+        && let Err(why) = system::on_the_plugins_thread(system::Work::In { scripts: out.scripts, keys: out.keys })
     {
         tracing::warn!(why, "mods: ViceHook's plugins stay out until the game's next start");
     }
-    out.stopped.iter().for_each(system::Stops::begin);
+    vimp::hide_every_plugin(false);
 }
 
 /// The story has its mods again.
@@ -179,14 +173,12 @@ pub(crate) fn back_with_the_story() {
 }
 
 mod system {
-    use std::ffi::{CStr, c_void};
+    use std::ffi::CStr;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::sync::atomic::AtomicUsize;
 
-    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
-    };
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -236,61 +228,6 @@ mod system {
     fn find(base: usize, name: &CStr) -> Option<usize> {
         // SAFETY: a library that is there, and a name that ends in a zero.
         unsafe { GetProcAddress(base as HMODULE, name.as_ptr().cast()) }.map(|f| f as usize)
-    }
-
-    pub(super) fn is_plugin(l: &Library) -> bool {
-        // SAFETY: a library Windows has mapped, loaded a moment ago and taken out by nobody but us.
-        unsafe { imports(l.base, b"ViceHook.dll") }
-    }
-
-    /// # Safety
-    /// `base` is a 64-bit library Windows has mapped.
-    unsafe fn imports(base: usize, library: &[u8]) -> bool {
-        // SAFETY: its headers and import table, as Windows read them itself.
-        unsafe {
-            let word = |at: usize| (at as *const u32).read_unaligned() as usize;
-            let table = word(base + word(base + 0x3c) + 24 + 112 + 8);
-            table != 0
-                && (base + table..)
-                    .step_by(20)
-                    .map(|row| word(row + 12))
-                    .take_while(|&name| name != 0)
-                    .any(|name| CStr::from_ptr((base + name) as *const _).to_bytes().eq_ignore_ascii_case(library))
-        }
-    }
-
-    /// A mod that can be stopped, and begun again: VISE's `core/include/vise/core_runtime.h` promises both.
-    pub(super) struct Stops {
-        pub name: String,
-        stop: usize,
-        begin: usize,
-        folder: PathBuf,
-    }
-
-    pub(super) fn stops(l: &Library) -> Option<Stops> {
-        let (stop, begin) = (find(l.base, c"vise_core_shutdown")?, find(l.base, c"vise_core_bootstrap")?);
-        Some(Stops { name: "VISE".into(), stop, begin, folder: l.path.parent()?.to_path_buf() })
-    }
-
-    impl Stops {
-        /// It waits for its own threads and plugins, which may hang.
-        pub(super) fn stop(&self) -> bool {
-            let (say, hear) = std::sync::mpsc::channel();
-            let at = self.stop;
-            let made = std::thread::Builder::new().name("pc-mods-stop".into()).spawn(move || {
-                // SAFETY: the library's own function, declared like this; it stays loaded.
-                unsafe { std::mem::transmute::<usize, unsafe extern "C" fn()>(at)() };
-                let _ = say.send(());
-            });
-            made.is_ok() && hear.recv_timeout(Duration::from_secs(20)).is_ok()
-        }
-
-        pub(super) fn begin(&self) {
-            let folder: Vec<u16> = self.folder.as_os_str().encode_wide().chain(Some(0)).collect();
-            // SAFETY: as above, with a folder that ends in a zero.
-            let begun = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const u16) -> i32>(self.begin)(folder.as_ptr()) };
-            tracing::info!(name = self.name, begun, "mods: begins again");
-        }
     }
 
     type Two = unsafe extern "C" fn(usize, usize);
@@ -354,7 +291,7 @@ mod system {
         }
     }
 
-    /// The plugin host the online client would find is not one that a stopped mod brought.
+    /// The client must not depend on a host that will be suspended.
     pub(super) fn host_is_ours() -> bool {
         let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
         // SAFETY: a name that ends in a zero.
@@ -371,8 +308,8 @@ mod system {
     }
 
     pub(super) enum Work {
-        Out { plugins: Vec<usize>, scripts: Vec<(usize, usize)>, keys: Vec<usize> },
-        In { plugins: Vec<PathBuf>, scripts: Vec<(usize, usize)>, keys: Vec<usize> },
+        Out { scripts: Vec<(usize, usize)>, keys: Vec<usize> },
+        In { scripts: Vec<(usize, usize)>, keys: Vec<usize> },
     }
 
     #[derive(Clone, Copy)]
@@ -429,25 +366,14 @@ mod system {
         // SAFETY: a script of ViceHook's, where its functions are called from, and no other script or key handler runs until this one waits or ends.
         unsafe {
             match work {
-                Work::Out { plugins, scripts, keys } => {
-                    plugins.iter().for_each(|&base| (host.script_out)(base));
+                Work::Out { scripts, keys } => {
                     scripts.iter().for_each(|&(module, _)| (host.script_out)(module));
                     keys.iter().for_each(|&key| (host.key_out)(key));
                     // (Their fibers go at the end of this turn.)
                     (host.wait)(0);
                     (host.wait)(0);
-                    for base in plugins {
-                        FreeLibrary(base as *mut c_void);
-                    }
                 }
-                Work::In { plugins, scripts, keys } => {
-                    for path in plugins {
-                        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-                        if LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags).is_null() {
-                            tracing::warn!(path = %path.display(), error = %std::io::Error::last_os_error(), "mods: did not come back");
-                        }
-                    }
+                Work::In { scripts, keys } => {
                     scripts.iter().for_each(|&(module, main)| (host.script_in)(module, main));
                     keys.iter().for_each(|&key| (host.key_in)(key));
                 }
@@ -460,6 +386,19 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_report_the_verified_set_with_extensions() {
+        let module = |base, path: &str| system::Library { base, path: path.into(), is_mod: true, stays: false, is_game: false };
+        let mut mods = vec![module(1, "One.ASI"), module(2, "Two.dll")];
+        assert_eq!(verified_names(&mods, 1..3, &mods).unwrap(), ["one.asi", "two.dll"]);
+        assert!(verified_names(&mods, 1..2, &mods).is_err());
+        let before = mods.clone();
+        mods.push(module(3, "Late.dll"));
+        assert!(verified_names(&before, 1..3, &mods).is_err());
+        mods[0] = module(1, "Other.asi");
+        assert!(verified_names(&before, 1..3, &mods[..2]).is_err());
+    }
 
     #[test]
     fn a_mod_is_what_lies_in_a_mods_folder() {

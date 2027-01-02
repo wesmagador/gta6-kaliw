@@ -42,6 +42,11 @@ pub fn hide_every_plugin(all: bool) {
     SERVER_ONLY.store(all, std::sync::atomic::Ordering::Release);
 }
 
+/// Also gate the native mod panel and pad bindings during the transition.
+pub fn server_only() -> bool {
+    SERVER_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether a plugin host is not to find the file at `path`.
 #[cfg(any(windows, test))]
 fn hidden(path: &Path, server_only: bool, own_client: bool) -> bool {
@@ -173,7 +178,7 @@ mod listing {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
     fn kept_out(path: &str) -> bool {
-        super::hidden(std::path::Path::new(path), super::SERVER_ONLY.load(Ordering::Acquire), super::own().is_some())
+        super::hidden(std::path::Path::new(path), super::server_only(), super::own().is_some())
     }
 
     /// # Safety

@@ -61,7 +61,7 @@ pub(super) fn buttons(pad: &PadState) -> u32 {
 /// The pad of a frame on its way to the game: a combination for a mod presses that mod's key and stays from the game.
 pub(crate) fn shortcuts(pad: &mut PadState, focused: bool) {
     let mut left = buttons(pad);
-    bindings::poll_shortcuts(&mut left, focused, super::open());
+    bindings::poll_shortcuts(&mut left, focused, super::open() || crate::mods::vimp::server_only());
     pad.buttons &= left;
     for (trigger, bit) in [(&mut pad.left_trigger, LEFT_TRIGGER), (&mut pad.right_trigger, RIGHT_TRIGGER)] {
         if *trigger >= PULLED && left & bit == 0 {

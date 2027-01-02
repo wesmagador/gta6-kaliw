@@ -70,17 +70,11 @@ pub(super) fn with_mods() -> bool {
     crate::mods::with_mods()
 }
 
-/// The player chose this server: a screen says so until the game loads, and the mods are put aside while the server is asked. What is given back waits
-/// for that. Not on a thread the game waits for.
+/// Only suspend once the server check succeeds. A detached worker could
+/// otherwise finish after a failed check had already restored the story.
 pub(super) fn enter(server: &str) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
     super::entering::begin(server);
-    if !with_mods() {
-        return Box::new(|| Ok(()));
-    }
-    match std::thread::Builder::new().name("pc-mods-out".into()).spawn(crate::mods::aside::put_aside) {
-        Ok(out) => Box::new(|| out.join().unwrap_or_else(|_| Err("Os mods não puderam ser desativados.".into()))),
-        Err(_) => Box::new(crate::mods::aside::put_aside),
-    }
+    Box::new(crate::mods::aside::put_aside)
 }
 
 /// Nobody goes there: all is as it was.

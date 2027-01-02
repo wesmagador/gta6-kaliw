@@ -13,7 +13,10 @@ mod skip_start;
 
 mod pause_host {
     use crate::panels;
-    pub(super) use crate::panels::sidebar_visible;
+    pub(super) fn sidebar_visible() -> (bool, bool) {
+        let (mods, online) = panels::sidebar_visible();
+        (mods && !crate::mods::vimp::server_only(), online)
+    }
 
     /// Mods are done with their first look at the menu. (Nobody pauses before the world is there.)
     pub(super) fn ready() -> bool {
@@ -29,7 +32,9 @@ mod pause_host {
     }
 
     pub(super) fn open_mods() {
-        panels::open_at("Mods");
+        if !crate::mods::vimp::server_only() {
+            panels::open_at("Mods");
+        }
     }
 
     pub(super) fn open_online() {

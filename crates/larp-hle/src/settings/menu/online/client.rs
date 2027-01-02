@@ -191,7 +191,7 @@ impl Link {
         worker(&self.0, move || {
             let (in_place, clicked) = (host::in_place(), Instant::now());
             tracing::info!(in_place, "online: a server was chosen");
-            // (The mods are put aside while the server is asked: each takes seconds.)
+            // Start the loading screen now. The callback prepares the game after the server check.
             let ready = in_place.then(|| host::enter(&title));
             let mut check = args.clone();
             check.push("--dry-run".into());
